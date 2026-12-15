@@ -694,11 +694,14 @@ public final class ArticulatedPlayerPose {
 			if (in.holdingFirearm()
 				&& (in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_TAC
 					|| in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY
+					|| (in.actionKind() >= Sector0Messages.BODY_ACTION_RELOAD_START
+						&& in.actionKind() <= Sector0Messages.BODY_ACTION_RELOAD_CANCEL)
 					|| in.actionKind() == Sector0Messages.BODY_ACTION_MAG_CHECK)) {
 				// Prone reload: cannot reach under belly, so left hand detaches mag -> reaches to LEFT SIDE HIP POCKET
 				// to stow old mag & pull fresh mag -> seats fresh mag back into magwell!
 				float ap = Math.clamp(safe(in.actionProgress01()), 0.0f, 1.0f);
-				boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY;
+				boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY
+					|| in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_EMPTY_START;
 				float magOutEnd = dry ? 0.32f : 0.44f;
 				float magInEnd = dry ? 0.62f : 0.80f;
 				rAU = -114.0f;
@@ -1043,8 +1046,15 @@ public final class ArticulatedPlayerPose {
 						lElbow = 88.0f + 16.0f * rack;
 					}
 				}
-				case Sector0Messages.BODY_ACTION_RELOAD_TAC, Sector0Messages.BODY_ACTION_RELOAD_DRY -> {
-					boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY;
+				case Sector0Messages.BODY_ACTION_RELOAD_TAC,
+					Sector0Messages.BODY_ACTION_RELOAD_DRY,
+					Sector0Messages.BODY_ACTION_RELOAD_START,
+					Sector0Messages.BODY_ACTION_RELOAD_EMPTY_START,
+					Sector0Messages.BODY_ACTION_RELOAD_LOOP,
+					Sector0Messages.BODY_ACTION_RELOAD_END,
+					Sector0Messages.BODY_ACTION_RELOAD_CANCEL -> {
+					boolean dry = in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_DRY
+						|| in.actionKind() == Sector0Messages.BODY_ACTION_RELOAD_EMPTY_START;
 					torRZ -= 9.0f * arch;
 					rArmUX = -62.0f;
 					rArmUY = -24.0f;

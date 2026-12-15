@@ -3944,5 +3944,485 @@
         "attenuation_distance": 8
       }
     ]
+  },
+  "weapon.tarkov_art09_aiax_bolt_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_bolt_in"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_bolt_in_chk": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_bolt_in_chk"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_bolt_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_bolt_out"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_bolt_out_chk": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_bolt_out_chk"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_mag_in_rattle": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_mag_in_rattle"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_mag_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_mag_out"
+    ]
+  },
+  "weapon.tarkov_art09_aiax_mag_out_fast": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/aiax_mag_out_fast"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_mag_hit": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_mag_hit"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_mag_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_mag_out"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_mag_out_tac": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_mag_out_tac"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_mag_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_mag_release"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_slider_down": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_slider_down"
+    ]
+  },
+  "weapon.tarkov_art09_ak74_slider_up": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak74_slider_up"
+    ]
+  },
+  "weapon.tarkov_art09_ak9a91_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/ak9a91_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_akms_slider_down": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/akms_slider_down"
+    ]
+  },
+  "weapon.tarkov_art09_akms_slider_up": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/akms_slider_up"
+    ]
+  },
+  "weapon.tarkov_art09_gen_bolt_catch_btn": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_bolt_catch_btn"
+    ]
+  },
+  "weapon.tarkov_art09_gen_hand_hit": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_hand_hit"
+    ]
+  },
+  "weapon.tarkov_art09_gen_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_gen_mag_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_mag_out"
+    ]
+  },
+  "weapon.tarkov_art09_gen_mag_pullout": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_mag_pullout"
+    ]
+  },
+  "weapon.tarkov_art09_gen_mag_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_mag_release"
+    ]
+  },
+  "weapon.tarkov_art09_gen_mag_shaftlock": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/gen_mag_shaftlock"
+    ]
+  },
+  "weapon.tarkov_art09_m3_bolt_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_bolt_in"
+    ]
+  },
+  "weapon.tarkov_art09_m3_bolt_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_bolt_out"
+    ]
+  },
+  "weapon.tarkov_art09_m3_bolt_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_bolt_release"
+    ]
+  },
+  "weapon.tarkov_art09_m3_pump_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_pump_in"
+    ]
+  },
+  "weapon.tarkov_art09_m3_pump_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_pump_out"
+    ]
+  },
+  "weapon.tarkov_art09_m3_shell_in1": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_shell_in1"
+    ]
+  },
+  "weapon.tarkov_art09_m3_shell_in2": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_shell_in2"
+    ]
+  },
+  "weapon.tarkov_art09_m3_shell_in3": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_shell_in3"
+    ]
+  },
+  "weapon.tarkov_art09_m3_shell_in_first": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_shell_in_first"
+    ]
+  },
+  "weapon.tarkov_art09_m3_sil_1p": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_sil_1p"
+    ]
+  },
+  "weapon.tarkov_art09_m3_sil_3p": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/m3_sil_3p"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_bolt_hit": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_bolt_hit"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_bolt_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_bolt_release"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_in1": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_in1"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_in2": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_in2"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_in3": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_in3"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_out1": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_out1"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_out2": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_out2"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_out3": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_out3"
+    ]
+  },
+  "weapon.tarkov_art09_mcx_mag_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mcx_mag_release"
+    ]
+  },
+  "weapon.tarkov_art09_moss500_pump_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/moss500_pump_in"
+    ]
+  },
+  "weapon.tarkov_art09_moss500_pump_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/moss500_pump_out"
+    ]
+  },
+  "weapon.tarkov_art09_mr133_pump_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr133_pump_in"
+    ]
+  },
+  "weapon.tarkov_art09_mr133_pump_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr133_pump_out"
+    ]
+  },
+  "weapon.tarkov_art09_mr133_shell_in1": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr133_shell_in1"
+    ]
+  },
+  "weapon.tarkov_art09_mr133_shell_in2": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr133_shell_in2"
+    ]
+  },
+  "weapon.tarkov_art09_mr133_shell_in3": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr133_shell_in3"
+    ]
+  },
+  "weapon.tarkov_art09_mr153_slider_down": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr153_slider_down"
+    ]
+  },
+  "weapon.tarkov_art09_mr153_slider_up": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mr153_slider_up"
+    ]
+  },
+  "weapon.tarkov_art09_mutant_bolt_back": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mutant_bolt_back"
+    ]
+  },
+  "weapon.tarkov_art09_mutant_bolt_fwd": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mutant_bolt_fwd"
+    ]
+  },
+  "weapon.tarkov_art09_mutant_mag_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/mutant_mag_release"
+    ]
+  },
+  "weapon.tarkov_art09_saiga_mag_hit": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/saiga_mag_hit"
+    ]
+  },
+  "weapon.tarkov_art09_saiga_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/saiga_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_saiga_mag_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/saiga_mag_out"
+    ]
+  },
+  "weapon.tarkov_art09_saiga_mag_out_tac": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/saiga_mag_out_tac"
+    ]
+  },
+  "weapon.tarkov_art09_saiga_slider_down": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/saiga_slider_down"
+    ]
+  },
+  "weapon.tarkov_art09_saiga_slider_up": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/saiga_slider_up"
+    ]
+  },
+  "weapon.tarkov_art09_scar_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/scar_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_scar_mag_in_check": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/scar_mag_in_check"
+    ]
+  },
+  "weapon.tarkov_art09_scar_mag_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/scar_mag_out"
+    ]
+  },
+  "weapon.tarkov_art09_scar_mag_release": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/scar_mag_release"
+    ]
+  },
+  "weapon.tarkov_art09_scar_slider_catch": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/scar_slider_catch"
+    ]
+  },
+  "weapon.tarkov_art09_shotgun_shot_1p_1": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/shotgun_shot_1p_1"
+    ]
+  },
+  "weapon.tarkov_art09_shotgun_shot_1p_2": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/shotgun_shot_1p_2"
+    ]
+  },
+  "weapon.tarkov_art09_shotgun_shot_3p": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/shotgun_shot_3p"
+    ]
+  },
+  "weapon.tarkov_art09_svd_mag_button": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_mag_button"
+    ]
+  },
+  "weapon.tarkov_art09_svd_mag_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_mag_in"
+    ]
+  },
+  "weapon.tarkov_art09_svd_mag_in_fast": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_mag_in_fast"
+    ]
+  },
+  "weapon.tarkov_art09_svd_mag_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_mag_out"
+    ]
+  },
+  "weapon.tarkov_art09_svd_mag_out_quick": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_mag_out_quick"
+    ]
+  },
+  "weapon.tarkov_art09_svd_slider_chk_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_slider_chk_in"
+    ]
+  },
+  "weapon.tarkov_art09_svd_slider_chk_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_slider_chk_out"
+    ]
+  },
+  "weapon.tarkov_art09_svd_slider_in": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_slider_in"
+    ]
+  },
+  "weapon.tarkov_art09_svd_slider_out": {
+    "subtitle": "subtitles.sector0.weapon_foley",
+    "sounds": [
+      "sector0:weapon/tarkov_art09/svd_slider_out"
+    ]
   }
 }

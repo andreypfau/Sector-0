@@ -963,6 +963,411 @@
     {
       "components": {
         "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 16,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_nocturne",
+          "sector0_mag_id": "mag_shotgun_tube_8",
+          "sector0_mag_rounds": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_nocturne",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_nocturne"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_shovel"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 16,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_taiga",
+          "sector0_mag_id": "mag_shotgun_tube_8",
+          "sector0_mag_rounds": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_taiga",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_taiga"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_shovel"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 16,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_rift",
+          "sector0_mag_id": "mag_shotgun_tube_8",
+          "sector0_mag_rounds": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_rift",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_rift"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_shovel"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 16,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_storm",
+          "sector0_mag_id": "mag_saiga12_8",
+          "sector0_mag_rounds": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_storm",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_storm"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_shovel"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 5,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_cinder",
+          "sector0_mag_id": "mag_pmag_30",
+          "sector0_mag_rounds": [
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_cinder",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_cinder"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:golden_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 1,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_slate",
+          "sector0_mag_id": "mag_ak12_30",
+          "sector0_mag_rounds": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_slate",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_slate"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 1,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_ember",
+          "sector0_mag_id": "mag_ak12_30",
+          "sector0_mag_rounds": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_ember",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_ember"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 5,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_dune",
+          "sector0_mag_id": "mag_pmag_30",
+          "sector0_mag_rounds": [
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_dune",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_dune"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:golden_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 10,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_ochre",
+          "sector0_mag_id": "mag_svds_10",
+          "sector0_mag_rounds": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_ochre",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_ochre"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:netherite_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
           "sector0_item_id": "optic_1p87",
           "sector0_nonce": 9223372036854775807
         },
@@ -1543,6 +1948,56 @@
     {
       "components": {
         "minecraft:custom_data": {
+          "sector0_item_id": "mag_shotgun_tube_8",
+          "sector0_mag_rounds": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_shotgun_tube_8",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_shotgun_tube_8"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_saiga12_8",
+          "sector0_mag_rounds": [
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16,
+            16
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_saiga12_8",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_saiga12_8"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
           "sector0_ammo_count": 30,
           "sector0_ammo_id": 1,
           "sector0_item_id": "ammo_box_545",
@@ -1641,6 +2096,23 @@
       },
       "count": 1,
       "id": "minecraft:nether_brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
+          "sector0_ammo_id": 16,
+          "sector0_item_id": "ammo_box_12g",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_12g",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.12g_buck"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
     }
   ]
 }

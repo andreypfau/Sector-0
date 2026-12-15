@@ -14,9 +14,13 @@ use mcrs_minecraft_entity_render::{
 };
 use mcrs_minecraft_entity_visual::SyncedData;
 use sector0_protocol::messages::{
-    BODY_ACTION_INSPECT, BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
-    BODY_FLAG_AIRBORNE, BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg,
-    ServerMessage,
+    BODY_ACTION_INSPECT, BODY_ACTION_NONE, BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY,
+    BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END, BODY_ACTION_RELOAD_LOOP,
+    BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC, BODY_FLAG_AIRBORNE, BODY_FLAG_SPRINTING,
+    BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg, RELOAD_PHASE_CYCLIC_CANCEL,
+    RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP,
+    RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_TACTICAL, ServerMessage,
+    unpack_body_action_cycle,
 };
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -104,6 +108,7 @@ pub(super) struct Pose {
     pub landing_01: f32,
     pub blocked: f32,
     pub action: u8,
+    pub reload_cycle: u8,
     pub progress: f32,
     pub kick: f32,
     pub bolt_cycle_t: f32,
@@ -362,9 +367,14 @@ impl Rig {
         if self.pose.action == BODY_ACTION_INSPECT && anim.action_kind == BODY_ACTION_NONE {
             return;
         }
-        if anim.action_kind != self.pose.action || sample + 0.4 < self.pose.progress {
+        let cycle = unpack_body_action_cycle(anim.locomotion_flags);
+        if anim.action_kind != self.pose.action
+            || cycle != self.pose.reload_cycle
+            || sample + 0.4 < self.pose.progress
+        {
             self.lip = None;
             self.pose.action = anim.action_kind;
+            self.pose.reload_cycle = cycle;
             self.pose.progress = sample;
             self.correction = 0.;
         } else {
@@ -554,17 +564,21 @@ impl Rig {
             self.correction -= delta;
             p.progress = (p.progress + (dt / duration + delta).max(0.)).min(1.);
         }
-        if matches!(p.action, BODY_ACTION_RELOAD_TAC | BODY_ACTION_RELOAD_DRY)
-            && let Some(d) = catalog.weapon_def(weapon)
-        {
-            let duration = if p.action == BODY_ACTION_RELOAD_DRY {
-                d.reload_dry_s
-            } else {
-                d.reload_tactical_s
-            };
+        let reload_phase = match p.action {
+            BODY_ACTION_RELOAD_TAC => Some(RELOAD_PHASE_TACTICAL),
+            BODY_ACTION_RELOAD_DRY => Some(RELOAD_PHASE_DRY),
+            BODY_ACTION_RELOAD_START => Some(RELOAD_PHASE_CYCLIC_START),
+            BODY_ACTION_RELOAD_EMPTY_START => Some(RELOAD_PHASE_CYCLIC_EMPTY_START),
+            BODY_ACTION_RELOAD_LOOP => Some(RELOAD_PHASE_CYCLIC_LOOP),
+            BODY_ACTION_RELOAD_END => Some(RELOAD_PHASE_CYCLIC_END),
+            BODY_ACTION_RELOAD_CANCEL => Some(RELOAD_PHASE_CYCLIC_CANCEL),
+            _ => None,
+        };
+        if let Some(phase) = reload_phase {
+            let duration = catalog.reload_stage_duration(weapon, phase);
             let delta = self.correction * (1. - (-dt * 12.).exp());
             self.correction -= delta;
-            p.progress = (p.progress + (dt / duration.max(0.1) + delta).max(0.)).min(1.);
+            p.progress = (p.progress + (dt / duration.max(0.08) + delta).max(0.)).min(1.);
         }
         // A native remote transform usually lags the custom pose stream.
         // Use the same timestamp for the body, lip, wall constraint and feet.

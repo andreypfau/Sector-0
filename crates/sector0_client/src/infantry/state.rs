@@ -1,8 +1,12 @@
+use std::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use glam::Vec3;
 use sector0_medical::zones::WeaponHandlingModifiers;
 use sector0_protocol::messages::{
-    BodyZone, LifeStateKind, MedicalStateMsg, WeaponStateSyncMsg, ZoneHealthEntry,
+    BodyZone, LifeStateKind, MedicalStateMsg, RELOAD_PHASE_CYCLIC_CANCEL,
+    RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP,
+    RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, WeaponStateSyncMsg,
+    ZoneHealthEntry, reload_state_cycle, reload_state_phase,
 };
 use sector0_weapons::{PlayerStance, RecoilSolverState, TacticalMode, WeaponClass};
 
@@ -117,6 +121,12 @@ pub struct ViewmodelPose {
     pub eye_lock: f32,
     /// Recoil shoulder pushback along `+Z` (meters) for 1P arm compression.
     pub recoil_z_m: f32,
+    /// Decoupled hand-lag delta along Z (meters) for heavy shotgun recoil.
+    pub hand_lag_z_m: f32,
+    /// Decoupled hand-lag pitch delta (degrees) for heavy shotgun recoil.
+    pub hand_lag_pitch_deg: f32,
+    /// Active cyclic reload repeat index (`0..=31`).
+    pub reload_cycle_index: u8,
     /// Active Bedrock `.animation.json` playback state.
     pub anim: WeaponAnimPlayback,
     pub parkour: Option<f32>,
@@ -136,6 +146,15 @@ pub struct QaInfantryPreview {
     pub force_stance: Option<PlayerStance>,
     pub force_walk: bool,
     pub force_sprint: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScheduledFoleyCue {
+    pub start_s: f32,
+    pub relative_path: String,
+    pub event: String,
+    pub from_profile: bool,
+    pub fired: bool,
 }
 
 #[derive(Resource, Debug)]
@@ -173,6 +192,11 @@ pub struct InfantryControlState {
     pub fov_punch_deg: f32,
     pub draw_elapsed_s: f32,
     pub fire_anim_s: f32,
+    pub fire_anim_is_last_round: bool,
+    pub reload_foley_queue: Vec<ScheduledFoleyCue>,
+    pub action_foley_queue: Vec<ScheduledFoleyCue>,
+    pub foley_rr_counters: HashMap<(u32, String, String), usize>,
+    pub missing_foley_warned: HashSet<String>,
     pub pending_bolt_cycle_delay_s: f32,
     pub bolt_cycle_elapsed_s: Option<f32>,
     pub pending_bolt_casing_eject: bool,
@@ -211,6 +235,9 @@ pub struct InfantryControlState {
     pub breath_phase_s: f32,
     pub flinch_pitch_deg: f32,
     pub flinch_roll_deg: f32,
+    pub flinch_yaw_deg: f32,
+    /// Visual ADS sight wobble amplitude (`0.0..=1.0`) driven by `WeaponDispersionModel`.
+    pub ads_wobble_01: f32,
     pub sync_accum_s: f32,
     pub was_space_pressed: bool,
     pub air_space_released: bool,
@@ -234,6 +261,10 @@ pub struct InfantryControlState {
     pub grenade_throw_anim_s: f32,
     pub last_weapon_id: String,
     pub last_reload_state: u8,
+    /// Decaying residual reload cant envelope when a reload is interrupted mid-clip (prevents 1-frame jump).
+    pub reload_exit_dip_01: f32,
+    /// Subtle damped camera reaction (pitch, yaw, roll in degrees) sampled from authored reload `"camera"` tracks.
+    pub reload_cam_rot_deg: Vec3,
     /// True while infantry intentionally hides the vanilla center `+` crosshair (not user F1 hide).
     pub crosshair_hidden_by_infantry: bool,
     pub med_aim_sway_mult: f32,
@@ -280,6 +311,11 @@ impl Default for InfantryControlState {
             fov_punch_deg: 0.0,
             draw_elapsed_s: 1.0,
             fire_anim_s: 1.0,
+            fire_anim_is_last_round: false,
+            reload_foley_queue: Vec::new(),
+            action_foley_queue: Vec::new(),
+            foley_rr_counters: HashMap::new(),
+            missing_foley_warned: HashSet::new(),
             pending_bolt_cycle_delay_s: 0.0,
             bolt_cycle_elapsed_s: None,
             pending_bolt_casing_eject: false,
@@ -317,6 +353,8 @@ impl Default for InfantryControlState {
             breath_phase_s: 0.0,
             flinch_pitch_deg: 0.0,
             flinch_roll_deg: 0.0,
+            flinch_yaw_deg: 0.0,
+            ads_wobble_01: 0.0,
             sync_accum_s: 0.0,
             was_space_pressed: false,
             air_space_released: false,
@@ -338,6 +376,8 @@ impl Default for InfantryControlState {
             grenade_throw_anim_s: 0.0,
             last_weapon_id: String::new(),
             last_reload_state: 0,
+            reload_exit_dip_01: 0.0,
+            reload_cam_rot_deg: Vec3::ZERO,
             crosshair_hidden_by_infantry: false,
             med_aim_sway_mult: 1.0,
             med_eff_pain_01: 0.0,
@@ -365,10 +405,146 @@ impl InfantryControlState {
         }
     }
 
-    pub(super) fn blend_carry(&mut self, action: bool, dt: f32) {
+    pub(super) fn blend_carry_scaled(&mut self, action: bool, dt: f32, transition_mult: f32) {
         let carry = if action { 0. } else { self.sprint_blend_01 };
-        let rate = if action { 46. } else { 10. };
+        let scale = if transition_mult.is_finite() {
+            transition_mult.clamp(0.4, 2.5)
+        } else {
+            1.0
+        };
+        let rate = if action { 46. * scale } else { 10. * scale };
         self.carry_sprint += (carry - self.carry_sprint) * (1. - (-rate * dt).exp());
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn blend_carry(&mut self, action: bool, dt: f32) {
+        self.blend_carry_scaled(action, dt, 1.0);
+    }
+
+    /// Schedules all `sound_effects` cues for `clip_name`, computing exact start offsets from
+    /// `weapon_foley_bank.json` (`baseline_peak_ms - variant.peak_window_ms`) and round-robin
+    /// selecting takes separately per `(character_id, weapon_id, event)`.
+    pub(crate) fn schedule_clip_foley(
+        &mut self,
+        character_id: u32,
+        weapon_id: &str,
+        clip_name: &str,
+        catalog: &ClientWeaponCatalog,
+        target_reload: bool,
+    ) -> bool {
+        let cues = catalog.clip_cues(weapon_id, clip_name);
+        let queue = if target_reload {
+            &mut self.reload_foley_queue
+        } else {
+            &mut self.action_foley_queue
+        };
+        queue.clear();
+        if cues.is_empty() {
+            return false;
+        }
+        let pistol = catalog.is_pistol(weapon_id);
+        let bolt_action = catalog.is_bolt_action(weapon_id);
+        let is_awm = weapon_id.contains("awm");
+        let is_svds = weapon_id.contains("svd");
+        let mut scheduled_any = false;
+        for (cue_t, event) in cues {
+            if !cue_t.is_finite() {
+                continue;
+            }
+            if let Some(bank) = catalog.foley_event_bank(weapon_id, event) {
+                let key = (character_id, weapon_id.to_owned(), event.clone());
+                let counter = self.foley_rr_counters.entry(key).or_insert(0);
+                let idx = *counter % bank.variants.len();
+                *counter = counter.wrapping_add(1);
+                let variant = &bank.variants[idx];
+                let delta_s = (bank.baseline_peak_ms - variant.peak_window_ms) * 0.001;
+                let start_s = (*cue_t + delta_s).max(0.0);
+                queue.push(ScheduledFoleyCue {
+                    start_s,
+                    relative_path: variant.file.clone(),
+                    event: event.clone(),
+                    from_profile: true,
+                    fired: false,
+                });
+                scheduled_any = true;
+                continue;
+            }
+            let fallback = match event.as_str() {
+                "mag_release" | "reload_end" | "reload_cancel" => Some("weapon/selector_click.ogg"),
+                "reload_start" => Some("weapon/tarkov_m4_draw.ogg"),
+                "shell_in" | "shell_insert" => Some("weapon/mag_load_click.ogg"),
+                "shell_drop" | "shell_eject" => Some("weapon/casing_556_bounce_1.ogg"),
+                "pump_back" => Some("weapon/awm_bolt_back.ogg"),
+                "pump_forward" | "pump_close" => Some("weapon/awm_bolt_close.ogg"),
+                "mag_out" if pistol => Some("weapon/pistol_mag_out.ogg"),
+                "mag_out" if is_awm => Some("weapon/awm_mag_out.ogg"),
+                "mag_out" if is_svds => Some("weapon/svds_mag_out.ogg"),
+                "mag_out" => Some("weapon/mag_out.ogg"),
+                "mag_in" if pistol => Some("weapon/pistol_mag_in.ogg"),
+                "mag_in" if is_awm => Some("weapon/awm_mag_in.ogg"),
+                "mag_in" if is_svds => Some("weapon/svds_mag_in.ogg"),
+                "mag_in" => Some("weapon/mag_in.ogg"),
+                "mag_slap" if pistol => Some("weapon/pistol_mag_slap.ogg"),
+                "mag_slap" if is_awm => Some("weapon/awm_mag_slap.ogg"),
+                "mag_slap" => Some("weapon/mag_load_click.ogg"),
+                "bolt_release" => Some("weapon/m4_bolt_release.ogg"),
+                "bolt_back" if pistol => Some("weapon/pistol_slide_pull.ogg"),
+                "bolt_forward" | "bolt_close" if pistol => Some("weapon/pistol_slide_release.ogg"),
+                "bolt_back" if bolt_action => Some("weapon/awm_bolt_back.ogg"),
+                "bolt_forward" | "bolt_close" if bolt_action => Some("weapon/awm_bolt_close.ogg"),
+                "bolt_back" if is_svds => Some("weapon/svds_charge.ogg"),
+                "bolt_back" => Some("weapon/ak_bolt_rack.ogg"),
+                "bolt_forward" | "bolt_close" => Some("weapon/bolt_clack.ogg"),
+                _ => None,
+            };
+            if let Some(path) = fallback {
+                queue.push(ScheduledFoleyCue {
+                    start_s: (*cue_t).max(0.0),
+                    relative_path: path.to_owned(),
+                    event: event.clone(),
+                    from_profile: false,
+                    fired: false,
+                });
+                scheduled_any = true;
+            }
+        }
+        queue.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+        scheduled_any
+    }
+
+    /// Collects due scheduled foley clip paths at `clip_time_s`, marking them fired once.
+    /// Missing files on disk log a single warning and are skipped (no synthesized fallback).
+    pub(crate) fn collect_due_foley(
+        &mut self,
+        clip_time_s: f32,
+        target_reload: bool,
+        sounds_root: &std::path::Path,
+        check_disk: bool,
+    ) -> Vec<String> {
+        let mut due = Vec::new();
+        let queue = if target_reload {
+            &mut self.reload_foley_queue
+        } else {
+            &mut self.action_foley_queue
+        };
+        for cue in queue.iter_mut() {
+            if cue.fired || clip_time_s < cue.start_s {
+                continue;
+            }
+            cue.fired = true;
+            if check_disk && !sounds_root.join(&cue.relative_path).is_file() {
+                if self.missing_foley_warned.insert(cue.relative_path.clone()) {
+                    tracing::warn!(
+                        path = %cue.relative_path,
+                        event = %cue.event,
+                        "missing weapon foley audio asset; skipping event"
+                    );
+                }
+                continue;
+            }
+            due.push(cue.relative_path.clone());
+        }
+        due
     }
 
     pub fn show_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
@@ -523,10 +699,12 @@ pub fn compute_viewmodel_pose(
         .weapon_def(weapon_id)
         .map(|w| w.weapon_class)
         .unwrap_or(WeaponClass::Rifle);
+    let feel = catalog.handling_feel(weapon_id);
 
     let (mut hip_pos, mut hip_rot) = match class {
         WeaponClass::Pistol => (Vec3::new(0.145, -0.158, -0.465), Vec3::new(1.0, 2.0, -1.5)),
         WeaponClass::Sniper => (Vec3::new(0.205, -0.204, -0.390), Vec3::new(1.2, 1.8, -2.0)),
+        WeaponClass::Shotgun => (Vec3::new(0.188, -0.202, -0.378), Vec3::new(1.4, 2.2, -2.4)),
         WeaponClass::Rifle => (Vec3::new(0.195, -0.196, -0.365), Vec3::new(1.2, 2.1, -2.0)),
     };
 
@@ -624,21 +802,30 @@ pub fn compute_viewmodel_pose(
         rot.z += cant_sign * (2.6 * arm_count) * (1.0 - ads_t * 0.62) + hi_x * 0.9 * tremor;
     }
 
-    let sway_ads_keep = if magnified_optic { 0.24 } else { 0.34 };
+    let sway_ads_keep = if magnified_optic { 0.45 } else { 0.68 };
     let sway_scale = (1.0 - ads_t * (1.0 - sway_ads_keep)) * (1.0 + (sway_inj - 1.0) * 0.35);
     // Minecraft yaw/pitch are right/down positive. The camera-space
     // mesh faces -Z, so convert both axes before applying the lag.
     rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x -= ctrl.sway_lag_pitch_deg * sway_scale;
-    rot.z += ctrl.sway_lag_roll_deg * sway_scale;
+    rot.z += ctrl.sway_lag_roll_deg * sway_scale * (1.0 - ads_t * 0.35);
     // Strafe roll lean + weighty jump/fall/landing lag (retained cleanly in ADS!).
     let strafe_keep = 1.0 - ads_t * if magnified_optic { 0.58 } else { 0.35 };
     let vert_keep = 1.0 - ads_t * if magnified_optic { 0.62 } else { 0.52 };
-    let clamped_land_dip = ctrl.landing_dip_m.clamp(-0.095, 0.05);
-    pos.x -= (ctrl.strafe_lean_deg / 2.8) * (0.018 * (1.0 - ads_t) + 0.0065 * ads_t) * if magnified_optic && ads_t > 0.5 { 0.65 } else { 1.0 };
-    rot.z += ctrl.strafe_lean_deg * 1.35 * strafe_keep;
-    pos.y += (ctrl.vertical_lag_m + clamped_land_dip * 0.85) * vert_keep;
-    rot.x += (-ctrl.vertical_lag_m * 48.0 + clamped_land_dip * 52.0) * vert_keep;
+    let land_mult = feel.landing_dip_mult.clamp(0.4, 2.5);
+    let clamped_land_dip = (ctrl.landing_dip_m * land_mult).clamp(-0.135, 0.06);
+    let inertia_lean = feel.turn_inertia_mult.clamp(0.4, 2.5);
+    pos.x -= (ctrl.strafe_lean_deg / 2.8)
+        * inertia_lean
+        * (0.018 * (1.0 - ads_t) + 0.0065 * ads_t)
+        * if magnified_optic && ads_t > 0.5 {
+            0.65
+        } else {
+            1.0
+        };
+    rot.z += ctrl.strafe_lean_deg * 1.35 * inertia_lean * strafe_keep;
+    pos.y += (ctrl.vertical_lag_m * land_mult + clamped_land_dip * 0.85) * vert_keep;
+    rot.x += (-ctrl.vertical_lag_m * 48.0 * land_mult + clamped_land_dip * 52.0) * vert_keep;
 
     // Living figure-8 stride cadence across hipfire walk, sprint, AND ADS walk/run!
     let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);
@@ -647,18 +834,50 @@ pub fn compute_viewmodel_pose(
     let ph = ctrl.walk_bob_phase;
     let crawl = ((-ctrl.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
     let lerp = |a: f32, b: f32, f: f32| a + (b - a) * f;
-    let ads_x = if magnified_optic { 0.0046 + 0.0040 * sprint_ads } else { 0.0086 + 0.0065 * sprint_ads };
-    let ads_y = if magnified_optic { 0.0044 + 0.0038 * sprint_ads } else { 0.0076 + 0.0060 * sprint_ads };
-    let ads_z = if magnified_optic { 0.0026 + 0.0020 * sprint_ads } else { 0.0032 + 0.0025 * sprint_ads };
-    let ads_roll = if magnified_optic { 0.95 + 0.85 * sprint_ads } else { 1.35 + 1.10 * sprint_ads };
-    let ads_pitch = if magnified_optic { 0.56 + 0.48 * sprint_ads } else { 0.78 + 0.65 * sprint_ads };
-    let ads_yaw = if magnified_optic { 0.36 + 0.30 * sprint_ads } else { 0.58 + 0.45 * sprint_ads };
-    let amp_x = lerp(0.0165 + 0.026 * sprint_b, ads_x, ads_t);
-    let amp_y = lerp(0.0145 + 0.018 * sprint_b, ads_y, ads_t);
-    let amp_z = lerp(0.0068 + 0.010 * sprint_b, ads_z, ads_t);
-    let amp_roll = lerp(2.85 + 5.8 * sprint_b, ads_roll, ads_t);
-    let amp_pitch = lerp(1.65 + 3.0 * sprint_b, ads_pitch, ads_t);
-    let amp_yaw = lerp(1.45 + 4.5 * sprint_b, ads_yaw, ads_t);
+    let walk_m = feel.walk_bob_mult.clamp(0.4, 2.5);
+    let sprint_m = feel.sprint_motion_mult.clamp(0.4, 2.5);
+    let wobble = if ctrl.ads_wobble_01.is_finite() {
+        ctrl.ads_wobble_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let wobble_scale = 1.0 + wobble * if magnified_optic { 0.45 } else { 0.85 };
+    let ads_x = if magnified_optic {
+        0.0046 * walk_m + 0.0040 * sprint_m * sprint_ads
+    } else {
+        0.0086 * walk_m + 0.0065 * sprint_m * sprint_ads
+    } * wobble_scale;
+    let ads_y = if magnified_optic {
+        0.0044 * walk_m + 0.0038 * sprint_m * sprint_ads
+    } else {
+        0.0076 * walk_m + 0.0060 * sprint_m * sprint_ads
+    } * wobble_scale;
+    let ads_z = if magnified_optic {
+        0.0026 * walk_m + 0.0020 * sprint_m * sprint_ads
+    } else {
+        0.0032 * walk_m + 0.0025 * sprint_m * sprint_ads
+    };
+    let ads_roll = if magnified_optic {
+        0.95 * walk_m + 0.85 * sprint_m * sprint_ads
+    } else {
+        1.35 * walk_m + 1.10 * sprint_m * sprint_ads
+    } * wobble_scale;
+    let ads_pitch = if magnified_optic {
+        0.56 * walk_m + 0.48 * sprint_m * sprint_ads
+    } else {
+        0.78 * walk_m + 0.65 * sprint_m * sprint_ads
+    } * wobble_scale;
+    let ads_yaw = if magnified_optic {
+        0.36 * walk_m + 0.30 * sprint_m * sprint_ads
+    } else {
+        0.58 * walk_m + 0.45 * sprint_m * sprint_ads
+    } * wobble_scale;
+    let amp_x = lerp(0.0165 * walk_m + 0.026 * sprint_m * sprint_b, ads_x, ads_t);
+    let amp_y = lerp(0.0145 * walk_m + 0.018 * sprint_m * sprint_b, ads_y, ads_t);
+    let amp_z = lerp(0.0068 * walk_m + 0.010 * sprint_m * sprint_b, ads_z, ads_t);
+    let amp_roll = lerp(2.85 * walk_m + 5.8 * sprint_m * sprint_b, ads_roll, ads_t);
+    let amp_pitch = lerp(1.65 * walk_m + 3.0 * sprint_m * sprint_b, ads_pitch, ads_t);
+    let amp_yaw = lerp(1.45 * walk_m + 4.5 * sprint_m * sprint_b, ads_yaw, ads_t);
     pos.x += (ph.sin() * amp_x + crawl * (ph - 0.35).sin() * 0.015 * (1.0 - ads_t * 0.7)) * walk_s;
     // Two smooth contacts per stride. abs(cos(2p)) doubled the frequency
     // and introduced a sharp cusp on every quarter turn.
@@ -667,18 +886,32 @@ pub fn compute_viewmodel_pose(
     rot.z += (ph.sin() * amp_roll + crawl * (ph - 0.3).sin() * 1.25 * (1.0 - ads_t * 0.7)) * walk_s;
     rot.x += (ph * 2.0).cos() * amp_pitch * walk_s;
     rot.y += ph.cos() * amp_yaw * walk_s;
+    // Honest 3D ADS sight sway during movement, jumps, landings, and fatigue (`WeaponDispersionModel`).
+    if wobble > 0.005 && ads_t > 0.05 {
+        let wt = ctrl.breath_phase_s;
+        let w_amp = wobble * ads_t * if magnified_optic { 0.55 } else { 1.0 };
+        let wx = (wt * 6.8).sin() * 0.65 + (wt * 11.3 + 0.9).cos() * 0.35;
+        let wy = (wt * 5.4 + 0.5).cos() * 0.65 + (wt * 9.7).sin() * 0.35;
+        pos.x += wx * 0.0055 * w_amp;
+        pos.y += wy * 0.0048 * w_amp;
+        rot.z += wx * 1.45 * w_amp;
+        rot.x += wy * 0.95 * w_amp;
+        rot.y += wx * 0.80 * w_amp;
+    }
 
     // Cross-chest low-ready sprint pose matching Java WeaponWorldRenderer (positive roll & forward Z
     // clearance so the rifle stock never crosses the camera near plane during sprint bob/landing).
     if sprint_b > 0.005 {
         let s = sprint_b * sprint_b * (3.0 - 2.0 * sprint_b);
-        pos += Vec3::new(-0.044, -0.056, -0.036) * s;
-        rot += Vec3::new(-9.5, 32.0, 12.5) * s;
+        let sprint_pose_scale = 0.75 + 0.25 * sprint_m;
+        pos += Vec3::new(-0.044, -0.056, -0.036) * (s * sprint_pose_scale);
+        rot += Vec3::new(-9.5, 32.0, 12.5) * (s * sprint_pose_scale);
     }
 
     // Stowed-to-ready procedural draw fallback only for weapons without an authored `draw` clip.
-    if ctrl.draw_elapsed_s < 0.70 && !catalog.has_authored_draw(weapon_id) {
-        let p = (ctrl.draw_elapsed_s / 0.70).clamp(0.0, 1.0);
+    let draw_dur = (0.70 / feel.equip_speed_mult.clamp(0.4, 2.5)).clamp(0.28, 1.75);
+    if ctrl.draw_elapsed_s < draw_dur && !catalog.has_authored_draw(weapon_id) {
+        let p = (ctrl.draw_elapsed_s / draw_dur).clamp(0.0, 1.0);
         let ease = 1.0 - (1.0 - p).powi(3);
         let inv = 1.0 - ease;
         pos += Vec3::new(0.04, -0.22, 0.06) * inv;
@@ -704,42 +937,80 @@ pub fn compute_viewmodel_pose(
 
     // Layer 3: Live 3D recoil spring kickback into shoulder + lively horizontal yaw/roll/chatter.
     // Applied AFTER locomotion damping so firing in ADS stays visceral and never climbs a flat vertical rail.
-    let follow = shot_follow_through(ctrl.fire_anim_s);
-    let spring_z = (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m())
-        .clamp(0.0, 0.105)
-        .max(0.036 * follow);
+    // Weapons with an explicit `VisualRecoilProfile` (shotguns) use the shaped single-impulse envelope
+    // directly without the rifle `shot_follow_through` floor override.
+    let shaped_recoil = ctrl.recoil.suppresses_clip_recoil() || catalog.suppresses_clip_recoil(weapon_id);
+    let follow = if shaped_recoil {
+        0.0
+    } else {
+        shot_follow_through(ctrl.fire_anim_s * feel.post_action_return_mult.clamp(0.5, 2.0))
+    };
+    let spring_z = if shaped_recoil {
+        (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m()).clamp(-0.02, 0.145)
+    } else {
+        (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m())
+            .clamp(0.0, 0.105)
+            .max(0.036 * follow)
+    };
     let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
     let pitch_ads_keep = if magnified_optic { 0.36 } else { 0.56 };
     let lat_ads_keep = if magnified_optic { 0.30 } else { 0.62 };
     pos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
     pos.x += ctrl.recoil.spring_x_m * (1.0 - ads_t * (1.0 - lat_ads_keep));
     pos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
-    let pitch_lift = ctrl.recoil.spring_pitch_deg.max(2.3 * follow);
+    let pitch_lift = if shaped_recoil {
+        ctrl.recoil.spring_pitch_deg
+    } else {
+        ctrl.recoil.spring_pitch_deg.max(2.3 * follow)
+    };
     rot.x += pitch_lift * (1.0 - ads_t * (1.0 - pitch_ads_keep));
     rot.y += (ctrl.recoil.spring_yaw_deg + ctrl.recoil.bolt_vibe_yaw_deg())
         * (1.0 - ads_t * (1.0 - lat_ads_keep));
     rot.z += ctrl.recoil.spring_roll_deg * 1.45 * (1.0 - ads_t * 0.32);
 
+    let reload_phase = reload_state_phase(reload_state);
+    let reload_cycle = reload_state_cycle(reload_state);
+    let reloading_active = reload_phase != RELOAD_PHASE_IDLE;
+
     // Live 3D weapon customization pose (Java WeaponCustomizeScreen style: side-presented rifle).
-    if ctrl.customize_open && reload_state == 0 {
+    if ctrl.customize_open && !reloading_active {
         pos = Vec3::new(-0.04, -0.10, -0.48);
         rot = Vec3::new(4.0, 44.0, -7.0);
     }
 
     // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json & catalog timings!).
-    let reload_dip_01 = if reload_state != 0 { 1.0 } else { 0.0 };
-    let reload_dur = catalog.reload_duration(weapon_id, ctrl.reload_is_empty || reload_state == 2);
-    let reload_progress_01 = if reload_state != 0 {
+    let reload_dip_01 = if reloading_active { 1.0 } else { 0.0 };
+    let reload_dur = if reloading_active {
+        catalog.reload_stage_duration(weapon_id, reload_phase)
+    } else {
+        catalog.reload_duration(weapon_id, ctrl.reload_is_empty)
+    };
+    let reload_progress_01 = if reloading_active {
         (ctrl.reload_elapsed_s / reload_dur).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    if reload_dip_01 > 0.0 {
+    let reload_env = if reloading_active {
+        match reload_phase {
+            RELOAD_PHASE_CYCLIC_START | RELOAD_PHASE_CYCLIC_EMPTY_START => {
+                let u = reload_progress_01;
+                u * u * (3.0 - 2.0 * u)
+            }
+            RELOAD_PHASE_CYCLIC_LOOP => 1.0,
+            RELOAD_PHASE_CYCLIC_END | RELOAD_PHASE_CYCLIC_CANCEL => {
+                let u = 1.0 - reload_progress_01;
+                u * u * (3.0 - 2.0 * u)
+            }
+            _ => (reload_progress_01 * std::f32::consts::PI).sin().powi(2),
+        }
+    } else {
+        ctrl.reload_exit_dip_01.clamp(0.0, 1.0)
+    };
+    if reload_env > 1e-4 {
         // Smooth cant envelope so magazine well tilts naturally toward camera during mag swap.
         // The clip already turns the model. Pull it into view without
         // adding a second competing rotation or a singular end tangent.
-        let env = (reload_progress_01 * std::f32::consts::PI).sin().powi(2);
-        pos += Vec3::new(-0.025, 0.035, 0.032) * env;
+        pos += Vec3::new(-0.025, 0.035, 0.032) * reload_env;
     }
     if let Some(ins) = ctrl.inspect_elapsed_s
         && !catalog.authored_inspections.contains_key(weapon_id)
@@ -765,22 +1036,33 @@ pub fn compute_viewmodel_pose(
 
     // Select active Bedrock .animation.json clip with strict priority order.
     let is_bolt_action = catalog.is_bolt_action(weapon_id);
-    let (clip, anim_time_s) = if reload_state != 0 {
-        if ctrl.reload_is_empty || reload_state == 2 {
-            (ActiveWeaponClip::ReloadEmpty, ctrl.reload_elapsed_s)
-        } else {
-            (ActiveWeaponClip::ReloadTactical, ctrl.reload_elapsed_s)
-        }
+    let (clip, anim_time_s) = if reloading_active {
+        let rclip = match reload_phase {
+            RELOAD_PHASE_DRY => ActiveWeaponClip::ReloadEmpty,
+            RELOAD_PHASE_CYCLIC_START => ActiveWeaponClip::ReloadStart,
+            RELOAD_PHASE_CYCLIC_EMPTY_START => ActiveWeaponClip::ReloadEmptyStart,
+            RELOAD_PHASE_CYCLIC_LOOP => ActiveWeaponClip::ReloadLoop,
+            RELOAD_PHASE_CYCLIC_END => ActiveWeaponClip::ReloadEnd,
+            RELOAD_PHASE_CYCLIC_CANCEL => ActiveWeaponClip::ReloadCancel,
+            _ if ctrl.reload_is_empty => ActiveWeaponClip::ReloadEmpty,
+            _ => ActiveWeaponClip::ReloadTactical,
+        };
+        (rclip, ctrl.reload_elapsed_s)
     } else if let Some(melee_t) = ctrl.melee_elapsed_s {
         (ActiveWeaponClip::MeleeBash, melee_t)
     } else if let Some(ins_t) = ctrl.inspect_elapsed_s {
         (ActiveWeaponClip::Inspect, ins_t)
-    } else if ctrl.draw_elapsed_s < 0.70 {
-        (ActiveWeaponClip::Draw, ctrl.draw_elapsed_s)
+    } else if ctrl.draw_elapsed_s < draw_dur {
+        (
+            ActiveWeaponClip::Draw,
+            ctrl.draw_elapsed_s * feel.equip_speed_mult.clamp(0.4, 2.5),
+        )
     } else if let Some(bolt_t) = ctrl.bolt_cycle_elapsed_s {
         (ActiveWeaponClip::BoltCycle, bolt_t)
     } else if ctrl.fire_anim_s < 0.36 {
-        if ads_t > 0.5 {
+        if ctrl.fire_anim_is_last_round && catalog.has_clip(weapon_id, "fire_last_round") {
+            (ActiveWeaponClip::FireLastRound, ctrl.fire_anim_s)
+        } else if ads_t > 0.5 {
             (ActiveWeaponClip::FireAds, ctrl.fire_anim_s)
         } else {
             (ActiveWeaponClip::Fire, ctrl.fire_anim_s)
@@ -855,16 +1137,26 @@ pub fn compute_viewmodel_pose(
         bolt_kick_m,
         reload_dip_01,
         reload_progress_01,
-        reload_is_empty: ctrl.reload_is_empty || reload_state == 2,
+        reload_is_empty: ctrl.reload_is_empty
+            || matches!(
+                reload_phase,
+                RELOAD_PHASE_DRY | RELOAD_PHASE_CYCLIC_EMPTY_START
+            ),
         ads_t,
         eye_lock,
-        recoil_z_m: spring_z * (1.0 - ads_t * 0.55),
+        recoil_z_m: spring_z.max(0.0) * (1.0 - ads_t * 0.55),
+        hand_lag_z_m: ctrl.recoil.hand_lag_delta_z_m() * (1.0 - ads_t * 0.45),
+        hand_lag_pitch_deg: ctrl.recoil.hand_lag_delta_pitch_deg() * (1.0 - ads_t * 0.45),
+        reload_cycle_index: reload_cycle,
         anim: WeaponAnimPlayback {
             clip,
             time_s: anim_time_s,
             bolt_kick_m,
             fire_mode_auto: true,
             has_optic: !optic_id.is_empty(),
+            reload_cycle_index: reload_cycle,
+            loop_variation_amp: catalog.loop_variation_amp(weapon_id),
+            suppress_clip_recoil: shaped_recoil,
         },
     }
 }
@@ -1070,23 +1362,68 @@ mod tests {
     #[test]
     fn ak12_reload_hand_tracks_exit_and_return_without_a_jump() {
         let assets = default_assets_root();
-        let set = crate::infantry::anim::load_weapon_animation_set(&assets, "ak12_2023");
-        for name in ["reload_tactical", "reload_empty"] {
-            let clip = &set.clips[name];
-            let hand = &clip.bones["hand_left_ik"].position;
-            assert!(hand.len() >= 8);
-            assert!(hand.iter().any(|k| k.value.y < -10.));
-            assert_eq!(hand.first().unwrap().value, Vec3::ZERO);
-            assert_eq!(hand.last().unwrap().value, Vec3::ZERO);
-            assert_eq!(hand.last().unwrap().time_s, clip.length_s);
-            assert!(hand.windows(2).all(|p| p[0].time_s < p[1].time_s));
-            if name == "reload_empty" {
+        let cat = ClientWeaponCatalog::load_from_assets(&assets);
+        let mut tac_body_sigs = Vec::new();
+        for id in ["ak12_2023", "m4a1_block2", "svds", "awm_338"] {
+            let set = crate::infantry::anim::load_weapon_animation_set(&assets, id);
+            for (name, clip_kind) in [
+                ("reload_tactical", ActiveWeaponClip::ReloadTactical),
+                ("reload_empty", ActiveWeaponClip::ReloadEmpty),
+            ] {
                 assert!(
-                    hand.iter()
-                        .filter(|k| (1.55..2.2).contains(&k.time_s))
-                        .all(|k| k.value.length() > 2.)
+                    set.drives_left_wrist(clip_kind),
+                    "{id}.{name} must drive left wrist via authored hand_left_ik"
                 );
+                let clip = &set.clips[name];
+                assert_eq!(
+                    clip.length_s,
+                    cat.reload_duration(id, name == "reload_empty"),
+                    "{id}.{name} length parity"
+                );
+                let hand = &clip.bones["hand_left_ik"].position;
+                assert!(hand.len() >= 12, "{id}.{name}");
+                assert!(hand.iter().any(|k| k.value.y < -10.), "{id}.{name}");
+                assert_eq!(hand.first().unwrap().value, Vec3::ZERO, "{id}.{name}");
+                assert_eq!(hand.last().unwrap().value, Vec3::ZERO, "{id}.{name}");
+                assert_eq!(hand.last().unwrap().time_s, clip.length_s, "{id}.{name}");
+                assert!(hand.windows(2).all(|p| p[0].time_s < p[1].time_s));
+
+                let right = &clip.bones["hand_right_ik"].position;
+                assert!(right.len() >= 6, "{id}.{name} hand_right_ik");
+                assert_eq!(right.first().unwrap().value, Vec3::ZERO, "{id}.{name}");
+                assert_eq!(right.last().unwrap().value, Vec3::ZERO, "{id}.{name}");
+                assert_eq!(right.last().unwrap().time_s, clip.length_s, "{id}.{name}");
+
+                let cam_mid = set.sample_camera_rot_deg(name, clip.length_s * 0.28);
+                assert!(cam_mid.is_finite() && cam_mid.length() > 0.1, "{id}.{name} camera");
+
+                if id == "ak12_2023" && name == "reload_empty" {
+                    let mut late = hand
+                        .iter()
+                        .filter(|k| (0.60..0.85).contains(&(k.time_s / clip.length_s)))
+                        .peekable();
+                    assert!(late.peek().is_some(), "{id}.{name} has no late hand keys");
+                    assert!(late.all(|k| k.value.length() > 2.), "{id}.{name}");
+                }
+                if matches!(id, "svds" | "awm_338") && name == "reload_empty" {
+                    // Right hand performs bolt/charging handle cycle while left supports forend.
+                    assert!(
+                        right.iter().any(|k| k.value.y > 3.0 && k.value.x < -1.5),
+                        "{id}.reload_empty right hand must reach bolt/charging handle"
+                    );
+                }
             }
+            // Capture normalized weapon_body peak to guarantee distinct curves per rifle.
+            let body = &set.clips["reload_tactical"].bones["weapon_body"].rotation;
+            let sig = body
+                .iter()
+                .map(|k| ((k.value.x * 10.).round() as i32, (k.value.z * 10.).round() as i32))
+                .collect::<Vec<_>>();
+            assert!(
+                !tac_body_sigs.contains(&sig),
+                "{id} must have unique reload_tactical weapon_body curve"
+            );
+            tac_body_sigs.push(sig);
         }
     }
 
@@ -1201,5 +1538,446 @@ mod tests {
             z.fractured = false;
         }
         assert!(!medical_state_should_show_hud(&healthy));
+    }
+
+    #[test]
+    fn shotgun_client_handling_cyclic_reload_and_recoil_decoupling() {
+        use sector0_protocol::messages::pack_reload_state;
+        use sector0_weapons::WeaponCatalog;
+
+        let sg_catalog = WeaponCatalog::load_from_json(include_str!(
+            "../../../../assets/weapons/shotgun_test_profile.json"
+        ))
+        .expect("shotgun test profile");
+        let mut cat = ClientWeaponCatalog::default();
+        cat.catalog = Some(sg_catalog);
+        assert!(cat.is_shotgun("shotgun_compact_test"));
+        assert!(cat.is_shotgun("shotgun_heavy_test"));
+        assert!(cat.suppresses_clip_recoil("shotgun_heavy_test"));
+
+        // 1) Compact vs heavy shotgun weight feel produces distinct walk/sprint/landing/draw/inertia motion.
+        let mut ctrl = InfantryControlState {
+            walk_bob_strength: 1.0,
+            walk_bob_phase: std::f32::consts::FRAC_PI_2,
+            carry_sprint: 0.75,
+            sprint_blend_01: 0.75,
+            strafe_lean_deg: 2.5,
+            landing_dip_m: -0.055,
+            draw_elapsed_s: 0.35,
+            ..Default::default()
+        };
+        let idle_c = compute_viewmodel_pose(
+            "shotgun_compact_test",
+            "",
+            0,
+            &InfantryControlState::default(),
+            &cat,
+        );
+        let idle_h = compute_viewmodel_pose(
+            "shotgun_heavy_test",
+            "",
+            0,
+            &InfantryControlState::default(),
+            &cat,
+        );
+        let move_c = compute_viewmodel_pose("shotgun_compact_test", "", 0, &ctrl, &cat);
+        let move_h = compute_viewmodel_pose("shotgun_heavy_test", "", 0, &ctrl, &cat);
+        let delta_c = move_c.pos_m.distance(idle_c.pos_m);
+        let delta_h = move_h.pos_m.distance(idle_h.pos_m);
+        assert!(
+            delta_h > delta_c + 0.008,
+            "heavy shotgun must carry noticeably more walk/sprint/landing/draw inertia than compact: heavy={delta_h:.4}, compact={delta_c:.4}"
+        );
+
+        // Turn inertia in LookLag: heavy shotgun swings wider than compact shotgun.
+        let mut lag_c = crate::infantry::sway::LookLag::default();
+        let mut lag_h = crate::infantry::sway::LookLag::default();
+        let feel_c = cat.handling_feel("shotgun_compact_test");
+        let feel_h = cat.handling_feel("shotgun_heavy_test");
+        lag_c.update_with_inertia(Some([0.0, 0.0]), 0.016, feel_c.turn_inertia_mult);
+        lag_h.update_with_inertia(Some([0.0, 0.0]), 0.016, feel_h.turn_inertia_mult);
+        let mut peak_c = 0.0_f32;
+        let mut peak_h = 0.0_f32;
+        for step in 1..=20 {
+            let yaw = step as f32 * 4.0;
+            let [yc, _] =
+                lag_c.update_with_inertia(Some([yaw, 0.0]), 0.016, feel_c.turn_inertia_mult);
+            let [yh, _] =
+                lag_h.update_with_inertia(Some([yaw, 0.0]), 0.016, feel_h.turn_inertia_mult);
+            peak_c = peak_c.max(yc.abs());
+            peak_h = peak_h.max(yh.abs());
+        }
+        assert!(
+            peak_h > peak_c * 1.15,
+            "heavy shotgun turn inertia ({peak_h:.3}) must exceed compact ({peak_c:.3})"
+        );
+
+        // 2) Cyclic reload clips map cleanly from packed reload_state & loop variation is zero at boundaries.
+        ctrl.reload_elapsed_s = 0.25;
+        let p_start = compute_viewmodel_pose(
+            "shotgun_heavy_test",
+            "",
+            pack_reload_state(RELOAD_PHASE_CYCLIC_START, 0),
+            &ctrl,
+            &cat,
+        );
+        let p_empty = compute_viewmodel_pose(
+            "shotgun_heavy_test",
+            "",
+            pack_reload_state(RELOAD_PHASE_CYCLIC_EMPTY_START, 0),
+            &ctrl,
+            &cat,
+        );
+        let p_loop = compute_viewmodel_pose(
+            "shotgun_heavy_test",
+            "",
+            pack_reload_state(RELOAD_PHASE_CYCLIC_LOOP, 3),
+            &ctrl,
+            &cat,
+        );
+        let p_end = compute_viewmodel_pose(
+            "shotgun_heavy_test",
+            "",
+            pack_reload_state(RELOAD_PHASE_CYCLIC_END, 3),
+            &ctrl,
+            &cat,
+        );
+        let p_cancel = compute_viewmodel_pose(
+            "shotgun_heavy_test",
+            "",
+            pack_reload_state(RELOAD_PHASE_CYCLIC_CANCEL, 3),
+            &ctrl,
+            &cat,
+        );
+        assert_eq!(p_start.anim.clip, ActiveWeaponClip::ReloadStart);
+        assert_eq!(p_empty.anim.clip, ActiveWeaponClip::ReloadEmptyStart);
+        assert_eq!(p_loop.anim.clip, ActiveWeaponClip::ReloadLoop);
+        assert_eq!(p_loop.reload_cycle_index, 3);
+        assert_eq!(p_end.anim.clip, ActiveWeaponClip::ReloadEnd);
+        assert_eq!(p_cancel.anim.clip, ActiveWeaponClip::ReloadCancel);
+
+        // Evaluate actual bone matrices for ReloadLoop variation & suppress_clip_recoil using AK-12 rig.
+        let root = default_assets_root();
+        let geo_raw =
+            std::fs::read_to_string(root.join("weapons/ak12_2023/ak12_2023.geo.json")).unwrap();
+        let baked = crate::geo_mesh::bake_geo_model(
+            &sector0_data::geo::parse_geo_json(&geo_raw).unwrap(),
+            32.0,
+        );
+        let mut anims = crate::infantry::anim::load_weapon_animation_set(&root, "ak12_2023");
+        anims.clips.insert(
+            "reload_loop".to_owned(),
+            crate::infantry::anim::WeaponAnimClip {
+                length_s: 0.50,
+                looped: false,
+                ..Default::default()
+            },
+        );
+        let wb_idx = baked.bone_by_name["weapon_body"];
+        // Boundary continuity: at t=0 and t=0.50 (end of loop) variation is strictly zero!
+        let b_loop0_t0 = crate::infantry::anim::evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::ReloadLoop,
+                time_s: 0.0,
+                reload_cycle_index: 0,
+                loop_variation_amp: 0.16,
+                ..Default::default()
+            },
+        );
+        let b_loop2_t0 = crate::infantry::anim::evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::ReloadLoop,
+                time_s: 0.0,
+                reload_cycle_index: 2,
+                loop_variation_amp: 0.16,
+                ..Default::default()
+            },
+        );
+        let b_loop2_end = crate::infantry::anim::evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::ReloadLoop,
+                time_s: 0.50,
+                reload_cycle_index: 2,
+                loop_variation_amp: 0.16,
+                ..Default::default()
+            },
+        );
+        assert_eq!(b_loop0_t0[wb_idx], b_loop2_t0[wb_idx]);
+        assert!(b_loop2_t0[wb_idx].abs_diff_eq(b_loop2_end[wb_idx], 1e-5));
+        // Mid-loop (t=0.25): repeat 0 and repeat 2 have subtle distinct variation.
+        let b_loop0_mid = crate::infantry::anim::evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::ReloadLoop,
+                time_s: 0.25,
+                reload_cycle_index: 0,
+                loop_variation_amp: 0.16,
+                ..Default::default()
+            },
+        );
+        let b_loop2_mid = crate::infantry::anim::evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::ReloadLoop,
+                time_s: 0.25,
+                reload_cycle_index: 2,
+                loop_variation_amp: 0.16,
+                ..Default::default()
+            },
+        );
+        assert_ne!(b_loop0_mid[wb_idx], b_loop2_mid[wb_idx]);
+
+        // 3) No double recoil: suppress_clip_recoil keeps weapon_body at IDENTITY during Fire clip
+        // while RecoilSolverState drives decoupled model/camera/hand-lag kick smoothly (including low FPS dt=0.05 s).
+        let fire_suppressed = crate::infantry::anim::evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::Fire,
+                time_s: 0.04,
+                suppress_clip_recoil: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fire_suppressed[wb_idx], glam::Mat4::IDENTITY);
+
+        let mut shot_ctrl = InfantryControlState::default();
+        shot_ctrl.trigger_recoil_kick("shotgun_heavy_test", &cat, 1.0);
+        // Low-FPS 20 Hz step stability check (dt = 0.05 s)
+        shot_ctrl.recoil.step(0.05, false, false, false, false);
+        let kicked = compute_viewmodel_pose("shotgun_heavy_test", "", 0, &shot_ctrl, &cat);
+        assert!(kicked.pos_m.is_finite() && kicked.rot_deg.is_finite());
+        assert!(kicked.anim.suppress_clip_recoil);
+        assert!(
+            kicked.hand_lag_z_m < -0.001 && kicked.hand_lag_pitch_deg < -0.05,
+            "shotgun recoil must decouple hand lag behind initial kick: z={}, pitch={}",
+            kicked.hand_lag_z_m,
+            kicked.hand_lag_pitch_deg
+        );
+    }
+
+    #[test]
+    fn art09_all_nine_collection_models_rigs_clips_and_tarkov_foley() {
+        let assets = default_assets_root();
+        let cat = ClientWeaponCatalog::load_from_assets(&assets);
+        let art_ids = [
+            "s0_nocturne",
+            "s0_taiga",
+            "s0_rift",
+            "s0_storm",
+            "s0_cinder",
+            "s0_slate",
+            "s0_ember",
+            "s0_dune",
+            "s0_ochre",
+        ];
+
+        // 1) All 9 s0_* models: s0_art_v3 marker, required bones, authored inspect (single motion source),
+        //    pixel_round hidden outside reload on cyclic models, and panel rigs without duplicate motion.
+        for id in art_ids {
+            assert!(cat.weapon_def(id).is_some(), "missing catalog def for {id}");
+            assert!(cat.render_spec(id).is_some(), "missing render spec for {id}");
+            let geo_raw = std::fs::read_to_string(
+                assets.join(format!("weapons/{id}/{id}.geo.json")),
+            )
+            .unwrap();
+            let model = sector0_data::geo::parse_geo_json(&geo_raw).unwrap();
+            let baked = crate::geo_mesh::bake_geo_model(&model, 32.0);
+            assert!(baked.bone_by_name.contains_key("s0_art_v3"), "{id} missing s0_art_v3");
+            for b in ["weapon_body", "hand_left_ik", "hand_right_ik", "handguard", "pistol_grip"] {
+                assert!(baked.bone_by_name.contains_key(b), "{id} missing {b}");
+            }
+            let set = crate::infantry::anim::load_weapon_animation_set(&assets, id);
+            assert!(cat.authored_inspections.contains_key(id), "{id} missing authored inspect");
+            let mut ctrl = InfantryControlState::default();
+            let idle = compute_viewmodel_pose(id, "", 0, &ctrl, &cat);
+            ctrl.inspect_elapsed_s = Some(1.0);
+            let ins = compute_viewmodel_pose(id, "", 0, &ctrl, &cat);
+            assert_eq!(ins.anim.clip, ActiveWeaponClip::Inspect);
+            assert_eq!(ins.rot_deg, idle.rot_deg, "{id} inspect duplicate procedural spin");
+
+            if matches!(id, "s0_nocturne" | "s0_taiga" | "s0_rift") {
+                assert!(cat.is_shotgun(id), "{id} must be shotgun");
+                let px_idx = baked.bone_by_name["pixel_round"];
+                let idle_bones = crate::infantry::anim::evaluate_weapon_bones(
+                    &baked,
+                    &set,
+                    WeaponAnimPlayback::default(),
+                );
+                assert!(
+                    idle_bones[px_idx].x_axis.truncate().length() < 0.001,
+                    "{id} pixel_round must be hidden in idle"
+                );
+                // Cyclic stage seams: end of reload_start == start of reload_loop == end of reload_loop
+                let start_clip = &set.clips["reload_start"];
+                let loop_clip = &set.clips["reload_loop"];
+                let b_start_end = crate::infantry::anim::evaluate_weapon_bones(
+                    &baked,
+                    &set,
+                    WeaponAnimPlayback {
+                        clip: ActiveWeaponClip::ReloadStart,
+                        time_s: start_clip.length_s,
+                        ..Default::default()
+                    },
+                );
+                let b_loop_0 = crate::infantry::anim::evaluate_weapon_bones(
+                    &baked,
+                    &set,
+                    WeaponAnimPlayback {
+                        clip: ActiveWeaponClip::ReloadLoop,
+                        time_s: 0.0,
+                        ..Default::default()
+                    },
+                );
+                let b_loop_end = crate::infantry::anim::evaluate_weapon_bones(
+                    &baked,
+                    &set,
+                    WeaponAnimPlayback {
+                        clip: ActiveWeaponClip::ReloadLoop,
+                        time_s: loop_clip.length_s,
+                        ..Default::default()
+                    },
+                );
+                let hl = baked.bone_by_name["hand_left_ik"];
+                assert!(
+                    (b_start_end[hl].w_axis - b_loop_0[hl].w_axis).length() < 1e-3,
+                    "{id} reload_start -> reload_loop seam mismatch"
+                );
+                assert!(
+                    (b_loop_0[hl].w_axis - b_loop_end[hl].w_axis).length() < 1e-3,
+                    "{id} reload_loop seam mismatch"
+                );
+            }
+        }
+
+        // 2) s0_rift fire / fire_ads / fire_last_round clip selection & rift_a / rift_b Tarkov cues.
+        let mut rift_ctrl = InfantryControlState::default();
+        rift_ctrl.fire_anim_s = 0.05;
+        rift_ctrl.fire_anim_is_last_round = true;
+        let last_pose = compute_viewmodel_pose("s0_rift", "", 0, &rift_ctrl, &cat);
+        assert_eq!(last_pose.anim.clip, ActiveWeaponClip::FireLastRound);
+        assert!(rift_ctrl.schedule_clip_foley(7, "s0_rift", "fire_last_round", &cat, false));
+        assert_eq!(rift_ctrl.action_foley_queue.len(), 2);
+        assert_eq!(rift_ctrl.action_foley_queue[0].event, "rift_a");
+        assert_eq!(rift_ctrl.action_foley_queue[1].event, "rift_b");
+        assert!(rift_ctrl.action_foley_queue[0].from_profile);
+
+        // 3) Peak-window timing math + per-(actor, weapon, event) round-robin + cancel + missing file warn-once.
+        let mut foley_ctrl = InfantryControlState::default();
+        assert!(foley_ctrl.schedule_clip_foley(1, "ak12_2023", "reload_tactical", &cat, true));
+        let first_mag_out = foley_ctrl
+            .reload_foley_queue
+            .iter()
+            .find(|c| c.event == "mag_out")
+            .unwrap()
+            .clone();
+        let ak_bank = cat.foley_event_bank("ak12_2023", "mag_out").unwrap();
+        let cue_t = cat
+            .clip_cues("ak12_2023", "reload_tactical")
+            .iter()
+            .find(|(_, e)| e == "mag_out")
+            .unwrap()
+            .0;
+        let expected_start = (cue_t - ak_bank.variants[0].peak_window_ms * 0.001).max(0.0);
+        assert!(
+            (first_mag_out.start_s - expected_start).abs() < 1e-4,
+            "legacy peak offset mismatch: got={} expected={}",
+            first_mag_out.start_s,
+            expected_start
+        );
+
+        // Repeat on same actor -> alternates to variant 1; different actor starts independently at variant 0.
+        assert!(foley_ctrl.schedule_clip_foley(1, "ak12_2023", "reload_tactical", &cat, true));
+        let second_mag_out = foley_ctrl
+            .reload_foley_queue
+            .iter()
+            .find(|c| c.event == "mag_out")
+            .unwrap()
+            .relative_path
+            .clone();
+        assert_ne!(first_mag_out.relative_path, second_mag_out);
+
+        assert!(foley_ctrl.schedule_clip_foley(2, "ak12_2023", "reload_tactical", &cat, true));
+        let other_actor_mag_out = foley_ctrl
+            .reload_foley_queue
+            .iter()
+            .find(|c| c.event == "mag_out")
+            .unwrap()
+            .relative_path
+            .clone();
+        assert_eq!(first_mag_out.relative_path, other_actor_mag_out);
+
+        // All referenced Tarkov audio files in weapon_foley_bank.json exist on disk!
+        for (wid, evs) in &cat.foley_bank.weapons {
+            for (ev, bank) in evs {
+                for v in &bank.variants {
+                    assert!(
+                        cat.sounds_root.join(&v.file).is_file(),
+                        "missing Tarkov audio file for {wid}.{ev}: {}",
+                        v.file
+                    );
+                }
+            }
+        }
+
+        // Cancel drops remaining unplayed cues; missing file warns once and skips without panicking.
+        foley_ctrl.reload_foley_queue.clear();
+        foley_ctrl.reload_foley_queue.push(ScheduledFoleyCue {
+            start_s: 0.1,
+            relative_path: "weapon/tarkov_art09/does_not_exist.ogg".to_owned(),
+            event: "mag_out".to_owned(),
+            from_profile: true,
+            fired: false,
+        });
+        let due_missing = foley_ctrl.collect_due_foley(0.5, true, &cat.sounds_root, true);
+        assert!(due_missing.is_empty());
+        assert!(foley_ctrl
+            .missing_foley_warned
+            .contains("weapon/tarkov_art09/does_not_exist.ogg"));
+    }
+
+    #[test]
+    fn ads_wobble_keeps_stationary_sight_steady_and_sways_proportionally_when_unstable() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let still_ctrl = InfantryControlState {
+            ads_progress_01: 1.0,
+            breath_phase_s: 0.42,
+            ads_wobble_01: 0.0,
+            ..Default::default()
+        };
+        let still_pose = compute_viewmodel_pose("ak12_2023", "optic_1p87", 0, &still_ctrl, &cat);
+
+        // Jumping / moving dispersion model produces non-zero `ads_wobble_01` -> visible 3D sight sway.
+        let disp = sector0_weapons::WeaponDispersionModel::evaluate(
+            &sector0_weapons::WeaponDispersionInput {
+                ads_01: 1.0,
+                speed_mps: 4.3,
+                steady_ground_ticks: 0,
+                ..Default::default()
+            },
+        );
+        assert!(disp.ads_wobble_01 > 0.5);
+        let wobble_ctrl = InfantryControlState {
+            ads_progress_01: 1.0,
+            breath_phase_s: 0.42,
+            ads_wobble_01: disp.ads_wobble_01,
+            ..Default::default()
+        };
+        let wobble_pose = compute_viewmodel_pose("ak12_2023", "optic_1p87", 0, &wobble_ctrl, &cat);
+        assert!(wobble_pose.pos_m.is_finite() && wobble_pose.rot_deg.is_finite());
+        assert!(
+            wobble_pose.rot_deg.distance(still_pose.rot_deg) > 0.4,
+            "expected visible ADS sight wobble: still={:?} wobble={:?}",
+            still_pose.rot_deg,
+            wobble_pose.rot_deg
+        );
     }
 }

@@ -13,12 +13,12 @@ fn load_catalog() -> WeaponCatalog {
 }
 
 #[test]
-fn catalog_loads_all_6_weapons_15_ammo_types_and_27_attachments() {
+fn catalog_loads_all_15_weapons_17_ammo_types_and_29_attachments() {
     let catalog = load_catalog();
-    assert_eq!(catalog.weapons.len(), 6);
-    assert_eq!(catalog.ammo.len(), 15);
-    assert_eq!(catalog.attachments.len(), 27);
-    assert_eq!(catalog.ammo_boxes.len(), 6);
+    assert_eq!(catalog.weapons.len(), 15);
+    assert_eq!(catalog.ammo.len(), 17);
+    assert_eq!(catalog.attachments.len(), 29);
+    assert_eq!(catalog.ammo_boxes.len(), 7);
     assert_eq!(catalog.material_ballistics.len(), 8);
 
     let ak12 = catalog.weapon("ak12_2023").expect("ak12_2023 present");
@@ -48,8 +48,48 @@ fn catalog_loads_all_6_weapons_15_ammo_types_and_27_attachments() {
 
     let deagle = catalog.weapon("deagle_50").expect("deagle_50 present");
     assert!(deagle.has_bolt_hold_open);
-    assert!(!deagle.head_pop_unhelmeted);
+    assert!(deagle.head_pop_unhelmeted);
     assert_eq!(deagle.weapon_class, sector0_weapons::WeaponClass::Pistol);
+
+    for sg_id in ["s0_nocturne", "s0_taiga", "s0_rift"] {
+        let sg = catalog.weapon(sg_id).expect("cyclic shotgun present");
+        assert_eq!(sg.weapon_class, sector0_weapons::WeaponClass::Shotgun);
+        assert_eq!(
+            sg.reload_profile.kind,
+            sector0_weapons::ReloadKind::CyclicShell
+        );
+        assert!(sg.visual_recoil.is_some_and(|vr| vr.suppress_clip_recoil));
+        assert!(sg.default_attachments.muzzle.is_none());
+    }
+    let storm = catalog.weapon("s0_storm").expect("s0_storm present");
+    assert_eq!(storm.weapon_class, sector0_weapons::WeaponClass::Shotgun);
+    assert_eq!(
+        storm.reload_profile.kind,
+        sector0_weapons::ReloadKind::Magazine
+    );
+    assert!(storm.visual_recoil.is_some_and(|vr| vr.suppress_clip_recoil));
+    assert!(storm.default_attachments.muzzle.is_none());
+
+    for rifle_id in ["s0_cinder", "s0_slate", "s0_ember", "s0_dune", "s0_ochre"] {
+        let rifle = catalog.weapon(rifle_id).expect("s0 rifle present");
+        assert_eq!(rifle.weapon_class, sector0_weapons::WeaponClass::Rifle);
+        assert_eq!(
+            rifle.reload_profile.kind,
+            sector0_weapons::ReloadKind::Magazine
+        );
+        assert!(rifle.visual_recoil.is_some_and(|vr| vr.suppress_clip_recoil));
+        assert!(rifle.default_attachments.muzzle.is_none());
+    }
+
+    let buck_12g = catalog.ammo(16).expect("12g_buck present");
+    assert_eq!(buck_12g.id, "12g_buck");
+    assert_eq!(buck_12g.caliber, "18.5x70");
+    let slug_12g = catalog.ammo(17).expect("12g_slug present");
+    assert_eq!(slug_12g.id, "12g_slug");
+    assert_eq!(slug_12g.caliber, "18.5x70");
+    assert!(catalog.mag_accepts_ammo("mag_shotgun_tube_8", 16));
+    assert!(catalog.mag_accepts_ammo("mag_saiga12_8", 17));
+    assert!(catalog.ammo_box("ammo_box_12g").is_some());
 
     let us_545 = catalog.ammo(4).expect("545_us present");
     assert_eq!(us_545.id, "545_us");

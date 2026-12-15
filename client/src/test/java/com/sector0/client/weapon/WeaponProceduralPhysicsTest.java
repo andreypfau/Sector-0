@@ -234,24 +234,28 @@ class WeaponProceduralPhysicsTest {
 		WeaponAssetRegistry reg = new WeaponAssetRegistry();
 		WeaponCatalog catalog = reg.catalog();
 		assertEquals(32.0f, catalog.unitsPerMeter(), 1e-4f);
-		assertEquals(6, catalog.weapons().size());
-		assertEquals(15, catalog.ammoTypes().size());
-		assertEquals(27, catalog.attachments().size());
-		assertEquals(6, catalog.ammoBoxes().size());
+		assertEquals(15, catalog.weapons().size());
+		assertEquals(17, catalog.ammoTypes().size());
+		assertEquals(29, catalog.attachments().size());
+		assertEquals(7, catalog.ammoBoxes().size());
 
 		for (String weaponId : WeaponAssetRegistry.WEAPON_IDS) {
 			var wa = reg.getWeapon(weaponId);
 			assertEquals(32.0f, wa.unitsPerMeter(), 1e-4f);
 			int minCubes = WeaponAssetRegistry.isPistolId(weaponId) ? 20 : 35;
-			assertTrue(wa.geo().totalCubes() >= minCubes && wa.geo().totalCubes() <= 90,
-				"weapon should have clean Minecraft voxel geometry [" + minCubes + ", 90]: " + weaponId + " got " + wa.geo().totalCubes());
+			assertTrue(wa.geo().totalCubes() >= minCubes && wa.geo().totalCubes() <= 95,
+				"weapon should have clean Minecraft voxel geometry [" + minCubes + ", 95]: " + weaponId + " got " + wa.geo().totalCubes());
 			assertTrue(wa.geo().findBone("slot_optic").isPresent());
 			assertTrue(wa.geo().findBone("slot_muzzle").isPresent());
 			assertTrue(wa.geo().findBone("slot_underbarrel").isPresent());
 			assertTrue(wa.geo().findBone("slot_tactical_side").isPresent());
 			assertTrue(wa.geo().findBone("slot_mag").isPresent());
 			assertTrue(wa.animations().findClip("fire").isPresent());
-			assertTrue(wa.animations().findClip("inspect_customize").isPresent());
+			if (!weaponId.startsWith("s0_")) {
+				assertTrue(wa.animations().findClip("inspect_customize").isPresent());
+			} else {
+				assertTrue(wa.animations().findClip("inspect").isPresent(), "collection weapon must include inspect: " + weaponId);
+			}
 			if (WeaponAssetRegistry.ID_AWM_338.equals(weaponId)) {
 				assertTrue(wa.animations().findClip("bolt_cycle").isPresent(), "AWM must include dedicated bolt_cycle clip");
 			}

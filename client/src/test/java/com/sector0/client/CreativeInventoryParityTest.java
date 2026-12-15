@@ -129,9 +129,11 @@ class CreativeInventoryParityTest {
 			assertTrue(tag.getByteOr(WeaponAssetRegistry.NBT_CHAMBER_KEY, (byte) 0) > 0, "Chambered round expected for " + weaponId);
 			int expectedWeaponMag = switch (weaponId) {
 				case WeaponAssetRegistry.ID_AWM_338 -> 5;
-				case WeaponAssetRegistry.ID_SVDS -> 10;
+				case WeaponAssetRegistry.ID_SVDS, WeaponAssetRegistry.ID_S0_OCHRE -> 10;
 				case WeaponAssetRegistry.ID_GLOCK17 -> 17;
 				case WeaponAssetRegistry.ID_DEAGLE_50 -> 7;
+				case WeaponAssetRegistry.ID_S0_NOCTURNE, WeaponAssetRegistry.ID_S0_TAIGA,
+					WeaponAssetRegistry.ID_S0_RIFT, WeaponAssetRegistry.ID_S0_STORM -> 8;
 				default -> 30;
 			};
 			assertEquals(expectedWeaponMag, WeaponAssetRegistry.readMagRounds(stack).length, "Full default mag expected on " + weaponId);
@@ -151,6 +153,7 @@ class CreativeInventoryParityTest {
 				case "mag_svds_10" -> 10;
 				case "mag_glock_17" -> 17;
 				case "mag_deagle_7" -> 7;
+				case "mag_shotgun_tube_8", "mag_saiga12_8" -> 8;
 				default -> 30;
 			};
 			assertEquals(expectedCap, WeaponAssetRegistry.readMagRounds(stack).length, "Full magazine expected for " + magId);
@@ -168,7 +171,8 @@ class CreativeInventoryParityTest {
 			assertEquals(ammoId, WeaponAssetRegistry.readAmmoBoxAmmoId(stack));
 			int expectedBoxCap = (WeaponAssetRegistry.ID_AMMO_BOX_338.equals(boxId)
 				|| WeaponAssetRegistry.ID_AMMO_BOX_762X54.equals(boxId)
-				|| WeaponAssetRegistry.ID_AMMO_BOX_50AE.equals(boxId)) ? 20 : 30;
+				|| WeaponAssetRegistry.ID_AMMO_BOX_50AE.equals(boxId)
+				|| WeaponAssetRegistry.ID_AMMO_BOX_12G.equals(boxId)) ? 20 : 30;
 			assertEquals(expectedBoxCap, WeaponAssetRegistry.readAmmoBoxCount(stack));
 		}
 
@@ -188,7 +192,7 @@ class CreativeInventoryParityTest {
 		allWeaponExpected.addAll(WeaponAssetRegistry.AMMO_BOX_IDS);
 		assertEquals(allWeaponExpected, weaponIdsSeen,
 			"Creative weapons tab must cover every firearm, magazine, ammo pack, and attachment");
-		assertEquals(39, weaponIdsSeen.size());
+		assertEquals(51, weaponIdsSeen.size());
 	}
 
 	private static CompoundTag requireCustomData(ItemStack stack) {

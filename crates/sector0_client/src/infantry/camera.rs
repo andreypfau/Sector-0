@@ -10,7 +10,7 @@ use mcrs_minecraft_client::camera::FovOptions;
 use mcrs_minecraft_entity_visual::CameraMode;
 pub(crate) use sector0_medical::body_pose::gait::stride_rate;
 
-fn zoom_ratio(base: f32, zoom: f32) -> f32 {
+pub(super) fn zoom_ratio(base: f32, zoom: f32) -> f32 {
     if !(1.0..170.).contains(&base) || !(1.0..170.).contains(&zoom) {
         return 1.;
     }
@@ -43,18 +43,34 @@ pub(super) fn scale_zoom_input(
     motion.delta *= zoom_ratio(base, state.active_fov_deg);
 }
 
+#[allow(dead_code)]
 pub(super) fn advance_gait(s: &mut InfantryControlState, speed: f32, sprint: bool, dt: f32) {
+    advance_gait_scaled(s, speed, sprint, dt, 1.0);
+}
+
+pub(super) fn advance_gait_scaled(
+    s: &mut InfantryControlState,
+    speed: f32,
+    sprint: bool,
+    dt: f32,
+    transition_mult: f32,
+) {
     let speed = if speed.is_finite() && s.roll.is_none() && s.parkour.is_none() {
         speed.clamp(0., 8.)
     } else {
         0.
+    };
+    let scale = if transition_mult.is_finite() {
+        transition_mult.clamp(0.4, 2.5)
+    } else {
+        1.0
     };
     let prone = ((-s.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
     let moving = sector0_medical::body_pose::gait::strength(speed, prone);
     let can_sprint = sprint && !(s.med_limp_mode > 0 && !s.med_pk_suppressed);
     let run = if can_sprint { moving } else { 0. };
     s.walk_bob_strength += (moving - s.walk_bob_strength) * (1. - (-11. * dt).exp());
-    s.sprint_blend_01 += (run - s.sprint_blend_01) * (1. - (-10. * dt).exp());
+    s.sprint_blend_01 += (run - s.sprint_blend_01) * (1. - (-10. * scale * dt).exp());
     s.walk_bob_phase =
         (s.walk_bob_phase + dt * stride_rate(speed, prone)).rem_euclid(std::f32::consts::TAU);
 }

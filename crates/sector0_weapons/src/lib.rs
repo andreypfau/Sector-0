@@ -4,6 +4,7 @@
 )]
 
 pub mod ballistics;
+pub mod dispersion;
 pub mod magazine;
 pub mod obstruction;
 pub mod recoil;
@@ -15,6 +16,7 @@ pub use ballistics::{
     BulletFlightState, MAX_RICOCHET_BOUNCES, MaterialImpactOutcome, VoxelMaterialClass,
     effective_terminal_stats, resolve_voxel_impact, to_medical_hit_input,
 };
+pub use dispersion::*;
 pub use magazine::{
     ActiveMagPackSession, AmmoBoxStack, EffectiveWeaponStats, FireReject, FiredRound,
     MAX_MAG_CAPACITY, MIN_PACK_STEP_MS, MagazineStack, PackReject, SwapReject, WeaponInstanceState,
@@ -33,8 +35,9 @@ pub use recoil::{
 };
 pub use spec::{
     AmmoBoxDef, AmmoDef, AttachSlotKind, AttachmentDef, DefaultAttachments, FireMode,
-    MaterialBallisticsDef, SlotInterfaces, TacticalMode, WeaponCatalog, WeaponClass, WeaponDef,
-    WeaponError, WeaponWearState,
+    HandlingFeelProfile, MaterialBallisticsDef, ReloadKind, ReloadProfile, SlotInterfaces,
+    TacticalMode, VisualRecoilProfile, WeaponCatalog, WeaponClass, WeaponDef, WeaponError,
+    WeaponWearState,
 };
 pub use stamina::{
     ADS_ARM_DRAIN_MAX_PER_S, ADS_ARM_DRAIN_MIN_PER_S, ARM_EXHAUST_CLEAR, ARM_EXHAUST_ENTER,

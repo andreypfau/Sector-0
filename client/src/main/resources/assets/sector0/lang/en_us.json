@@ -270,5 +270,19 @@
   "ammo.sector0.9x19_pst": "9x19 Pst Gzh",
   "ammo.sector0.9x19_ap63": "9x19 AP 6.3",
   "ammo.sector0.50ae_jhp": ".50 AE JHP",
-  "ammo.sector0.50ae_fmj": ".50 AE FMJ"
+  "ammo.sector0.50ae_fmj": ".50 AE FMJ",
+  "item.sector0.s0_nocturne": "Benelli M4 · Nocturne",
+  "item.sector0.s0_taiga": "MP-155 · Taiga",
+  "item.sector0.s0_rift": "Mossberg 590 · Rift",
+  "item.sector0.s0_storm": "Saiga-12K · Storm",
+  "item.sector0.s0_cinder": "MK18 · Cinder",
+  "item.sector0.s0_slate": "MK47 · Slate",
+  "item.sector0.s0_ember": "AK-74 · Ember",
+  "item.sector0.s0_dune": "XM7 · Dune",
+  "item.sector0.s0_ochre": "SCAR-H · Ochre",
+  "item.sector0.mag_shotgun_tube_8": "12g Tubular Magazine (8rd)",
+  "item.sector0.mag_saiga12_8": "Saiga-12 8rd Magazine (12g)",
+  "item.sector0.ammo_box_12g": "12/70 Shotgun Shells Pack (20)",
+  "ammo.sector0.12g_buck": "12/70 00 Buckshot",
+  "ammo.sector0.12g_slug": "12/70 Brenneke Slug"
 }

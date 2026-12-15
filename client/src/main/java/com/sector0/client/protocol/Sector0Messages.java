@@ -3617,6 +3617,32 @@ public final class Sector0Messages {
 	) implements ServerMessage {
 	}
 
+	public static final int RELOAD_PHASE_IDLE = 0;
+	public static final int RELOAD_PHASE_TACTICAL = 1;
+	public static final int RELOAD_PHASE_DRY = 2;
+	public static final int RELOAD_PHASE_CYCLIC_START = 3;
+	public static final int RELOAD_PHASE_CYCLIC_EMPTY_START = 4;
+	public static final int RELOAD_PHASE_CYCLIC_LOOP = 5;
+	public static final int RELOAD_PHASE_CYCLIC_END = 6;
+	public static final int RELOAD_PHASE_CYCLIC_CANCEL = 7;
+	public static final int RELOAD_PHASE_MASK = 0x07;
+	public static final int RELOAD_CYCLE_SHIFT = 3;
+	public static final int MAX_RELOAD_CYCLE_INDEX = 31;
+
+	public static int packReloadState(int phase, int cycleIndex) {
+		int p = phase & RELOAD_PHASE_MASK;
+		int c = Math.max(0, Math.min(cycleIndex, MAX_RELOAD_CYCLE_INDEX));
+		return p | (c << RELOAD_CYCLE_SHIFT);
+	}
+
+	public static int reloadStatePhase(int raw) {
+		return raw & RELOAD_PHASE_MASK;
+	}
+
+	public static int reloadStateCycle(int raw) {
+		return (raw & 0xFF) >>> RELOAD_CYCLE_SHIFT;
+	}
+
 	public static final int BODY_FLAG_SPRINTING = 1 << 0;
 	public static final int BODY_FLAG_TAC_SPRINTING = 1 << 1;
 	public static final int BODY_FLAG_CROUCHING = 1 << 2;
@@ -3629,6 +3655,16 @@ public final class Sector0Messages {
 	public static final int BODY_FLAG_LIMP_MASK = 0b11 << BODY_FLAG_LIMP_SHIFT;
 	public static final int BODY_FLAG_MOVING = 1 << 10;
 	public static final int BODY_FLAG_AIRBORNE = 1 << 11;
+	public static final int BODY_FLAG_CYCLE_SHIFT = 12;
+	public static final int BODY_FLAG_CYCLE_MASK = 0x0F << BODY_FLAG_CYCLE_SHIFT;
+
+	public static int packBodyActionCycle(int flags, int cycleIndex) {
+		return (flags & ~BODY_FLAG_CYCLE_MASK) | ((cycleIndex & 0x0F) << BODY_FLAG_CYCLE_SHIFT);
+	}
+
+	public static int unpackBodyActionCycle(int flags) {
+		return (flags & BODY_FLAG_CYCLE_MASK) >>> BODY_FLAG_CYCLE_SHIFT;
+	}
 
 	public static final int BODY_ACTION_NONE = 0;
 	public static final int BODY_ACTION_HOLSTER = 1;
@@ -3657,7 +3693,12 @@ public final class Sector0Messages {
 	public static final int BODY_ACTION_GRENADE_PIN = 24;
 	public static final int BODY_ACTION_GRENADE_COOK = 25;
 	public static final int BODY_ACTION_GRENADE_WINDUP_UNDERHAND = 26;
-	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_GRENADE_WINDUP_UNDERHAND;
+	public static final int BODY_ACTION_RELOAD_START = 27;
+	public static final int BODY_ACTION_RELOAD_EMPTY_START = 28;
+	public static final int BODY_ACTION_RELOAD_LOOP = 29;
+	public static final int BODY_ACTION_RELOAD_END = 30;
+	public static final int BODY_ACTION_RELOAD_CANCEL = 31;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_RELOAD_CANCEL;
 
 	public record PlayerBodyAnimSync(
 		int entityId,

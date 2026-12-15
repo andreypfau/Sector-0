@@ -26,6 +26,15 @@ pub const ITEM_ID_AWM_338: &str = "awm_338";
 pub const ITEM_ID_SVDS: &str = "svds";
 pub const ITEM_ID_GLOCK17: &str = "glock17";
 pub const ITEM_ID_DEAGLE_50: &str = "deagle_50";
+pub const ITEM_ID_S0_NOCTURNE: &str = "s0_nocturne";
+pub const ITEM_ID_S0_TAIGA: &str = "s0_taiga";
+pub const ITEM_ID_S0_RIFT: &str = "s0_rift";
+pub const ITEM_ID_S0_STORM: &str = "s0_storm";
+pub const ITEM_ID_S0_CINDER: &str = "s0_cinder";
+pub const ITEM_ID_S0_SLATE: &str = "s0_slate";
+pub const ITEM_ID_S0_EMBER: &str = "s0_ember";
+pub const ITEM_ID_S0_DUNE: &str = "s0_dune";
+pub const ITEM_ID_S0_OCHRE: &str = "s0_ochre";
 
 pub const ITEM_ID_OPTIC_1P87: &str = "optic_1p87";
 pub const ITEM_ID_OPTIC_EOTECH_EXPS3: &str = "optic_eotech_exps3";
@@ -58,6 +67,8 @@ pub const ITEM_ID_MAG_AWM_5: &str = "mag_awm_5";
 pub const ITEM_ID_MAG_SVDS_10: &str = "mag_svds_10";
 pub const ITEM_ID_MAG_GLOCK_17: &str = "mag_glock_17";
 pub const ITEM_ID_MAG_DEAGLE_7: &str = "mag_deagle_7";
+pub const ITEM_ID_MAG_SHOTGUN_TUBE_8: &str = "mag_shotgun_tube_8";
+pub const ITEM_ID_MAG_SAIGA12_8: &str = "mag_saiga12_8";
 
 pub const ITEM_ID_AMMO_BOX_545: &str = "ammo_box_545";
 pub const ITEM_ID_AMMO_BOX_556: &str = "ammo_box_556";
@@ -65,6 +76,7 @@ pub const ITEM_ID_AMMO_BOX_338: &str = "ammo_box_338";
 pub const ITEM_ID_AMMO_BOX_762X54: &str = "ammo_box_762x54";
 pub const ITEM_ID_AMMO_BOX_9X19: &str = "ammo_box_9x19";
 pub const ITEM_ID_AMMO_BOX_50AE: &str = "ammo_box_50ae";
+pub const ITEM_ID_AMMO_BOX_12G: &str = "ammo_box_12g";
 
 pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_AK12_2023,
@@ -73,6 +85,15 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_SVDS,
     ITEM_ID_GLOCK17,
     ITEM_ID_DEAGLE_50,
+    ITEM_ID_S0_NOCTURNE,
+    ITEM_ID_S0_TAIGA,
+    ITEM_ID_S0_RIFT,
+    ITEM_ID_S0_STORM,
+    ITEM_ID_S0_CINDER,
+    ITEM_ID_S0_SLATE,
+    ITEM_ID_S0_EMBER,
+    ITEM_ID_S0_DUNE,
+    ITEM_ID_S0_OCHRE,
     ITEM_ID_OPTIC_1P87,
     ITEM_ID_OPTIC_EOTECH_EXPS3,
     ITEM_ID_OPTIC_1P78_KASHTAN,
@@ -100,12 +121,15 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_MAG_SVDS_10,
     ITEM_ID_MAG_GLOCK_17,
     ITEM_ID_MAG_DEAGLE_7,
+    ITEM_ID_MAG_SHOTGUN_TUBE_8,
+    ITEM_ID_MAG_SAIGA12_8,
     ITEM_ID_AMMO_BOX_545,
     ITEM_ID_AMMO_BOX_556,
     ITEM_ID_AMMO_BOX_338,
     ITEM_ID_AMMO_BOX_762X54,
     ITEM_ID_AMMO_BOX_9X19,
     ITEM_ID_AMMO_BOX_50AE,
+    ITEM_ID_AMMO_BOX_12G,
 ];
 
 pub const SECTOR0_NONCE_KEY: &str = "sector0_nonce";
@@ -138,6 +162,8 @@ pub const AMMO_ID_9X19_PST: u8 = 12;
 pub const AMMO_ID_9X19_AP63: u8 = 13;
 pub const AMMO_ID_50AE_JHP: u8 = 14;
 pub const AMMO_ID_50AE_FMJ: u8 = 15;
+pub const AMMO_ID_12G_BUCK: u8 = 16;
+pub const AMMO_ID_12G_SLUG: u8 = 17;
 
 const MAIN_INVENTORY_SLOTS: u16 = 36;
 const DEFAULT_AMMO_BOX_CAPACITY: u8 = 30;
@@ -154,7 +180,7 @@ pub fn next_item_nonce() -> u64 {
     }
 }
 
-/// Canonical static item ID lookup for all 39 firearms, attachments, magazines, and ammo boxes.
+/// Canonical static item ID lookup for all 51 firearms, attachments, magazines, and ammo boxes.
 pub fn canonical_weapon_item_id(raw: &str) -> Option<&'static str> {
     ALL_WEAPON_SYSTEM_ITEM_IDS.iter().copied().find(|&id| id == raw)
 }
@@ -168,6 +194,15 @@ pub fn is_weapon_id(item_id: &str) -> bool {
             | ITEM_ID_SVDS
             | ITEM_ID_GLOCK17
             | ITEM_ID_DEAGLE_50
+            | ITEM_ID_S0_NOCTURNE
+            | ITEM_ID_S0_TAIGA
+            | ITEM_ID_S0_RIFT
+            | ITEM_ID_S0_STORM
+            | ITEM_ID_S0_CINDER
+            | ITEM_ID_S0_SLATE
+            | ITEM_ID_S0_EMBER
+            | ITEM_ID_S0_DUNE
+            | ITEM_ID_S0_OCHRE
     )
 }
 
@@ -182,6 +217,8 @@ pub fn is_magazine_id(item_id: &str) -> bool {
             | ITEM_ID_MAG_SVDS_10
             | ITEM_ID_MAG_GLOCK_17
             | ITEM_ID_MAG_DEAGLE_7
+            | ITEM_ID_MAG_SHOTGUN_TUBE_8
+            | ITEM_ID_MAG_SAIGA12_8
     )
 }
 
@@ -194,6 +231,7 @@ pub fn is_ammo_box_id(item_id: &str) -> bool {
             | ITEM_ID_AMMO_BOX_762X54
             | ITEM_ID_AMMO_BOX_9X19
             | ITEM_ID_AMMO_BOX_50AE
+            | ITEM_ID_AMMO_BOX_12G
     )
 }
 
@@ -230,6 +268,15 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_SVDS => "item.sector0.svds",
         ITEM_ID_GLOCK17 => "item.sector0.glock17",
         ITEM_ID_DEAGLE_50 => "item.sector0.deagle_50",
+        ITEM_ID_S0_NOCTURNE => "item.sector0.s0_nocturne",
+        ITEM_ID_S0_TAIGA => "item.sector0.s0_taiga",
+        ITEM_ID_S0_RIFT => "item.sector0.s0_rift",
+        ITEM_ID_S0_STORM => "item.sector0.s0_storm",
+        ITEM_ID_S0_CINDER => "item.sector0.s0_cinder",
+        ITEM_ID_S0_SLATE => "item.sector0.s0_slate",
+        ITEM_ID_S0_EMBER => "item.sector0.s0_ember",
+        ITEM_ID_S0_DUNE => "item.sector0.s0_dune",
+        ITEM_ID_S0_OCHRE => "item.sector0.s0_ochre",
         ITEM_ID_OPTIC_1P87 => "item.sector0.optic_1p87",
         ITEM_ID_OPTIC_EOTECH_EXPS3 => "item.sector0.optic_eotech_exps3",
         ITEM_ID_OPTIC_1P78_KASHTAN => "item.sector0.optic_1p78_kashtan",
@@ -257,12 +304,15 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_MAG_SVDS_10 => "item.sector0.mag_svds_10",
         ITEM_ID_MAG_GLOCK_17 => "item.sector0.mag_glock_17",
         ITEM_ID_MAG_DEAGLE_7 => "item.sector0.mag_deagle_7",
+        ITEM_ID_MAG_SHOTGUN_TUBE_8 => "item.sector0.mag_shotgun_tube_8",
+        ITEM_ID_MAG_SAIGA12_8 => "item.sector0.mag_saiga12_8",
         ITEM_ID_AMMO_BOX_545 => "item.sector0.ammo_box_545",
         ITEM_ID_AMMO_BOX_556 => "item.sector0.ammo_box_556",
         ITEM_ID_AMMO_BOX_338 => "item.sector0.ammo_box_338",
         ITEM_ID_AMMO_BOX_762X54 => "item.sector0.ammo_box_762x54",
         ITEM_ID_AMMO_BOX_9X19 => "item.sector0.ammo_box_9x19",
         ITEM_ID_AMMO_BOX_50AE => "item.sector0.ammo_box_50ae",
+        ITEM_ID_AMMO_BOX_12G => "item.sector0.ammo_box_12g",
         _ => "item.sector0.ak12_2023",
     }
 }
@@ -284,6 +334,8 @@ pub fn ammo_translation_key(ammo_id: u8) -> Option<&'static str> {
         AMMO_ID_9X19_AP63 => Some("ammo.sector0.9x19_ap63"),
         AMMO_ID_50AE_JHP => Some("ammo.sector0.50ae_jhp"),
         AMMO_ID_50AE_FMJ => Some("ammo.sector0.50ae_fmj"),
+        AMMO_ID_12G_BUCK => Some("ammo.sector0.12g_buck"),
+        AMMO_ID_12G_SLUG => Some("ammo.sector0.12g_slug"),
         _ => None,
     }
 }
@@ -298,6 +350,7 @@ pub fn ammo_box_id_for_ammo(ammo_id: u8) -> Option<&'static str> {
         AMMO_ID_762X54_LPS | AMMO_ID_762X54_SNB => Some(ITEM_ID_AMMO_BOX_762X54),
         AMMO_ID_9X19_PST | AMMO_ID_9X19_AP63 => Some(ITEM_ID_AMMO_BOX_9X19),
         AMMO_ID_50AE_JHP | AMMO_ID_50AE_FMJ => Some(ITEM_ID_AMMO_BOX_50AE),
+        AMMO_ID_12G_BUCK | AMMO_ID_12G_SLUG => Some(ITEM_ID_AMMO_BOX_12G),
         _ => None,
     }
 }
@@ -310,6 +363,15 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_SVDS => rl!("sector0:svds"),
         ITEM_ID_GLOCK17 => rl!("sector0:glock17"),
         ITEM_ID_DEAGLE_50 => rl!("sector0:deagle_50"),
+        ITEM_ID_S0_NOCTURNE => rl!("sector0:s0_nocturne"),
+        ITEM_ID_S0_TAIGA => rl!("sector0:s0_taiga"),
+        ITEM_ID_S0_RIFT => rl!("sector0:s0_rift"),
+        ITEM_ID_S0_STORM => rl!("sector0:s0_storm"),
+        ITEM_ID_S0_CINDER => rl!("sector0:s0_cinder"),
+        ITEM_ID_S0_SLATE => rl!("sector0:s0_slate"),
+        ITEM_ID_S0_EMBER => rl!("sector0:s0_ember"),
+        ITEM_ID_S0_DUNE => rl!("sector0:s0_dune"),
+        ITEM_ID_S0_OCHRE => rl!("sector0:s0_ochre"),
         ITEM_ID_OPTIC_1P87 => rl!("sector0:optic_1p87"),
         ITEM_ID_OPTIC_EOTECH_EXPS3 => rl!("sector0:optic_eotech_exps3"),
         ITEM_ID_OPTIC_1P78_KASHTAN => rl!("sector0:optic_1p78_kashtan"),
@@ -337,24 +399,32 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_MAG_SVDS_10 => rl!("sector0:mag_svds_10"),
         ITEM_ID_MAG_GLOCK_17 => rl!("sector0:mag_glock_17"),
         ITEM_ID_MAG_DEAGLE_7 => rl!("sector0:mag_deagle_7"),
+        ITEM_ID_MAG_SHOTGUN_TUBE_8 => rl!("sector0:mag_shotgun_tube_8"),
+        ITEM_ID_MAG_SAIGA12_8 => rl!("sector0:mag_saiga12_8"),
         ITEM_ID_AMMO_BOX_545 => rl!("sector0:ammo_box_545"),
         ITEM_ID_AMMO_BOX_556 => rl!("sector0:ammo_box_556"),
         ITEM_ID_AMMO_BOX_338 => rl!("sector0:ammo_box_338"),
         ITEM_ID_AMMO_BOX_762X54 => rl!("sector0:ammo_box_762x54"),
         ITEM_ID_AMMO_BOX_9X19 => rl!("sector0:ammo_box_9x19"),
         ITEM_ID_AMMO_BOX_50AE => rl!("sector0:ammo_box_50ae"),
+        ITEM_ID_AMMO_BOX_12G => rl!("sector0:ammo_box_12g"),
         _ => rl!("sector0:ak12_2023"),
     }
 }
 
 pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'static>> {
     match item_id {
-        ITEM_ID_AK12_2023 => Some(rl!("minecraft:iron_hoe")),
-        ITEM_ID_M4A1_BLOCK2 => Some(rl!("minecraft:golden_hoe")),
+        ITEM_ID_AK12_2023 | ITEM_ID_S0_SLATE | ITEM_ID_S0_EMBER => Some(rl!("minecraft:iron_hoe")),
+        ITEM_ID_M4A1_BLOCK2 | ITEM_ID_S0_CINDER | ITEM_ID_S0_DUNE => {
+            Some(rl!("minecraft:golden_hoe"))
+        }
         ITEM_ID_AWM_338 => Some(rl!("minecraft:diamond_hoe")),
-        ITEM_ID_SVDS => Some(rl!("minecraft:netherite_hoe")),
+        ITEM_ID_SVDS | ITEM_ID_S0_OCHRE => Some(rl!("minecraft:netherite_hoe")),
         ITEM_ID_GLOCK17 => Some(rl!("minecraft:stone_hoe")),
         ITEM_ID_DEAGLE_50 => Some(rl!("minecraft:wooden_hoe")),
+        ITEM_ID_S0_NOCTURNE | ITEM_ID_S0_TAIGA | ITEM_ID_S0_RIFT | ITEM_ID_S0_STORM => {
+            Some(rl!("minecraft:iron_shovel"))
+        }
         ITEM_ID_OPTIC_1P87
         | ITEM_ID_OPTIC_EOTECH_EXPS3
         | ITEM_ID_OPTIC_1P78_KASHTAN
@@ -381,8 +451,12 @@ pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'sta
         | ITEM_ID_MAG_AWM_5
         | ITEM_ID_MAG_SVDS_10
         | ITEM_ID_MAG_GLOCK_17
-        | ITEM_ID_MAG_DEAGLE_7 => Some(rl!("minecraft:flint")),
-        ITEM_ID_AMMO_BOX_545 | ITEM_ID_AMMO_BOX_762X54 => Some(rl!("minecraft:brick")),
+        | ITEM_ID_MAG_DEAGLE_7
+        | ITEM_ID_MAG_SHOTGUN_TUBE_8
+        | ITEM_ID_MAG_SAIGA12_8 => Some(rl!("minecraft:flint")),
+        ITEM_ID_AMMO_BOX_545 | ITEM_ID_AMMO_BOX_762X54 | ITEM_ID_AMMO_BOX_12G => {
+            Some(rl!("minecraft:brick"))
+        }
         ITEM_ID_AMMO_BOX_556
         | ITEM_ID_AMMO_BOX_338
         | ITEM_ID_AMMO_BOX_9X19
@@ -726,6 +800,139 @@ fn build_ammo_box_template(
         .set(ItemModel::from_static(weapon_item_model(box_item_id)))
 }
 
+fn resolve_proxy_kind_for_resource(
+    item_id: &str,
+    proxy_rl: Option<ResourceLocation<'_>>,
+    table: &ItemTable,
+) -> Kind {
+    if let Some(rl) = proxy_rl
+        && let Some(id) = table.id(NameTable::Item, rl)
+    {
+        return Kind(id);
+    }
+    resolve_proxy_kind(item_id, table)
+}
+
+fn build_ammo_box_template_owned(
+    kind: Kind,
+    box_item_id: &str,
+    box_stack: AmmoBoxStack,
+    nonce: u64,
+) -> ItemTemplate {
+    let safe_nonce = if nonce == 0 { next_item_nonce() } else { nonce };
+    let mut nbt = NbtCompound::new();
+    nbt.put_string(SECTOR0_ITEM_TAG_KEY, box_item_id.to_owned());
+    nbt.put_long(SECTOR0_NONCE_KEY, safe_nonce as i64);
+    nbt.put_byte(SECTOR0_AMMO_ID_KEY, box_stack.ammo_id as i8);
+    nbt.put_byte(
+        SECTOR0_AMMO_COUNT_KEY,
+        box_stack.count.min(box_stack.capacity) as i8,
+    );
+    let name_key = ammo_translation_key(box_stack.ammo_id)
+        .unwrap_or_else(|| weapon_item_translation_key(box_item_id));
+    ItemTemplate::new(kind, Count::ONE)
+        .set(CustomData(nbt))
+        .set(MaxStackSize(1))
+        .set(ItemName(Text::translate(name_key, Vec::new())))
+        .set(ItemModel::from_static(weapon_item_model(box_item_id)))
+}
+
+/// Builds a firearm proxy `ItemStack` resolving any weapon present in `catalog` (no hardcoded IDs).
+pub fn build_weapon_stack_catalog(
+    state: &WeaponInstanceState,
+    nonce: u64,
+    catalog: &WeaponCatalog,
+    table: &ItemTable,
+) -> Option<ItemStack> {
+    if let Some(stack) = build_weapon_stack(state, nonce, table) {
+        return Some(stack);
+    }
+    let def = catalog.weapon(&state.weapon_id)?;
+    let proxy_rl = weapon_proxy_item_resource(&def.id).or(match def.weapon_class {
+        sector0_weapons::WeaponClass::Shotgun => Some(rl!("minecraft:iron_shovel")),
+        sector0_weapons::WeaponClass::Pistol => Some(rl!("minecraft:stone_hoe")),
+        sector0_weapons::WeaponClass::Sniper => Some(rl!("minecraft:diamond_hoe")),
+        sector0_weapons::WeaponClass::Rifle => Some(rl!("minecraft:iron_hoe")),
+    });
+    let kind = resolve_proxy_kind_for_resource(&def.id, proxy_rl, table);
+    Some(ItemStack::normalize(
+        build_weapon_template(kind, state, nonce),
+        table,
+    ))
+}
+
+/// Builds a standalone magazine proxy `ItemStack` for any magazine present in `catalog`.
+pub fn build_magazine_stack_catalog(
+    mag: &MagazineStack,
+    nonce: u64,
+    catalog: &WeaponCatalog,
+    table: &ItemTable,
+) -> Option<ItemStack> {
+    if let Some(stack) = build_magazine_stack(mag, nonce, table) {
+        return Some(stack);
+    }
+    let att = catalog.attachment(&mag.mag_id)?;
+    if att.slot != AttachSlotKind::Mag {
+        return None;
+    }
+    let kind = resolve_proxy_kind_for_resource(&att.id, Some(rl!("minecraft:flint")), table);
+    Some(ItemStack::normalize(
+        build_magazine_template(kind, mag, nonce),
+        table,
+    ))
+}
+
+/// Builds a standalone ammo box proxy `ItemStack` for any ammo box present in `catalog`.
+pub fn build_ammo_box_stack_catalog(
+    box_item_id: &str,
+    box_stack: AmmoBoxStack,
+    nonce: u64,
+    catalog: &WeaponCatalog,
+    table: &ItemTable,
+) -> Option<ItemStack> {
+    if let Some(stack) = build_ammo_box_stack(box_item_id, box_stack, nonce, table) {
+        return Some(stack);
+    }
+    let def = catalog.ammo_box(box_item_id)?;
+    let kind = resolve_proxy_kind_for_resource(&def.id, Some(rl!("minecraft:brick")), table);
+    Some(ItemStack::normalize(
+        build_ammo_box_template_owned(kind, &def.id, box_stack, nonce),
+        table,
+    ))
+}
+
+/// Reads any catalog-defined ammo box `(box_id, AmmoBoxStack, nonce)` from an inventory slot `0..36`.
+pub fn read_slot_ammo_box_catalog(
+    slots: &Slots,
+    slot: u16,
+    custom_data: &Query<&CustomData>,
+    catalog: &WeaponCatalog,
+) -> Option<(String, AmmoBoxStack, u64)> {
+    if slot >= MAIN_INVENTORY_SLOTS {
+        return None;
+    }
+    let stack = slots.get(usize::from(slot))?;
+    let data = custom_data.get(stack).ok()?;
+    let nbt = &data.0;
+    let raw_id = nbt.get_string(SECTOR0_ITEM_TAG_KEY)?;
+    let box_def = catalog.ammo_box(raw_id)?;
+    let cap = box_def.capacity;
+    let nonce = nbt.get_long(SECTOR0_NONCE_KEY).map_or(0, |v| v as u64);
+    let ammo_id = nbt.get_byte(SECTOR0_AMMO_ID_KEY).map_or(0, |b| b as u8);
+    let count = nbt
+        .get_byte(SECTOR0_AMMO_COUNT_KEY)
+        .map_or(0, |b| (b as u8).min(cap));
+    Some((
+        box_def.id.clone(),
+        AmmoBoxStack {
+            ammo_id,
+            count,
+            capacity: cap,
+        },
+        nonce,
+    ))
+}
+
 /// Builds a firearm proxy `ItemStack` resolving its vanilla `Kind` against `table`.
 pub fn build_weapon_stack(
     state: &WeaponInstanceState,
@@ -1050,6 +1257,46 @@ pub fn build_single_weapon_kit_stacks(
             ITEM_ID_AMMO_BOX_50AE,
             None,
         ),
+        ITEM_ID_S0_NOCTURNE | ITEM_ID_S0_TAIGA | ITEM_ID_S0_RIFT => (
+            AMMO_ID_12G_BUCK,
+            AMMO_ID_12G_SLUG,
+            ITEM_ID_MAG_SHOTGUN_TUBE_8,
+            8,
+            ITEM_ID_AMMO_BOX_12G,
+            None,
+        ),
+        ITEM_ID_S0_STORM => (
+            AMMO_ID_12G_BUCK,
+            AMMO_ID_12G_SLUG,
+            ITEM_ID_MAG_SAIGA12_8,
+            8,
+            ITEM_ID_AMMO_BOX_12G,
+            None,
+        ),
+        ITEM_ID_S0_CINDER | ITEM_ID_S0_DUNE => (
+            AMMO_ID_556_M855A1,
+            AMMO_ID_556_M995,
+            ITEM_ID_MAG_PMAG_30,
+            30,
+            ITEM_ID_AMMO_BOX_556,
+            Some(ITEM_ID_MUZZLE_SOCOM556_RC2),
+        ),
+        ITEM_ID_S0_SLATE | ITEM_ID_S0_EMBER => (
+            AMMO_ID_545_PP,
+            AMMO_ID_545_BS,
+            ITEM_ID_MAG_AK12_30,
+            30,
+            ITEM_ID_AMMO_BOX_545,
+            Some(ITEM_ID_MUZZLE_AK12_SUPPRESSOR),
+        ),
+        ITEM_ID_S0_OCHRE => (
+            AMMO_ID_762X54_LPS,
+            AMMO_ID_762X54_SNB,
+            ITEM_ID_MAG_SVDS_10,
+            10,
+            ITEM_ID_AMMO_BOX_762X54,
+            None,
+        ),
         _ => return Vec::new(),
     };
 
@@ -1259,9 +1506,9 @@ mod tests {
     }
 
     #[test]
-    fn all_39_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
+    fn all_51_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
         let catalog = test_catalog();
-        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 39);
+        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 51);
         for &id in ALL_WEAPON_SYSTEM_ITEM_IDS {
             assert_eq!(canonical_weapon_item_id(id), Some(id));
             assert!(
@@ -1281,6 +1528,47 @@ mod tests {
                 .expect("mag roundtrip");
         assert_eq!(parsed_mag_nonce, mag_nonce);
         assert_eq!(parsed_mag, mag);
+
+        // Round-trip 12g tubular shotgun magazine & ammo box + single-weapon kits for all 9 s0_* firearms.
+        let sg_mag = MagazineStack::new_filled(ITEM_ID_MAG_SHOTGUN_TUBE_8, 8, AMMO_ID_12G_BUCK);
+        let sg_mag_stack = build_magazine_stack_offline(&sg_mag, next_item_nonce()).expect("sg mag");
+        let (parsed_sg_mag, _) =
+            read_magazine_from_custom_data(extract_custom_data(&sg_mag_stack), &catalog)
+                .expect("sg mag roundtrip");
+        assert_eq!(parsed_sg_mag, sg_mag);
+
+        let sg_box_in = AmmoBoxStack {
+            ammo_id: AMMO_ID_12G_SLUG,
+            count: 20,
+            capacity: 20,
+        };
+        let sg_box_stack =
+            build_ammo_box_stack_offline(ITEM_ID_AMMO_BOX_12G, sg_box_in, next_item_nonce())
+                .expect("12g box");
+        let (sg_box_id, parsed_sg_box, _) =
+            read_ammo_box_from_custom_data(extract_custom_data(&sg_box_stack), &catalog)
+                .expect("12g box roundtrip");
+        assert_eq!(sg_box_id, ITEM_ID_AMMO_BOX_12G);
+        assert_eq!(parsed_sg_box, sg_box_in);
+
+        let empty_table = ItemTable::leak([]);
+        for &w_id in &[
+            ITEM_ID_S0_NOCTURNE,
+            ITEM_ID_S0_TAIGA,
+            ITEM_ID_S0_RIFT,
+            ITEM_ID_S0_STORM,
+            ITEM_ID_S0_CINDER,
+            ITEM_ID_S0_SLATE,
+            ITEM_ID_S0_EMBER,
+            ITEM_ID_S0_DUNE,
+            ITEM_ID_S0_OCHRE,
+        ] {
+            let kit = build_single_weapon_kit_stacks(w_id, &catalog, &empty_table);
+            assert!(kit.len() >= 4, "expected full combat kit for {w_id}");
+        }
+
+        // Loadout stays cleanly within the 36-slot main inventory.
+        assert!(build_weapons_loadout_stacks(&catalog, &empty_table).len() <= 36);
 
         // Round-trip ammo box.
         let box_nonce = next_item_nonce();

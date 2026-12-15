@@ -1967,9 +1967,22 @@ fn process_qa_requests(
                         .map(|w| w.weapon_id.clone())
                 {
                     infantry.inf.shot_seq = infantry.inf.shot_seq.wrapping_add(1);
+                    infantry.inf.fire_anim_is_last_round = false;
                     infantry
                         .inf
                         .trigger_recoil_kick(&wid, &infantry.weapon_catalog, 1.0);
+                    let fire_clip = if infantry.inf.ads_progress_01 > 0.5 {
+                        "fire_ads"
+                    } else {
+                        "fire"
+                    };
+                    infantry.inf.schedule_clip_foley(
+                        0,
+                        &wid,
+                        fire_clip,
+                        &infantry.weapon_catalog,
+                        false,
+                    );
                     if let Some(ptf) = player_q.iter().next() {
                         let fwd = crate::vehicle::control::mc_look_dir(
                             ptf.rotation.yaw(),
@@ -2502,21 +2515,40 @@ fn process_qa_requests(
                         Ok(()) => {
                             // This path bypasses the mouse input system. Reproduce the
                             // same local visual feedback for recorded QA runs.
-                            if let Some((id, suppressed)) =
+                            if let Some((id, suppressed, last_round)) =
                                 active_weapon_state(&world_state, &infantry.inf)
                                     .filter(|ws| ws.chamber_ammo_id != 0)
                                     .map(|ws| {
                                         (
                                             ws.weapon_id.clone(),
                                             ws.equipped_attachments[1].contains("supp"),
+                                            ws.mag_count == 0,
                                         )
                                     })
                             {
+                                infantry.inf.fire_anim_is_last_round = last_round;
                                 infantry.inf.trigger_recoil_kick_ex(
                                     &id,
                                     &infantry.weapon_catalog,
                                     1.0,
                                     suppressed,
+                                );
+                                let fire_clip = if last_round
+                                    && infantry.weapon_catalog.has_clip(&id, "fire_last_round")
+                                {
+                                    "fire_last_round"
+                                } else if infantry.inf.ads_held || infantry.inf.ads_progress_01 > 0.5
+                                {
+                                    "fire_ads"
+                                } else {
+                                    "fire"
+                                };
+                                infantry.inf.schedule_clip_foley(
+                                    0,
+                                    &id,
+                                    fire_clip,
+                                    &infantry.weapon_catalog,
+                                    false,
                                 );
                             }
                             r#"{"ok":true}"#.to_owned()

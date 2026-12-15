@@ -1,4 +1,4 @@
-mod ballistics;
+pub mod ballistics;
 mod environment;
 mod listener;
 mod output;
@@ -23,12 +23,14 @@ use kira::{
 };
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use sector0_data::ModuleKind;
-use sector0_data::vehicle::{ChassisKind, EngineKind, NationId};
+use sector0_data::ammo::ShellKind;
+use sector0_data::vehicle::{ChassisKind, EngineKind, NationId, WeaponRole};
 use sector0_protocol::ServerMessage;
 use sector0_protocol::messages::{
-    CrewVoiceKind, ImpactKind, LifeStateKind, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
-    VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
-    VOCAL_PAIN_STOMACH_NAUSEA, VehicleCueKind,
+    CrewVoiceKind, EXT_FLAG_DEPLOYING, EXT_FLAG_POD_RELOADING, EXT_FLAG_UNDEPLOYING, ImpactKind,
+    LifeStateKind, NpcPosture, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_BLEED_WEAK,
+    VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA,
+    VehicleCueKind,
 };
 use sector0_radio::adpcm::decode_frame_640;
 use sector0_radio::udp_wire::decode_udp;
@@ -55,6 +57,13 @@ pub struct InterfaceCue {
     pub clip: &'static str,
     pub gain: f32,
     pub rate: f32,
+}
+
+/// Exclusive local tank crew voice line (stops any previous active crew line before playing).
+#[derive(Message, Clone, Debug)]
+pub(crate) struct CrewVoiceRequest {
+    pub relative_path: String,
+    pub gain: f32,
 }
 
 /// Spatial one-shot, emitted at its world position and delayed once at playback.
@@ -465,8 +474,11 @@ struct VehicleLoopHandles {
     roll_pitch: f32,
     trav_vol: f32,
     trav_pitch: f32,
-    traverse_envelope: f32,
+    trav_smoothed_ang: f32,
     traverse_active: bool,
+    blowout_vol: f32,
+    wreck_vol: f32,
+    repair_vol: f32,
 }
 
 impl VehicleLoopHandles {
@@ -561,13 +573,20 @@ impl AudioVolumeMix {
             || p.starts_with("explosion/")
             || p.starts_with("grenade/")
             || p.starts_with("abrams/cannon")
-            || p.starts_with("abrams/coax")
-            || p.starts_with("abrams/heavy_mg")
-            || p.starts_with("abrams/autoloader")
-            || p.starts_with("abrams/hit_")
-            || p.starts_with("abrams/penetration")
-            || p.starts_with("abrams/ricochet")
-            || p.starts_with("abrams/explosion")
+            || p.starts_with("abrams/mg_")
+            || p.starts_with("abrams/reload_")
+            || p.starts_with("abrams/impact_")
+            || p.starts_with("abrams/era_detonate")
+            || p.starts_with("abrams/cookoff_pop")
+            || p.starts_with("artillery/howitzer")
+            || p.starts_with("artillery/impact_")
+            || p.starts_with("artillery/shell_whistle")
+            || p.starts_with("artillery/casing_")
+            || p.starts_with("mlrs/grad_launch")
+            || p.starts_with("mlrs/himars_launch")
+            || p.starts_with("mlrs/impact_")
+            || p.starts_with("mlrs/rocket_flyby")
+            || p.starts_with("ballistics/")
         {
             self.weapons
         } else if p.starts_with("radio/")
@@ -596,6 +615,8 @@ struct KiraAudioInner {
     ballistics: ballistics::BallisticAudio,
     volumes: AudioVolumeMix,
     master_gain_atomic: Arc<std::sync::atomic::AtomicU32>,
+    concussion_01_atomic: Arc<std::sync::atomic::AtomicU32>,
+    active_crew_voice: Option<StaticSoundHandle>,
     /// Keeps transient `persist_until_sounds_finish` sub-tracks alive for a few frames so
     /// Kira's mixer processes queued `.play()` before checking `is_marked_for_removal()`.
     transient_tracks: Vec<(kira::track::TrackHandle, u8)>,
@@ -610,15 +631,262 @@ struct MedAudioWatch {
     variant: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrackedProjMeta {
+    caliber_mm: f32,
+    is_rocket: bool,
+    blast_radius_m: f32,
+}
+
+#[must_use]
+fn crew_voice_priority(kind: CrewVoiceKind) -> u8 {
+    match kind {
+        CrewVoiceKind::FireAlert
+        | CrewVoiceKind::TargetDestroyed
+        | CrewVoiceKind::BarrelDamaged
+        | CrewVoiceKind::TrackBroken
+        | CrewVoiceKind::CabHazard
+        | CrewVoiceKind::TireBlown => 2,
+        CrewVoiceKind::RepairStarted
+        | CrewVoiceKind::RepairDone
+        | CrewVoiceKind::Penetration
+        | CrewVoiceKind::Ricochet
+        | CrewVoiceKind::NonPen
+        | CrewVoiceKind::SalvoAway
+        | CrewVoiceKind::TargetBlocked
+        | CrewVoiceKind::PodReloading => 1,
+        CrewVoiceKind::Loaded
+        | CrewVoiceKind::RangeMeasured
+        | CrewVoiceKind::Deploying
+        | CrewVoiceKind::Deployed => 0,
+    }
+}
+
 #[derive(Resource, Default)]
 struct VehicleAudioWatch {
     last_vehicle_id: Option<u32>,
     last_lrf_m: Option<f32>,
     last_reload_progress: f32,
-    last_crew_voice_s: f32,
-    last_coax_mg_s: f32,
-    last_heavy_mg_s: f32,
+    last_crew_voice_s: Option<f32>,
+    last_crew_voice_priority: u8,
+    last_mg_sound_s: HashMap<u32, f32>,
+    last_smoke_sound_s: HashMap<u32, f32>,
+    last_impact_sound_s: Option<f32>,
+    shrapnel_times: VecDeque<f32>,
+    tracked_projectiles: HashMap<u32, TrackedProjMeta>,
+    last_ext_flags: HashMap<u32, u16>,
+    last_npc_event_seq: HashMap<u32, u16>,
     impact_variant: u32,
+    jitter_state: u32,
+}
+
+impl VehicleAudioWatch {
+    fn next_jitter_01(&mut self) -> f32 {
+        let s = if self.jitter_state == 0 {
+            0x9E37_79B9
+        } else {
+            self.jitter_state
+        };
+        let next = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.jitter_state = next;
+        ((next >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    fn try_acquire_crew_voice_slot(&mut self, kind: CrewVoiceKind, now_s: f32) -> bool {
+        let prio = crew_voice_priority(kind);
+        if let Some(prev_s) = self.last_crew_voice_s
+            && now_s - prev_s < 1.8
+            && prio <= self.last_crew_voice_priority
+        {
+            return false;
+        }
+        self.last_crew_voice_s = Some(now_s);
+        self.last_crew_voice_priority = prio;
+        true
+    }
+
+    fn try_acquire_mg_slot(&mut self, vehicle_id: u32, min_gap_s: f32, now_s: f32) -> bool {
+        if let Some(&prev) = self.last_mg_sound_s.get(&vehicle_id)
+            && now_s - prev < min_gap_s
+        {
+            return false;
+        }
+        if self.last_mg_sound_s.len() > 128 {
+            self.last_mg_sound_s.retain(|_, t| now_s - *t < 5.0);
+        }
+        self.last_mg_sound_s.insert(vehicle_id, now_s);
+        true
+    }
+
+    fn try_acquire_smoke_slot(&mut self, vehicle_id: u32, now_s: f32) -> bool {
+        if let Some(&prev) = self.last_smoke_sound_s.get(&vehicle_id)
+            && now_s - prev < 0.12
+        {
+            return false;
+        }
+        if self.last_smoke_sound_s.len() > 128 {
+            self.last_smoke_sound_s.retain(|_, t| now_s - *t < 5.0);
+        }
+        self.last_smoke_sound_s.insert(vehicle_id, now_s);
+        true
+    }
+
+    fn try_acquire_impact_slot(&mut self, kind: ImpactKind, tnt_eq_kg: f32, now_s: f32) -> bool {
+        if matches!(
+            kind,
+            ImpactKind::TerrainBlast | ImpactKind::Blowout | ImpactKind::TurretToss
+        ) || (tnt_eq_kg.is_finite() && tnt_eq_kg > 0.0 && kind != ImpactKind::Ricochet)
+        {
+            return true;
+        }
+        if let Some(prev) = self.last_impact_sound_s
+            && now_s - prev < 0.045
+        {
+            return false;
+        }
+        self.last_impact_sound_s = Some(now_s);
+        true
+    }
+
+    fn try_acquire_shrapnel_ping(&mut self, now_s: f32) -> bool {
+        while self
+            .shrapnel_times
+            .front()
+            .is_some_and(|&t| now_s - t > 0.35)
+        {
+            self.shrapnel_times.pop_front();
+        }
+        if self.shrapnel_times.len() >= 5 {
+            return false;
+        }
+        if self
+            .shrapnel_times
+            .back()
+            .is_some_and(|&t| now_s - t < 0.018)
+        {
+            return false;
+        }
+        self.shrapnel_times.push_back(now_s);
+        true
+    }
+}
+
+/// Java `Sector0AudioEngine.selectImpactSound` / `selectFallbackImpactSound` 1:1 parity.
+#[must_use]
+fn select_vehicle_impact_sound(
+    kind: ImpactKind,
+    caliber_mm: f32,
+    tnt_eq_kg: f32,
+    tracked: Option<TrackedProjMeta>,
+    alt: bool,
+) -> (&'static str, f32, f32) {
+    if kind == ImpactKind::Ricochet {
+        return ("abrams/impact_ricochet.ogg", 0.85, 220.0);
+    }
+    let has_tnt = tnt_eq_kg.is_finite() && tnt_eq_kg > 0.0;
+    if kind == ImpactKind::NonPenetration && !has_tnt {
+        return ("abrams/impact_nonpen.ogg", 0.72, 180.0);
+    }
+    let effective_blast = matches!(
+        kind,
+        ImpactKind::TerrainBlast | ImpactKind::Blowout | ImpactKind::TurretToss
+    ) || has_tnt;
+    let cal = tracked.map_or(caliber_mm, |m| m.caliber_mm.max(caliber_mm));
+    let is_rocket = tracked.map_or(
+        (caliber_mm - 122.0).abs() <= 1.2 || caliber_mm >= 200.0,
+        |m| m.is_rocket,
+    );
+    let blast_r = tracked.map_or(0.0, |m| m.blast_radius_m);
+    let heavy_blast = (is_rocket && cal >= 200.0)
+        || blast_r >= 8.0
+        || (tnt_eq_kg.is_finite() && tnt_eq_kg >= 8.0)
+        || (blast_r <= 0.0 && !is_rocket && cal >= 145.0);
+    if heavy_blast {
+        let clip = if alt {
+            "artillery/impact_heavy_2.ogg"
+        } else {
+            "artillery/impact_heavy.ogg"
+        };
+        return (clip, 1.80, 1_450.0);
+    }
+    let grad_blast = (is_rocket && cal < 200.0)
+        || (blast_r <= 0.0 && tnt_eq_kg.is_finite() && tnt_eq_kg >= 5.0);
+    if grad_blast {
+        let clip = if alt {
+            "mlrs/impact_grad_2.ogg"
+        } else {
+            "mlrs/impact_grad.ogg"
+        };
+        return (clip, 1.80, 1_350.0);
+    }
+    let vol = if effective_blast { 1.45 } else { 0.85 };
+    let range = if effective_blast || cal >= 40.0 {
+        1_250.0
+    } else {
+        280.0
+    };
+    ("abrams/impact_pen.ogg", vol, range)
+}
+
+/// Exact Java `Sector0AudioEngine.stepTraverseEnvelope` hysteresis + coast-down envelope.
+fn step_traverse_envelope(
+    smoothed_ang: &mut f32,
+    engaged: &mut bool,
+    vol: &mut f32,
+    pitch: &mut f32,
+    raw_ang_speed: f32,
+    is_seated: bool,
+    knocked_out: bool,
+    dt: f32,
+) {
+    if knocked_out || !dt.is_finite() || dt <= 0.0 {
+        *smoothed_ang = 0.0;
+        *engaged = false;
+        *vol = 0.0;
+        *pitch = 0.86;
+        return;
+    }
+    let safe_dt = dt.min(0.25);
+    let safe_raw = if raw_ang_speed.is_finite() {
+        raw_ang_speed.abs()
+    } else {
+        0.0
+    };
+    let ang_rate = if safe_raw > *smoothed_ang { 14.0 } else { 6.0 };
+    let ang_alpha = 1.0 - (-ang_rate * safe_dt).exp();
+    *smoothed_ang += (safe_raw - *smoothed_ang) * ang_alpha;
+
+    *engaged = if *engaged {
+        *smoothed_ang > 0.055
+    } else {
+        *smoothed_ang >= 0.11
+    };
+
+    let (target_vol, target_pitch) = if *engaged {
+        let trav_norm = ((*smoothed_ang - 0.055) / 0.72).clamp(0.0, 1.0);
+        let trav_gain = if is_seated { 0.42 } else { 0.30 };
+        (trav_norm.powf(0.76) * trav_gain, 0.86 + 0.22 * trav_norm)
+    } else {
+        (0.0, 0.72)
+    };
+    let vol_rate = if target_vol > *vol { 5.5 } else { 2.6 };
+    let vol_alpha = 1.0 - (-vol_rate * safe_dt).exp();
+    *vol += (target_vol - *vol) * vol_alpha;
+    if !*engaged && *vol < 0.009 {
+        *vol = 0.0;
+    }
+    let pitch_rate = if *engaged { 7.5 } else { 3.2 };
+    let pitch_alpha = 1.0 - (-pitch_rate * safe_dt).exp();
+    *pitch += (target_pitch - *pitch) * pitch_alpha;
+}
+
+#[inline]
+fn ext_linear_atten(dist: f32, att_m: f32) -> f32 {
+    if !dist.is_finite() || att_m <= 0.0 {
+        0.0
+    } else {
+        (1.0 - dist / att_m).clamp(0.0, 1.0)
+    }
 }
 
 pub struct Sector0AudioPlugin {
@@ -630,6 +898,7 @@ impl Plugin for Sector0AudioPlugin {
     fn build(&self, app: &mut App) {
         let mut metrics = AudioMetrics::default();
         let master_gain_atomic = Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()));
+        let concussion_01_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()));
         let mut manager = if self.muted {
             tracing::info!("sector0 audio initialized in muted mode");
             None
@@ -637,7 +906,10 @@ impl Plugin for Sector0AudioPlugin {
             let mut settings = AudioManagerSettings::default();
             settings
                 .main_track_builder
-                .add_built_effect(Box::new(output::Output::new(Arc::clone(&master_gain_atomic))));
+                .add_built_effect(Box::new(output::Output::with_concussion(
+                    Arc::clone(&master_gain_atomic),
+                    Arc::clone(&concussion_01_atomic),
+                )));
             if let Some(probe) = app.world().get_resource::<qa_mix::Probe>() {
                 settings.main_track_builder.add_built_effect(probe.effect());
             }
@@ -668,8 +940,11 @@ impl Plugin for Sector0AudioPlugin {
         });
         app.add_message::<PlaySoundRequest>()
             .add_message::<InterfaceCue>()
+            .add_message::<CrewVoiceRequest>()
             .add_message::<SpatialSound>()
             .add_message::<ballistics::BallisticSound>()
+            .add_message::<ballistics::CasingBounceSound>()
+            .add_message::<crate::tactical::physics::BlastWaveArrivalEvent>()
             .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
             .insert_resource(metrics)
@@ -685,6 +960,8 @@ impl Plugin for Sector0AudioPlugin {
                 ballistics: ballistics::BallisticAudio::default(),
                 volumes: AudioVolumeMix::default(),
                 master_gain_atomic,
+                concussion_01_atomic,
+                active_crew_voice: None,
                 transient_tracks: Vec::new(),
             })))
             .add_systems(
@@ -695,7 +972,8 @@ impl Plugin for Sector0AudioPlugin {
                     watch_local_vehicle_audio,
                     watch_tactical_and_medical_loops,
                     weather::update_weather_audio,
-                    ballistics::play_ballistic_audio,
+                    ballistics::play_ballistic_audio
+                        .after(crate::tactical::physics::step_secondary_physics),
                     steps::emit.after(crate::infantry::control::poll_infantry_controls),
                     drain_sound_requests,
                 )
@@ -782,6 +1060,7 @@ fn trigger_server_sounds(
     mut spatial: MessageWriter<SpatialSound>,
     mut ballistic: Option<MessageWriter<ballistics::BallisticSound>>,
     mut cues: Option<MessageWriter<InterfaceCue>>,
+    mut crew_voices: Option<MessageWriter<CrewVoiceRequest>>,
 ) {
     let now_s = time.elapsed_secs();
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
@@ -793,67 +1072,116 @@ fn trigger_server_sounds(
         match &ev.message {
             ServerMessage::ProjectileSpawn(proj) => {
                 let is_local = seated_vid == Some(proj.owner_vehicle_id);
-                // Throttle rapid coax/RCWS MG audio to Java cadence (75ms / 115ms) so rapid fire stays clean.
+                let owner_spec = world_state
+                    .vehicles
+                    .get(&proj.owner_vehicle_id)
+                    .and_then(|r| catalog.as_deref().and_then(|c| c.get(&r.spec_id)));
+                let shell_def = owner_spec.and_then(|s| s.shells.iter().find(|sh| sh.id == proj.shell_id));
+                let primary_role = owner_spec.and_then(|s| {
+                    s.weapons
+                        .iter()
+                        .find(|w| w.ammo_ids.iter().any(|id| id == &proj.shell_id))
+                        .or_else(|| s.weapons.iter().find(|w| w.role.is_primary()))
+                        .map(|w| w.role)
+                });
+                let is_rocket = proj.motor_burn_s > 0.0
+                    || matches!(primary_role, Some(WeaponRole::MlrsLauncher))
+                    || shell_def.is_some_and(|sh| matches!(sh.kind, ShellKind::Rocket | ShellKind::GuidedRocket));
+                let is_howitzer = !is_rocket
+                    && (matches!(primary_role, Some(WeaponRole::ArtilleryHowitzer))
+                        || proj.caliber_mm >= 145.0);
+                let blast_radius_m = shell_def.map_or(0.0, |sh| sh.blast_radius_m);
+
+                // Record metadata for accurate impact clip selection (Java trackedProjectiles).
+                if let Some(w) = watch.as_deref_mut() {
+                    if w.tracked_projectiles.len() > 512 {
+                        w.tracked_projectiles.clear();
+                    }
+                    w.tracked_projectiles.insert(
+                        proj.projectile_id,
+                        TrackedProjMeta {
+                            caliber_mm: proj.caliber_mm,
+                            is_rocket,
+                            blast_radius_m,
+                        },
+                    );
+                }
+
+                // Per-vehicle coax/RCWS MG throttle (75ms / 115ms) matching Java cadence.
                 if proj.caliber_mm < 40.0
                     && let Some(w) = watch.as_deref_mut()
                 {
-                    let (min_gap, slot) = if proj.caliber_mm <= 9.0 {
-                        (0.075, &mut w.last_coax_mg_s)
-                    } else {
-                        (0.115, &mut w.last_heavy_mg_s)
-                    };
-                    if now_s - *slot < min_gap {
+                    let min_gap = if proj.caliber_mm <= 9.0 { 0.075 } else { 0.115 };
+                    if !w.try_acquire_mg_slot(proj.owner_vehicle_id, min_gap, now_s) {
                         continue;
                     }
-                    *slot = now_s;
                 }
-                let alt = if let Some(w) = watch.as_deref_mut() {
+                let (alt, j) = if let Some(w) = watch.as_deref_mut() {
                     w.impact_variant = w.impact_variant.wrapping_add(1);
-                    (w.impact_variant & 1) == 1
+                    ((w.impact_variant & 1) == 1, w.next_jitter_01())
                 } else {
-                    false
+                    (false, 0.5)
                 };
-                let path = if proj.shell_id.contains("227") || proj.shell_id.contains("gmlrs") {
-                    "mlrs/himars_launch.ogg"
-                } else if proj.shell_id.contains("122") || proj.shell_id.contains("grad") {
-                    if alt {
+                let (path, base_gain, rate, max_range_m) = if is_rocket {
+                    let clip = if proj.caliber_mm >= 200.0 {
+                        "mlrs/himars_launch.ogg"
+                    } else if alt {
                         "mlrs/grad_launch_2.ogg"
                     } else {
                         "mlrs/grad_launch.ogg"
-                    }
-                } else if proj.caliber_mm >= 145.0 {
-                    if is_local {
+                    };
+                    (
+                        clip,
+                        if is_local { 1.20 } else { 1.55 },
+                        0.97 + j * 0.06,
+                        1_450.0,
+                    )
+                } else if is_howitzer {
+                    let clip = if is_local {
                         "artillery/howitzer_155_int.ogg"
                     } else if alt {
                         "artillery/howitzer_155_ext_2.ogg"
                     } else {
                         "artillery/howitzer_155_ext.ogg"
-                    }
+                    };
+                    (
+                        clip,
+                        if is_local { 1.22 } else { 1.60 },
+                        0.96 + j * 0.07,
+                        1_450.0,
+                    )
                 } else if proj.caliber_mm >= 40.0 {
-                    if is_local {
+                    let clip = if is_local {
                         "abrams/cannon_120mm_int.ogg"
                     } else {
                         "abrams/cannon_120mm_ext.ogg"
-                    }
+                    };
+                    let cal_pitch = (120.0 / proj.caliber_mm.max(40.0)).clamp(0.90, 1.12);
+                    (
+                        clip,
+                        if is_local { 1.15 } else { 1.45 },
+                        (0.97 + j * 0.06) * cal_pitch,
+                        1_250.0,
+                    )
                 } else if proj.caliber_mm <= 9.0 {
-                    "abrams/mg_coax.ogg"
+                    (
+                        "abrams/mg_coax.ogg",
+                        if is_local { 0.90 } else { 0.95 },
+                        0.96 + j * 0.08,
+                        620.0,
+                    )
                 } else {
-                    "abrams/mg_crows.ogg"
-                };
-                let rate = if proj.caliber_mm >= 40.0 && proj.caliber_mm < 145.0 {
-                    (120.0 / proj.caliber_mm).clamp(0.90, 1.12)
-                } else {
-                    1.0
-                };
-                let base_gain = if is_local && proj.caliber_mm >= 40.0 {
-                    1.15
-                } else {
-                    1.0
+                    (
+                        "abrams/mg_crows.ogg",
+                        if is_local { 1.02 } else { 1.12 },
+                        0.96 + j * 0.08,
+                        680.0,
+                    )
                 };
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip: path,
                     pos: glam::DVec3::from_array(proj.origin),
-                    max_range_m: ballistics::projectile_shot_range_m(proj.caliber_mm),
+                    max_range_m,
                     base_gain,
                     rate,
                     enclosure_01: 0.0,
@@ -861,176 +1189,356 @@ fn trigger_server_sounds(
                 });
             }
             ServerMessage::ProjectileImpact(imp) => {
-                let alt = if let Some(w) = watch.as_deref_mut() {
+                let tracked = watch
+                    .as_deref_mut()
+                    .and_then(|w| w.tracked_projectiles.remove(&imp.projectile_id));
+                let is_shrapnel = tracked.is_none()
+                    && imp.hit_vehicle_id.is_some()
+                    && matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration)
+                    && imp.caliber_mm <= 0.1
+                    && imp.tnt_eq_kg <= 0.001;
+                if is_shrapnel {
+                    if let Some(w) = watch.as_deref_mut()
+                        && !w.try_acquire_shrapnel_ping(now_s)
+                    {
+                        continue;
+                    }
+                    let j = watch.as_deref_mut().map_or(0.5, VehicleAudioWatch::next_jitter_01);
+                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                        clip: "ballistics/shrapnel_armor_ping.ogg",
+                        pos: glam::DVec3::from_array(imp.pos),
+                        max_range_m: 95.0,
+                        base_gain: 0.88,
+                        rate: 0.90 + j * 0.22,
+                        enclosure_01: 0.0,
+                        is_local: false,
+                    });
+                    continue;
+                }
+                if let Some(w) = watch.as_deref_mut()
+                    && !w.try_acquire_impact_slot(imp.kind, imp.tnt_eq_kg, now_s)
+                {
+                    continue;
+                }
+                let (alt, j) = if let Some(w) = watch.as_deref_mut() {
                     w.impact_variant = w.impact_variant.wrapping_add(1);
-                    (w.impact_variant & 1) == 1
+                    ((w.impact_variant & 1) == 1, w.next_jitter_01())
                 } else {
-                    false
+                    (false, 0.5)
                 };
-                let is_shrapnel = imp.caliber_mm <= 0.1 && imp.tnt_eq_kg <= 0.001;
-                let is_rocket =
-                    (imp.caliber_mm - 122.0).abs() <= 1.2 || imp.caliber_mm >= 200.0;
-                let path = if is_shrapnel {
-                    "ballistics/shrapnel_armor_ping.ogg"
-                } else if is_rocket && imp.kind == ImpactKind::TerrainBlast {
-                    if alt {
-                        "mlrs/impact_grad_2.ogg"
-                    } else {
-                        "mlrs/impact_grad.ogg"
-                    }
-                } else if imp.caliber_mm >= 150.0 {
-                    if alt {
-                        "artillery/impact_heavy_2.ogg"
-                    } else {
-                        "artillery/impact_heavy.ogg"
-                    }
-                } else {
-                    match imp.kind {
-                        ImpactKind::Ricochet => "abrams/impact_ricochet.ogg",
-                        ImpactKind::NonPenetration => "abrams/impact_nonpen.ogg",
-                        _ => "abrams/impact_pen.ogg",
-                    }
-                };
-                let max_range_m = if is_shrapnel {
-                    95.0
-                } else if imp.caliber_mm >= 40.0 || imp.tnt_eq_kg > 0.05 {
-                    1_250.0
-                } else {
-                    280.0
-                };
+                let (path, base_gain, max_range_m) = select_vehicle_impact_sound(
+                    imp.kind,
+                    imp.caliber_mm,
+                    imp.tnt_eq_kg,
+                    tracked,
+                    alt,
+                );
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip: path,
                     pos: glam::DVec3::from_array(imp.pos),
                     max_range_m,
-                    base_gain: if is_shrapnel { 0.65 } else { 1.0 },
-                    rate: 1.0,
+                    base_gain,
+                    rate: 0.94 + j * 0.12,
                     enclosure_01: 0.0,
                     is_local: false,
                 });
             }
-            ServerMessage::SmokeCloud(smoke) if smoke.blocks_thermal || smoke.radius_m >= 10.0 => {
-                let clip = if smoke.radius_m >= 10.0 {
-                    "artillery/smoke_burst.ogg"
+            ServerMessage::SmokeCloud(smoke) if smoke.blocks_thermal => {
+                if smoke.radius_m < 10.0
+                    && let Some(w) = watch.as_deref_mut()
+                    && !w.try_acquire_smoke_slot(smoke.vehicle_id, now_s)
+                {
+                    continue;
+                }
+                let j = watch.as_deref_mut().map_or(0.5, VehicleAudioWatch::next_jitter_01);
+                let (clip, base_gain, max_range_m) = if smoke.radius_m >= 10.0 {
+                    ("artillery/smoke_burst.ogg", 1.15, 420.0)
                 } else {
-                    "abrams/smoke_launch.ogg"
+                    ("abrams/smoke_launch.ogg", 0.92, 180.0)
                 };
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip,
                     pos: glam::DVec3::from_array(smoke.center),
-                    max_range_m: if smoke.radius_m >= 10.0 { 420.0 } else { 180.0 },
-                    base_gain: 0.90,
-                    rate: 1.0,
+                    max_range_m,
+                    base_gain,
+                    rate: 0.96 + j * 0.08,
                     enclosure_01: 0.0,
                     is_local: false,
                 });
             }
-            ServerMessage::VehicleCue(cue) => match cue.kind {
-                VehicleCueKind::BarrelBlockThud => {
-                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                        clip: "abrams/barrel_thud.ogg",
-                        pos: glam::DVec3::from_array(cue.pos),
-                        max_range_m: 95.0,
-                        base_gain: 0.85,
-                        rate: 1.0,
-                        enclosure_01: 0.0,
-                        is_local: seated_vid == Some(cue.vehicle_id),
-                    });
-                }
-                VehicleCueKind::TrackSnap => {
-                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                        clip: "abrams/track_snap.ogg",
-                        pos: glam::DVec3::from_array(cue.pos),
-                        max_range_m: 120.0,
-                        base_gain: 0.90,
-                        rate: 1.0,
-                        enclosure_01: 0.0,
-                        is_local: seated_vid == Some(cue.vehicle_id),
-                    });
-                }
-                VehicleCueKind::EraDetonate => {
-                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                        clip: "abrams/era_detonate.ogg",
-                        pos: glam::DVec3::from_array(cue.pos),
-                        max_range_m: 380.0,
-                        base_gain: 1.0,
-                        rate: 1.0,
-                        enclosure_01: 0.0,
-                        is_local: false,
-                    });
-                }
-                VehicleCueKind::CookoffPop => {
-                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                        clip: "abrams/cookoff_pop.ogg",
-                        pos: glam::DVec3::from_array(cue.pos),
-                        max_range_m: 340.0,
-                        base_gain: 0.95,
-                        rate: 1.0,
-                        enclosure_01: 0.0,
-                        is_local: false,
-                    });
-                }
-                VehicleCueKind::ConcussionNonPen if seated_vid == Some(cue.vehicle_id) => {
-                    requests.write(PlaySoundRequest {
-                        relative_path: "abrams/concussion_ring.ogg".to_owned(),
-                    });
-                }
-                VehicleCueKind::CrewVoice(cv) if seated_vid == Some(cue.vehicle_id) => {
-                    let allow_voice = match watch.as_deref_mut() {
-                        Some(w) if now_s - w.last_crew_voice_s < 1.8 => false,
-                        Some(w) => {
-                            w.last_crew_voice_s = now_s;
-                            true
+            ServerMessage::VehicleState(st) => {
+                if let Some(w) = watch.as_deref_mut() {
+                    let prev = w.last_ext_flags.insert(st.vehicle_id, st.ext_flags);
+                    if let Some(prev_flags) = prev {
+                        let is_local = seated_vid == Some(st.vehicle_id);
+                        let deploy_bits = EXT_FLAG_DEPLOYING | EXT_FLAG_UNDEPLOYING;
+                        if (prev_flags & deploy_bits) == 0 && (st.ext_flags & deploy_bits) != 0 {
+                            if is_local {
+                                if let Some(cw) = cues.as_mut() {
+                                    cw.write(InterfaceCue {
+                                        clip: "artillery/spade_hydraulics.ogg",
+                                        gain: 0.90,
+                                        rate: 1.0,
+                                    });
+                                }
+                            } else {
+                                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                                    clip: "artillery/spade_hydraulics.ogg",
+                                    pos: glam::DVec3::from_array(st.pos),
+                                    max_range_m: 96.0,
+                                    base_gain: 0.95,
+                                    rate: 1.0,
+                                    enclosure_01: 0.0,
+                                    is_local: false,
+                                });
+                            }
                         }
-                        None => true,
-                    };
-                    if allow_voice {
-                        let nation = world_state
-                            .vehicles
-                            .get(&cue.vehicle_id)
-                            .and_then(|r| catalog.as_deref().and_then(|c| c.get(&r.spec_id)))
-                            .map(|s| s.nation)
-                            .unwrap_or(NationId::Usa);
-                        *voice_counter = voice_counter.wrapping_add(1);
-                        requests.write(PlaySoundRequest {
-                            relative_path: crew_voice_clip_path(nation, cv, *voice_counter),
-                        });
+                        if (prev_flags & EXT_FLAG_POD_RELOADING) == 0
+                            && (st.ext_flags & EXT_FLAG_POD_RELOADING) != 0
+                        {
+                            if is_local {
+                                if let Some(cw) = cues.as_mut() {
+                                    cw.write(InterfaceCue {
+                                        clip: "mlrs/crane_reload.ogg",
+                                        gain: 0.90,
+                                        rate: 1.0,
+                                    });
+                                }
+                            } else {
+                                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                                    clip: "mlrs/crane_reload.ogg",
+                                    pos: glam::DVec3::from_array(st.pos),
+                                    max_range_m: 84.0,
+                                    base_gain: 0.95,
+                                    rate: 1.0,
+                                    enclosure_01: 0.0,
+                                    is_local: false,
+                                });
+                            }
+                        }
                     }
-                    if cv == CrewVoiceKind::TireBlown {
-                        requests.write(PlaySoundRequest {
-                            relative_path: "wheeled/tire_blowout.ogg".to_owned(),
+                }
+            }
+            ServerMessage::RagdollNpcBatch(batch) => {
+                if let Some(w) = watch.as_deref_mut() {
+                    if w.last_npc_event_seq.len() > 256 {
+                        w.last_npc_event_seq.clear();
+                    }
+                    for npc in &batch.npcs {
+                        let prev = w.last_npc_event_seq.insert(npc.npc_id, npc.event_seq);
+                        if prev == Some(npc.event_seq) {
+                            continue;
+                        }
+                        let (gain, rate_lo) = match npc.posture {
+                            NpcPosture::DeadCrushed => (0.62, 0.68),
+                            NpcPosture::DeadTornOpen => (0.80, 0.84),
+                            _ => continue,
+                        };
+                        let j = w.next_jitter_01();
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "abrams/impact_pen.ogg",
+                            pos: glam::DVec3::from_array(npc.pos),
+                            max_range_m: 64.0,
+                            base_gain: gain,
+                            rate: rate_lo + j * 0.10,
+                            enclosure_01: 0.0,
+                            is_local: false,
                         });
                     }
                 }
-                _ => {}
-            },
-            ServerMessage::ArmorImpactEvent(ai) => {
-                // Spatialized, distance-attenuated, modest-volume armor impact audio (replaces old 0 dB non-spatial clang).
-                if ai.pos.iter().all(|v| v.is_finite())
-                    && let Some(bal) = ballistic.as_mut()
-                {
-                    let is_local_victim = local_player_id == Some(ai.target_entity_id);
-                    let (clip, base_gain, rate) = if ai.outcome == 2 {
-                        ("gear/ricochet_helmet_1.ogg", 0.44, 0.96)
-                    } else if ai.material == 3 {
-                        ("ballistics/shrapnel_armor_ping.ogg", 0.38, 0.92)
-                    } else if ai.material == 2 {
-                        ("weapon/impact_stone.ogg", 0.34, 1.12)
-                    } else {
-                        ("weapon/impact_dirt.ogg", 0.30, 0.95)
-                    };
-                    bal.write(ballistics::BallisticSound {
-                        clip,
-                        pos: glam::DVec3::from_array(ai.pos),
-                        max_range_m: 44.0,
-                        base_gain: if is_local_victim {
-                            base_gain * 0.85
+            }
+            ServerMessage::VehicleCue(cue) => {
+                let is_local = seated_vid == Some(cue.vehicle_id);
+                let j = watch.as_deref_mut().map_or(0.5, VehicleAudioWatch::next_jitter_01);
+                match cue.kind {
+                    VehicleCueKind::BarrelBlockThud => {
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "abrams/barrel_thud.ogg",
+                            pos: glam::DVec3::from_array(cue.pos),
+                            max_range_m: 95.0,
+                            base_gain: if is_local { 0.95 } else { 0.90 },
+                            rate: 0.92 + j * 0.14,
+                            enclosure_01: 0.0,
+                            is_local,
+                        });
+                    }
+                    VehicleCueKind::TrackSnap => {
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "abrams/track_snap.ogg",
+                            pos: glam::DVec3::from_array(cue.pos),
+                            max_range_m: 120.0,
+                            base_gain: if is_local { 1.02 } else { 1.05 },
+                            rate: 0.95 + j * 0.10,
+                            enclosure_01: 0.0,
+                            is_local,
+                        });
+                    }
+                    VehicleCueKind::EraDetonate => {
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "abrams/era_detonate.ogg",
+                            pos: glam::DVec3::from_array(cue.pos),
+                            max_range_m: 380.0,
+                            base_gain: 1.18,
+                            rate: 0.95 + j * 0.10,
+                            enclosure_01: 0.0,
+                            is_local: false,
+                        });
+                    }
+                    VehicleCueKind::CookoffPop => {
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: "abrams/cookoff_pop.ogg",
+                            pos: glam::DVec3::from_array(cue.pos),
+                            max_range_m: 340.0,
+                            base_gain: 1.00,
+                            rate: 0.90 + j * 0.20,
+                            enclosure_01: 0.0,
+                            is_local: false,
+                        });
+                    }
+                    VehicleCueKind::ConcussionNonPen if is_local => {
+                        let intensity = if cue.intensity.is_finite() {
+                            cue.intensity.clamp(0.25, 2.0)
                         } else {
-                            base_gain
-                        },
-                        rate,
-                        enclosure_01: 0.0,
-                        is_local: false,
-                    });
+                            0.65
+                        };
+                        let vol = (0.75 + 0.30 * intensity).clamp(0.70, 1.0);
+                        if let Some(cw) = cues.as_mut() {
+                            cw.write(InterfaceCue {
+                                clip: "abrams/concussion_ring.ogg",
+                                gain: vol,
+                                rate: 0.96 + j * 0.08,
+                            });
+                        } else {
+                            requests.write(PlaySoundRequest {
+                                relative_path: "abrams/concussion_ring.ogg".to_owned(),
+                            });
+                        }
+                    }
+                    VehicleCueKind::CrewVoice(cv) => {
+                        // Wheeled tire blowout plays for BOTH seated crew and exterior observers!
+                        if cv == CrewVoiceKind::TireBlown {
+                            let j_tire = watch
+                                .as_deref_mut()
+                                .map_or(0.5, VehicleAudioWatch::next_jitter_01);
+                            if is_local {
+                                if let Some(cw) = cues.as_mut() {
+                                    cw.write(InterfaceCue {
+                                        clip: "wheeled/tire_blowout.ogg",
+                                        gain: 0.98,
+                                        rate: 0.95 + j_tire * 0.10,
+                                    });
+                                } else {
+                                    requests.write(PlaySoundRequest {
+                                        relative_path: "wheeled/tire_blowout.ogg".to_owned(),
+                                    });
+                                }
+                            } else {
+                                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                                    clip: "wheeled/tire_blowout.ogg",
+                                    pos: glam::DVec3::from_array(cue.pos),
+                                    max_range_m: 120.0,
+                                    base_gain: 1.05,
+                                    rate: 0.95 + j_tire * 0.10,
+                                    enclosure_01: 0.0,
+                                    is_local: false,
+                                });
+                            }
+                        }
+                        if is_local {
+                            let allow_voice = match watch.as_deref_mut() {
+                                Some(w) => w.try_acquire_crew_voice_slot(cv, now_s),
+                                None => true,
+                            };
+                            if allow_voice {
+                                let nation = world_state
+                                    .vehicles
+                                    .get(&cue.vehicle_id)
+                                    .and_then(|r| catalog.as_deref().and_then(|c| c.get(&r.spec_id)))
+                                    .map(|s| s.nation)
+                                    .unwrap_or(NationId::Usa);
+                                *voice_counter = voice_counter.wrapping_add(1);
+                                let clip_path = crew_voice_clip_path(nation, cv, *voice_counter);
+                                if let Some(cvw) = crew_voices.as_mut() {
+                                    cvw.write(CrewVoiceRequest {
+                                        relative_path: clip_path,
+                                        gain: 0.95,
+                                    });
+                                } else {
+                                    requests.write(PlaySoundRequest {
+                                        relative_path: clip_path,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ServerMessage::ArmorImpactEvent(ai) => {
+                if ai.pos.iter().all(|v| v.is_finite()) {
+                    let is_local_victim = local_player_id == Some(ai.target_entity_id);
+                    let hash = (ai.pos[0].to_bits() as u32)
+                        ^ (ai.pos[2].to_bits() as u32).rotate_left(9)
+                        ^ u32::from(ai.body_zone).wrapping_mul(17);
+                    let variant = (hash as usize) % 3;
+                    let jitter = ((hash >> 4) & 15) as f32 / 15.0;
+                    if ai.outcome == 2 {
+                        // Ricochet off helmet or steel chest plate: crisp audible zing for both victim & nearby witnesses.
+                        let clip = if ai.body_zone == 0 {
+                            [
+                                "gear/ricochet_helmet_1.ogg",
+                                "gear/ricochet_helmet_2.ogg",
+                                "gear/ricochet_helmet_3.ogg",
+                            ][variant]
+                        } else {
+                            [
+                                "weapon/ricochet_metal_1.ogg",
+                                "weapon/ricochet_metal_2.ogg",
+                                "weapon/ricochet_metal_3.ogg",
+                            ][variant]
+                        };
+                        let rate = 0.94 + jitter * 0.14;
+                        if is_local_victim {
+                            if let Some(cues) = cues.as_mut() {
+                                cues.write(InterfaceCue {
+                                    clip,
+                                    gain: 0.92,
+                                    rate,
+                                });
+                            }
+                        } else if let Some(bal) = ballistic.as_mut() {
+                            bal.write(ballistics::BallisticSound {
+                                clip,
+                                pos: glam::DVec3::from_array(ai.pos),
+                                max_range_m: 120.0,
+                                base_gain: 1.25,
+                                rate,
+                                enclosure_01: 0.0,
+                                is_local: false,
+                            });
+                        }
+                    } else if let Some(bal) = ballistic.as_mut() {
+                        let (clip, base_gain, rate) = if ai.material == 3 {
+                            ("ballistics/shrapnel_armor_ping.ogg", 0.42, 0.92)
+                        } else if ai.material == 2 {
+                            ("weapon/impact_stone.ogg", 0.36, 1.12)
+                        } else {
+                            ("weapon/impact_dirt.ogg", 0.32, 0.95)
+                        };
+                        bal.write(ballistics::BallisticSound {
+                            clip,
+                            pos: glam::DVec3::from_array(ai.pos),
+                            max_range_m: 48.0,
+                            base_gain: if is_local_victim {
+                                base_gain * 0.85
+                            } else {
+                                base_gain
+                            },
+                            rate,
+                            enclosure_01: 0.0,
+                            is_local: false,
+                        });
+                    }
                 }
                 let slot = usize::from(ai.body_zone != 0);
                 let now = time.elapsed_secs();
@@ -1044,7 +1552,7 @@ fn trigger_server_sounds(
                     if let Some(cues) = cues.as_mut() {
                         cues.write(InterfaceCue {
                             clip: path,
-                            gain: 0.42,
+                            gain: 0.62,
                             rate: 0.94,
                         });
                     } else {
@@ -1052,6 +1560,41 @@ fn trigger_server_sounds(
                             relative_path: path.into(),
                         });
                     }
+                }
+            }
+            ServerMessage::PlayerImpactCue {
+                entity_id,
+                zone,
+                ..
+            } if local_player_id == Some(*entity_id) => {
+                // Direct unarmored hit on the local player: play punchy dry flesh thud + head/chest cue.
+                let is_head = *zone == sector0_protocol::BodyZone::Head;
+                if let Some(cues) = cues.as_mut() {
+                    cues.write(InterfaceCue {
+                        clip: "weapon/impact_flesh.ogg",
+                        gain: if is_head { 0.95 } else { 0.78 },
+                        rate: if is_head { 0.86 } else { 0.96 },
+                    });
+                    if is_head {
+                        cues.write(InterfaceCue {
+                            clip: "player/feedback/helmet_ring.ogg",
+                            gain: 0.65,
+                            rate: 0.88,
+                        });
+                    } else if matches!(
+                        zone,
+                        sector0_protocol::BodyZone::Thorax | sector0_protocol::BodyZone::Stomach
+                    ) {
+                        cues.write(InterfaceCue {
+                            clip: "player/feedback/winded.ogg",
+                            gain: 0.56,
+                            rate: 0.96,
+                        });
+                    }
+                } else {
+                    requests.write(PlaySoundRequest {
+                        relative_path: "weapon/impact_flesh.ogg".to_owned(),
+                    });
                 }
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
@@ -1068,39 +1611,19 @@ fn trigger_server_sounds(
                     (0, true, true) => {
                         ["weapon/tarkov_ak_silence_1p_1.ogg", "weapon/tarkov_ak_silence_1p_2.ogg"][v2]
                     }
-                    (0, true, false) => [
-                        "weapon/ak12_shot_suppressed_1.ogg",
-                        "weapon/ak12_shot_suppressed_2.ogg",
-                        "weapon/ak12_shot_suppressed_3.ogg",
-                        "weapon/ak12_shot_suppressed_4.ogg",
-                    ][v4],
+                    (0, true, false) => "weapon/tarkov_ak_silence_3p.ogg",
                     (0, false, true) => {
                         ["weapon/tarkov_ak_shot_1p_1.ogg", "weapon/tarkov_ak_shot_1p_2.ogg"][v2]
                     }
-                    (0, false, false) => [
-                        "weapon/ak12_shot_near_1.ogg",
-                        "weapon/ak12_shot_near_2.ogg",
-                        "weapon/ak12_shot_near_3.ogg",
-                        "weapon/ak12_shot_near_4.ogg",
-                    ][v4],
+                    (0, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
                     (1, true, true) => {
                         ["weapon/tarkov_m4_silence_1p_1.ogg", "weapon/tarkov_m4_silence_1p_2.ogg"][v2]
                     }
-                    (1, true, false) => [
-                        "weapon/m4a1_shot_suppressed_1.ogg",
-                        "weapon/m4a1_shot_suppressed_2.ogg",
-                        "weapon/m4a1_shot_suppressed_3.ogg",
-                        "weapon/m4a1_shot_suppressed_4.ogg",
-                    ][v4],
+                    (1, true, false) => "weapon/tarkov_m4_silence_3p.ogg",
                     (1, false, true) => {
                         ["weapon/tarkov_m4_shot_1p_1.ogg", "weapon/tarkov_m4_shot_1p_2.ogg"][v2]
                     }
-                    (1, false, false) => [
-                        "weapon/m4a1_shot_near_1.ogg",
-                        "weapon/m4a1_shot_near_2.ogg",
-                        "weapon/m4a1_shot_near_3.ogg",
-                        "weapon/m4a1_shot_near_4.ogg",
-                    ][v4],
+                    (1, false, false) => "weapon/tarkov_m4_shot_3p.ogg",
                     (2, true, true) => "weapon/awm_silence_1p.ogg",
                     (2, true, false) => "weapon/awm_silence_3p.ogg",
                     (2, false, true) => "weapon/awm_shot_1p.ogg",
@@ -1117,12 +1640,21 @@ fn trigger_server_sounds(
                     (5, true, false) => "weapon/deagle_silence_3p.ogg",
                     (5, false, true) => "weapon/deagle_shot_1p.ogg",
                     (5, false, false) => "weapon/deagle_shot_3p.ogg",
-                    (_, true, _) => "weapon/ak12_shot_suppressed_1.ogg",
+                    (6, true, true) => "weapon/tarkov_art09/m3_sil_1p.ogg",
+                    (6, true, false) => "weapon/tarkov_art09/m3_sil_3p.ogg",
+                    (6, false, true) => [
+                        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+                        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+                    ][v2],
+                    (6, false, false) => "weapon/tarkov_art09/shotgun_shot_3p.ogg",
+                    (_, true, _) => "weapon/tarkov_ak_silence_3p.ogg",
                     (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
-                    (_, false, false) => "weapon/ak12_shot_near_1.ogg",
+                    (_, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
                 };
+                let _ = v4;
                 let jitter = ((hash >> 4) & 31) as f32 / 31.0;
-                let rate = 0.965 + jitter * 0.07;
+                let base_rate = 1.0;
+                let rate = (0.965 + jitter * 0.07) * base_rate;
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip: path,
                     pos: glam::DVec3::from_array(shot.muzzle_world),
@@ -1172,9 +1704,9 @@ fn trigger_server_sounds(
                     ^ (bounce.pos[2].to_bits() as u32).rotate_left(7)
                     ^ u32::from(bounce.bounce_index).wrapping_mul(31);
                 let variant = (hash as usize) % 3;
-                let path = if bounce.material_class
-                    == sector0_weapons::VoxelMaterialClass::MetalArmor.wire_tag()
-                {
+                let is_metal = bounce.material_class
+                    == sector0_weapons::VoxelMaterialClass::MetalArmor.wire_tag();
+                let path = if is_metal {
                     [
                         "weapon/ricochet_metal_1.ogg",
                         "weapon/ricochet_metal_2.ogg",
@@ -1190,11 +1722,15 @@ fn trigger_server_sounds(
                 let jitter = ((hash >> 4) & 15) as f32 / 15.0;
                 let rate = (1.06 - f32::from(bounce.bounce_index) * 0.09 - jitter * 0.10)
                     .clamp(0.74, 1.14);
+                // Offset 0.14 m along surface normal so grazing bounces never falsely occlude into
+                // the struck block and lose their high-frequency ricochet zing.
+                let n = glam::Vec3::from_array(bounce.normal).normalize_or(glam::Vec3::Y);
+                let emit_pos = glam::DVec3::from_array(bounce.pos) + n.as_dvec3() * 0.14;
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip: path,
-                    pos: glam::DVec3::from_array(bounce.pos),
-                    max_range_m: 195.0,
-                    base_gain: 0.96,
+                    pos: emit_pos,
+                    max_range_m: 260.0,
+                    base_gain: if is_metal { 1.48 } else { 1.65 },
                     rate,
                     enclosure_01: 0.0,
                     is_local: false,
@@ -1214,18 +1750,7 @@ fn trigger_server_sounds(
                         });
                         None
                     }
-                    4 => {
-                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                            clip: "grenade/frag_blast.ogg",
-                            pos: glam::DVec3::from_array(g.pos),
-                            max_range_m: 440.0,
-                            base_gain: 1.0,
-                            rate: 1.0,
-                            enclosure_01: 0.0,
-                            is_local: false,
-                        });
-                        None
-                    }
+                    // Detonation (`event_kind == 4`) is voiced by the 3-layer spatial `BlastWaveEvent` pipeline.
                     _ => None,
                 };
                 if let Some(p) = path {
@@ -1322,61 +1847,49 @@ fn trigger_server_sounds(
                 }
             }
             ServerMessage::UavDespawn(d) => {
-                if d.pos.iter().all(|v| v.is_finite()) {
+                if d.pos.iter().all(|v| v.is_finite()) && !d.warhead_detonated && d.reason <= 2 {
                     let pos = glam::DVec3::from_array(d.pos);
-                    if d.warhead_detonated {
-                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                            clip: "grenade/frag_blast.ogg",
-                            pos,
-                            max_range_m: 440.0,
-                            base_gain: 0.95,
-                            rate: 0.95,
-                            enclosure_01: 0.0,
-                            is_local: false,
-                        });
-                    } else if d.reason <= 2 {
-                        spatial.write(SpatialSound {
-                            npc_fall: None,
-                            clip: "player/helmet_bump.ogg",
-                            pos,
-                            gain: 0.78,
-                            rate: 0.88,
-                        });
-                        spatial.write(SpatialSound {
-                            npc_fall: None,
-                            clip: "ew/destroyed_sparks.ogg",
-                            pos,
-                            gain: 0.55,
-                            rate: 1.0,
-                        });
-                    }
+                    spatial.write(SpatialSound {
+                        npc_fall: None,
+                        clip: "player/helmet_bump.ogg",
+                        pos,
+                        gain: 0.78,
+                        rate: 0.88,
+                    });
+                    spatial.write(SpatialSound {
+                        npc_fall: None,
+                        clip: "ew/destroyed_sparks.ogg",
+                        pos,
+                        gain: 0.55,
+                        rate: 1.0,
+                    });
                 }
             }
             ServerMessage::UavDropProjectile(drop) => {
+                // Impact/airburst detonations (`event_kind 1|2`) are voiced by the 3-layer `BlastWaveEvent` pipeline.
                 if drop.event_kind == 0 {
                     requests.write(PlaySoundRequest {
                         relative_path: "uav/drop_servo_click.ogg".to_owned(),
                     });
-                } else {
-                    emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                        clip: "grenade/frag_blast.ogg",
-                        pos: glam::DVec3::from_array(drop.pos),
-                        max_range_m: 440.0,
-                        base_gain: 1.0,
-                        rate: 1.0,
-                        enclosure_01: 0.0,
-                        is_local: false,
-                    });
                 }
             }
             ServerMessage::SpotFeedback(fb) => {
-                requests.write(PlaySoundRequest {
-                    relative_path: if fb.hit {
-                        "ui/spot_hit.ogg".to_owned()
-                    } else {
-                        "ui/spot_miss.ogg".to_owned()
-                    },
-                });
+                let clip = if fb.hit {
+                    "ui/spot_hit.ogg"
+                } else {
+                    "ui/spot_miss.ogg"
+                };
+                if let Some(cw) = cues.as_mut() {
+                    cw.write(InterfaceCue {
+                        clip,
+                        gain: 0.85,
+                        rate: 1.0,
+                    });
+                } else {
+                    requests.write(PlaySoundRequest {
+                        relative_path: clip.to_owned(),
+                    });
+                }
             }
             ServerMessage::RadioScanResult(scan) if scan.state == 1 => {
                 requests.write(PlaySoundRequest {
@@ -1448,32 +1961,45 @@ fn spawn_loop_handle(
 fn watch_local_vehicle_audio(
     time: Res<Time>,
     ctrl: Option<Res<VehicleControlState>>,
+    uav: Option<Res<UavControlState>>,
+    phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
     listener: listener::Listener<'_, '_>,
     world_state: Res<Sector0ClientWorldState>,
     catalog: Option<Res<VehicleSpecCatalog>>,
     audio_res: Res<KiraAudioState>,
     mut watch: ResMut<VehicleAudioWatch>,
     mut metrics: ResMut<AudioMetrics>,
-    mut requests: MessageWriter<PlaySoundRequest>,
+    mut cues: MessageWriter<InterfaceCue>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.2);
     let seated_vid = ctrl.as_deref().and_then(|c| c.seated_vehicle_id);
 
-    // 1. Seated-only one-shots (LRF ping + reload completion lock/autoloader).
+    // 1. Seated-only one-shots (authoritative seat enter/exit hatch clank, LRF ping, reload lock/autoloader).
+    if watch.last_vehicle_id != seated_vid {
+        let j = watch.next_jitter_01();
+        cues.write(InterfaceCue {
+            clip: "abrams/hatch_clank.ogg",
+            gain: 0.90,
+            rate: 0.97 + j * 0.06,
+        });
+    }
     if let Some(rec) = seated_vid.and_then(|vid| world_state.vehicles.get(&vid)) {
         if watch.last_vehicle_id != Some(rec.vehicle_id) {
             watch.last_vehicle_id = Some(rec.vehicle_id);
             watch.last_lrf_m = rec.lrf_distance_m;
             watch.last_reload_progress = rec.reload_progress;
         } else {
+            let prev_lrf = watch.last_lrf_m;
+            watch.last_lrf_m = rec.lrf_distance_m;
             if let Some(lrf) = rec.lrf_distance_m
-                && watch
-                    .last_lrf_m
-                    .is_none_or(|prev| (prev - lrf).abs() > 0.05)
+                && lrf.is_finite()
+                && lrf > 0.0
+                && prev_lrf.is_none_or(|prev| (prev - lrf).abs() > 0.05)
             {
-                watch.last_lrf_m = Some(lrf);
-                requests.write(PlaySoundRequest {
-                    relative_path: "abrams/lrf_ping.ogg".to_owned(),
+                cues.write(InterfaceCue {
+                    clip: "abrams/lrf_ping.ogg",
+                    gain: 0.75,
+                    rate: 1.0,
                 });
             }
             if watch.last_reload_progress < 0.95 && rec.reload_progress >= 0.95 {
@@ -1481,16 +2007,19 @@ fn watch_local_vehicle_audio(
                     .as_deref()
                     .and_then(|c| c.get(&rec.spec_id))
                     .is_none_or(|s| {
-                        s.modules
-                            .iter()
-                            .any(|m| m.kind == ModuleKind::Loader || (m.id.contains("loader") && !m.id.contains("auto")))
+                        s.modules.iter().any(|m| {
+                            m.kind == ModuleKind::Loader
+                                || (m.id.contains("loader") && !m.id.contains("auto"))
+                        })
                     });
-                requests.write(PlaySoundRequest {
-                    relative_path: if has_human_loader {
-                        "abrams/reload_lock.ogg".to_owned()
+                cues.write(InterfaceCue {
+                    clip: if has_human_loader {
+                        "abrams/reload_lock.ogg"
                     } else {
-                        "abrams/reload_autoloader.ogg".to_owned()
+                        "abrams/reload_autoloader.ogg"
                     },
+                    gain: 0.88,
+                    rate: 1.0,
                 });
             }
             watch.last_reload_progress = rec.reload_progress;
@@ -1508,8 +2037,22 @@ fn watch_local_vehicle_audio(
         return;
     }
 
+    let conc = phys.as_deref().map_or(0.0, |p| {
+        if p.concussion_trauma.is_finite() {
+            p.concussion_trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
+    let uav_duck = if uav.as_deref().is_some_and(UavControlState::is_live_feed) {
+        0.25
+    } else {
+        1.0
+    };
+    let world_duck = (1.0 - 0.65 * conc) * uav_duck;
+
     // 2. Collect up to 6 nearest audible vehicles within 130 m (always prioritizing seated vehicle),
-    // matching Java `VehicleSoundController` so exterior & nearby tanks stay alive and spatialized.
+    // matching Java `Sector0AudioEngine` per-loop linear attenuation distances (`sounds.json`).
     const MAX_VEHICLE_AUDIO_DIST_M: f32 = 130.0;
     let listener_pose = listener.pose();
     let mut candidates: Vec<(u32, f32, f32)> = Vec::new();
@@ -1551,8 +2094,10 @@ fn watch_local_vehicle_audio(
         }
     }
 
-    let alpha_v = 1.0 - (-dt * 12.0).exp();
-    let alpha_p = 1.0 - (-dt * 10.0).exp();
+    // Java VehicleLoopSound: VOLUME_LERP = 0.35 / 20Hz (~8.6/s), PITCH_LERP = 0.30 / 20Hz (~7.1/s).
+    let alpha_v = 1.0 - (-dt * 8.6).exp();
+    let alpha_p = 1.0 - (-dt * 7.1).exp();
+    let world_scale = inner.volumes.world * world_duck;
     let mut total_loops = 0usize;
 
     for (vid, dist, pan) in candidates {
@@ -1574,67 +2119,68 @@ fn watch_local_vehicle_audio(
             if let Some(mut old) = inner.vehicle_loops.remove(&vid) {
                 old.stop_all();
             }
-            let (idle_p, high_p) = match engine_kind {
-                EngineKind::Turbine => ("abrams/turbine_idle.ogg", "abrams/turbine_high.ogg"),
-                EngineKind::Diesel => ("diesel/diesel_idle.ogg", "diesel/diesel_high.ogg"),
-            };
-            let roll_p = match chassis_kind {
-                ChassisKind::Tracked => "abrams/tracks_roll.ogg",
-                ChassisKind::Wheeled => "wheeled/tires_roll.ogg",
-            };
             let handles = VehicleLoopHandles {
                 spec_id: rec.spec_id.clone(),
-                engine_idle: spawn_loop_handle(&mut inner, idle_p, &mut metrics),
-                engine_high: spawn_loop_handle(&mut inner, high_p, &mut metrics),
-                tracks_roll: spawn_loop_handle(&mut inner, roll_p, &mut metrics),
-                turret_traverse: spawn_loop_handle(
-                    &mut inner,
-                    "abrams/turret_traverse.ogg",
-                    &mut metrics,
-                ),
+                engine_idle: None,
+                engine_high: None,
+                tracks_roll: None,
+                turret_traverse: None,
                 blowout_fire: None,
                 wreck_fire: None,
                 field_repair: None,
                 idle_vol: 0.0,
-                idle_pitch: 0.9,
+                idle_pitch: 0.88,
                 high_vol: 0.0,
-                high_pitch: 0.85,
+                high_pitch: 0.78,
                 roll_vol: 0.0,
-                roll_pitch: 0.8,
+                roll_pitch: 0.85,
                 trav_vol: 0.0,
-                trav_pitch: 0.8,
-                traverse_envelope: 0.0,
+                trav_pitch: 0.86,
+                trav_smoothed_ang: 0.0,
                 traverse_active: false,
+                blowout_vol: 0.0,
+                wreck_vol: 0.0,
+                repair_vol: 0.0,
             };
             inner.vehicle_loops.insert(vid, handles);
         }
 
-        let atten = if is_seated {
-            0.58_f32
-        } else {
-            let inv = 1.0 / (1.0 + (dist / 18.0).powf(1.35));
-            let tail = (1.0 - (dist / MAX_VEHICLE_AUDIO_DIST_M).powi(2)).clamp(0.0, 1.0);
-            (inv * tail * 0.95).clamp(0.0, 0.95)
-        } * inner.volumes.world;
+        let (idle_p, high_p) = match engine_kind {
+            EngineKind::Turbine => ("abrams/turbine_idle.ogg", "abrams/turbine_high.ogg"),
+            EngineKind::Diesel => ("diesel/diesel_idle.ogg", "diesel/diesel_high.ogg"),
+        };
+        let roll_p = match chassis_kind {
+            ChassisKind::Tracked => "abrams/tracks_roll.ogg",
+            ChassisKind::Wheeled => "wheeled/tires_roll.ogg",
+        };
+
         let ko = rec.is_knocked_out();
-        let on_fire = rec.is_on_fire();
-        let repairing = rec.repair_progress > 0.01 && !ko;
+        let interior_gain = if is_seated { 0.55 } else { 1.0 };
+        let loop_atten = |att_m: f32| -> f32 {
+            if is_seated {
+                world_scale
+            } else {
+                ext_linear_atten(dist, att_m) * world_scale
+            }
+        };
 
         let (t_idle_v, t_idle_p, t_high_v, t_high_p, t_roll_v, t_roll_p, ang_v) = if ko {
-            (0.0, 0.85, 0.0, 0.78, 0.0, 0.78, 0.0)
+            (0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
         } else {
             let rpm_norm = ((rec.engine_rpm - 750.0) / 2250.0).clamp(0.0, 1.0);
-            let idle_vol = 0.85 * (1.0 - 0.72 * rpm_norm) * atten;
+            let idle_vol = (0.85 * (1.0 - 0.72 * rpm_norm) * interior_gain) * loop_atten(42.0);
             let idle_pitch = 0.88 + 0.34 * rpm_norm;
-            let high_vol = 0.95 * (0.55 * rpm_norm * rpm_norm + 0.45 * rpm_norm) * atten;
+            let high_vol =
+                (0.95 * (0.55 * rpm_norm * rpm_norm + 0.45 * rpm_norm) * interior_gain)
+                    * loop_atten(56.0);
             let high_pitch = 0.78 + 0.56 * rpm_norm;
             let spd = rec.speed_mps();
-            let slip = rec.left_slip.max(rec.right_slip);
+            let slip = rec.left_slip.abs().max(rec.right_slip.abs());
             let (roll_vol, roll_pitch) = if spd < 0.35 && slip < 0.12 {
-                (0.0, 0.78)
+                (0.0, 0.85)
             } else {
                 let t = (spd / 14.0).max(slip * 0.85).clamp(0.0, 1.0);
-                ((0.18 + 0.78 * t) * atten, 0.78 + 0.52 * t)
+                ((0.18 + 0.78 * t) * interior_gain * loop_atten(44.0), 0.78 + 0.52 * t)
             };
             (
                 idle_vol,
@@ -1647,113 +2193,172 @@ fn watch_local_vehicle_audio(
             )
         };
 
-        // Pre-spawn optional hazard/repair loops before taking mutable handle entry.
-        let need_blowout = on_fire && !ko;
-        let need_wreck = ko && on_fire;
-        let need_repair = repairing && (is_seated || dist < 32.0);
-        let blowout_gain = if need_blowout { atten * 0.72 } else { 0.0 };
-        let wreck_gain = if need_wreck { atten * 0.65 } else { 0.0 };
-        let repair_gain = if need_repair { atten * 0.52 } else { 0.0 };
+        // Authoritative Java flags: blowout venting (1<<3) even when KO, fire active (1<<2) alive or KO,
+        // repairing (1<<11) while !KO — each with its own sounds.json attenuation distance.
+        let t_blowout_v = if rec.is_blowout_venting() {
+            (if is_seated { 0.55 } else { 0.85 }) * loop_atten(48.0)
+        } else {
+            0.0
+        };
+        let t_wreck_v = if rec.is_on_fire() {
+            (if is_seated { 0.48 } else { 0.74 }) * loop_atten(44.0)
+        } else {
+            0.0
+        };
+        let t_repair_v = if rec.is_repairing() && !ko {
+            (if is_seated { 0.62 } else { 0.72 }) * loop_atten(28.0)
+        } else {
+            0.0
+        };
 
-        let mut opt_blowout = inner
-            .vehicle_loops
-            .get_mut(&vid)
-            .and_then(|l| l.blowout_fire.take());
-        let mut opt_wreck = inner
-            .vehicle_loops
-            .get_mut(&vid)
-            .and_then(|l| l.wreck_fire.take());
-        let mut opt_repair = inner
-            .vehicle_loops
-            .get_mut(&vid)
-            .and_then(|l| l.field_repair.take());
-        update_optional_loop(
-            &mut inner,
-            &mut opt_blowout,
-            "abrams/blowout_fire.ogg",
-            blowout_gain,
-            1.0,
-            &mut metrics,
-        );
-        update_optional_loop(
-            &mut inner,
-            &mut opt_wreck,
-            "abrams/wreck_fire.ogg",
-            wreck_gain,
-            1.0,
-            &mut metrics,
-        );
-        update_optional_loop(
-            &mut inner,
-            &mut opt_repair,
-            "abrams/field_repair.ogg",
-            repair_gain,
-            1.0,
-            &mut metrics,
-        );
-
-        if let Some(loops) = inner.vehicle_loops.get_mut(&vid) {
-            loops.blowout_fire = opt_blowout;
-            loops.wreck_fire = opt_wreck;
-            loops.field_repair = opt_repair;
-            if ang_v >= 0.11 {
-                loops.traverse_active = true;
-            } else if ang_v <= 0.055 {
-                loops.traverse_active = false;
-            }
-            if loops.traverse_active && !ko {
-                loops.traverse_envelope = (loops.traverse_envelope + dt * 5.5).min(1.0);
-            } else {
-                loops.traverse_envelope = (loops.traverse_envelope - dt * 2.6).max(0.0);
-            }
-            let trav_norm = ((ang_v - 0.055) / 0.72).clamp(0.0, 1.0);
-            let t_trav_v = loops.traverse_envelope * trav_norm.powf(0.76) * 0.48 * atten;
-            let t_trav_p = if loops.traverse_active {
-                0.86 + 0.22 * trav_norm
-            } else {
-                0.72
+        let (
+            mut h_idle,
+            mut h_high,
+            mut h_roll,
+            mut h_trav,
+            mut h_blowout,
+            mut h_wreck,
+            mut h_repair,
+            idle_v,
+            idle_pitch,
+            high_v,
+            high_pitch,
+            roll_v,
+            roll_pitch,
+            trav_v,
+            trav_pitch,
+            blowout_v,
+            wreck_v,
+            repair_v,
+        ) = {
+            let Some(loops) = inner.vehicle_loops.get_mut(&vid) else {
+                continue;
             };
-
             loops.idle_vol += (t_idle_v - loops.idle_vol) * alpha_v;
             loops.idle_pitch += (t_idle_p - loops.idle_pitch) * alpha_p;
             loops.high_vol += (t_high_v - loops.high_vol) * alpha_v;
             loops.high_pitch += (t_high_p - loops.high_pitch) * alpha_p;
             loops.roll_vol += (t_roll_v - loops.roll_vol) * alpha_v;
             loops.roll_pitch += (t_roll_p - loops.roll_pitch) * alpha_p;
-            loops.trav_vol += (t_trav_v - loops.trav_vol) * alpha_v;
-            loops.trav_pitch += (t_trav_p - loops.trav_pitch) * alpha_p;
+            loops.blowout_vol += (t_blowout_v - loops.blowout_vol) * alpha_v;
+            loops.wreck_vol += (t_wreck_v - loops.wreck_vol) * alpha_v;
+            loops.repair_vol += (t_repair_v - loops.repair_vol) * alpha_v;
+            step_traverse_envelope(
+                &mut loops.trav_smoothed_ang,
+                &mut loops.traverse_active,
+                &mut loops.trav_vol,
+                &mut loops.trav_pitch,
+                ang_v,
+                is_seated,
+                ko,
+                dt,
+            );
+            let scaled_trav_v = loops.trav_vol * loop_atten(20.0);
+            (
+                loops.engine_idle.take(),
+                loops.engine_high.take(),
+                loops.tracks_roll.take(),
+                loops.turret_traverse.take(),
+                loops.blowout_fire.take(),
+                loops.wreck_fire.take(),
+                loops.field_repair.take(),
+                loops.idle_vol,
+                loops.idle_pitch,
+                loops.high_vol,
+                loops.high_pitch,
+                loops.roll_vol,
+                loops.roll_pitch,
+                scaled_trav_v,
+                loops.trav_pitch,
+                loops.blowout_vol,
+                loops.wreck_vol,
+                loops.repair_vol,
+            )
+        };
 
-            let panning = kira::Panning(pan.clamp(-0.9, 0.9));
-            if let Some(h) = loops.engine_idle.as_mut() {
-                h.set_volume(Decibels(linear_gain_to_db(loops.idle_vol)), Tween::default());
-                h.set_playback_rate(safe_playback_rate(loops.idle_pitch), Tween::default());
-                h.set_panning(panning, Tween::default());
-            }
-            if let Some(h) = loops.engine_high.as_mut() {
-                h.set_volume(Decibels(linear_gain_to_db(loops.high_vol)), Tween::default());
-                h.set_playback_rate(safe_playback_rate(loops.high_pitch), Tween::default());
-                h.set_panning(panning, Tween::default());
-            }
-            if let Some(h) = loops.tracks_roll.as_mut() {
-                h.set_volume(Decibels(linear_gain_to_db(loops.roll_vol)), Tween::default());
-                h.set_playback_rate(safe_playback_rate(loops.roll_pitch), Tween::default());
-                h.set_panning(panning, Tween::default());
-            }
-            if let Some(h) = loops.turret_traverse.as_mut() {
-                h.set_volume(Decibels(linear_gain_to_db(loops.trav_vol)), Tween::default());
-                h.set_playback_rate(safe_playback_rate(loops.trav_pitch), Tween::default());
-                h.set_panning(panning, Tween::default());
-            }
-            for h in [
-                loops.blowout_fire.as_mut(),
-                loops.wreck_fire.as_mut(),
-                loops.field_repair.as_mut(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                h.set_panning(panning, Tween::default());
-            }
+        // Stop silent loops cleanly (Java LOOP_ACTIVE_EPS = 0.012) instead of burning voices at -60 dB.
+        const LOOP_EPS: f32 = 0.012;
+        update_optional_loop(
+            &mut inner,
+            &mut h_idle,
+            idle_p,
+            if idle_v > LOOP_EPS { idle_v } else { 0.0 },
+            idle_pitch,
+            &mut metrics,
+        );
+        update_optional_loop(
+            &mut inner,
+            &mut h_high,
+            high_p,
+            if high_v > LOOP_EPS { high_v } else { 0.0 },
+            high_pitch,
+            &mut metrics,
+        );
+        update_optional_loop(
+            &mut inner,
+            &mut h_roll,
+            roll_p,
+            if roll_v > LOOP_EPS { roll_v } else { 0.0 },
+            roll_pitch,
+            &mut metrics,
+        );
+        update_optional_loop(
+            &mut inner,
+            &mut h_trav,
+            "abrams/turret_traverse.ogg",
+            if trav_v > 0.009 { trav_v } else { 0.0 },
+            trav_pitch,
+            &mut metrics,
+        );
+        update_optional_loop(
+            &mut inner,
+            &mut h_blowout,
+            "abrams/blowout_fire.ogg",
+            if blowout_v > LOOP_EPS { blowout_v } else { 0.0 },
+            1.0,
+            &mut metrics,
+        );
+        update_optional_loop(
+            &mut inner,
+            &mut h_wreck,
+            "abrams/wreck_fire.ogg",
+            if wreck_v > LOOP_EPS { wreck_v } else { 0.0 },
+            1.0,
+            &mut metrics,
+        );
+        update_optional_loop(
+            &mut inner,
+            &mut h_repair,
+            "abrams/field_repair.ogg",
+            if repair_v > LOOP_EPS { repair_v } else { 0.0 },
+            1.0,
+            &mut metrics,
+        );
+
+        let panning = kira::Panning(pan.clamp(-0.9, 0.9));
+        for h in [
+            h_idle.as_mut(),
+            h_high.as_mut(),
+            h_roll.as_mut(),
+            h_trav.as_mut(),
+            h_blowout.as_mut(),
+            h_wreck.as_mut(),
+            h_repair.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            h.set_panning(panning, Tween::default());
+        }
+
+        if let Some(loops) = inner.vehicle_loops.get_mut(&vid) {
+            loops.engine_idle = h_idle;
+            loops.engine_high = h_high;
+            loops.tracks_roll = h_roll;
+            loops.turret_traverse = h_trav;
+            loops.blowout_fire = h_blowout;
+            loops.wreck_fire = h_wreck;
+            loops.field_repair = h_repair;
             total_loops += loops.active_count();
         }
     }
@@ -1892,6 +2497,16 @@ fn watch_tactical_and_medical_loops(
     let Ok(mut inner) = audio_res.0.lock() else {
         return;
     };
+    let conc = phys.as_deref().map_or(0.0, |p| {
+        if p.concussion_trauma.is_finite() {
+            p.concussion_trauma.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
+    inner
+        .concussion_01_atomic
+        .store(conc.to_bits(), std::sync::atomic::Ordering::Relaxed);
     if inner.manager.is_none() {
         return;
     }
@@ -2144,6 +2759,18 @@ fn watch_tactical_and_medical_loops(
         med_watch.last_pain = 0.0;
         (0.0, 1.0, 0.0)
     };
+    // Boost low-frequency heartbeat during blast concussion (`conc > 0.12`) so it pulses through the LPF.
+    let conc_hb = if conc > 0.12 {
+        (0.28 + 0.48 * ((conc - 0.12) / 0.88)).clamp(0.0, 0.76)
+    } else {
+        0.0
+    };
+    let hb_gain = hb_gain.max(conc_hb);
+    let hb_pitch = if conc > 0.12 {
+        hb_pitch.min(0.88 + 0.14 * conc)
+    } else {
+        hb_pitch
+    };
     let mut hb_h = inner.tactical_loops.med_heartbeat.take();
     update_optional_loop(
         &mut inner,
@@ -2166,29 +2793,20 @@ fn watch_tactical_and_medical_loops(
     );
     inner.tactical_loops.med_breath = br_h;
 
-    // 5. Blast concussion tinnitus loop: warm lower-pitched slowly undulating ring (never 0 dB shriek).
-    let conc = phys.as_deref().map_or(0.0, |p| {
-        if p.concussion_trauma.is_finite() {
-            p.concussion_trauma.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    });
-    let (conc_gain, conc_pitch) = if conc > 0.03 {
-        let g = (0.035 + 0.23 * conc.powf(1.15)).clamp(0.0, 0.27);
-        let wobble = (time.elapsed_secs() * 1.15).sin() * 0.016;
-        let pitch = (0.76 + 0.11 * conc + wobble).clamp(0.72, 0.92);
-        (g, pitch)
+    // 5. Severe blast trauma subtle tinnitus ONLY when `conc > 0.72` (strictly `<= 0.05` gain);
+    // primary concussion feel is the real-time 2-pole LPF + ear-ducking in `audio::output::Output`.
+    let tinnitus_gain = if conc > 0.72 {
+        (((conc - 0.72) / 0.28).clamp(0.0, 1.0) * 0.048).min(0.05) * world_vol
     } else {
-        (0.0, 0.80)
+        0.0
     };
     let mut conc_h = inner.tactical_loops.concussion_ring.take();
     update_optional_loop(
         &mut inner,
         &mut conc_h,
-        "abrams/concussion_ring.ogg",
-        conc_gain,
-        conc_pitch,
+        "audio/tinnitus_mild.ogg",
+        tinnitus_gain,
+        1.0,
         &mut metrics,
     );
     inner.tactical_loops.concussion_ring = conc_h;
@@ -2197,7 +2815,6 @@ fn watch_tactical_and_medical_loops(
 #[allow(clippy::too_many_arguments)]
 fn drain_sound_requests(
     world: Res<Sector0ClientWorldState>,
-    phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
     mut voices: Local<HashMap<(u32, u16), StaticSoundHandle>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
@@ -2205,6 +2822,7 @@ fn drain_sound_requests(
     mut spatial: MessageReader<SpatialSound>,
     mut requests: MessageReader<PlaySoundRequest>,
     mut cues: MessageReader<InterfaceCue>,
+    mut crew_voices: MessageReader<CrewVoiceRequest>,
     mut pcm_requests: MessageReader<PlayPcmFrameRequest>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
@@ -2257,24 +2875,14 @@ fn drain_sound_requests(
         let pan = propagation::pan(offset, yaw);
         let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
         let cover = terrain.cover(ear, event.pos);
-        let conc = phys.as_deref().map_or(0.0, |p| {
-            if p.concussion_trauma.is_finite() {
-                p.concussion_trauma.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
-        });
         let mix = propagation::path(d, cover, ears.seated());
-        let duck = 1.0 - 0.65 * conc;
+        // Real-time cotton-ears LPF + ear-ducking runs on `audio::output::Output`.
         let gain =
-            event.gain * mix.gain * (1. - d / 28.).powi(2) * duck * audio.volumes.for_clip(event.clip);
+            event.gain * mix.gain * (1. - d / 28.).powi(2) * audio.volumes.for_clip(event.clip);
         if gain <= 0.001 {
             continue;
         }
-        let cutoff = mix
-            .cutoff
-            .min(18_000.0 * f64::from((1.0 - 0.94 * conc).max(0.045)))
-            .clamp(220.0, 14_500.0);
+        let cutoff = mix.cutoff.clamp(220.0, 14_500.0);
         if let Some(clip) = load_or_cache_clip(&mut audio, event.clip, &mut metrics) {
             let clip = clip
                 .start_time(std::time::Duration::from_secs_f32(
@@ -2370,6 +2978,31 @@ fn drain_sound_requests(
                 }
             } else {
                 // Muted/headless still validates decoding via StaticSoundData::from_file.
+                metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+            }
+        }
+    }
+    for cv in crew_voices.read() {
+        let gain = (cv.gain * audio.volumes.world).clamp(0.0, 1.0);
+        if gain <= 0.001 {
+            continue;
+        }
+        if let Some(clip) = load_or_cache_clip(&mut audio, &cv.relative_path, &mut metrics) {
+            if let Some(mut prev) = audio.active_crew_voice.take() {
+                prev.stop(Tween::default());
+            }
+            let clip = clip.volume(Decibels(linear_gain_to_db(gain)));
+            if let Some(mgr) = audio.manager.as_mut() {
+                match mgr.play(clip) {
+                    Ok(h) => {
+                        audio.active_crew_voice = Some(h);
+                        metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+                    }
+                    Err(err) => {
+                        metrics.last_error = Some(err.to_string());
+                    }
+                }
+            } else {
                 metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
             }
         }
@@ -2704,5 +3337,47 @@ mod tests {
         assert_eq!(linear_gain_to_db(f32::NAN), -60.0);
         assert!(linear_gain_to_db(1.0).abs() < 0.01);
         assert!(linear_gain_to_db(0.5) < -5.5 && linear_gain_to_db(0.5) > -6.5);
+    }
+
+    #[test]
+    fn java_tank_audio_parity_rules_match_for_impacts_traverse_and_crew_priority() {
+        let mut hud = crate::menu::HudOptions::default();
+        hud.weapons_volume = 50;
+        hud.world_volume = 100;
+        let mix = AudioVolumeMix::from_hud(hud);
+        for clip in [
+            "abrams/mg_coax.ogg",
+            "abrams/mg_crows.ogg",
+            "abrams/reload_autoloader.ogg",
+            "abrams/impact_pen.ogg",
+            "artillery/impact_heavy.ogg",
+            "mlrs/himars_launch.ogg",
+            "ballistics/supersonic_crack.ogg",
+        ] {
+            assert!((mix.for_clip(clip) - mix.weapons).abs() < 1e-5, "{clip}");
+        }
+        // HIMARS 227mm rocket plays heavy artillery impact, Grad 122mm plays grad impact, 152mm ricochet plays ricochet.
+        let himars = Some(TrackedProjMeta { caliber_mm: 227.0, is_rocket: true, blast_radius_m: 12.0 });
+        assert_eq!(select_vehicle_impact_sound(ImpactKind::TerrainBlast, 227.0, 23.0, himars, false).0, "artillery/impact_heavy.ogg");
+        let grad = Some(TrackedProjMeta { caliber_mm: 122.0, is_rocket: true, blast_radius_m: 6.5 });
+        assert_eq!(select_vehicle_impact_sound(ImpactKind::Penetration, 122.0, 6.4, grad, false).0, "mlrs/impact_grad.ogg");
+        assert_eq!(select_vehicle_impact_sound(ImpactKind::Ricochet, 152.0, 7.0, None, false).0, "abrams/impact_ricochet.ogg");
+
+        // Crew voice priority preemption: FireAlert (prio 2) preempts Loaded (prio 0) inside 1.8s window.
+        let mut w = VehicleAudioWatch::default();
+        assert!(w.try_acquire_crew_voice_slot(CrewVoiceKind::Loaded, 10.0));
+        assert!(!w.try_acquire_crew_voice_slot(CrewVoiceKind::RangeMeasured, 10.5));
+        assert!(w.try_acquire_crew_voice_slot(CrewVoiceKind::FireAlert, 10.6));
+        assert!(!w.try_acquire_crew_voice_slot(CrewVoiceKind::TrackBroken, 11.0));
+        assert!(w.try_acquire_crew_voice_slot(CrewVoiceKind::TrackBroken, 12.5));
+
+        // Traverse envelope engages >=0.11 rad/s and coasts smoothly down on stop instead of snapping to 0.
+        let (mut sm, mut eng, mut vol, mut pitch) = (0.0, false, 0.0, 0.86);
+        for _ in 0..10 {
+            step_traverse_envelope(&mut sm, &mut eng, &mut vol, &mut pitch, 0.6, true, false, 0.05);
+        }
+        assert!(eng && vol > 0.20 && pitch > 0.92);
+        step_traverse_envelope(&mut sm, &mut eng, &mut vol, &mut pitch, 0.0, true, false, 0.05);
+        assert!(vol > 0.15, "traverse must coast down smoothly, got {vol}");
     }
 }

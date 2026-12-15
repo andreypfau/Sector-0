@@ -5183,3 +5183,76 @@ fn keyed_corpse_matches_java_and_rejects_bad_age_and_id() {
     }
     assert!(decode_server(&bytes[..bytes.len() - 1]).is_err());
 }
+
+#[test]
+fn cyclic_reload_phase_and_cycle_index_roundtrip_in_0x30_and_0x39() {
+    let packed = pack_reload_state(RELOAD_PHASE_CYCLIC_LOOP, 5);
+    assert_eq!(reload_state_phase(packed), RELOAD_PHASE_CYCLIC_LOOP);
+    assert_eq!(reload_state_cycle(packed), 5);
+    assert_eq!(pack_reload_state(RELOAD_PHASE_IDLE, 0), 0);
+    assert_eq!(pack_reload_state(RELOAD_PHASE_TACTICAL, 0), 1);
+    assert_eq!(pack_reload_state(RELOAD_PHASE_DRY, 0), 2);
+
+    let ws = ServerMessage::WeaponStateSync(WeaponStateSyncMsg {
+        weapon_id: "shotgun_compact_test".into(),
+        chamber_ammo_id: 201,
+        mag_id: "mag_shotgun_tube_6".into(),
+        mag_count: 3,
+        mag_cap: 6,
+        fire_mode: 0,
+        tactical_mode: 0,
+        bolt_locked_open: false,
+        heat_q: 12,
+        reload_state: packed,
+        reload_remaining_ms: 440,
+        equipped_attachments: [
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "mag_shotgun_tube_6".into(),
+        ],
+        reject_reason: 0,
+    });
+    let ws_bytes = encode_server(&ws).expect("encode cyclic 0x30");
+    assert_eq!(decode_server(&ws_bytes), Ok(ws));
+
+    let flags = pack_body_action_cycle(BODY_FLAG_CROUCHING | BODY_FLAG_MOVING, 5);
+    assert_eq!(unpack_body_action_cycle(flags), 5);
+    for act in [
+        BODY_ACTION_RELOAD_START,
+        BODY_ACTION_RELOAD_EMPTY_START,
+        BODY_ACTION_RELOAD_LOOP,
+        BODY_ACTION_RELOAD_END,
+        BODY_ACTION_RELOAD_CANCEL,
+    ] {
+        let body = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
+            entity_id: 99,
+            locomotion_flags: flags,
+            action_kind: act,
+            action_progress_q: 140,
+            roll_dir_x_q: 0,
+            roll_dir_z_q: 0,
+            roll_progress_q: 0,
+            fire_seq: 3,
+        });
+        let b = encode_server(&body).expect("encode cyclic 0x39");
+        assert_eq!(decode_server(&b), Ok(body));
+    }
+    let golden_cyclic_body = ServerMessage::PlayerBodyAnimSync(PlayerBodyAnimSyncMsg {
+        entity_id: 99,
+        locomotion_flags: flags,
+        action_kind: BODY_ACTION_RELOAD_LOOP,
+        action_progress_q: 140,
+        roll_dir_x_q: 0,
+        roll_dir_z_q: 0,
+        roll_progress_q: 0,
+        fire_seq: 3,
+    });
+    let hex: String = encode_server(&golden_cyclic_body)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(hex, "0002390000006354041d8c0000000003");
+}

@@ -442,6 +442,16 @@ public final class WeaponWorldRenderer {
 		float sx = Float.isFinite(motion.scaleX()) ? motion.scaleX() : 1.0f;
 		float sy = Float.isFinite(motion.scaleY()) ? motion.scaleY() : 1.0f;
 		float sz = Float.isFinite(motion.scaleZ()) ? motion.scaleZ() : 1.0f;
+		// s0_art_v3 convention: hide temporary pixel_round unless the clip provides an explicit visible scale.
+		if ("pixel_round".equals(bone.name()) && isArtV3Rig(geo)) {
+			if (!motions.containsKey("pixel_round")) {
+				sx = sy = sz = 0.0001f;
+			} else {
+				sx = Math.clamp(sx, 0.0001f, 1.0f);
+				sy = Math.clamp(sy, 0.0001f, 1.0f);
+				sz = Math.clamp(sz, 0.0001f, 1.0f);
+			}
+		}
 		float[] pivot = bone.pivot();
 		Matrix4f local = new Matrix4f()
 			.translation(pivot[0] + motion.dx(), pivot[1] + motion.dy(), pivot[2] + motion.dz())
@@ -885,7 +895,11 @@ public final class WeaponWorldRenderer {
 		Vector3f gripLeftHandLocalM = null;
 		boolean projectedMagnifiedLens = false;
 
+		boolean isArtV3 = isArtV3Rig(rifleAssets.geo());
 		for (AttachSlotKind slot : AttachSlotKind.ALL) {
+			if (slot == AttachSlotKind.MAG && isArtV3) {
+				continue;
+			}
 			String attId = attachments.get(slot.index());
 			Matrix4f slotFrameGeo = resolveAnchorFrameGeo(rifleAssets.geo(), rawBaseBones, slot.anchorBoneName());
 			if (slotFrameGeo == null) {
@@ -1071,7 +1085,7 @@ public final class WeaponWorldRenderer {
 		}
 
 		// Render spare magazine on slot_mag_extra during keyframed tactical/empty reload dual-mag swap!
-		if (graphPose.showExtraMag()) {
+		if (graphPose.showExtraMag() && !isArtV3) {
 			String magId = attachments.get(AttachSlotKind.MAG.index());
 			if (magId != null && !magId.isEmpty()) {
 				WeaponModelAssets magAssets = reg.tryGetAttachment(magId).orElse(null);
@@ -1627,7 +1641,9 @@ public final class WeaponWorldRenderer {
 			float inwardX = ((isPistol ? -0.155f : -0.048f) + 0.035f * downPitch01) * sideSign;
 			rPole.set(isPistol ? 0.38f : 0.74f, isPistol ? -0.88f : -0.62f, 0.24f).normalize();
 			lPole.set(isPistol ? -0.38f : -0.62f, isPistol ? -0.88f : -0.76f, 0.20f).normalize();
-			if (act == Sector0Messages.BODY_ACTION_RELOAD_TAC || act == Sector0Messages.BODY_ACTION_RELOAD_DRY) {
+			if (act == Sector0Messages.BODY_ACTION_RELOAD_TAC
+				|| act == Sector0Messages.BODY_ACTION_RELOAD_DRY
+				|| (act >= Sector0Messages.BODY_ACTION_RELOAD_START && act <= Sector0Messages.BODY_ACTION_RELOAD_CANCEL)) {
 				finalYawDeg = aimYawDeg - 20.0f * sideSign;
 				finalPitchDeg = -8.0f;
 				finalRollDeg = -24.0f * sideSign;
@@ -1811,8 +1827,10 @@ public final class WeaponWorldRenderer {
 			&& !attachments.get(AttachSlotKind.OPTIC.index()).isEmpty();
 		int act = in.actionKind();
 		boolean reloading = act == Sector0Messages.BODY_ACTION_RELOAD_TAC
-			|| act == Sector0Messages.BODY_ACTION_RELOAD_DRY;
-		boolean dryReload = act == Sector0Messages.BODY_ACTION_RELOAD_DRY;
+			|| act == Sector0Messages.BODY_ACTION_RELOAD_DRY
+			|| (act >= Sector0Messages.BODY_ACTION_RELOAD_START && act <= Sector0Messages.BODY_ACTION_RELOAD_CANCEL);
+		boolean dryReload = act == Sector0Messages.BODY_ACTION_RELOAD_DRY
+			|| act == Sector0Messages.BODY_ACTION_RELOAD_EMPTY_START;
 
 		Map<String, BoneMotion> motions = new HashMap<>();
 		if (hasOptic && WeaponAssetRegistry.ID_M4A1_BLOCK2.equals(weaponId)) {
@@ -2046,7 +2064,7 @@ public final class WeaponWorldRenderer {
 			if (slot.index() >= attachments.size()) {
 				continue;
 			}
-			if (slot == AttachSlotKind.MAG && prepared.magReloadHidden()) {
+			if (slot == AttachSlotKind.MAG && (prepared.magReloadHidden() || isArtV3Rig(rifleAssets.geo()))) {
 				continue;
 			}
 			String attId = attachments.get(slot.index());
@@ -4588,7 +4606,7 @@ public final class WeaponWorldRenderer {
 			WeaponSpecLoader.WeaponDef wdef = catalog != null ? catalog.weapon(weaponId).orElse(null) : null;
 			if (wdef != null && wdef.defaultAttachments() != null) {
 				for (AttachSlotKind slot : AttachSlotKind.ALL) {
-					if (slot == AttachSlotKind.OPTIC) {
+					if (slot == AttachSlotKind.OPTIC || (slot == AttachSlotKind.MAG && isArtV3Rig(rifleAssets.geo()))) {
 						continue;
 					}
 					String attId = wdef.defaultAttachments().get(slot);
@@ -4607,6 +4625,10 @@ public final class WeaponWorldRenderer {
 			}
 			poseStack.popPose();
 		}
+	}
+
+	private static boolean isArtV3Rig(GeoModel geo) {
+		return geo != null && geo.boneIndex("s0_art_v3") >= 0;
 	}
 
 	private static int resolveLocalPlayerLight(Minecraft mc) {

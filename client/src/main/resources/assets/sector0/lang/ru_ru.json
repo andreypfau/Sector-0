@@ -270,5 +270,19 @@
   "ammo.sector0.9x19_pst": "9×19 Пст гж",
   "ammo.sector0.9x19_ap63": "9×19 AP 6.3",
   "ammo.sector0.50ae_jhp": ".50 AE JHP",
-  "ammo.sector0.50ae_fmj": ".50 AE FMJ"
+  "ammo.sector0.50ae_fmj": ".50 AE FMJ",
+  "item.sector0.s0_nocturne": "Benelli M4 · Ноктюрн",
+  "item.sector0.s0_taiga": "МР-155 · Тайга",
+  "item.sector0.s0_rift": "Mossberg 590 · Разлом",
+  "item.sector0.s0_storm": "Сайга-12К · Шторм",
+  "item.sector0.s0_cinder": "MK18 · Искра",
+  "item.sector0.s0_slate": "MK47 · Сланец",
+  "item.sector0.s0_ember": "AK-74 · Янтарь",
+  "item.sector0.s0_dune": "XM7 · Бархан",
+  "item.sector0.s0_ochre": "SCAR-H · Охра",
+  "item.sector0.mag_shotgun_tube_8": "Подствольный магазин 12/70 (8 патр.)",
+  "item.sector0.mag_saiga12_8": "Магазин Сайга-12 12/70 (8 патр.)",
+  "item.sector0.ammo_box_12g": "Пачка патронов 12/70 (20)",
+  "ammo.sector0.12g_buck": "12/70 Картечь 8.5 мм",
+  "ammo.sector0.12g_slug": "12/70 Пуля Бреннеке"
 }

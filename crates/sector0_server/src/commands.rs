@@ -76,7 +76,9 @@ use crate::vehicle_plugin::{
 };
 use crate::weapon_items::{
     ITEM_ID_AK12_2023, ITEM_ID_AWM_338, ITEM_ID_DEAGLE_50, ITEM_ID_GLOCK17, ITEM_ID_M4A1_BLOCK2,
-    ITEM_ID_SVDS, give_single_weapon_kit, give_weapons_loadout,
+    ITEM_ID_S0_CINDER, ITEM_ID_S0_DUNE, ITEM_ID_S0_EMBER, ITEM_ID_S0_NOCTURNE, ITEM_ID_S0_OCHRE,
+    ITEM_ID_S0_RIFT, ITEM_ID_S0_SLATE, ITEM_ID_S0_STORM, ITEM_ID_S0_TAIGA, ITEM_ID_SVDS,
+    give_single_weapon_kit, give_weapons_loadout,
 };
 use crate::weapon_plugin::WeaponServerRegistry;
 use crate::weather_plugin::{
@@ -489,6 +491,15 @@ fn build_s0_command(
         ITEM_ID_SVDS,
         ITEM_ID_GLOCK17,
         ITEM_ID_DEAGLE_50,
+        ITEM_ID_S0_NOCTURNE,
+        ITEM_ID_S0_TAIGA,
+        ITEM_ID_S0_RIFT,
+        ITEM_ID_S0_STORM,
+        ITEM_ID_S0_CINDER,
+        ITEM_ID_S0_SLATE,
+        ITEM_ID_S0_EMBER,
+        ITEM_ID_S0_DUNE,
+        ITEM_ID_S0_OCHRE,
     ] {
         let _ = r
             .literal(give_weapon, w_id)

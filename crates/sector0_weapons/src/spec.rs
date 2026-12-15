@@ -199,6 +199,258 @@ pub enum WeaponClass {
     Rifle = 0,
     Sniper = 1,
     Pistol = 2,
+    Shotgun = 3,
+}
+
+impl WeaponClass {
+    pub const fn wire_tag(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_wire_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Rifle),
+            1 => Some(Self::Sniper),
+            2 => Some(Self::Pistol),
+            3 => Some(Self::Shotgun),
+            _ => None,
+        }
+    }
+}
+
+/// Reload architecture supported by a firearm profile.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadKind {
+    /// Whole-magazine swap (`reload_tactical` / `reload_empty`).
+    #[default]
+    Magazine = 0,
+    /// Stage-based cyclic shell-by-shell reload (`reload_start` / `reload_empty_start` /
+    /// `reload_loop` / `reload_end` / `reload_cancel`) with server confirmation per cycle.
+    CyclicShell = 1,
+}
+
+fn default_cyclic_start_s() -> f32 {
+    0.42
+}
+fn default_cyclic_empty_start_s() -> f32 {
+    0.68
+}
+fn default_cyclic_loop_s() -> f32 {
+    0.48
+}
+fn default_cyclic_end_s() -> f32 {
+    0.45
+}
+fn default_cyclic_cancel_s() -> f32 {
+    0.32
+}
+fn default_shells_per_loop() -> u8 {
+    1
+}
+fn default_loop_variation_amp() -> f32 {
+    0.18
+}
+fn default_true() -> bool {
+    true
+}
+fn default_one() -> f32 {
+    1.0
+}
+
+/// Catalog-configurable reload behavior profile (supports integral magazine & cyclic shell reloads).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReloadProfile {
+    #[serde(default)]
+    pub kind: ReloadKind,
+    #[serde(default = "default_cyclic_start_s")]
+    pub start_s: f32,
+    #[serde(default = "default_cyclic_empty_start_s")]
+    pub empty_start_s: f32,
+    #[serde(default = "default_cyclic_loop_s")]
+    pub loop_s: f32,
+    #[serde(default = "default_cyclic_end_s")]
+    pub end_s: f32,
+    #[serde(default = "default_cyclic_cancel_s")]
+    pub cancel_s: f32,
+    #[serde(default = "default_shells_per_loop")]
+    pub shells_per_loop: u8,
+    /// If true, completing `reload_empty_start` port-loads 1 shell directly into the chamber.
+    #[serde(default = "default_true")]
+    pub empty_start_loads_chamber: bool,
+    /// Subtle per-repeat motion variation amplitude (`0.0..=1.0`) for cyclic `reload_loop`.
+    #[serde(default = "default_loop_variation_amp")]
+    pub loop_variation_amp: f32,
+    /// Allows LMB fire input during cyclic reload to request a clean `reload_cancel`.
+    #[serde(default = "default_true")]
+    pub allow_fire_interrupt: bool,
+}
+
+impl Default for ReloadProfile {
+    fn default() -> Self {
+        Self {
+            kind: ReloadKind::Magazine,
+            start_s: default_cyclic_start_s(),
+            empty_start_s: default_cyclic_empty_start_s(),
+            loop_s: default_cyclic_loop_s(),
+            end_s: default_cyclic_end_s(),
+            cancel_s: default_cyclic_cancel_s(),
+            shells_per_loop: default_shells_per_loop(),
+            empty_start_loads_chamber: true,
+            loop_variation_amp: default_loop_variation_amp(),
+            allow_fire_interrupt: true,
+        }
+    }
+}
+
+fn default_sg_peak_s() -> f32 {
+    0.075
+}
+fn default_sg_return_s() -> f32 {
+    0.42
+}
+fn default_sg_residual_s() -> f32 {
+    0.125
+}
+fn default_sg_kick_z_m() -> f32 {
+    0.088
+}
+fn default_sg_kick_pitch_deg() -> f32 {
+    11.5
+}
+fn default_sg_kick_yaw_deg() -> f32 {
+    2.6
+}
+fn default_sg_kick_roll_deg() -> f32 {
+    4.2
+}
+fn default_sg_asymmetry() -> f32 {
+    0.35
+}
+fn default_sg_cam_pitch_mult() -> f32 {
+    1.25
+}
+fn default_sg_cam_rec_frac() -> f32 {
+    0.62
+}
+fn default_sg_cam_rec_s() -> f32 {
+    0.34
+}
+fn default_sg_cam_vibe_mult() -> f32 {
+    0.18
+}
+fn default_sg_hand_lag_s() -> f32 {
+    0.042
+}
+
+/// Optional shaped visual-recoil impulse profile (e.g. heavy single-impulse shotguns).
+/// When `None` on a `WeaponDef`, `RecoilSolverState` uses the untouched rifle spring solver.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VisualRecoilProfile {
+    /// Time from shot onset to peak model displacement (seconds, e.g. `0.060..=0.090`).
+    #[serde(default = "default_sg_peak_s")]
+    pub peak_time_s: f32,
+    /// Duration of the heavy main model return (seconds, e.g. `0.350..=0.500`).
+    #[serde(default = "default_sg_return_s")]
+    pub main_return_s: f32,
+    /// Duration of residual settle inertia after main return (seconds, e.g. `0.100..=0.150`).
+    #[serde(default = "default_sg_residual_s")]
+    pub residual_settle_s: f32,
+    /// Peak rearward weapon kick in meters (`+Z` toward shoulder).
+    #[serde(default = "default_sg_kick_z_m")]
+    pub model_kick_z_m: f32,
+    /// Peak upward weapon muzzle climb in degrees.
+    #[serde(default = "default_sg_kick_pitch_deg")]
+    pub model_kick_pitch_deg: f32,
+    /// Peak horizontal model kick in degrees (biased by `asymmetry_bias`).
+    #[serde(default = "default_sg_kick_yaw_deg")]
+    pub model_kick_yaw_deg: f32,
+    /// Peak roll torque in degrees (biased by `asymmetry_bias`).
+    #[serde(default = "default_sg_kick_roll_deg")]
+    pub model_kick_roll_deg: f32,
+    /// Signed lateral/roll asymmetry bias (`-1.0..=1.0`, positive rolls right/shoulder-side).
+    #[serde(default = "default_sg_asymmetry")]
+    pub asymmetry_bias: f32,
+    /// Multiplier for vertical camera kick decoupled from model displacement.
+    #[serde(default = "default_sg_cam_pitch_mult")]
+    pub camera_pitch_mult: f32,
+    /// Fraction of vertical camera kick that smoothly recovers (`0.0..=1.0`).
+    #[serde(default = "default_sg_cam_rec_frac")]
+    pub camera_recovery_fraction: f32,
+    /// Duration of smooth vertical camera kick recovery (seconds).
+    #[serde(default = "default_sg_cam_rec_s")]
+    pub camera_recovery_s: f32,
+    /// Scale for parasitic high-frequency screen vibration & shock roll (`0.0..=1.0`).
+    #[serde(default = "default_sg_cam_vibe_mult")]
+    pub camera_vibration_mult: f32,
+    /// Arm/hand lag time constant behind the heavy weapon body impulse (seconds).
+    #[serde(default = "default_sg_hand_lag_s")]
+    pub hand_lag_s: f32,
+    /// Suppresses `fire`/`fire_ads` clip `weapon_body` motion so procedural recoil never double-stacks.
+    #[serde(default = "default_true")]
+    pub suppress_clip_recoil: bool,
+}
+
+impl Default for VisualRecoilProfile {
+    fn default() -> Self {
+        Self {
+            peak_time_s: default_sg_peak_s(),
+            main_return_s: default_sg_return_s(),
+            residual_settle_s: default_sg_residual_s(),
+            model_kick_z_m: default_sg_kick_z_m(),
+            model_kick_pitch_deg: default_sg_kick_pitch_deg(),
+            model_kick_yaw_deg: default_sg_kick_yaw_deg(),
+            model_kick_roll_deg: default_sg_kick_roll_deg(),
+            asymmetry_bias: default_sg_asymmetry(),
+            camera_pitch_mult: default_sg_cam_pitch_mult(),
+            camera_recovery_fraction: default_sg_cam_rec_frac(),
+            camera_recovery_s: default_sg_cam_rec_s(),
+            camera_vibration_mult: default_sg_cam_vibe_mult(),
+            hand_lag_s: default_sg_hand_lag_s(),
+            suppress_clip_recoil: true,
+        }
+    }
+}
+
+/// Catalog-configurable weight, inertia, and handling feel multipliers (`1.0` = neutral baseline).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HandlingFeelProfile {
+    /// Inertia/sway lag amplitude during camera turns (`> 1.0` = heavier lag).
+    #[serde(default = "default_one")]
+    pub turn_inertia_mult: f32,
+    /// Speed/smoothness multiplier for pose transitions such as ADS & sprint-to-ready (`< 1.0` = heavier/slower).
+    #[serde(default = "default_one")]
+    pub pose_transition_mult: f32,
+    /// Walking sway/bob amplitude multiplier.
+    #[serde(default = "default_one")]
+    pub walk_bob_mult: f32,
+    /// Sprint carry tilt/swing amplitude multiplier.
+    #[serde(default = "default_one")]
+    pub sprint_motion_mult: f32,
+    /// Draw and holster speed multiplier (`< 1.0` = heavier/slower equip).
+    #[serde(default = "default_one")]
+    pub equip_speed_mult: f32,
+    /// Visual landing dip & pitch weight reaction multiplier.
+    #[serde(default = "default_one")]
+    pub landing_dip_mult: f32,
+    /// Return/settle rate multiplier after actions (reload exit/cancel, melee, bolt).
+    #[serde(default = "default_one")]
+    pub post_action_return_mult: f32,
+}
+
+impl Default for HandlingFeelProfile {
+    fn default() -> Self {
+        Self {
+            turn_inertia_mult: 1.0,
+            pose_transition_mult: 1.0,
+            walk_bob_mult: 1.0,
+            sprint_motion_mult: 1.0,
+            equip_speed_mult: 1.0,
+            landing_dip_mult: 1.0,
+            post_action_return_mult: 1.0,
+        }
+    }
 }
 
 /// Base firearm specification loaded from `assets/weapons/weapons_catalog.json`.
@@ -233,6 +485,12 @@ pub struct WeaponDef {
     pub sustained_mult: f32,
     pub reload_tactical_s: f32,
     pub reload_dry_s: f32,
+    #[serde(default)]
+    pub reload_profile: ReloadProfile,
+    #[serde(default)]
+    pub visual_recoil: Option<VisualRecoilProfile>,
+    #[serde(default)]
+    pub handling_feel: HandlingFeelProfile,
     pub heat_per_shot: f32,
     pub slot_interfaces: SlotInterfaces,
     pub default_attachments: DefaultAttachments,
@@ -543,6 +801,11 @@ fn validate_weapon(w: &WeaponDef, catalog: &WeaponCatalog) -> Result<(), WeaponE
     require_pos_finite(w.sustained_mult, "weapon.sustained_mult")?;
     require_pos_finite(w.reload_tactical_s, "weapon.reload_tactical_s")?;
     require_pos_finite(w.reload_dry_s, "weapon.reload_dry_s")?;
+    validate_reload_profile(&w.reload_profile)?;
+    if let Some(vr) = &w.visual_recoil {
+        validate_visual_recoil_profile(vr)?;
+    }
+    validate_handling_feel_profile(&w.handling_feel)?;
     require_non_neg_finite(w.heat_per_shot, "weapon.heat_per_shot")?;
     require_range_finite(
         w.wear_defaults.barrel_integrity_01,
@@ -581,6 +844,115 @@ fn validate_weapon(w: &WeaponDef, catalog: &WeaponCatalog) -> Result<(), WeaponE
             }
         }
     }
+    Ok(())
+}
+
+fn validate_reload_profile(rp: &ReloadProfile) -> Result<(), WeaponError> {
+    require_range_finite(rp.start_s, 0.05, 4.0, "reload_profile.start_s")?;
+    require_range_finite(rp.empty_start_s, 0.05, 4.0, "reload_profile.empty_start_s")?;
+    require_range_finite(rp.loop_s, 0.08, 4.0, "reload_profile.loop_s")?;
+    require_range_finite(rp.end_s, 0.05, 4.0, "reload_profile.end_s")?;
+    require_range_finite(rp.cancel_s, 0.05, 4.0, "reload_profile.cancel_s")?;
+    if rp.shells_per_loop == 0 || rp.shells_per_loop > 4 {
+        return Err(WeaponError::Validation(format!(
+            "reload_profile.shells_per_loop must be in 1..=4 (got {})",
+            rp.shells_per_loop
+        )));
+    }
+    require_range_finite(
+        rp.loop_variation_amp,
+        0.0,
+        1.0,
+        "reload_profile.loop_variation_amp",
+    )?;
+    Ok(())
+}
+
+fn validate_visual_recoil_profile(vr: &VisualRecoilProfile) -> Result<(), WeaponError> {
+    require_range_finite(vr.peak_time_s, 0.015, 0.30, "visual_recoil.peak_time_s")?;
+    require_range_finite(vr.main_return_s, 0.08, 1.50, "visual_recoil.main_return_s")?;
+    require_range_finite(
+        vr.residual_settle_s,
+        0.02,
+        0.80,
+        "visual_recoil.residual_settle_s",
+    )?;
+    require_range_finite(vr.model_kick_z_m, 0.0, 0.25, "visual_recoil.model_kick_z_m")?;
+    require_range_finite(
+        vr.model_kick_pitch_deg,
+        0.0,
+        35.0,
+        "visual_recoil.model_kick_pitch_deg",
+    )?;
+    require_range_finite(
+        vr.model_kick_yaw_deg,
+        0.0,
+        20.0,
+        "visual_recoil.model_kick_yaw_deg",
+    )?;
+    require_range_finite(
+        vr.model_kick_roll_deg,
+        0.0,
+        25.0,
+        "visual_recoil.model_kick_roll_deg",
+    )?;
+    require_range_finite(
+        vr.asymmetry_bias,
+        -1.0,
+        1.0,
+        "visual_recoil.asymmetry_bias",
+    )?;
+    require_range_finite(
+        vr.camera_pitch_mult,
+        0.1,
+        4.0,
+        "visual_recoil.camera_pitch_mult",
+    )?;
+    require_range_finite(
+        vr.camera_recovery_fraction,
+        0.0,
+        1.0,
+        "visual_recoil.camera_recovery_fraction",
+    )?;
+    require_range_finite(
+        vr.camera_recovery_s,
+        0.05,
+        1.50,
+        "visual_recoil.camera_recovery_s",
+    )?;
+    require_range_finite(
+        vr.camera_vibration_mult,
+        0.0,
+        2.0,
+        "visual_recoil.camera_vibration_mult",
+    )?;
+    require_range_finite(vr.hand_lag_s, 0.0, 0.20, "visual_recoil.hand_lag_s")?;
+    Ok(())
+}
+
+fn validate_handling_feel_profile(hf: &HandlingFeelProfile) -> Result<(), WeaponError> {
+    require_range_finite(hf.turn_inertia_mult, 0.25, 3.0, "handling_feel.turn_inertia_mult")?;
+    require_range_finite(
+        hf.pose_transition_mult,
+        0.25,
+        3.0,
+        "handling_feel.pose_transition_mult",
+    )?;
+    require_range_finite(hf.walk_bob_mult, 0.25, 3.0, "handling_feel.walk_bob_mult")?;
+    require_range_finite(
+        hf.sprint_motion_mult,
+        0.25,
+        3.0,
+        "handling_feel.sprint_motion_mult",
+    )?;
+    require_range_finite(hf.equip_speed_mult, 0.25, 3.0, "handling_feel.equip_speed_mult")?;
+    require_range_finite(hf.landing_dip_mult, 0.25, 3.0, "handling_feel.landing_dip_mult")?;
+    require_range_finite(
+        hf.post_action_return_mult,
+        0.25,
+        3.0,
+        "handling_feel.post_action_return_mult",
+    )?;
     Ok(())
 }
 

@@ -377,7 +377,43 @@ public final class Sector0AudioEngine {
 		return Math.clamp(Math.min(Math.min(drugGain, acousticGain), relaxedGear), 0.25f, 1.0f);
 	}
 
-	public static final List<SoundEvent> WEAPON_AND_PLAYER_SOUNDS = List.of(
+	private static final org.slf4j.Logger LOGGER = org.slf4j.LoggerFactory.getLogger(Sector0AudioEngine.class);
+	private final Set<String> missingCustomAudioWarned = new HashSet<>();
+
+	public static final Map<String, SoundEvent> TARKOV_ART09_SOUNDS = buildTarkovArt09SoundMap();
+
+	private static Map<String, SoundEvent> buildTarkovArt09SoundMap() {
+		String[] keys = new String[] {
+			"weapon.tarkov_art09_aiax_bolt_in", "weapon.tarkov_art09_aiax_bolt_in_chk", "weapon.tarkov_art09_aiax_bolt_out", "weapon.tarkov_art09_aiax_bolt_out_chk",
+			"weapon.tarkov_art09_aiax_mag_in", "weapon.tarkov_art09_aiax_mag_in_rattle", "weapon.tarkov_art09_aiax_mag_out", "weapon.tarkov_art09_aiax_mag_out_fast",
+			"weapon.tarkov_art09_ak74_mag_hit", "weapon.tarkov_art09_ak74_mag_in", "weapon.tarkov_art09_ak74_mag_out", "weapon.tarkov_art09_ak74_mag_out_tac",
+			"weapon.tarkov_art09_ak74_mag_release", "weapon.tarkov_art09_ak74_slider_down", "weapon.tarkov_art09_ak74_slider_up", "weapon.tarkov_art09_ak9a91_mag_in",
+			"weapon.tarkov_art09_akms_slider_down", "weapon.tarkov_art09_akms_slider_up", "weapon.tarkov_art09_gen_bolt_catch_btn", "weapon.tarkov_art09_gen_hand_hit",
+			"weapon.tarkov_art09_gen_mag_in", "weapon.tarkov_art09_gen_mag_out", "weapon.tarkov_art09_gen_mag_pullout", "weapon.tarkov_art09_gen_mag_release",
+			"weapon.tarkov_art09_gen_mag_shaftlock", "weapon.tarkov_art09_m3_bolt_in", "weapon.tarkov_art09_m3_bolt_out", "weapon.tarkov_art09_m3_bolt_release",
+			"weapon.tarkov_art09_m3_pump_in", "weapon.tarkov_art09_m3_pump_out", "weapon.tarkov_art09_m3_shell_in_first", "weapon.tarkov_art09_m3_shell_in1",
+			"weapon.tarkov_art09_m3_shell_in2", "weapon.tarkov_art09_m3_shell_in3", "weapon.tarkov_art09_m3_sil_1p", "weapon.tarkov_art09_m3_sil_3p",
+			"weapon.tarkov_art09_mcx_bolt_hit", "weapon.tarkov_art09_mcx_bolt_release", "weapon.tarkov_art09_mcx_mag_in1", "weapon.tarkov_art09_mcx_mag_in2",
+			"weapon.tarkov_art09_mcx_mag_in3", "weapon.tarkov_art09_mcx_mag_out1", "weapon.tarkov_art09_mcx_mag_out2", "weapon.tarkov_art09_mcx_mag_out3",
+			"weapon.tarkov_art09_mcx_mag_release", "weapon.tarkov_art09_moss500_pump_in", "weapon.tarkov_art09_moss500_pump_out", "weapon.tarkov_art09_mr133_pump_in",
+			"weapon.tarkov_art09_mr133_pump_out", "weapon.tarkov_art09_mr133_shell_in1", "weapon.tarkov_art09_mr133_shell_in2", "weapon.tarkov_art09_mr133_shell_in3",
+			"weapon.tarkov_art09_mr153_slider_down", "weapon.tarkov_art09_mr153_slider_up", "weapon.tarkov_art09_mutant_bolt_back", "weapon.tarkov_art09_mutant_bolt_fwd",
+			"weapon.tarkov_art09_mutant_mag_release", "weapon.tarkov_art09_saiga_mag_hit", "weapon.tarkov_art09_saiga_mag_in", "weapon.tarkov_art09_saiga_mag_out",
+			"weapon.tarkov_art09_saiga_mag_out_tac", "weapon.tarkov_art09_saiga_slider_down", "weapon.tarkov_art09_saiga_slider_up", "weapon.tarkov_art09_scar_mag_in",
+			"weapon.tarkov_art09_scar_mag_in_check", "weapon.tarkov_art09_scar_mag_out", "weapon.tarkov_art09_scar_mag_release", "weapon.tarkov_art09_scar_slider_catch",
+			"weapon.tarkov_art09_shotgun_shot_1p_1", "weapon.tarkov_art09_shotgun_shot_1p_2", "weapon.tarkov_art09_shotgun_shot_3p", "weapon.tarkov_art09_svd_mag_button",
+			"weapon.tarkov_art09_svd_mag_in", "weapon.tarkov_art09_svd_mag_in_fast", "weapon.tarkov_art09_svd_mag_out", "weapon.tarkov_art09_svd_mag_out_quick",
+			"weapon.tarkov_art09_svd_slider_chk_in", "weapon.tarkov_art09_svd_slider_chk_out", "weapon.tarkov_art09_svd_slider_in", "weapon.tarkov_art09_svd_slider_out"
+		};
+		Map<String, SoundEvent> map = new java.util.LinkedHashMap<>(keys.length);
+		for (String k : keys) {
+			map.put(k, soundEvent(k));
+		}
+		return java.util.Collections.unmodifiableMap(map);
+	}
+
+	public static final List<SoundEvent> WEAPON_AND_PLAYER_SOUNDS = java.util.stream.Stream.concat(
+		java.util.stream.Stream.of(
 		WEAPON_AK12_SHOT_1P, WEAPON_AK12_SHOT_NEAR, WEAPON_AK12_SHOT_MID, WEAPON_AK12_SHOT_FAR,
 		WEAPON_AK12_SHOT_SUPPRESSED_1P, WEAPON_AK12_SHOT_SUPPRESSED, WEAPON_AK12_SHOT_MUFFLED,
 		WEAPON_M4A1_SHOT_1P, WEAPON_M4A1_SHOT_NEAR, WEAPON_M4A1_SHOT_MID, WEAPON_M4A1_SHOT_FAR,
@@ -416,7 +452,9 @@ public final class Sector0AudioEngine {
 		GEAR_PLATE_SLIDE_CERAMIC, GEAR_PLATE_SLIDE_STEEL, GEAR_PLATE_SLIDE_UHMWPE,
 		GEAR_BACKPACK_ZIP_OPEN, GEAR_BACKPACK_ZIP_CLOSE,
 		GEAR_RATTLE_HEAVY, GEAR_RICOCHET_HELMET, GEAR_NVG_HUM_LOOP
-	);
+		),
+		TARKOV_ART09_SOUNDS.values().stream()
+	).toList();
 
 	public static final float WALL_OCCLUSION_PER_BLOCK = 0.55f;
 	public static final float DOORWAY_DIFFRACTION_GAIN = 0.72f;
@@ -1135,6 +1173,13 @@ public final class Sector0AudioEngine {
 			case 5 -> suppressed
 				? (local1P ? WEAPON_DEAGLE_SHOT_SUPPRESSED_1P : WEAPON_DEAGLE_SHOT_SUPPRESSED)
 				: (local1P ? WEAPON_DEAGLE_SHOT_1P : WEAPON_DEAGLE_SHOT_NEAR);
+			case 6 -> suppressed
+				? (local1P
+					? TARKOV_ART09_SOUNDS.get("weapon.tarkov_art09_m3_sil_1p")
+					: TARKOV_ART09_SOUNDS.get("weapon.tarkov_art09_m3_sil_3p"))
+				: (local1P
+					? TARKOV_ART09_SOUNDS.get("weapon.tarkov_art09_shotgun_shot_1p_1")
+					: TARKOV_ART09_SOUNDS.get("weapon.tarkov_art09_shotgun_shot_3p"));
 			default -> suppressed
 				? (local1P ? WEAPON_AK12_SHOT_SUPPRESSED_1P : WEAPON_AK12_SHOT_SUPPRESSED)
 				: (local1P ? WEAPON_AK12_SHOT_1P : WEAPON_AK12_SHOT_NEAR);
@@ -1587,6 +1632,15 @@ public final class Sector0AudioEngine {
 			return;
 		}
 		for (com.sector0.client.weapon.WeaponClientState.WeaponFoleyCue cue : cues) {
+			if (cue.customSoundEvent() != null && !cue.customSoundEvent().isEmpty()) {
+				SoundEvent customEv = TARKOV_ART09_SOUNDS.get(cue.customSoundEvent());
+				if (customEv != null) {
+					playLocalNonPositional(soundManager, customEv, 0.88f, 1.0f);
+				} else if (missingCustomAudioWarned.add(cue.customSoundEvent())) {
+					LOGGER.warn("Missing custom Tarkov foley sound event {}; skipping", cue.customSoundEvent());
+				}
+				continue;
+			}
 			int wk = cue.weaponKind();
 			SoundEvent ev = switch (cue.kind()) {
 				case com.sector0.client.weapon.WeaponClientState.FOLEY_MAG_OUT -> switch (wk) {

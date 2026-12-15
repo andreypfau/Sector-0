@@ -451,25 +451,19 @@ final class WeaponAnimationGraphTest {
 			}
 		}
 
-		// M4A1 tactical reload: 1:1 native timing (2.05 s) AND dynamic extended-mag scaling (~2.38 s, 1.16x)
-		WeaponAnimationGraph g = new WeaponAnimationGraph();
-		g.triggerActionWithTargetDuration("reload_tactical", 0.06f, m4TacCatalog);
-		for (int i = 0; i < 20; i++) {
-			g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
+		// Sample half a step before and after each requested playback duration.
+		for (float duration : new float[] { m4TacCatalog, m4TacCatalog * 1.16f }) {
+			WeaponAnimationGraph graph = new WeaponAnimationGraph();
+			graph.triggerActionWithTargetDuration("reload_tactical", 0.06f, duration);
+			int steps = (int) Math.ceil(duration / 0.05f);
+			float dt = duration / (steps + 0.5f);
+			for (int i = 0; i < steps; i++) {
+				graph.stepAndEvaluate(m4Anims, dt, 0.0f);
+			}
+			assertTrue(graph.isActionActive(), "M4A1 ended before " + duration);
+			graph.stepAndEvaluate(m4Anims, dt, 0.0f);
+			assertFalse(graph.isActionActive(), "M4A1 outlasted " + duration);
 		}
-		assertTrue(g.isActionActive(), "M4A1 1:1 tactical reload should still be active at 2.00 s");
-		g.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
-		assertFalse(g.isActionActive(), "M4A1 1:1 tactical reload should complete cleanly by 2.10 s");
-
-		WeaponAnimationGraph gExt = new WeaponAnimationGraph();
-		float extReloadS = m4TacCatalog * 1.16f;
-		gExt.triggerActionWithTargetDuration("reload_tactical", 0.06f, extReloadS);
-		for (int i = 0; i < 23; i++) {
-			gExt.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
-		}
-		assertTrue(gExt.isActionActive(), "M4A1 extended-mag reload should still be active at 2.30 s");
-		gExt.stepAndEvaluate(m4Anims, 0.10f, 0.0f);
-		assertFalse(gExt.isActionActive(), "M4A1 extended-mag reload should complete cleanly by 2.40 s");
 
 		// Base locomotion transition clips: idle -> run_start -> run_loop -> tac_sprint_start -> tac_sprint_loop -> run_end -> idle
 		WeaponAnimationGraph loc = new WeaponAnimationGraph();
@@ -503,7 +497,7 @@ final class WeaponAnimationGraphTest {
 		ws.drainPendingFoleyCues();
 		ws.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, akDryCatalog);
 		int totalCues = 0;
-		for (int i = 0; i < 56; i++) {
+		for (int i = 0; i <= Math.ceil(akDryCatalog / 0.05f); i++) {
 			WeaponAnimationGraph.EvaluatedPose p = ws.animationGraph().stepAndEvaluate(akAnims, 0.05f, 0.0f);
 			ws.updateCameraBoneFromGraph(p);
 			totalCues += ws.drainPendingFoleyCues().size();
@@ -516,7 +510,7 @@ final class WeaponAnimationGraphTest {
 		wsM4.drainPendingFoleyCues();
 		wsM4.startActionAnim(WeaponClientState.WeaponActionAnim.RELOAD_DRY, m4DryCatalog);
 		int m4Cues = 0;
-		for (int i = 0; i < 52; i++) {
+		for (int i = 0; i <= Math.ceil(m4DryCatalog / 0.05f); i++) {
 			WeaponAnimationGraph.EvaluatedPose p = wsM4.animationGraph().stepAndEvaluate(m4Anims, 0.05f, 0.0f);
 			wsM4.updateCameraBoneFromGraph(p);
 			m4Cues += wsM4.drainPendingFoleyCues().size();
@@ -603,10 +597,11 @@ final class WeaponAnimationGraphTest {
 		// 2) During AK-12 dry-reload bolt rack (p=0.72), right hand grips OUTSIDE the right receiver wall (x > +0.055 m)
 		//    while left hand has already returned to handguard (NEVER crossing receiver!).
 		WeaponAnimationGraph akG = new WeaponAnimationGraph();
-		akG.triggerActionWithTargetDuration("reload_empty", 0.02f, 2.60f);
+		float akLength = akAnims.findClip("reload_empty").orElseThrow().lengthSec();
+		akG.triggerActionWithTargetDuration("reload_empty", 0.02f, akLength);
 		WeaponAnimationGraph.EvaluatedPose akRackPose = null;
 		for (int i = 0; i < 37; i++) {
-			akRackPose = akG.stepAndEvaluate(akAnims, 0.05f, 0.0f);
+			akRackPose = akG.stepAndEvaluate(akAnims, akLength * 0.72f / 37, 0.0f);
 		}
 		var akRackBones = WeaponWorldRenderer.resolveRawGeoBones(akGeo, akRackPose.boneMotions());
 		var akTargets = WeaponWorldRenderer.computeFirstPersonArmTargets(
@@ -628,10 +623,11 @@ final class WeaponAnimationGraphTest {
 
 		// 3) Both M4A1 & AK-12 tactical reloads plunge left fist completely below 1P camera bottom edge during pouch swap
 		WeaponAnimationGraph m4G = new WeaponAnimationGraph();
-		m4G.triggerActionWithTargetDuration("reload_tactical", 0.02f, 2.05f);
+		float m4Length = m4Anims.findClip("reload_tactical").orElseThrow().lengthSec();
+		m4G.triggerActionWithTargetDuration("reload_tactical", 0.02f, m4Length);
 		WeaponAnimationGraph.EvaluatedPose m4DropPose = null;
 		for (int i = 0; i < 12; i++) {
-			m4DropPose = m4G.stepAndEvaluate(m4Anims, 0.05f, 0.0f);
+			m4DropPose = m4G.stepAndEvaluate(m4Anims, m4Length * 0.29f / 12, 0.0f);
 		}
 		var m4DropBones = WeaponWorldRenderer.resolveRawGeoBones(m4Geo, m4DropPose.boneMotions());
 		var m4DropTargets = WeaponWorldRenderer.computeFirstPersonArmTargets(

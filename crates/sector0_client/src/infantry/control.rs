@@ -27,13 +27,16 @@ use mcrs_voxel::BlockPos;
 use sector0_protocol::messages::{
     BodyZone, GEAR_ACTION_TOGGLE_NVG, GearActionRequestMsg, LifeStateKind, MedicalHoldMsg,
     MedicalSessionRequestMsg, PlayerMovementEventMsg, PlayerStanceRequestMsg,
-    ProvisionConsumeActionMsg, ThrowGrenadeMsg, WeaponActionRequestMsg, WeaponFireRequestMsg,
-    WeaponObstructionSyncMsg, WeaponStateSyncMsg,
+    ProvisionConsumeActionMsg, RELOAD_PHASE_CYCLIC_CANCEL, RELOAD_PHASE_CYCLIC_EMPTY_START,
+    RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START,
+    RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, ThrowGrenadeMsg, WeaponActionRequestMsg,
+    WeaponFireRequestMsg, WeaponObstructionSyncMsg, WeaponStateSyncMsg, reload_state_phase,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 use sector0_weapons::{
     HOLD_BREATH_EXHAUST_S, HOLD_BREATH_MAX_S, OBSTRUCTION_SPAN_M, PlayerStance, TacticalMode,
-    compute_obstruction_01,
+    WeaponClass, WeaponDispersionInput, WeaponDispersionModel, compute_obstruction_01,
+    sprint_out_duration_s,
 };
 
 use super::item_use::{Kind, Use};
@@ -48,13 +51,100 @@ use crate::infantry::state::{
 use crate::protocol_bridge::{
     Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
 };
+use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
 use crate::tactical::TacticalInputGuard;
+use crate::tactical::physics::BlastWaveArrivalEvent;
 use crate::vehicle::camera::mc_orientation;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir, raycast_solid_voxels};
+
+/// Horizontal camera basis `(cam_fwd, cam_right)` in Minecraft yaw convention (`yaw=0°` faces `+Z`,
+/// right is `-X`, matching `mc_look_dir` and `audio::propagation::pan`).
+#[must_use]
+pub(crate) fn mc_cam_horizontal_basis(yaw_deg: f32) -> (DVec3, DVec3) {
+    let yaw_r = if yaw_deg.is_finite() { yaw_deg } else { 0.0 }.to_radians();
+    let (sin, cos) = yaw_r.sin_cos();
+    let fwd = DVec3::new(-f64::from(sin), 0.0, f64::from(cos));
+    let right = DVec3::new(-f64::from(cos), 0.0, -f64::from(sin));
+    (fwd, right)
+}
+
+/// Returns `+1.0` when `event_pos` is to the listener's right and `-1.0` when to the left.
+#[must_use]
+pub(crate) fn listener_relative_side_sign(
+    listener_pos: DVec3,
+    yaw_deg: f32,
+    event_pos: DVec3,
+) -> f32 {
+    if !listener_pos.is_finite() || !event_pos.is_finite() {
+        return 1.0;
+    }
+    let (_, cam_right) = mc_cam_horizontal_basis(yaw_deg);
+    let dot = cam_right.dot(event_pos - listener_pos) as f32;
+    if !dot.is_finite() || dot.abs() < 1e-4 {
+        1.0
+    } else {
+        dot.signum()
+    }
+}
+
+/// Computes directional 1P camera flinch `(pitch_deg, roll_deg, yaw_deg)` for an arriving blast wave.
+#[must_use]
+pub(crate) fn compute_blast_camera_flinch_deg(
+    listener_pos: DVec3,
+    yaw_deg: f32,
+    origin: [f64; 3],
+    kpa: f32,
+    concussion: f32,
+) -> (f32, f32, f32) {
+    if !listener_pos.is_finite() || !origin.iter().all(|v| v.is_finite()) {
+        return (0.0, 0.0, 0.0);
+    }
+    let safe_kpa = if kpa.is_finite() { kpa.max(0.0) } else { 0.0 };
+    let safe_conc = if concussion.is_finite() {
+        concussion.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let s = safe_conc.max((safe_kpa / 18.0).clamp(0.0, 1.0)).clamp(0.08, 1.0);
+    let (cam_fwd, cam_right) = mc_cam_horizontal_basis(yaw_deg);
+    let dir = (DVec3::from_array(origin) - listener_pos).normalize_or_zero();
+    let right_dot = (cam_right.dot(dir) as f32).clamp(-1.0, 1.0);
+    let fwd_dot = (cam_fwd.dot(dir) as f32).clamp(-1.0, 1.0);
+    let roll_axis = if right_dot.abs() < 0.08 {
+        0.35
+    } else {
+        right_dot
+    };
+    // Frontal wave pushes head back (-pitch in MC); rear wave snaps head forward (+pitch).
+    let pitch_deg = (-fwd_dot * 4.2 + 1.8) * s;
+    let roll_deg = roll_axis * 7.5 * s;
+    // MC +yaw turns right; blast on right pushes aim left (-yaw).
+    let yaw_deg_kick = -right_dot * 4.0 * s;
+    (pitch_deg, roll_deg, yaw_deg_kick)
+}
+
+#[must_use]
+fn impact_surface_to_visor_dirt_kind(
+    surface: crate::render::vfx_pass::gunfire::ImpactSurface,
+) -> f32 {
+    use crate::render::vfx_pass::gunfire::ImpactSurface;
+    // Matches `shaders/post_final.wgsl::apply_dirt_visor`:
+    // 0=mud brown, 1=concrete gray, 2=cold white snow, 3=dark soot.
+    match surface {
+        ImpactSurface::Snow => 2.0,
+        ImpactSurface::StoneConcrete => 1.0,
+        ImpactSurface::Metal => 3.0,
+        ImpactSurface::DirtDry
+        | ImpactSurface::WetMud
+        | ImpactSurface::Wood
+        | ImpactSurface::Foliage
+        | ImpactSurface::Water => 0.0,
+    }
+}
 
 #[derive(Default)]
 struct MedicalInput {
@@ -526,6 +616,7 @@ pub fn poll_infantry_controls(
     }
     inf.flinch_pitch_deg *= (-10.0 * dt).exp();
     inf.flinch_roll_deg *= (-10.0 * dt).exp();
+    inf.flinch_yaw_deg *= (-10.0 * dt).exp();
 
     if let Some(toast) = inf.toast.as_mut() {
         toast.remaining_s -= dt;
@@ -571,6 +662,7 @@ pub fn poll_infantry_controls(
             }
         }
         inf.med_inspect_open = false;
+        inf.ads_wobble_01 = 0.0;
         if inf.med_inspect_target.take().is_some() {
             world_state.expect_medical_inspection(None);
         }
@@ -656,17 +748,31 @@ pub fn poll_infantry_controls(
         let max_dur = if heavy { 0.36 } else { 0.28 };
         inf.land_anim_s = (elapsed < max_dur).then_some((heavy, elapsed));
     }
+    let active_feel = active_ws
+        .as_ref()
+        .map(|ws| catalog.handling_feel(&ws.weapon_id))
+        .unwrap_or_default();
+    let equip_mult = active_feel.equip_speed_mult.clamp(0.4, 2.5);
+    let draw_ready_s = (0.70 / equip_mult).clamp(0.28, 1.75);
+    let post_return_mult = active_feel.post_action_return_mult.clamp(0.4, 2.5);
     if let Some(ref ws) = active_ws {
         if ws.weapon_id != inf.last_weapon_id {
             let had_prev = !inf.last_weapon_id.is_empty();
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
+            inf.reload_foley_queue.clear();
+            inf.action_foley_queue.clear();
+            inf.fire_anim_is_last_round = false;
             inf.pending_bolt_cycle_delay_s = 0.0;
             inf.bolt_cycle_elapsed_s = None;
             inf.pending_bolt_casing_eject = false;
             inf.last_weapon_id = ws.weapon_id.clone();
             inf.reset_sway = true;
-            inf.stow_remaining_s = if had_prev { 0.19 } else { 0.0 };
+            inf.stow_remaining_s = if had_prev {
+                (0.19 / equip_mult).clamp(0.08, 0.48)
+            } else {
+                0.0
+            };
             inf.draw_elapsed_s = 0.0;
             let draw_sfx = if ws.weapon_id.starts_with("ak") {
                 "weapon/tarkov_ak_draw.ogg"
@@ -680,6 +786,8 @@ pub fn poll_infantry_controls(
                 "weapon/deagle_draw.ogg"
             } else if catalog.is_pistol(&ws.weapon_id) {
                 "weapon/glock17_draw.ogg"
+            } else if catalog.is_shotgun(&ws.weapon_id) {
+                "weapon/svds_draw.ogg"
             } else {
                 "weapon/tarkov_ak_draw.ogg"
             };
@@ -688,89 +796,172 @@ pub fn poll_infantry_controls(
             });
         }
         let previous = inf.reload_elapsed_s;
-        if ws.reload_state != 0 {
+        let cur_phase = reload_state_phase(ws.reload_state);
+        let prev_phase = reload_state_phase(inf.last_reload_state);
+        let clip_name_for_phase = |phase: u8, fallback_empty: bool| match phase {
+            RELOAD_PHASE_DRY => "reload_empty",
+            RELOAD_PHASE_CYCLIC_START => "reload_start",
+            RELOAD_PHASE_CYCLIC_EMPTY_START => "reload_empty_start",
+            RELOAD_PHASE_CYCLIC_LOOP => "reload_loop",
+            RELOAD_PHASE_CYCLIC_END => "reload_end",
+            RELOAD_PHASE_CYCLIC_CANCEL => "reload_cancel",
+            _ if fallback_empty => "reload_empty",
+            _ => "reload_tactical",
+        };
+        let actor_id = local_id.unwrap_or(0);
+        if cur_phase != RELOAD_PHASE_IDLE {
             inf.pending_bolt_cycle_delay_s = 0.0;
             inf.bolt_cycle_elapsed_s = None;
+            inf.reload_exit_dip_01 = 0.0;
             if inf.last_reload_state != ws.reload_state {
                 inf.reload_elapsed_s = 0.0;
-                inf.reload_is_empty = ws.reload_state == 2;
-                // Snapshot the server's duration once. Client clips and sound
+                inf.reload_is_empty =
+                    matches!(cur_phase, RELOAD_PHASE_DRY | RELOAD_PHASE_CYCLIC_EMPTY_START);
+                // Snapshot the server's stage duration once. Client clips and sound
                 // markers then advance continuously on the same render clock.
-                let clip = catalog.reload_duration(&ws.weapon_id, inf.reload_is_empty);
+                let clip_dur = catalog.reload_stage_duration(&ws.weapon_id, cur_phase);
                 let time_left = f32::from(ws.reload_remaining_ms) * 0.001;
-                inf.reload_playback_rate = if time_left >= 0.4 {
-                    (clip / time_left).clamp(0.42, 1.25)
+                let min_sync_s = if cur_phase >= RELOAD_PHASE_CYCLIC_START {
+                    0.06
+                } else {
+                    0.4
+                };
+                inf.reload_playback_rate = if time_left >= min_sync_s {
+                    (clip_dur / time_left).clamp(0.42, 1.65)
                 } else {
                     1.
                 };
+                let clip_name = clip_name_for_phase(cur_phase, inf.reload_is_empty);
+                inf.schedule_clip_foley(actor_id, &ws.weapon_id, clip_name, &catalog, true);
             } else {
                 inf.reload_elapsed_s =
                     (inf.reload_elapsed_s + dt * inf.reload_playback_rate).min(8.0);
             }
+            let clip_name = clip_name_for_phase(cur_phase, inf.reload_is_empty);
+            let target_cam = (catalog.sample_clip_camera_deg(
+                &ws.weapon_id,
+                clip_name,
+                inf.reload_elapsed_s,
+            ) * 0.52)
+                .clamp(glam::Vec3::splat(-2.4), glam::Vec3::splat(2.4));
+            let cam_alpha = 1.0 - (-dt * 18.0).exp();
+            inf.reload_cam_rot_deg = inf.reload_cam_rot_deg.lerp(target_cam, cam_alpha);
         } else {
+            if prev_phase != RELOAD_PHASE_IDLE {
+                // Cancel / completion drops any unplayed future reload cues while letting already-playing audio decay.
+                inf.reload_foley_queue.clear();
+                let prev_dur = catalog.reload_stage_duration(&ws.weapon_id, prev_phase);
+                let prev_prog = (previous / prev_dur).clamp(0.0, 1.0);
+                inf.reload_exit_dip_01 = match prev_phase {
+                    RELOAD_PHASE_CYCLIC_LOOP => 1.0,
+                    RELOAD_PHASE_CYCLIC_END | RELOAD_PHASE_CYCLIC_CANCEL => {
+                        let u = 1.0 - prev_prog;
+                        u * u * (3.0 - 2.0 * u)
+                    }
+                    _ => (prev_prog * std::f32::consts::PI).sin().powi(2),
+                };
+            }
+            inf.reload_exit_dip_01 *= (-dt * 18.0 * post_return_mult).exp();
+            if inf.reload_exit_dip_01 < 1e-4 {
+                inf.reload_exit_dip_01 = 0.0;
+            }
+            inf.reload_cam_rot_deg *= (-dt * 16.0 * post_return_mult).exp();
+            if inf.reload_cam_rot_deg.length_squared() < 1e-6 {
+                inf.reload_cam_rot_deg = glam::Vec3::ZERO;
+            }
             inf.reload_elapsed_s = 0.0;
         }
-        let cues = catalog
-            .reload_cues
-            .get(&ws.weapon_id)
-            .map(|pair| pair[usize::from(inf.reload_is_empty)].as_slice())
-            .unwrap_or_default();
-        if !cues.is_empty() && ws.reload_state != 0 {
-            let from = if inf.last_reload_state == ws.reload_state {
-                previous
-            } else {
-                -1.
-            };
-            let pistol = catalog.is_pistol(&ws.weapon_id);
-            let bolt_action = catalog.is_bolt_action(&ws.weapon_id);
-            for (at, name) in cues {
-                if *at <= from || *at > inf.reload_elapsed_s {
-                    continue;
-                }
-                let path = match name.as_str() {
-                    "mag_release" => "weapon/selector_click.ogg",
-                    "mag_out" if pistol => "weapon/pistol_mag_out.ogg",
-                    "mag_in" if pistol => "weapon/pistol_mag_in.ogg",
-                    "mag_out" => "weapon/mag_out.ogg",
-                    "mag_in" => "weapon/mag_in.ogg",
-                    "mag_slap" if pistol => "weapon/pistol_mag_slap.ogg",
-                    "bolt_back" if pistol => "weapon/pistol_slide_pull.ogg",
-                    "bolt_forward" if pistol => "weapon/pistol_slide_release.ogg",
-                    "bolt_back" if bolt_action => "weapon/awm_bolt_back.ogg",
-                    "bolt_forward" | "bolt_close" if bolt_action => "weapon/awm_bolt_close.ogg",
-                    "bolt_back" => "weapon/ak_bolt_rack.ogg",
-                    "bolt_forward" | "bolt_close" => "weapon/bolt_clack.ogg",
-                    _ => continue,
-                };
+        // Dispatch scheduled profile/clip reload cues (with peak-window offsets and per-actor/model/event alternation).
+        if cur_phase != RELOAD_PHASE_IDLE && !inf.reload_foley_queue.is_empty() {
+            let rel_t = inf.reload_elapsed_s;
+            for path in inf.collect_due_foley(rel_t, true, &catalog.sounds_root, true)
+            {
                 sound_requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                    relative_path: path,
                 });
             }
-        } else if cues.is_empty() && ws.reload_state != inf.last_reload_state {
-            let pistol = catalog.is_pistol(&ws.weapon_id);
-            // Server `RELOAD_STATE`: 0=IDLE, 1=TACTICAL, 2=DRY.
-            let sfx = match (inf.last_reload_state, ws.reload_state) {
-                (0, 1 | 2) => Some(if pistol {
-                    "weapon/pistol_mag_out.ogg"
-                } else {
-                    "weapon/mag_out.ogg"
-                }),
-                (1, 0) => Some(if pistol {
-                    "weapon/pistol_mag_in.ogg"
-                } else {
-                    "weapon/mag_in.ogg"
-                }),
-                (2, 0) => Some(if pistol {
-                    "weapon/pistol_slide_release.ogg"
-                } else {
-                    "weapon/ak_bolt_rack.ogg"
-                }),
+        } else if ws.reload_state != inf.last_reload_state
+            && inf.reload_foley_queue.is_empty()
+            && catalog
+                .clip_cues(&ws.weapon_id, clip_name_for_phase(cur_phase, inf.reload_is_empty))
+                .is_empty()
+        {
+            // Fallback only when the clip has no authored sound_effects cues; check weapon profile bank first
+            // (e.g. reload_start/reload_end/reload_cancel on cyclic shotguns) before legacy defaults.
+            let phase_event = match cur_phase {
+                RELOAD_PHASE_CYCLIC_START | RELOAD_PHASE_CYCLIC_EMPTY_START => Some("reload_start"),
+                RELOAD_PHASE_CYCLIC_LOOP => Some("shell_in"),
+                RELOAD_PHASE_CYCLIC_END => Some("reload_end"),
+                RELOAD_PHASE_CYCLIC_CANCEL => Some("reload_cancel"),
                 _ => None,
             };
-            if let Some(path) = sfx {
+            let profile_sfx = phase_event.and_then(|ev| {
+                let bank = catalog.foley_event_bank(&ws.weapon_id, ev)?;
+                let key = (actor_id, ws.weapon_id.clone(), ev.to_owned());
+                let counter = inf.foley_rr_counters.entry(key).or_insert(0);
+                let idx = *counter % bank.variants.len();
+                *counter = counter.wrapping_add(1);
+                let path = bank.variants[idx].file.clone();
+                if catalog.sounds_root.join(&path).is_file() {
+                    Some(path)
+                } else {
+                    if inf.missing_foley_warned.insert(path.clone()) {
+                        tracing::warn!(path = %path, event = ev, "missing weapon foley audio asset; skipping event");
+                    }
+                    None
+                }
+            });
+            if let Some(path) = profile_sfx {
                 sound_requests.write(PlaySoundRequest {
-                    relative_path: path.to_owned(),
+                    relative_path: path,
                 });
+            } else if phase_event.is_none()
+                || catalog
+                    .foley_event_bank(&ws.weapon_id, phase_event.unwrap_or(""))
+                    .is_none()
+            {
+                let pistol = catalog.is_pistol(&ws.weapon_id);
+                let sfx = match (prev_phase, cur_phase) {
+                    (0, 1 | 2) => Some(if pistol {
+                        "weapon/pistol_mag_out.ogg"
+                    } else {
+                        "weapon/mag_out.ogg"
+                    }),
+                    (1, 0) => Some(if pistol {
+                        "weapon/pistol_mag_in.ogg"
+                    } else {
+                        "weapon/mag_in.ogg"
+                    }),
+                    (2, 0) => Some(if pistol {
+                        "weapon/pistol_slide_release.ogg"
+                    } else {
+                        "weapon/ak_bolt_rack.ogg"
+                    }),
+                    (_, RELOAD_PHASE_CYCLIC_START) => Some("weapon/tarkov_m4_draw.ogg"),
+                    (_, RELOAD_PHASE_CYCLIC_EMPTY_START) => Some("weapon/awm_bolt_back.ogg"),
+                    (_, RELOAD_PHASE_CYCLIC_LOOP) => Some("weapon/mag_load_click.ogg"),
+                    (_, RELOAD_PHASE_CYCLIC_END | RELOAD_PHASE_CYCLIC_CANCEL) => {
+                        Some("weapon/awm_bolt_close.ogg")
+                    }
+                    _ => None,
+                };
+                if let Some(path) = sfx {
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: path.to_owned(),
+                    });
+                }
+            }
+        }
+        // Dispatch due non-reload action cues (e.g., s0_rift pump cues rift_a / rift_b on fire / fire_ads / fire_last_round).
+        if !inf.action_foley_queue.is_empty() {
+            let fire_t = inf.fire_anim_s;
+            for path in inf.collect_due_foley(fire_t, false, &catalog.sounds_root, true) {
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: path,
+                });
+            }
+            if inf.fire_anim_s >= 0.45 {
+                inf.action_foley_queue.clear();
             }
         }
         inf.last_reload_state = ws.reload_state;
@@ -820,6 +1011,17 @@ pub fn poll_infantry_controls(
         inf.last_weapon_id.clear();
         inf.last_reload_state = 0;
         inf.reload_elapsed_s = 0.0;
+        inf.reload_foley_queue.clear();
+        inf.action_foley_queue.clear();
+        inf.fire_anim_is_last_round = false;
+        inf.reload_exit_dip_01 *= (-dt * 18.0).exp();
+        if inf.reload_exit_dip_01 < 1e-4 {
+            inf.reload_exit_dip_01 = 0.0;
+        }
+        inf.reload_cam_rot_deg *= (-dt * 16.0).exp();
+        if inf.reload_cam_rot_deg.length_squared() < 1e-6 {
+            inf.reload_cam_rot_deg = glam::Vec3::ZERO;
+        }
         inf.pending_bolt_cycle_delay_s = 0.0;
         inf.bolt_cycle_elapsed_s = None;
         inf.pending_bolt_casing_eject = false;
@@ -1202,7 +1404,17 @@ pub fn poll_infantry_controls(
         })
         .map(|(tf, _)| [tf.rotation.yaw(), tf.rotation.pitch()]);
     look_lag.compensate_recoil(std::mem::take(&mut inf.recoil_look_delta_deg));
-    let [yaw_lag, pitch_lag] = look_lag.update(look, time.delta_secs());
+    let zoom_comp = if inf.ads_progress_01 > 0.01 && inf.active_fov_deg > 1.0 {
+        (1.0 / super::camera::zoom_ratio(70.0, inf.active_fov_deg)).clamp(1.0, 4.5)
+    } else {
+        1.0
+    };
+    let [yaw_lag, pitch_lag] = look_lag.update_with_zoom(
+        look,
+        time.delta_secs(),
+        active_feel.turn_inertia_mult,
+        zoom_comp,
+    );
     inf.sway_lag_yaw_deg = yaw_lag;
     inf.sway_lag_pitch_deg = pitch_lag;
     inf.sway_lag_roll_deg = look_lag.bank();
@@ -1244,7 +1456,13 @@ pub fn poll_infantry_controls(
         0.
     };
     let run = inf.qa.force_sprint || (sprinting && inf.stance == PlayerStance::Standing);
-    super::camera::advance_gait(&mut inf, speed, run, dt);
+    super::camera::advance_gait_scaled(
+        &mut inf,
+        speed,
+        run,
+        dt,
+        active_feel.pose_transition_mult,
+    );
 
     let strafe_input = if interactive {
         (if keys.pressed(KeyCode::KeyD) {
@@ -1345,6 +1563,58 @@ pub fn poll_infantry_controls(
     let target_vlag = (-vy_now * 0.0075).clamp(-0.055, 0.055);
     inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
 
+    // Honest 3D ADS sight wobble driven by the shared server `WeaponDispersionModel`
+    // (stationary fresh ADS evaluates to 0.0; moving, airborne, landing, or fatigued sways proportionally).
+    let active_class = active_ws
+        .as_ref()
+        .and_then(|ws| catalog.weapon_def(&ws.weapon_id))
+        .map_or(WeaponClass::Rifle, |w| w.weapon_class);
+    let horiz_speed_mps = inf
+        .preview_speed()
+        .unwrap_or_else(|| velocity.x.hypot(velocity.z));
+    let sprint_out_s = if run {
+        sprint_out_duration_s(active_class)
+    } else {
+        inf.sprint_blend_01.clamp(0.0, 1.0) * sprint_out_duration_s(active_class)
+    };
+    let arm_stamina_01 = world_state
+        .local_stamina
+        .map_or(1.0, |s| f32::from(s.arm_stamina_q) / 255.0);
+    let disp_out = WeaponDispersionModel::evaluate(&WeaponDispersionInput {
+        weapon_class: active_class,
+        base_moa: 0.0,
+        heat_01: active_ws
+            .as_ref()
+            .map_or(0.0, |ws| f32::from(ws.heat_q) / 255.0),
+        ads_01: inf.ads_progress_01,
+        speed_mps: horiz_speed_mps,
+        stance: inf.stance,
+        mounted: inf.mounted,
+        steady_ground_ticks: if on_ground_now && inf.air_blend_01 < 0.15 {
+            4
+        } else {
+            0
+        },
+        sprint_out_remaining_s: sprint_out_s,
+        landing_shock_01: inf.landing_pulse_01.clamp(0.0, 1.0),
+        rapid_bloom_01: (1.0 - (inf.fire_anim_s / 0.35).clamp(0.0, 1.0)) * 0.45,
+        hipfire_spread_mult: 1.0,
+        laser_active: false,
+        arm_injury_mult: inf.med_aim_sway_mult.clamp(1.0, 2.5),
+        stamina_01: arm_stamina_01,
+    });
+    let wobble_rate = if disp_out.ads_wobble_01 > inf.ads_wobble_01 {
+        14.0
+    } else {
+        7.5
+    };
+    inf.ads_wobble_01 = (inf.ads_wobble_01
+        + (disp_out.ads_wobble_01 - inf.ads_wobble_01) * (1.0 - (-wobble_rate * dt).exp()))
+    .clamp(0.0, 1.0);
+    if inf.ads_wobble_01 < 1e-4 {
+        inf.ads_wobble_01 = 0.0;
+    }
+
     // Wall obstruction 3-ray probe + exponential smoothing (no abrupt snapping).
     let target_obstruction = if let (Some((ptf, _)), Some(ws), Some(cols), Some(blks)) = (
         player_info,
@@ -1417,12 +1687,13 @@ pub fn poll_infantry_controls(
         .filter(|v| v.is_finite())
         .unwrap_or(1.0)
         .clamp(0.35, 1.0);
+    let pose_trans_mult = active_feel.pose_transition_mult.clamp(0.4, 2.5);
     let ads_dur = active_ws
         .as_ref()
         .and_then(|ws| catalog.attachment_def(&ws.equipped_attachments[0]))
         .map(|a| (0.22 * a.ads_time_mult).max(0.10))
         .unwrap_or(0.22)
-        / arm_ads_mult;
+        / (arm_ads_mult * pose_trans_mult);
     if want_ads {
         inf.ads_progress_01 = (inf.ads_progress_01 + dt / ads_dur).min(1.0);
     } else {
@@ -1972,10 +2243,26 @@ pub fn poll_infantry_controls(
                 .and_then(|j| u32::try_from(j.player_id).ok())
                 .and_then(|pid| world_state.player_stances.get(&pid))
                 .is_some_and(|s| s.crawling);
+            let cur_reload_phase = reload_state_phase(ws.reload_state);
+            let cyclic_interruptible = matches!(
+                cur_reload_phase,
+                RELOAD_PHASE_CYCLIC_START
+                    | RELOAD_PHASE_CYCLIC_EMPTY_START
+                    | RELOAD_PHASE_CYCLIC_LOOP
+            );
+            if buttons.just_pressed(MouseButton::Left) && cyclic_interruptible {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                        action: 1, // ACTION_RELOAD_CANCEL
+                        preferred_mag_slot: -1,
+                    }),
+                );
+            }
             if trigger_fire
                 && inf.fire_cooldown_s <= 0.0
                 && inf.stow_remaining_s <= 0.0
-                && inf.draw_elapsed_s >= 0.70
+                && inf.draw_elapsed_s >= draw_ready_s
                 && !reloading
                 && !server_crawling
                 && let Some((ptf, _)) = player_info
@@ -2030,7 +2317,24 @@ pub fn poll_infantry_controls(
                         .filter(|v| v.is_finite())
                         .unwrap_or(1.0)
                         .clamp(1.0, 2.5);
+                    inf.fire_anim_is_last_round = ws.mag_count == 0;
                     inf.trigger_recoil_kick_ex(&ws.weapon_id, &catalog, arm_recoil_mult, suppressed);
+                    let fire_clip = if inf.fire_anim_is_last_round
+                        && catalog.has_clip(&ws.weapon_id, "fire_last_round")
+                    {
+                        "fire_last_round"
+                    } else if inf.ads_progress_01 > 0.5 {
+                        "fire_ads"
+                    } else {
+                        "fire"
+                    };
+                    inf.schedule_clip_foley(
+                        local_id.unwrap_or(0),
+                        &ws.weapon_id,
+                        fire_clip,
+                        &catalog,
+                        false,
+                    );
                     if catalog.is_bolt_action(&ws.weapon_id)
                         && (ws.mag_count > 0 || ws.chamber_ammo_id != 0)
                     {
@@ -2061,13 +2365,13 @@ pub fn poll_infantry_controls(
     // Evaluate 1P viewmodel pose for rendering.
     let action = reloading
         || inf.stow_remaining_s > 0.0
-        || inf.draw_elapsed_s < 0.70
+        || inf.draw_elapsed_s < draw_ready_s
         || inf.inspect_elapsed_s.is_some()
         || inf.bolt_cycle_elapsed_s.is_some()
         || inf.pending_bolt_cycle_delay_s > 0.0
-        || inf.fire_anim_s < 0.32
+        || inf.fire_anim_s < 0.36
         || (interactive && buttons.pressed(MouseButton::Left));
-    inf.blend_carry(action, dt);
+    inf.blend_carry_scaled(action, dt, pose_trans_mult);
     if let Some(ref ws) = active_ws {
         let mut pose = compute_viewmodel_pose(
             &ws.weapon_id,
@@ -2098,13 +2402,13 @@ pub fn sync_infantry_visuals_and_fx(
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
     mut inf: ResMut<InfantryControlState>,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
+    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
     joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut render_cfg: ResMut<Sector0RenderConfig>,
+    mut atm: Option<ResMut<Sector0AtmosphereState>>,
     mut hud_vis: Option<ResMut<HudVisibility>>,
     live_muzzle: Option<Res<crate::render::viewmodel_pass::LiveMuzzlePoseShare>>,
     mut owned_nvg: Local<bool>,
@@ -2112,6 +2416,9 @@ pub fn sync_infantry_visuals_and_fx(
     if vehicle_ctrl.is_seated() {
         lights.infantry_flashlight = None;
         render_cfg.scope_dof_strength = 0.0;
+        if let Some(a) = atm.as_deref_mut() {
+            a.heat_shimmer_01 = 0.0;
+        }
         inf.crosshair_hidden_by_infantry = false;
         *owned_nvg = false;
         return;
@@ -2280,6 +2587,21 @@ pub fn sync_infantry_visuals_and_fx(
     } else {
         0.0
     };
+    if let Some(a) = atm.as_deref_mut() {
+        a.heat_shimmer_01 = if first_person
+            && let Some(ws) = active_ws
+        {
+            let local_heat = if inf.recoil.heat_01.is_finite() {
+                inf.recoil.heat_01.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let heat_01 = (f32::from(ws.heat_q) / 255.0).max(local_heat).clamp(0.0, 1.0);
+            ((heat_01 - 0.45) / 0.55).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
 
     // 3. Medical FX bridge (desaturation + pain concussion from live or QA preview medical state).
     let med = inf
@@ -2306,15 +2628,126 @@ pub fn sync_infantry_visuals_and_fx(
 #[allow(clippy::too_many_arguments)]
 pub fn handle_infantry_server_events(
     mut events: MessageReader<Sector0ServerEvent>,
+    mut flybys: MessageReader<crate::tactical::physics::BulletFlybyEvent>,
+    mut blast_arrivals: Option<MessageReader<BlastWaveArrivalEvent>>,
     mut sounds: MessageWriter<PlaySoundRequest>,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
+    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
     joined: Query<&JoinedGame>,
+    player_q: Query<&PhysicsTransform, With<Player>>,
+    vehicle_ctrl: Option<Res<VehicleControlState>>,
     mut inf: ResMut<InfantryControlState>,
+    mut phys: Option<ResMut<crate::tactical::physics::SecondaryPhysicsState>>,
+    mut atm: Option<ResMut<Sector0AtmosphereState>>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut decals: ResMut<Sector0DecalStore>,
     mut lights: ResMut<Sector0DynamicLights>,
 ) {
+    let local_pid = joined.iter().next().and_then(|j| u32::try_from(j.player_id).ok());
+    let is_seated = vehicle_ctrl
+        .as_deref()
+        .is_some_and(VehicleControlState::is_seated);
+    let listener_pose = player_q.iter().next().map(|ptf| {
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+            ptf.translation.z,
+        );
+        (eye, ptf.rotation.yaw())
+    });
+    for fb in flybys.read() {
+        let max_r = if fb.supersonic { 9.5 } else { 4.8 };
+        let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(0.85);
+        let side = listener_pose.map_or(1.0, |(eye, yaw_deg)| {
+            listener_relative_side_sign(eye, yaw_deg, fb.pos)
+        });
+        inf.flinch_pitch_deg += (0.55 + 1.65 * prox) * if fb.supersonic { 1.0 } else { 0.65 };
+        inf.flinch_roll_deg += (0.95 + 2.30 * prox) * side;
+    }
+    if !is_seated
+        && let Some(ref mut blast_reader) = blast_arrivals
+    {
+        for bw in blast_reader.read() {
+            if !bw.origin.iter().all(|v| v.is_finite())
+                || !bw.kpa.is_finite()
+                || !bw.concussion.is_finite()
+            {
+                continue;
+            }
+            let (eye, yaw_deg) = listener_pose.unwrap_or((DVec3::ZERO, 0.0));
+            let (pitch_k, roll_k, yaw_k) = compute_blast_camera_flinch_deg(
+                eye,
+                yaw_deg,
+                bw.origin,
+                bw.kpa,
+                bw.concussion,
+            );
+            inf.flinch_pitch_deg = (inf.flinch_pitch_deg + pitch_k).clamp(-16.0, 16.0);
+            inf.flinch_roll_deg = (inf.flinch_roll_deg + roll_k).clamp(-18.0, 18.0);
+            inf.flinch_yaw_deg = (inf.flinch_yaw_deg + yaw_k).clamp(-12.0, 12.0);
+
+            let s = bw
+                .concussion
+                .clamp(0.0, 1.0)
+                .max((bw.kpa / 18.0).clamp(0.0, 1.0))
+                .clamp(0.08, 1.0);
+            let roll_sign = if roll_k.abs() > 1e-3 {
+                roll_k.signum()
+            } else {
+                1.0
+            };
+            // Physical weapon jolt & recoil-spring kick from arriving shockwave.
+            inf.recoil.spring_pitch_vel += 52.0 * s;
+            inf.recoil.spring_roll_vel += 80.0 * s * roll_sign;
+            inf.recoil.spring_z_vel += 0.34 * s;
+            inf.recoil.camera_shock_roll_vel += 38.0 * s * roll_sign;
+            inf.landing_dip_vel -= 0.42 * s;
+            inf.fov_punch_deg = (inf.fov_punch_deg + 2.6 * s).clamp(-4.0, 6.0);
+
+            if bw.kpa > 1.5
+                && let Some(p) = phys.as_deref_mut()
+            {
+                p.hit_shock_01 = (p.hit_shock_01 + 0.16 + 0.38 * s).clamp(0.0, 1.0);
+            }
+
+            let dist = eye.distance(DVec3::from_array(bw.origin)) as f32;
+            if dist.is_finite()
+                && dist <= 28.0
+                && bw.kpa > 1.5
+                && let Some(a) = atm.as_deref_mut()
+            {
+                let outdoors = columns
+                    .as_deref()
+                    .zip(blocks.as_deref())
+                    .is_none_or(|(cols, blks)| {
+                        let bx = eye.x.floor() as i32;
+                        let by = eye.y.floor() as i32;
+                        let bz = eye.z.floor() as i32;
+                        (1..=6).all(|dy| !is_solid_voxel(cols, blks, bx, by + dy, bz))
+                    });
+                if outdoors {
+                    let surf = crate::render::vfx_pass::gunfire::sample_impact_surface(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        bw.origin,
+                        [0.0, 1.0, 0.0],
+                        a.wetness,
+                        a.rain_level,
+                        a.snow_cover,
+                    );
+                    let surface_kind = if bw.tnt_eq_kg >= 8.0 && dist < 10.0 {
+                        3.0 // close heavy blast soot
+                    } else {
+                        impact_surface_to_visor_dirt_kind(surf)
+                    };
+                    let prox = (1.0 - dist / 28.0).clamp(0.0, 1.0);
+                    let strength = (0.28 + 0.68 * (prox * 0.65 + s * 0.35)).clamp(0.20, 0.95);
+                    let seed = ((bw.origin[0].abs() * 13.7 + bw.origin[2].abs() * 29.3) as f32)
+                        .rem_euclid(1024.0);
+                    a.push_visor_dirt(strength, surface_kind, seed);
+                }
+            }
+        }
+    }
     for ev in events.read() {
         match &ev.message {
             ServerMessage::PlayerBodyAnimSync(s)
@@ -2494,7 +2927,21 @@ pub fn handle_infantry_server_events(
                         }
                         spawn_material_impact_vfx(&mut vfx, imp.pos, n, imp.material_class);
                     }
+                    if imp.material_class != 8
+                        && imp.material_class != sector0_weapons::VoxelMaterialClass::Foliage.wire_tag()
+                        && let Some((eye, _)) = listener_pose
+                        && eye.distance_squared(DVec3::from_array(imp.pos)) <= 3.5 * 3.5
+                    {
+                        vfx.spawn_close_wall_dust(
+                            imp.pos,
+                            imp.normal,
+                            imp.material_class,
+                            columns.as_deref(),
+                            blocks.as_deref(),
+                        );
+                    }
                     if imp.penetrated
+                        && imp.material_class != sector0_weapons::VoxelMaterialClass::Foliage.wire_tag()
                         && let Some(exit) = imp.exit_pos
                         && exit.iter().all(|v| v.is_finite())
                     {
@@ -2572,13 +3019,64 @@ pub fn handle_infantry_server_events(
                         soft_fade: 0.45,
                     });
                 }
-                if ai.body_zone == 0
-                    && joined
-                        .iter()
-                        .any(|j| u32::try_from(j.player_id).ok() == Some(ai.target_entity_id))
-                {
-                    inf.flinch_pitch_deg += 2.2;
-                    inf.flinch_roll_deg += 2.8 * if n.x >= 0.0 { 1.0 } else { -1.0 };
+                if local_pid == Some(ai.target_entity_id) {
+                    let side = if n.x >= 0.0 { 1.0 } else { -1.0 };
+                    match ai.body_zone {
+                        0 => {
+                            // Helmet impact/ricochet: hard head snap + ringing concussion + tunnel shock.
+                            inf.flinch_pitch_deg += 3.8;
+                            inf.flinch_roll_deg += 4.8 * side;
+                            if let Some(p) = phys.as_deref_mut() {
+                                p.trigger_combat_shock(0.68, 0.50, 3.8);
+                            }
+                        }
+                        1 | 2 => {
+                            // Plate carrier / abdomen armor stop: chest punch & brief breath-knock tunnel.
+                            inf.flinch_pitch_deg += 2.2;
+                            inf.flinch_roll_deg += 2.4 * side;
+                            if let Some(p) = phys.as_deref_mut() {
+                                p.trigger_combat_shock(0.45, 0.16, 1.4);
+                            }
+                        }
+                        _ => {
+                            inf.flinch_pitch_deg += 1.2;
+                            inf.flinch_roll_deg += 1.4 * side;
+                            if let Some(p) = phys.as_deref_mut() {
+                                p.trigger_combat_shock(0.25, 0.0, 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+            ServerMessage::PlayerImpactCue {
+                entity_id,
+                zone,
+                side,
+                ..
+            } if local_pid == Some(*entity_id) => {
+                let roll_sign = if *side % 2 == 0 { 1.0 } else { -1.0 };
+                match zone {
+                    sector0_protocol::BodyZone::Head => {
+                        inf.flinch_pitch_deg += 5.5;
+                        inf.flinch_roll_deg += 6.5 * roll_sign;
+                        if let Some(p) = phys.as_deref_mut() {
+                            p.trigger_combat_shock(0.88, 0.62, 4.5);
+                        }
+                    }
+                    sector0_protocol::BodyZone::Thorax | sector0_protocol::BodyZone::Stomach => {
+                        inf.flinch_pitch_deg += 3.0;
+                        inf.flinch_roll_deg += 3.4 * roll_sign;
+                        if let Some(p) = phys.as_deref_mut() {
+                            p.trigger_combat_shock(0.58, 0.22, 1.8);
+                        }
+                    }
+                    _ => {
+                        inf.flinch_pitch_deg += 1.6;
+                        inf.flinch_roll_deg += 2.0 * roll_sign;
+                        if let Some(p) = phys.as_deref_mut() {
+                            p.trigger_combat_shock(0.32, 0.0, 0.0);
+                        }
+                    }
                 }
             }
             ServerMessage::WeaponBulletBounce(bounce) => {
@@ -2669,6 +3167,11 @@ pub fn handle_infantry_server_events(
                 inf.flinch_roll_deg += 6.0 * s * if fl.dir[0] >= 0.0 { 1.0 } else { -1.0 };
                 if fl.cancel_ads {
                     inf.ads_progress_01 = 0.0;
+                }
+                if let Some(p) = phys.as_deref_mut() {
+                    let shock = (0.32 + 0.56 * s).clamp(0.0, 1.0);
+                    let conc = if s >= 0.72 { (s - 0.32).clamp(0.35, 0.72) } else { 0.0 };
+                    p.trigger_combat_shock(shock, conc, 3.0 + 2.5 * s);
                 }
             }
             _ => {}
@@ -2816,25 +3319,38 @@ fn spawn_material_impact_vfx(vfx: &mut Sector0VfxPool, pos: [f64; 3], n: Vec3, m
                 vfx.push(part);
             }
         }
-        // Foliage: green leaf chips.
+        // Foliage (tree leaves / bushes): subtle fluttering leaf flecks, never chunky block-break cubes.
         Some(Foliage) => {
-            for i in 0..7 {
-                let a = (i as f32) * 1.7;
-                let vel = n * 1.4 + (t1 * a.cos() + t2 * a.sin()) * 1.6 + Vec3::Y * 0.8;
+            for i in 0..3 {
+                let a = (i as f32) * 2.1 + vfx.next_rand() * 1.4;
+                let vel = n * (0.45 + vfx.next_rand() * 0.55)
+                    + (t1 * a.cos() + t2 * a.sin()) * (0.55 + vfx.next_rand() * 0.65)
+                    + Vec3::Y * (0.25 + vfx.next_rand() * 0.35);
+                let size = 0.017 + vfx.next_rand() * 0.008;
+                let lifetime = 0.28 + vfx.next_rand() * 0.16;
+                let color_hdr = if i == 0 {
+                    [0.16, 0.34, 0.12]
+                } else {
+                    [
+                        0.14 + vfx.next_rand() * 0.05,
+                        0.28 + vfx.next_rand() * 0.09,
+                        0.10,
+                    ]
+                };
                 vfx.push(Particle {
                     pos_world: pos,
                     vel: vel.to_array(),
-                    size: 0.055,
+                    size,
                     grow_rate: 0.0,
-                    color_hdr: [0.16, 0.34, 0.12],
-                    alpha: 0.92,
+                    color_hdr,
+                    alpha: 0.78,
                     kind: ParticleKind::VoxelClod,
                     rot_rad: a,
-                    gravity: 4.5,
-                    drag: 1.8,
+                    gravity: 2.4,
+                    drag: 3.4,
                     age: 0.0,
-                    lifetime: 0.65,
-                    soft_fade: 0.1,
+                    lifetime,
+                    soft_fade: 0.12,
                 });
             }
         }
@@ -3420,9 +3936,11 @@ pub fn apply_infantry_camera_effects(
             .as_ref()
             .map(ActiveParkourAction::camera_angles_deg)
             .unwrap_or((0.0, 0.0));
+        let reload_cam_scale = 1.0 - 0.55 * ads_t;
         let extra_pitch = pk_pitch
             + inf.flinch_pitch_deg
             + inf.cam_pitch_kick_deg * (1.0 - 0.45 * ads_t)
+            + inf.reload_cam_rot_deg.x * reload_cam_scale
             + step_pitch
             + (25. - pitch).clamp(0., 25.) * brace
             + treat_pitch;
@@ -3435,17 +3953,20 @@ pub fn apply_infantry_camera_effects(
             .map_or(0.0, |_| -9.5);
         let extra_roll_rad = (pk_roll
             + inf.flinch_roll_deg
+            + inf.reload_cam_rot_deg.z * reload_cam_scale
             + step_roll
             + downed_roll_deg
             + inf.recoil.camera_shock_roll_deg * 1.35)
             .to_radians();
+        let extra_yaw = inf.flinch_yaw_deg;
         if extra_pitch.abs() > 1e-3
+            || extra_yaw.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
             || d_pitch.abs() > 1e-4
             || d_yaw.abs() > 1e-4
         {
             let final_pitch = (pitch + extra_pitch).clamp(-89.0, 89.0);
-            tf.rotation = mc_orientation(yaw, final_pitch, extra_roll_rad);
+            tf.rotation = mc_orientation(yaw + extra_yaw, final_pitch, extra_roll_rad);
         }
         tf.rotation *= Quat::from_array(turn.to_array());
         if let Some(action) = &inf.parkour
@@ -3468,7 +3989,7 @@ pub fn apply_infantry_camera_effects(
 }
 
 pub fn register_infantry_camera(app: &mut App) {
-    app.add_systems(
+    app.add_message::<BlastWaveArrivalEvent>().add_systems(
         PostUpdate,
         apply_infantry_camera_effects
             .after(TransformSystems::Propagate)
@@ -3556,5 +4077,60 @@ mod medical_input_tests {
             );
         }
         assert!(poll(&mut input, true, false, true, key).is_none());
+    }
+
+    #[test]
+    fn flyby_side_sign_flips_cleanly_between_left_and_right_pass() {
+        let eye = DVec3::new(10.0, 65.62, -4.0);
+        // Yaw 0° looks South (+Z); right is -X, left is +X.
+        assert_eq!(
+            listener_relative_side_sign(eye, 0.0, eye + DVec3::new(-2.0, 0.0, 1.0)),
+            1.0
+        );
+        assert_eq!(
+            listener_relative_side_sign(eye, 0.0, eye + DVec3::new(2.0, 0.0, 1.0)),
+            -1.0
+        );
+        // Yaw 180° looks North (-Z); right is +X, left is -X.
+        assert_eq!(
+            listener_relative_side_sign(eye, 180.0, eye + DVec3::new(2.0, 0.0, -1.0)),
+            1.0
+        );
+        assert_eq!(
+            listener_relative_side_sign(eye, 180.0, eye + DVec3::new(-2.0, 0.0, -1.0)),
+            -1.0
+        );
+        // Yaw -90° looks East (+X); right is +Z, left is -Z.
+        assert_eq!(
+            listener_relative_side_sign(eye, -90.0, eye + DVec3::new(1.0, 0.0, 2.0)),
+            1.0
+        );
+        assert_eq!(
+            listener_relative_side_sign(eye, -90.0, eye + DVec3::new(1.0, 0.0, -2.0)),
+            -1.0
+        );
+        // Degenerate / NaN inputs fall back cleanly to +1.0.
+        assert_eq!(listener_relative_side_sign(eye, 0.0, eye), 1.0);
+        assert_eq!(
+            listener_relative_side_sign(eye, f32::NAN, DVec3::splat(f64::NAN)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn blast_camera_flinch_is_directional_and_finite() {
+        let eye = DVec3::new(0.0, 65.62, 0.0);
+        // Yaw 0° faces +Z; right is -X, left is +X.
+        let (pr, rr, yr) = compute_blast_camera_flinch_deg(eye, 0.0, [-8.0, 65.0, 0.0], 12.0, 0.6);
+        let (pl, rl, yl) = compute_blast_camera_flinch_deg(eye, 0.0, [8.0, 65.0, 0.0], 12.0, 0.6);
+        assert!(pr.is_finite() && rr.is_finite() && yr.is_finite());
+        assert!(pl.is_finite() && rl.is_finite() && yl.is_finite());
+        assert!(rr > 1.0 && rl < -1.0, "roll must flip left vs right: rr={rr}, rl={rl}");
+        assert!(yr < -0.5 && yl > 0.5, "yaw must push away from blast: yr={yr}, yl={yl}");
+
+        // Frontal vs rear blast pitches opposite ways (front snaps up/back, rear snaps forward).
+        let (pf, _, _) = compute_blast_camera_flinch_deg(eye, 0.0, [0.0, 65.0, 10.0], 12.0, 0.6);
+        let (pb, _, _) = compute_blast_camera_flinch_deg(eye, 0.0, [0.0, 65.0, -10.0], 12.0, 0.6);
+        assert!(pf < 0.0 && pb > 0.0, "front={pf} rear={pb}");
     }
 }

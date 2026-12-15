@@ -235,7 +235,7 @@ final class SmallArmsAcousticsTest {
 
 	@Test
 	void allWeaponAndPlayerSoundEventsMatchSoundsJsonOneToOne() throws IOException {
-		assertEquals(118, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
+		assertEquals(198, Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS.size());
 		Set<String> registeredPaths = new HashSet<>();
 		for (SoundEvent ev : Sector0AudioEngine.WEAPON_AND_PLAYER_SOUNDS) {
 			assertNotNull(ev);
@@ -252,7 +252,7 @@ final class SmallArmsAcousticsTest {
 					jsonWeaponPlayerKeys.add(key);
 				}
 			}
-			assertEquals(118, jsonWeaponPlayerKeys.size(), "expected 118 weapon.*/player.*/gear.* keys in sounds.json");
+			assertEquals(198, jsonWeaponPlayerKeys.size(), "expected 198 weapon.*/player.*/gear.* keys in sounds.json");
 			assertEquals(jsonWeaponPlayerKeys, registeredPaths, "registered SoundEvents must match sounds.json 1:1");
 		}
 
@@ -262,6 +262,10 @@ final class SmallArmsAcousticsTest {
 		assertEquals(Sector0AudioEngine.WEAPON_SVDS_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(3, true, false));
 		assertEquals(Sector0AudioEngine.WEAPON_GLOCK17_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(4, true, false));
 		assertEquals(Sector0AudioEngine.WEAPON_DEAGLE_SHOT_1P, Sector0AudioEngine.selectWeaponShotSound(5, true, false));
+		assertEquals(
+			Sector0AudioEngine.TARKOV_ART09_SOUNDS.get("weapon.tarkov_art09_shotgun_shot_1p_1"),
+			Sector0AudioEngine.selectWeaponShotSound(6, true, false)
+		);
 		assertNotNull(Sector0AudioEngine.selectSmallArmsCasingBounceSound(12.7f));
 	}
 
@@ -315,5 +319,32 @@ final class SmallArmsAcousticsTest {
 		assertFalse(RoomAcousticsSolver.shouldApplyIndoorReverb(MedicalAudioController.VOICE_HEARTBEAT.location()));
 		assertTrue(RoomAcousticsSolver.isOwnCloseRifleShot(Sector0AudioEngine.WEAPON_AK12_SHOT_NEAR.location(), true));
 		assertFalse(RoomAcousticsSolver.isOwnCloseRifleShot(Sector0AudioEngine.WEAPON_AK12_SHOT_NEAR.location(), false));
+	}
+
+	@Test
+	void weaponFoleyBankLoadsAllArt09WeaponsAlternatesPerActorAndClampsPeakOffsets() {
+		var bank = com.sector0.client.weapon.WeaponFoleyBank.shared();
+		for (String id : java.util.List.of(
+			"ak12_2023", "m4a1_block2", "svds", "awm_338",
+			"s0_storm", "s0_cinder", "s0_slate", "s0_ember", "s0_dune", "s0_ochre"
+		)) {
+			assertTrue(bank.hasEvent(id, "mag_out"), "missing mag_out for " + id);
+			assertTrue(bank.hasEvent(id, "mag_in"), "missing mag_in for " + id);
+			assertTrue(bank.hasEvent(id, "mag_slap"), "missing mag_slap for " + id);
+		}
+		for (String id : java.util.List.of("s0_nocturne", "s0_taiga", "s0_rift")) {
+			assertTrue(bank.hasEvent(id, "shell_in"), "missing shell_in for " + id);
+		}
+		assertTrue(bank.hasEvent("s0_rift", "rift_a"));
+		assertTrue(bank.hasEvent("s0_rift", "rift_b"));
+
+		var first = bank.selectNext(77, "s0_rift", "rift_a").orElseThrow();
+		var second = bank.selectNext(77, "s0_rift", "rift_a").orElseThrow();
+		var otherActor = bank.selectNext(88, "s0_rift", "rift_a").orElseThrow();
+		assertFalse(first.soundEvent().equals(second.soundEvent()), "adjacent takes for same actor must alternate");
+		assertEquals(first.soundEvent(), otherActor.soundEvent(), "round-robin counter must be scoped per actor");
+		assertNotNull(Sector0AudioEngine.TARKOV_ART09_SOUNDS.get(first.soundEvent()));
+		assertEquals(0.0f, com.sector0.client.weapon.WeaponFoleyBank.computeStartSec(0.02f, -0.09f), 1e-6f);
+		assertEquals(0.24f, com.sector0.client.weapon.WeaponFoleyBank.computeStartSec(0.20f, 0.04f), 1e-6f);
 	}
 }

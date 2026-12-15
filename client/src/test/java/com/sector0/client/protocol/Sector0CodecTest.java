@@ -2338,4 +2338,26 @@ class Sector0CodecTest {
 		frame[23] = 55;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(frame));
 	}
+
+	@Test
+	void cyclicReloadPhaseAndCycleMatchRustWireParity() throws Exception {
+		int packed = Sector0Messages.packReloadState(Sector0Messages.RELOAD_PHASE_CYCLIC_LOOP, 5);
+		assertEquals(Sector0Messages.RELOAD_PHASE_CYCLIC_LOOP, Sector0Messages.reloadStatePhase(packed));
+		assertEquals(5, Sector0Messages.reloadStateCycle(packed));
+		assertEquals(0, Sector0Messages.packReloadState(Sector0Messages.RELOAD_PHASE_IDLE, 0));
+		assertEquals(1, Sector0Messages.packReloadState(Sector0Messages.RELOAD_PHASE_TACTICAL, 0));
+		assertEquals(2, Sector0Messages.packReloadState(Sector0Messages.RELOAD_PHASE_DRY, 0));
+
+		int flags = Sector0Messages.packBodyActionCycle(
+			Sector0Messages.BODY_FLAG_CROUCHING | Sector0Messages.BODY_FLAG_MOVING, 5
+		);
+		assertEquals(5, Sector0Messages.unpackBodyActionCycle(flags));
+		PlayerBodyAnimSync cyclicBody = new PlayerBodyAnimSync(
+			99, flags, Sector0Messages.BODY_ACTION_RELOAD_LOOP, 140, (byte) 0, (byte) 0, 0, 3
+		);
+		byte[] bytes = Sector0Codec.encodeServer(cyclicBody);
+		// Identical golden hex vector as Rust wire_roundtrip.rs!
+		assertEquals("0002390000006354041d8c0000000003", java.util.HexFormat.of().formatHex(bytes));
+		assertEquals(cyclicBody, Sector0Codec.decodeServer(bytes));
+	}
 }

@@ -65,13 +65,17 @@ public final class WeaponClientState {
 	public static final int FOLEY_BOLT_BACK = 11;
 	public static final int FOLEY_PISTOL_SLIDE_PULL = 12;
 	public static final int FOLEY_PISTOL_SLIDE_RELEASE = 13;
+	public static final int FOLEY_CUSTOM_PROFILE = 14;
 
 	public static final float RELOAD_DRY_MAG_PHASE_END = 0.62f;
 	public static final float RELOAD_TAC_MAG_PHASE_END = 0.88f;
 
-	public record WeaponFoleyCue(int kind, boolean isM4, int weaponKind) {
+	public record WeaponFoleyCue(int kind, boolean isM4, int weaponKind, String customSoundEvent) {
 		public WeaponFoleyCue(int kind, boolean isM4) {
-			this(kind, isM4, isM4 ? 1 : 0);
+			this(kind, isM4, isM4 ? 1 : 0, null);
+		}
+		public WeaponFoleyCue(int kind, boolean isM4, int weaponKind) {
+			this(kind, isM4, weaponKind, null);
 		}
 	}
 
@@ -92,6 +96,11 @@ public final class WeaponClientState {
 		BOLT_CYCLE,
 		RELOAD_TACTICAL,
 		RELOAD_DRY,
+		RELOAD_START,
+		RELOAD_EMPTY_START,
+		RELOAD_LOOP,
+		RELOAD_END,
+		RELOAD_CANCEL,
 		MAG_CHECK,
 		INSPECT,
 		INSPECT_EMPTY,
@@ -523,15 +532,23 @@ public final class WeaponClientState {
 		if (prev != null && prev.tacticalMode() != sync.tacticalMode()) {
 			startActionAnim(WeaponActionAnim.TACTICAL_TOGGLE, 0.22f);
 		}
-		if (sync.reloadState() > 0 && (prev == null || prev.reloadState() == 0)) {
+		int newReloadPhase = Sector0Messages.reloadStatePhase(sync.reloadState());
+		int prevReloadPhase = prev == null ? Sector0Messages.RELOAD_PHASE_IDLE : Sector0Messages.reloadStatePhase(prev.reloadState());
+		if (newReloadPhase != Sector0Messages.RELOAD_PHASE_IDLE
+			&& (prev == null || prev.reloadState() != sync.reloadState())) {
 			pendingBoltCycleDelayS = 0.0f;
 			float dur = sync.reloadRemainingMs() > 0 ? sync.reloadRemainingMs() / 1000.0f : 2.15f;
-			startActionAnim(
-				sync.reloadState() == 2 ? WeaponActionAnim.RELOAD_DRY : WeaponActionAnim.RELOAD_TACTICAL,
-				dur
-			);
-		} else if (sync.reloadState() == 0
-			&& (actionAnim == WeaponActionAnim.RELOAD_TACTICAL || actionAnim == WeaponActionAnim.RELOAD_DRY)) {
+			WeaponActionAnim reloadAnim = switch (newReloadPhase) {
+				case Sector0Messages.RELOAD_PHASE_DRY -> WeaponActionAnim.RELOAD_DRY;
+				case Sector0Messages.RELOAD_PHASE_CYCLIC_START -> WeaponActionAnim.RELOAD_START;
+				case Sector0Messages.RELOAD_PHASE_CYCLIC_EMPTY_START -> WeaponActionAnim.RELOAD_EMPTY_START;
+				case Sector0Messages.RELOAD_PHASE_CYCLIC_LOOP -> WeaponActionAnim.RELOAD_LOOP;
+				case Sector0Messages.RELOAD_PHASE_CYCLIC_END -> WeaponActionAnim.RELOAD_END;
+				case Sector0Messages.RELOAD_PHASE_CYCLIC_CANCEL -> WeaponActionAnim.RELOAD_CANCEL;
+				default -> WeaponActionAnim.RELOAD_TACTICAL;
+			};
+			startActionAnim(reloadAnim, dur);
+		} else if (newReloadPhase == Sector0Messages.RELOAD_PHASE_IDLE && isReloadAction(actionAnim)) {
 			clearActionAnimInternal();
 			animGraph.cancelAction(0.08f);
 		}
@@ -1181,8 +1198,7 @@ public final class WeaponClientState {
 				animGraph.triggerActionWithTargetDuration(clipName, 0.0f, this.actionAnimDurationS);
 			} else if (this.actionAnim == WeaponActionAnim.PUT_AWAY) {
 				animGraph.triggerActionWithTargetDuration(clipName, 0.04f, this.actionAnimDurationS);
-			} else if (this.actionAnim == WeaponActionAnim.RELOAD_TACTICAL
-				|| this.actionAnim == WeaponActionAnim.RELOAD_DRY) {
+			} else if (isReloadAction(this.actionAnim)) {
 				animGraph.triggerActionWithTargetDuration(clipName, WeaponAnimationGraph.DEFAULT_CROSSFADE_S, this.actionAnimDurationS);
 			} else {
 				float fade = this.actionAnim == WeaponActionAnim.MELEE_BASH
@@ -1206,6 +1222,11 @@ public final class WeaponClientState {
 			case BOLT_CYCLE -> "bolt_cycle";
 			case RELOAD_TACTICAL -> "reload_tactical";
 			case RELOAD_DRY -> "reload_empty";
+			case RELOAD_START -> "reload_start";
+			case RELOAD_EMPTY_START -> "reload_empty_start";
+			case RELOAD_LOOP -> "reload_loop";
+			case RELOAD_END -> "reload_end";
+			case RELOAD_CANCEL -> "reload_cancel";
 			case MAG_CHECK -> "mag_check";
 			case INSPECT -> "inspect";
 			case INSPECT_EMPTY -> "inspect_empty";
@@ -1706,8 +1727,19 @@ public final class WeaponClientState {
 		return heat01;
 	}
 
+	private static boolean isReloadAction(WeaponActionAnim anim) {
+		return anim == WeaponActionAnim.RELOAD_TACTICAL
+			|| anim == WeaponActionAnim.RELOAD_DRY
+			|| anim == WeaponActionAnim.RELOAD_START
+			|| anim == WeaponActionAnim.RELOAD_EMPTY_START
+			|| anim == WeaponActionAnim.RELOAD_LOOP
+			|| anim == WeaponActionAnim.RELOAD_END
+			|| anim == WeaponActionAnim.RELOAD_CANCEL;
+	}
+
 	public synchronized boolean isReloading() {
-		return reloadState > 0 || actionAnim == WeaponActionAnim.RELOAD_TACTICAL || actionAnim == WeaponActionAnim.RELOAD_DRY;
+		return Sector0Messages.reloadStatePhase(reloadState) != Sector0Messages.RELOAD_PHASE_IDLE
+			|| isReloadAction(actionAnim);
 	}
 
 	public synchronized boolean isAdsActive() {
@@ -2286,6 +2318,22 @@ public final class WeaponClientState {
 		if (effectId == null || effectId.isEmpty()) {
 			return;
 		}
+		// Route profile-configured Tarkov foley variants first (covers all 4 legacy rifles + 9 s0_* models,
+		// including shell_in and s0_rift pump cues rift_a / rift_b on fire clips) without duplicating fallback cues.
+		Optional<WeaponFoleyBank.SelectedTake> profileTake =
+			WeaponFoleyBank.shared().selectNext(0, heldWeaponId, effectId);
+		if (profileTake.isPresent()) {
+			if ("bolt_back".equals(effectId)
+				&& WeaponAssetRegistry.isBoltActionId(heldWeaponId)
+				&& (actionAnim == WeaponActionAnim.BOLT_CYCLE
+					|| (actionAnim == WeaponActionAnim.RELOAD_DRY && pendingSpentBoltCasing))) {
+				pendingBoltCasingEject = true;
+				pendingSpentBoltCasing = false;
+			}
+			int wk = WeaponAssetRegistry.weaponKindWire(heldWeaponId);
+			pendingFoleyCues.addLast(new WeaponFoleyCue(FOLEY_CUSTOM_PROFILE, isM4, wk, profileTake.get().soundEvent()));
+			return;
+		}
 		switch (effectId) {
 			case "mag_release" -> {
 				if (!foleyMagReleaseFired) {
@@ -2650,8 +2698,7 @@ public final class WeaponClientState {
 		holdBreathActive = false;
 		reloadState = 0;
 		reloadRemainingMs = 0;
-		if (actionAnim == WeaponActionAnim.RELOAD_TACTICAL
-			|| actionAnim == WeaponActionAnim.RELOAD_DRY
+		if (isReloadAction(actionAnim)
 			|| actionAnim == WeaponActionAnim.MAG_CHECK
 			|| actionAnim == WeaponActionAnim.INSPECT
 			|| actionAnim == WeaponActionAnim.INSPECT_EMPTY) {

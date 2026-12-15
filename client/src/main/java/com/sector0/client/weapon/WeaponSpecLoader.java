@@ -312,6 +312,10 @@ public final class WeaponSpecLoader {
 			return "sniper".equals(weaponClass);
 		}
 
+		public boolean isShotgun() {
+			return "shotgun".equals(weaponClass);
+		}
+
 		public long shotIntervalMs() {
 			float safeRpm = (Float.isFinite(rpm) && rpm > 1.0f) ? rpm : 600.0f;
 			return Math.max(25L, Math.round(60_000.0 / safeRpm));

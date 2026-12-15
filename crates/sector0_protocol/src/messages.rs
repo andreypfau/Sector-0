@@ -1825,6 +1825,42 @@ pub struct WeaponObstructionSyncMsg {
     pub tactical_flags: u8,
 }
 
+/// Packed wire reload state constants for `WeaponStateSyncMsg.reload_state` (`0x30`).
+/// Low 3 bits store phase (`0..=7`), high 5 bits store cyclic repeat index (`0..=31`).
+pub const RELOAD_PHASE_IDLE: u8 = 0;
+pub const RELOAD_PHASE_TACTICAL: u8 = 1;
+pub const RELOAD_PHASE_DRY: u8 = 2;
+pub const RELOAD_PHASE_CYCLIC_START: u8 = 3;
+pub const RELOAD_PHASE_CYCLIC_EMPTY_START: u8 = 4;
+pub const RELOAD_PHASE_CYCLIC_LOOP: u8 = 5;
+pub const RELOAD_PHASE_CYCLIC_END: u8 = 6;
+pub const RELOAD_PHASE_CYCLIC_CANCEL: u8 = 7;
+pub const RELOAD_PHASE_MASK: u8 = 0x07;
+pub const RELOAD_CYCLE_SHIFT: u8 = 3;
+pub const MAX_RELOAD_CYCLE_INDEX: u8 = 31;
+
+/// Packs reload phase (`0..=7`) and cyclic repeat index (`0..=31`) into `WeaponStateSyncMsg.reload_state`.
+/// Preserves bit-for-bit parity with legacy `0=Idle`, `1=Tactical`, `2=Dry` when `cycle_index == 0`.
+pub const fn pack_reload_state(phase: u8, cycle_index: u8) -> u8 {
+    let p = phase & RELOAD_PHASE_MASK;
+    let c = if cycle_index > MAX_RELOAD_CYCLE_INDEX {
+        MAX_RELOAD_CYCLE_INDEX
+    } else {
+        cycle_index
+    };
+    p | (c << RELOAD_CYCLE_SHIFT)
+}
+
+/// Extracts the reload phase (`0..=7`) from a packed `WeaponStateSyncMsg.reload_state` byte.
+pub const fn reload_state_phase(raw: u8) -> u8 {
+    raw & RELOAD_PHASE_MASK
+}
+
+/// Extracts the cyclic reload repeat index (`0..=31`) from a packed `WeaponStateSyncMsg.reload_state` byte.
+pub const fn reload_state_cycle(raw: u8) -> u8 {
+    raw >> RELOAD_CYCLE_SHIFT
+}
+
 /// Owner-only authoritative firearm state synchronization (`0x30`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeaponStateSyncMsg {
@@ -1971,6 +2007,17 @@ pub const BODY_FLAG_LIMP_SHIFT: u16 = 8;
 pub const BODY_FLAG_LIMP_MASK: u16 = 0b11 << BODY_FLAG_LIMP_SHIFT;
 pub const BODY_FLAG_MOVING: u16 = 1 << 10;
 pub const BODY_FLAG_AIRBORNE: u16 = 1 << 11;
+/// High 4 bits of `PlayerBodyAnimSyncMsg.locomotion_flags` carry cyclic reload repeat index (`0..=15`).
+pub const BODY_FLAG_CYCLE_SHIFT: u16 = 12;
+pub const BODY_FLAG_CYCLE_MASK: u16 = 0x0F << BODY_FLAG_CYCLE_SHIFT;
+
+pub const fn pack_body_action_cycle(flags: u16, cycle_index: u8) -> u16 {
+    (flags & !BODY_FLAG_CYCLE_MASK) | (((cycle_index as u16) & 0x0F) << BODY_FLAG_CYCLE_SHIFT)
+}
+
+pub const fn unpack_body_action_cycle(flags: u16) -> u8 {
+    ((flags & BODY_FLAG_CYCLE_MASK) >> BODY_FLAG_CYCLE_SHIFT) as u8
+}
 
 pub const BODY_ACTION_NONE: u8 = 0;
 pub const BODY_ACTION_HOLSTER: u8 = 1;
@@ -1999,7 +2046,12 @@ pub const BODY_ACTION_MINE_BLOCK: u8 = 23;
 pub const BODY_ACTION_GRENADE_PIN: u8 = 24;
 pub const BODY_ACTION_GRENADE_COOK: u8 = 25;
 pub const BODY_ACTION_GRENADE_WINDUP_UNDERHAND: u8 = 26;
-pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_GRENADE_WINDUP_UNDERHAND;
+pub const BODY_ACTION_RELOAD_START: u8 = 27;
+pub const BODY_ACTION_RELOAD_EMPTY_START: u8 = 28;
+pub const BODY_ACTION_RELOAD_LOOP: u8 = 29;
+pub const BODY_ACTION_RELOAD_END: u8 = 30;
+pub const BODY_ACTION_RELOAD_CANCEL: u8 = 31;
+pub const MAX_BODY_ACTION_KIND: u8 = BODY_ACTION_RELOAD_CANCEL;
 
 pub const STAMINA_FLAG_LEG_EXHAUSTED: u8 = 1 << 0;
 pub const STAMINA_FLAG_ARM_EXHAUSTED: u8 = 1 << 1;

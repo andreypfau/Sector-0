@@ -36,7 +36,7 @@ final class HeldItemPosesAndGripsTest {
 		nonFirearms.addAll(WeaponAssetRegistry.CREATIVE_MAGAZINE_IDS);
 		nonFirearms.addAll(WeaponAssetRegistry.AMMO_BOX_IDS);
 		nonFirearms.addAll(WeaponAssetRegistry.CREATIVE_ATTACHMENT_IDS);
-		assertEquals(80, nonFirearms.size(), "Expected all 80 non-firearm held items (86 total minus 6 firearms)");
+		assertEquals(83, nonFirearms.size(), "Expected all 83 non-firearm held items (98 total minus 15 firearms)");
 
 		Pose11 idleBase = ArticulatedPlayerPose.solve(new PoseInput(
 			0, 0, 0, 0, 1.0f,

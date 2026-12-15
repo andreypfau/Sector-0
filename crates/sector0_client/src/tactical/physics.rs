@@ -34,6 +34,15 @@ pub struct BulletFlybyEvent {
     pub closest_dist_m: f32,
 }
 
+/// Emitted at the exact moment a delayed blast wave reaches the listener (`dist / 343 m/s`).
+#[derive(Message, Clone, Copy, Debug)]
+pub struct BlastWaveArrivalEvent {
+    pub origin: [f64; 3],
+    pub kpa: f32,
+    pub concussion: f32,
+    pub tnt_eq_kg: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CasingKind {
     Rifle545,
@@ -42,6 +51,7 @@ pub enum CasingKind {
     Sniper338,
     Pistol9mm,
     Pistol50Ae,
+    Shotgun12g,
     Artillery152,
 }
 
@@ -54,22 +64,57 @@ impl CasingKind {
             3 => Self::Rifle762,
             4 => Self::Pistol9mm,
             5 => Self::Pistol50Ae,
+            6 => Self::Shotgun12g,
             _ => Self::Rifle545,
         }
     }
 
     #[must_use]
-    fn bounce_sound(self, sequence: &mut u32) -> String {
+    fn bounce_clip(self, sequence: &mut u32) -> &'static str {
+        const CLIPS_545: [&str; 3] = [
+            "weapon/casing_545_bounce_1.ogg",
+            "weapon/casing_545_bounce_2.ogg",
+            "weapon/casing_545_bounce_3.ogg",
+        ];
+        const CLIPS_556: [&str; 3] = [
+            "weapon/casing_556_bounce_1.ogg",
+            "weapon/casing_556_bounce_2.ogg",
+            "weapon/casing_556_bounce_3.ogg",
+        ];
         let bank = match self {
-            Self::Rifle545 | Self::Rifle762 => "545",
-            Self::Rifle556 | Self::Sniper338 | Self::Pistol9mm | Self::Pistol50Ae => "556",
-            Self::Artillery152 => return "artillery/casing_152_clang.ogg".to_owned(),
+            Self::Rifle545 | Self::Rifle762 => &CLIPS_545,
+            Self::Rifle556
+            | Self::Sniper338
+            | Self::Pistol9mm
+            | Self::Pistol50Ae
+            | Self::Shotgun12g => &CLIPS_556,
+            Self::Artillery152 => return "artillery/casing_152_clang.ogg",
         };
         // Alternating shuffle bags. Keep the sequence across frames and despawns.
-        const TAKES: [u8; 12] = [1, 3, 2, 3, 1, 2, 1, 2, 3, 2, 1, 3];
-        let take = TAKES[*sequence as usize % TAKES.len()];
+        const TAKES: [usize; 12] = [0, 2, 1, 2, 0, 1, 0, 1, 2, 1, 0, 2];
+        let idx = TAKES[*sequence as usize % TAKES.len()];
         *sequence = (*sequence + 1) % TAKES.len() as u32;
-        format!("weapon/casing_{bank}_bounce_{take}.ogg")
+        bank[idx]
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn bounce_sound(self, sequence: &mut u32) -> String {
+        self.bounce_clip(sequence).to_owned()
+    }
+
+    #[must_use]
+    fn pitch_scale(self) -> f32 {
+        match self {
+            Self::Pistol9mm => 1.09,
+            Self::Pistol50Ae => 0.96,
+            Self::Rifle556 => 1.02,
+            Self::Rifle545 => 0.99,
+            Self::Rifle762 => 0.92,
+            Self::Sniper338 => 0.85,
+            Self::Shotgun12g => 0.82,
+            Self::Artillery152 => 0.95,
+        }
     }
 }
 
@@ -133,19 +178,62 @@ pub struct PendingCasing {
 #[derive(Resource, Default, Debug)]
 pub struct SecondaryPhysicsState {
     casing_sequence: u32,
+    casing_rng: u32,
     pub casings: Vec<ShellCasing>,
     pub pending_casings: Vec<PendingCasing>,
     pub bullets: Vec<ClientBullet>,
     pub delayed_sounds: Vec<DelayedSoundEntry>,
+    pub delayed_ballistics: Vec<(f32, crate::audio::ballistics::BallisticSound)>,
     pub pending_blasts: Vec<PendingBlastWave>,
     pub concussion_trauma: f32,
     pub concussion_peak: f32,
     pub concussion_remaining_s: f32,
     pub concussion_duration_s: f32,
+    pub suppression_01: f32,
+    pub hit_shock_01: f32,
     pub fuel_fire_vfx_accum_s: f32,
 }
 
 impl SecondaryPhysicsState {
+    fn next_casing_u01(&mut self) -> f32 {
+        let mut x = if self.casing_rng == 0 {
+            0x9E37_79B9
+        } else {
+            self.casing_rng
+        };
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.casing_rng = x;
+        (x as f32) / (u32::MAX as f32)
+    }
+
+    fn next_casing_signed(&mut self) -> f32 {
+        self.next_casing_u01() * 2.0 - 1.0
+    }
+
+    /// Applies acute hit shock / tunnel-vision spike and optional combat concussion (headshot/helmet/near-snap).
+    pub fn trigger_combat_shock(&mut self, shock: f32, concussion: f32, concussion_dur_s: f32) {
+        if shock.is_finite() && shock > 0.0 {
+            self.hit_shock_01 = (self.hit_shock_01 + shock).clamp(0.0, 1.0);
+        }
+        if concussion.is_finite() && concussion > 0.05 && concussion_dur_s.is_finite() && concussion_dur_s > 0.1 {
+            let peak = self.concussion_trauma.max(concussion).min(1.0);
+            self.concussion_peak = peak;
+            self.concussion_duration_s = self.concussion_duration_s.max(concussion_dur_s);
+            self.concussion_remaining_s = self.concussion_remaining_s.max(concussion_dur_s);
+            self.concussion_trauma = peak;
+        }
+    }
+
+    pub fn record_suppression(&mut self, amount: f32, close_concussion: f32) {
+        if amount.is_finite() && amount > 0.0 {
+            self.suppression_01 = (self.suppression_01 + amount).clamp(0.0, 1.0);
+        }
+        if close_concussion > 0.05 {
+            self.trigger_combat_shock(0.0, close_concussion, 1.35);
+        }
+    }
     pub fn spawn_bullet(&mut self, bullet: ClientBullet) {
         if !bullet.pos.is_finite() || !bullet.vel.is_finite() || bullet.vel.length_squared() < 1.0 {
             return;
@@ -256,6 +344,139 @@ impl SecondaryPhysicsState {
             remaining_s: delay,
         });
     }
+
+    /// Schedules `4..=10` delayed debris-rain micro-impacts (`0.45..2.4 s` after wave arrival)
+    /// for blasts within `<= 45 m` of the listener using verified on-disk clips.
+    fn schedule_debris_rain(
+        &mut self,
+        origin: DVec3,
+        listener: DVec3,
+        dist_m: f32,
+        tnt_eq_kg: f32,
+        wave_arrival_s: f32,
+        near_water: bool,
+    ) {
+        if !dist_m.is_finite() || dist_m > 45.0 || !tnt_eq_kg.is_finite() || tnt_eq_kg <= 0.0 {
+            return;
+        }
+        const DRY_CLIPS: [&str; 9] = [
+            "weapon/impact_dirt.ogg",
+            "weapon/impact_stone.ogg",
+            "weapon/impact_wood.ogg",
+            "weapon/impact_glass.ogg",
+            "weapon/impact_metal.ogg",
+            "player/steps/dirt_1.ogg",
+            "player/steps/stone_1.ogg",
+            "player/steps/wood_1.ogg",
+            "ballistics/shrapnel_armor_ping.ogg",
+        ];
+        const WATER_CLIPS: [&str; 4] = [
+            "player/feedback/fall_water.ogg",
+            "weapon/impact_dirt.ogg",
+            "player/feedback/fall_water.ogg",
+            "ballistics/shrapnel_armor_ping.ogg",
+        ];
+        let prox = (1.0 - dist_m / 45.0).clamp(0.0, 1.0);
+        let yield_norm = (tnt_eq_kg / 4.0).clamp(0.2, 1.0);
+        let count = (4.0 + 6.0 * (prox * 0.65 + yield_norm * 0.35))
+            .round()
+            .clamp(4.0, 10.0) as usize;
+
+        for _ in 0..count {
+            if self.delayed_ballistics.len() >= 128 {
+                break;
+            }
+            let rain_offset_s = 0.45 + self.next_casing_u01() * 1.95;
+            let blend = 0.20 + self.next_casing_u01() * 0.55;
+            let anchor = listener.lerp(origin, f64::from(blend));
+            let angle = self.next_casing_u01() * std::f32::consts::TAU;
+            let radius = 2.0 + self.next_casing_u01() * 10.0;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let emit_pos = DVec3::new(
+                anchor.x + f64::from(radius * cos_a),
+                anchor.y - 0.5,
+                anchor.z + f64::from(radius * sin_a),
+            );
+            let d_emit = listener.distance(emit_pos) as f32;
+            let play_delay = if d_emit >= 6.0 {
+                (d_emit / SPEED_OF_SOUND_MPS).min(4.5)
+            } else {
+                0.0
+            };
+            let sched_delay = (wave_arrival_s + rain_offset_s - play_delay).max(0.05);
+            let pick = (self.next_casing_u01() * 1000.0) as usize;
+            let clip = if near_water {
+                WATER_CLIPS
+                    .get(pick % WATER_CLIPS.len())
+                    .copied()
+                    .unwrap_or("player/feedback/fall_water.ogg")
+            } else {
+                DRY_CLIPS
+                    .get(pick % DRY_CLIPS.len())
+                    .copied()
+                    .unwrap_or("weapon/impact_dirt.ogg")
+            };
+            let gain = (0.20 + 0.34 * prox * (0.60 + 0.40 * self.next_casing_u01())).clamp(0.14, 0.56);
+            let rate = 0.82 + self.next_casing_u01() * 0.36;
+            self.delayed_ballistics.push((
+                sched_delay,
+                crate::audio::ballistics::BallisticSound {
+                    clip,
+                    pos: emit_pos,
+                    max_range_m: 38.0,
+                    base_gain: gain,
+                    rate,
+                    enclosure_01: 0.0,
+                    is_local: false,
+                },
+            ));
+        }
+    }
+}
+
+/// Steps pending blast waves by `dt`, returning the peak concussion hit and every
+/// `BlastWaveArrivalEvent` whose acoustic travel delay expired on this step.
+pub(crate) fn advance_pending_blasts(
+    pending: &mut Vec<PendingBlastWave>,
+    listener: DVec3,
+    enclosed: bool,
+    dt: f32,
+) -> (f32, Vec<BlastWaveArrivalEvent>) {
+    let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let mut shock_hit = 0.0_f32;
+    let mut arrived = Vec::new();
+    pending.retain_mut(|bw| {
+        bw.remaining_s -= safe_dt;
+        if bw.remaining_s <= 0.0 {
+            if !enclosed {
+                let origin = DVec3::from_array(bw.origin);
+                let to_listener = (listener - origin).as_vec3();
+                let dist = to_listener.length();
+                if dist.is_finite() && dist <= bw.max_radius_m {
+                    let dir_gain = sector0_ballistics::directional_factor(
+                        bw.dir,
+                        to_listener.to_array(),
+                        bw.directivity,
+                    );
+                    let kpa = compute_overpressure_kpa(bw.tnt_eq_kg, dist) * dir_gain;
+                    let concussion = overpressure_to_concussion(kpa, false);
+                    shock_hit = shock_hit.max(concussion);
+                    if kpa.is_finite() && kpa > 0.15 {
+                        arrived.push(BlastWaveArrivalEvent {
+                            origin: bw.origin,
+                            kpa,
+                            concussion,
+                            tnt_eq_kg: bw.tnt_eq_kg,
+                        });
+                    }
+                }
+            }
+            false
+        } else {
+            true
+        }
+    });
+    (shock_hit, arrived)
 }
 
 /// Computes speed-of-sound arrival delay (`0.0` below `8 m`, clamped to `3.0 s`).
@@ -369,6 +590,7 @@ fn default_caliber_mm(weapon_kind: u8) -> f32 {
         3 => 7.62,
         4 => 9.0,
         5 => 12.7,
+        6 => 18.5,
         _ => 5.45,
     }
 }
@@ -378,17 +600,23 @@ pub(crate) fn handle_secondary_physics_events(
     mut events: MessageReader<Sector0ServerEvent>,
     sockets: Option<Res<crate::render::geo_gbuffer::FxSockets>>,
     catalog: Option<Res<ClientWeaponCatalog>>,
+    vehicle_catalog: Option<Res<VehicleSpecCatalog>>,
     vehicle_ctrl: Res<VehicleControlState>,
     world_state: Res<Sector0ClientWorldState>,
     inf: Option<Res<crate::infantry::state::InfantryControlState>>,
+    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
+    joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut phys: ResMut<SecondaryPhysicsState>,
+    mut flyby_events: MessageWriter<BulletFlybyEvent>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut decals: ResMut<Sector0DecalStore>,
     mut lights: ResMut<Sector0DynamicLights>,
 ) {
     let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
     let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
+    let local_player_id = joined.iter().next().and_then(|j| u32::try_from(j.player_id).ok());
+    let enclosed = is_enclosed_vehicle_seat(&vehicle_ctrl, &world_state, vehicle_catalog.as_deref());
 
     for ev in events.read() {
         match &ev.message {
@@ -407,24 +635,47 @@ pub(crate) fn handle_secondary_physics_events(
                         |fx| fx.casing,
                     );
                     let kind = CasingKind::from_weapon_kind(shot.weapon_kind);
-                    let jitter = ((phys.casings.len() as f32 * 2.17).sin()) * 0.22;
+                    // Per-shot ejection jitter varies arc height & lateral throw so drop timings
+                    // scatter organically (~150-240 ms spread) instead of hitting at identical intervals.
+                    let jr = phys.next_casing_signed();
+                    let ju = phys.next_casing_signed();
+                    let jf = phys.next_casing_signed();
                     let eject_vel = match kind {
                         CasingKind::Rifle545 => {
-                            right * (2.05 + jitter) + up * (1.32 + jitter * 0.5) + fwd * 0.95
+                            right * (2.05 + jr * 0.65)
+                                + up * (1.35 + ju * 0.58)
+                                + fwd * (0.95 + jf * 0.42)
                         }
                         CasingKind::Rifle762 => {
-                            right * (2.25 + jitter) + up * (1.50 + jitter * 0.5) + fwd * 1.15
+                            right * (2.25 + jr * 0.70)
+                                + up * (1.50 + ju * 0.62)
+                                + fwd * (1.15 + jf * 0.45)
                         }
                         CasingKind::Sniper338 => {
-                            right * (1.65 + jitter * 0.7) + up * (1.15 + jitter * 0.4) + fwd * 0.35
+                            right * (1.65 + jr * 0.50)
+                                + up * (1.15 + ju * 0.48)
+                                + fwd * (0.35 + jf * 0.28)
                         }
                         CasingKind::Pistol9mm => {
-                            right * (1.80 + jitter) + up * (1.75 + jitter * 0.5) - fwd * 0.35
+                            right * (1.80 + jr * 0.55)
+                                + up * (1.75 + ju * 0.65)
+                                - fwd * (0.35 - jf * 0.30)
                         }
                         CasingKind::Pistol50Ae => {
-                            right * (2.15 + jitter) + up * (1.95 + jitter * 0.5) - fwd * 0.50
+                            right * (2.15 + jr * 0.60)
+                                + up * (1.95 + ju * 0.68)
+                                - fwd * (0.50 - jf * 0.32)
                         }
-                        _ => right * (2.35 + jitter) + up * (1.45 + jitter * 0.5) + fwd * 0.70,
+                        CasingKind::Shotgun12g => {
+                            right * (1.95 + jr * 0.58)
+                                + up * (1.35 + ju * 0.52)
+                                - fwd * (0.45 - jf * 0.30)
+                        }
+                        _ => {
+                            right * (2.35 + jr * 0.65)
+                                + up * (1.45 + ju * 0.58)
+                                + fwd * (0.70 + jf * 0.38)
+                        }
                     };
                     let smoke_vel = right * 0.55 + up * 0.38 + fwd * 0.12;
                     if kind == CasingKind::Sniper338 {
@@ -455,7 +706,7 @@ pub(crate) fn handle_secondary_physics_events(
                             color_hdr: [0.46, 0.46, 0.44],
                             alpha: if shot.suppressed { 0.42 } else { 0.30 },
                             kind: ParticleKind::Smoke,
-                            rot_rad: jitter * 6.0,
+                            rot_rad: jr * 6.0,
                             gravity: -0.25,
                             drag: 3.4,
                             age: 0.0,
@@ -499,13 +750,54 @@ pub(crate) fn handle_secondary_physics_events(
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 if imp.pos.iter().all(|v| v.is_finite()) {
+                    let hit = DVec3::from_array(imp.pos);
+                    // Close-range impacts arrive on the same tick before `step_secondary_physics`
+                    // advances the bullet; evaluate flyby along `(prev_pos, hit)` BEFORE deletion.
+                    let mut pre_flyby: Option<BulletFlybyEvent> = None;
+                    for b in &mut phys.bullets {
+                        if b.flyby_emitted
+                            || local_player_id.is_some_and(|id| id == b.shooter_entity_id)
+                        {
+                            continue;
+                        }
+                        if point_segment_dist_sq(hit, b.prev_pos, b.pos) <= 9.0 * 9.0
+                            && b.prev_pos.distance(hit) >= 1.2
+                        {
+                            let (closest_pt, dist2) = closest_point_on_segment(listener, b.prev_pos, hit);
+                            let max_r = if b.supersonic { 9.5 } else { 4.8 };
+                            if dist2 < f64::from(max_r * max_r) {
+                                b.flyby_emitted = true;
+                                pre_flyby = Some(BulletFlybyEvent {
+                                    pos: closest_pt,
+                                    supersonic: b.supersonic && b.vel.length() > SPEED_OF_SOUND_MPS * 0.90,
+                                    caliber_mm: b.caliber_mm,
+                                    closest_dist_m: dist2.sqrt() as f32,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(fb) = pre_flyby {
+                        if !enclosed {
+                            let max_r = if fb.supersonic { 9.5 } else { 4.8 };
+                            let prox = (1.0 - (fb.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(0.85);
+                            let sup = (0.30 + 0.58 * prox) * if fb.supersonic { 1.0 } else { 0.72 };
+                            let snap_conc = if fb.supersonic && fb.closest_dist_m < 3.4 {
+                                0.16 + 0.22 * prox
+                            } else {
+                                0.0
+                            };
+                            phys.record_suppression(sup, snap_conc);
+                        }
+                        flyby_events.write(fb);
+                    }
                     let exit = imp
                         .penetrated
                         .then_some(imp.exit_pos)
                         .flatten()
                         .map(DVec3::from_array);
                     phys.terminate_or_penetrate_bullet(
-                        DVec3::from_array(imp.pos),
+                        hit,
                         exit,
                         imp.material_class,
                     );
@@ -533,7 +825,8 @@ pub(crate) fn handle_secondary_physics_events(
             }
             ServerMessage::BlastWaveEvent(bw) => {
                 if bw.origin.iter().all(|v| v.is_finite()) && bw.tnt_eq_kg.is_finite() {
-                    let dist = listener.distance(DVec3::from_array(bw.origin)) as f32;
+                    let origin = DVec3::from_array(bw.origin);
+                    let dist = listener.distance(origin) as f32;
                     let delay = compute_acoustic_delay_s(dist);
                     if phys.pending_blasts.len() < 32 {
                         phys.pending_blasts.push(PendingBlastWave {
@@ -545,13 +838,70 @@ pub(crate) fn handle_secondary_physics_events(
                             remaining_s: delay,
                         });
                     }
-                    match bw.source_kind {
-                        4 => phys.enqueue_acoustic_sound("uav/shahed_explosion.ogg", dist),
-                        5 => phys.enqueue_acoustic_sound("grenade/frag_blast.ogg", dist),
-                        0 if bw.tnt_eq_kg >= 0.35 => {
-                            phys.enqueue_acoustic_sound("grenade/frag_blast.ogg", dist)
+                    // Java Sector0AudioEngine: delayed positional shrapnel whiz on nearby blasts (6..55 m).
+                    if !enclosed
+                        && matches!(bw.source_kind, 0 | 4 | 5)
+                        && bw.tnt_eq_kg >= 0.05
+                        && (6.0..=55.0).contains(&dist)
+                        && phys.delayed_ballistics.len() < 32
+                    {
+                        let origin = DVec3::from_array(bw.origin);
+                        let dir = (origin - listener).normalize_or_zero();
+                        let emit_pos = listener + dir * f64::from((dist * 0.5).min(6.0));
+                        let whiz_delay = (dist / 950.0).clamp(0.0, 1.5);
+                        let vol = (0.85 * (1.0 - (dist - 6.0) / 55.0 * 0.45)).clamp(0.35, 0.95);
+                        let rate = 0.92 + phys.next_casing_u01() * 0.16;
+                        phys.delayed_ballistics.push((
+                            whiz_delay,
+                            crate::audio::ballistics::BallisticSound {
+                                clip: "ballistics/shrapnel_whiz.ogg",
+                                pos: emit_pos,
+                                max_range_m: 48.0,
+                                base_gain: vol,
+                                rate,
+                                enclosure_01: 0.0,
+                                is_local: false,
+                            },
+                        ));
+                    }
+                    // 3-layer spatial explosion audio (Near Crack / Mid Boom / Far Tail + synth rumble);
+                    // `play_ballistic_audio` applies `dist / 343.0` delay cleanly on the 6-band LPF buses.
+                    let var_seed = bw.emitted_tick
+                        ^ (bw.origin[0].to_bits() as u32)
+                        ^ (bw.origin[2].to_bits() as u32).rotate_left(11);
+                    for layer in crate::audio::ballistics::build_explosion_layers(
+                        origin,
+                        dist,
+                        bw.source_kind,
+                        bw.tnt_eq_kg,
+                        var_seed,
+                    ) {
+                        if phys.delayed_ballistics.len() < 128 {
+                            phys.delayed_ballistics.push((0.0, layer));
                         }
-                        _ => {}
+                    }
+                    // Delayed debris-rain micro-impacts (`0.45..2.4 s` after wave arrival) within 45 m.
+                    if matches!(bw.source_kind, 0 | 4 | 5) && dist <= 45.0 {
+                        let near_water = columns
+                            .as_deref()
+                            .zip(blocks.as_deref())
+                            .is_some_and(|(cols, blks)| {
+                                let bx = origin.x.floor() as i32;
+                                let by = origin.y.floor() as i32;
+                                let bz = origin.z.floor() as i32;
+                                [by, by - 1].into_iter().any(|y| {
+                                    cols.block(BlockPos::new(bx, y, bz))
+                                        .is_ok_and(|id| blks.state(id).fluid.is_some())
+                                })
+                            });
+                        phys.schedule_debris_rain(
+                            origin,
+                            listener,
+                            dist,
+                            bw.tnt_eq_kg,
+                            delay,
+                            near_water,
+                        );
                     }
                 }
             }
@@ -562,7 +912,33 @@ pub(crate) fn handle_secondary_physics_events(
             }
             ServerMessage::UavDespawn(d) if d.warhead_detonated => {
                 if d.pos.iter().all(|v| v.is_finite()) {
-                    vfx.spawn_explosion(d.pos, 4.5, Some(&mut lights), Some(&mut decals));
+                    let blast_r = world_state
+                        .uavs
+                        .get(&d.uav_id)
+                        .map_or(5.4_f32, |rec| {
+                            let sid = rec.spec_id.to_ascii_lowercase();
+                            if sid.contains("shahed") {
+                                11.5
+                            } else if sid.contains("lancet") {
+                                7.2
+                            } else {
+                                5.4
+                            }
+                        });
+                    vfx.spawn_explosion(d.pos, blast_r, Some(&mut lights), Some(&mut decals));
+                }
+            }
+            ServerMessage::UavDropProjectile(drop) if drop.event_kind == 1 || drop.event_kind == 2 => {
+                if drop.pos.iter().all(|v| v.is_finite()) {
+                    let oid = drop.ordnance_id.to_ascii_lowercase();
+                    let blast_r = if oid.contains("tm62") || oid.contains("kz6") {
+                        6.8
+                    } else if oid.contains("pg7") || oid.contains("og7") {
+                        5.2
+                    } else {
+                        3.8
+                    };
+                    vfx.spawn_explosion(drop.pos, blast_r, Some(&mut lights), Some(&mut decals));
                 }
             }
             _ => {}
@@ -570,7 +946,7 @@ pub(crate) fn handle_secondary_physics_events(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn step_secondary_physics(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
@@ -589,8 +965,21 @@ pub fn step_secondary_physics(
     mut render_cfg: ResMut<Sector0RenderConfig>,
     mut vfx: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
-    mut sound_requests: MessageWriter<PlaySoundRequest>,
-    mut flyby_events: MessageWriter<BulletFlybyEvent>,
+    (
+        mut sound_requests,
+        mut spatial_sounds,
+        mut flyby_events,
+        mut ballistic_sounds,
+        mut casing_sounds,
+        mut blast_arrivals,
+    ): (
+        MessageWriter<PlaySoundRequest>,
+        MessageWriter<crate::audio::SpatialSound>,
+        MessageWriter<BulletFlybyEvent>,
+        Option<MessageWriter<crate::audio::ballistics::BallisticSound>>,
+        Option<MessageWriter<crate::audio::ballistics::CasingBounceSound>>,
+        Option<MessageWriter<BlastWaveArrivalEvent>>,
+    ),
     mut owned_concussion: Local<bool>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
@@ -743,8 +1132,10 @@ pub fn step_secondary_physics(
         });
     }
 
-    // 1. Step shell casings (`gravity = 9.81 m/s^2`, quaternion tumble, voxel ground bounce & floor settle).
-    let mut bounced_sounds = Vec::new();
+    // 1. Step shell casings (`gravity = 9.81 m/s^2`, quaternion tumble, surface-aware ground bounce & 3D audio).
+    use crate::audio::ballistics::{CasingBounceSound, CasingSurface, casing_surface_band};
+    let mut bounced_sounds: Vec<(CasingKind, DVec3, f32, f32, CasingSurface)> = Vec::new();
+    let cols_blks = columns.as_deref().zip(blocks.as_deref());
     phys.casings.retain_mut(|c| {
         c.age_s += dt;
         if c.age_s > 15.0 {
@@ -757,37 +1148,90 @@ pub fn step_secondary_physics(
         let ang_step = Quat::from_scaled_axis(c.ang_vel * dt);
         c.rot = (ang_step * c.rot).normalize();
         let next = c.pos + (c.vel * dt).as_dvec3();
-        let hit_solid = columns
-            .as_deref()
-            .zip(blocks.as_deref())
-            .is_some_and(|(cols, blks)| {
-                let bp = BlockPos::new(
-                    next.x.floor() as i32,
-                    next.y.floor() as i32,
-                    next.z.floor() as i32,
-                );
-                cols.block(bp).is_ok_and(|id| {
-                    let f = blks.state(id).flags;
-                    !f.contains(BlockStateFlags::IS_AIR)
-                        && f.contains(BlockStateFlags::IS_SOLID_RENDER)
-                })
-            });
-        if hit_solid && c.vel.y < 0.0 {
+        // (hit_solid, restitution, surface_gain, surface_pitch, surface_kind)
+        let surface_hit = cols_blks.and_then(|(cols, blks)| {
+            let bp = BlockPos::new(
+                next.x.floor() as i32,
+                next.y.floor() as i32,
+                next.z.floor() as i32,
+            );
+            let id = cols.block(bp).ok()?;
+            let st = blks.state(id);
+            if st.fluid.is_some() {
+                return Some((false, 0.0_f32, 0.0_f32, 1.0_f32, CasingSurface::DirtSoft));
+            }
+            let f = st.flags;
+            if f.contains(BlockStateFlags::IS_AIR) || !f.contains(BlockStateFlags::IS_SOLID_RENDER) {
+                return None;
+            }
+            let name = blks
+                .owner(id)
+                .map_or("", |o| o.identifier.path());
+            let (rest, gain, pitch, surf) = if name.contains("grass")
+                || name.contains("dirt")
+                || name.contains("sand")
+                || name.contains("snow")
+                || name.contains("mud")
+                || name.contains("wool")
+                || name.contains("carpet")
+                || name.contains("moss")
+                || name.contains("leaves")
+                || name.contains("hay")
+            {
+                (0.18, 0.14, 0.78, CasingSurface::DirtSoft)
+            } else if name.contains("wood")
+                || name.contains("plank")
+                || name.contains("log")
+                || name.contains("oak")
+                || name.contains("spruce")
+                || name.contains("birch")
+                || name.contains("fence")
+            {
+                (0.32, 0.34, 0.90, CasingSurface::Wood)
+            } else if name.contains("iron")
+                || name.contains("metal")
+                || name.contains("copper")
+                || name.contains("anvil")
+                || name.contains("rail")
+            {
+                (0.50, 0.62, 1.08, CasingSurface::Metal)
+            } else {
+                // Stone, concrete, brick, asphalt, deepslate, tile.
+                (0.42, 0.48, 1.00, CasingSurface::Stone)
+            };
+            Some((true, rest, gain, pitch, surf))
+        });
+        if let Some((is_solid, rest, surf_gain, surf_pitch, surf_kind)) = surface_hit
+            && c.vel.y < 0.0
+        {
+            if !is_solid {
+                // Splashed into water — sink quietly without metallic clink.
+                c.vel *= 0.25;
+                c.bounces = 3;
+                c.resting = true;
+                return false;
+            }
             if c.vel.y.abs() < 0.45 || c.bounces >= 2 {
                 c.vel = Vec3::ZERO;
                 c.ang_vel = Vec3::ZERO;
                 c.pos.y = next.y.floor() + 1.015;
                 c.resting = true;
             } else {
-                c.vel.y = -c.vel.y * 0.40;
-                c.vel.x *= 0.62;
-                c.vel.z *= 0.62;
+                let impact_speed = c.vel.y.abs();
+                c.vel.y = impact_speed * rest;
+                c.vel.x *= 0.56 + rest * 0.20;
+                c.vel.z *= 0.56 + rest * 0.20;
                 c.ang_vel *= 0.55;
                 c.bounces += 1;
-                // The samples include their own tail. Do not layer a second full
-                // volume recording on the much smaller rebound.
-                if c.bounces == 1 || c.kind == CasingKind::Artillery152 {
-                    bounced_sounds.push(c.kind);
+                if (c.bounces == 1 || c.kind == CasingKind::Artillery152) && surf_gain > 0.02 {
+                    let (gain_out, pitch_out) = if c.kind == CasingKind::Artillery152 {
+                        // Match Java ShellCasingPool 152mm brass casing bounce volume & pitch.
+                        ((0.45 + impact_speed * 0.12).clamp(0.45, 1.0), 1.0)
+                    } else {
+                        let speed_scale = (impact_speed / 3.8).clamp(0.45, 1.20);
+                        (surf_gain * speed_scale, surf_pitch)
+                    };
+                    bounced_sounds.push((c.kind, c.pos, gain_out, pitch_out, surf_kind));
                 }
             }
         } else {
@@ -795,10 +1239,46 @@ pub fn step_secondary_physics(
         }
         true
     });
-    for kind in bounced_sounds.into_iter().take(3) {
-        sound_requests.write(PlaySoundRequest {
-            relative_path: kind.bounce_sound(&mut phys.casing_sequence),
-        });
+    for (kind, pos, gain_base, pitch_base, surf_kind) in bounced_sounds.into_iter().take(4) {
+        if pos.distance_squared(listener) > 14.0 * 14.0 && kind != CasingKind::Artillery152 {
+            continue;
+        }
+        let clip = kind.bounce_clip(&mut phys.casing_sequence);
+        let is_plastic = kind == CasingKind::Shotgun12g;
+        let surface_band = casing_surface_band(surf_kind, is_plastic) as u8;
+        let (gain_final, rate_final) = if kind == CasingKind::Artillery152 {
+            (gain_base.clamp(0.45, 1.0), 0.94 + phys.next_casing_u01() * 0.14)
+        } else if is_plastic {
+            let gain_jit = 0.84 + phys.next_casing_u01() * 0.28;
+            (
+                (gain_base * gain_jit).clamp(0.04, 0.85),
+                0.72 + phys.next_casing_u01() * 0.12,
+            )
+        } else {
+            let gain_jit = 0.84 + phys.next_casing_u01() * 0.30;
+            let rate_jit = 0.90 + phys.next_casing_u01() * 0.22;
+            (
+                (gain_base * gain_jit).clamp(0.04, 1.0),
+                (pitch_base * kind.pitch_scale() * rate_jit).clamp(0.60, 1.45),
+            )
+        };
+        if let Some(cw) = casing_sounds.as_mut() {
+            cw.write(CasingBounceSound {
+                clip,
+                pos,
+                gain: gain_final,
+                rate: rate_final,
+                surface_band,
+            });
+        } else {
+            spatial_sounds.write(crate::audio::SpatialSound {
+                npc_fall: None,
+                clip,
+                pos,
+                gain: gain_final,
+                rate: rate_final,
+            });
+        }
     }
 
     // 1b. Step client-side small-arms bullets (ballistic arc + ricochet glow + flyby cue).
@@ -823,14 +1303,14 @@ pub fn step_secondary_physics(
 
         // Emit one flyby event when another shooter's round whips near the listener's head.
         let is_own = local_player_id.is_some_and(|id| id == b.shooter_entity_id);
-        if !is_own && !b.flyby_emitted && b.dist_traveled_m > 3.5 {
+        if !is_own && !b.flyby_emitted && b.dist_traveled_m > 1.0 {
             let (closest_pt, dist2) = closest_point_on_segment(listener, b.prev_pos, b.pos);
-            let max_r = if b.supersonic { 9.0 } else { 4.2 };
+            let max_r = if b.supersonic { 9.5 } else { 4.8 };
             if dist2 < f64::from(max_r * max_r) {
                 b.flyby_emitted = true;
                 pending_flybys.push(BulletFlybyEvent {
                     pos: closest_pt,
-                    supersonic: b.supersonic && b.vel.length() > SPEED_OF_SOUND_MPS * 0.95,
+                    supersonic: b.supersonic && b.vel.length() > SPEED_OF_SOUND_MPS * 0.90,
                     caliber_mm: b.caliber_mm,
                     closest_dist_m: dist2.sqrt() as f32,
                 });
@@ -855,11 +1335,35 @@ pub fn step_secondary_physics(
         }
         true
     });
+    let enclosed =
+        is_enclosed_vehicle_seat(&vehicle_ctrl, &world_state, vehicle_catalog.as_deref());
     for ev in pending_flybys {
+        if !enclosed {
+            let max_r = if ev.supersonic { 9.5 } else { 4.8 };
+            let prox = (1.0 - (ev.closest_dist_m / max_r).clamp(0.0, 1.0)).powf(0.85);
+            let sup = (0.30 + 0.58 * prox) * if ev.supersonic { 1.0 } else { 0.72 };
+            let snap_conc = if ev.supersonic && ev.closest_dist_m < 3.4 {
+                0.16 + 0.22 * prox
+            } else {
+                0.0
+            };
+            phys.record_suppression(sup, snap_conc);
+        }
         flyby_events.write(ev);
     }
-
-    // 2. Drain speed-of-sound delayed acoustic queue (`343 m/s`).
+    if enclosed {
+        phys.suppression_01 = 0.0;
+        phys.hit_shock_01 *= (-2.5 * dt).exp();
+    } else {
+        phys.suppression_01 *= (-0.52 * dt).exp();
+        if phys.suppression_01 < 0.004 {
+            phys.suppression_01 = 0.0;
+        }
+        phys.hit_shock_01 *= (-0.38 * dt).exp();
+        if phys.hit_shock_01 < 0.004 {
+            phys.hit_shock_01 = 0.0;
+        }
+    }
     let mut ready_sounds: Vec<String> = Vec::new();
     phys.delayed_sounds.retain_mut(|entry| {
         entry.remaining_s -= dt;
@@ -875,33 +1379,30 @@ pub fn step_secondary_physics(
             relative_path: path,
         });
     }
-
-    // 3. Process arriving blast waves -> Hopkinson-Cranz concussion + tinnitus + UAV auto-detach.
-    let enclosed =
-        is_enclosed_vehicle_seat(&vehicle_ctrl, &world_state, vehicle_catalog.as_deref());
-    let mut shock_hit = 0.0_f32;
-    phys.pending_blasts.retain_mut(|bw| {
-        bw.remaining_s -= dt;
-        if bw.remaining_s <= 0.0 {
-            if !enclosed {
-                let origin = DVec3::from_array(bw.origin);
-                let to_listener = (listener - origin).as_vec3();
-                let dist = to_listener.length();
-                if dist <= bw.max_radius_m {
-                    let dir_gain = sector0_ballistics::directional_factor(
-                        bw.dir,
-                        to_listener.to_array(),
-                        bw.directivity,
-                    );
-                    let kpa = compute_overpressure_kpa(bw.tnt_eq_kg, dist) * dir_gain;
-                    shock_hit = shock_hit.max(overpressure_to_concussion(kpa, false));
-                }
-            }
+    let mut ready_ballistics: Vec<crate::audio::ballistics::BallisticSound> = Vec::new();
+    phys.delayed_ballistics.retain_mut(|(rem, msg)| {
+        *rem -= dt;
+        if *rem <= 0.0 {
+            ready_ballistics.push(*msg);
             false
         } else {
             true
         }
     });
+    if let Some(bw) = ballistic_sounds.as_mut() {
+        for msg in ready_ballistics {
+            bw.write(msg);
+        }
+    }
+
+    // 3. Process arriving blast waves -> Hopkinson-Cranz concussion + 1P arrival event + UAV auto-detach.
+    let (shock_hit, arrived_blasts) =
+        advance_pending_blasts(&mut phys.pending_blasts, listener, enclosed, dt);
+    if let Some(bw_out) = blast_arrivals.as_mut() {
+        for ev in arrived_blasts {
+            bw_out.write(ev);
+        }
+    }
     if enclosed {
         phys.concussion_peak = 0.0;
         phys.concussion_duration_s = 0.0;
@@ -993,20 +1494,65 @@ pub fn step_secondary_physics(
         let own_vehicle = vehicle_ctrl
             .seated_vehicle_id
             .is_some_and(|vid| vid == proj.owner_vehicle_id);
-        if !own_vehicle && !proj.crack_played && proj.caliber_mm >= 40.0 && speed > 343.0 && dist < 12.0 {
+        let motor_burning = proj.motor_burn_s > 0.0 && proj.age_s <= proj.motor_burn_s;
+        if !own_vehicle && !proj.crack_played && proj.caliber_mm >= 40.0 && speed > SPEED_OF_SOUND_MPS && dist < 10.0 {
             proj.crack_played = true;
+            // Shift emit point rearward along Mach cone (Java SupersonicCrackSolver).
+            let seg = ppos - prev_p;
+            let seg_len = seg.length();
+            let emit_pt = if seg_len > 1e-4 {
+                let mach = (speed / SPEED_OF_SOUND_MPS).max(1.05);
+                let back = (f64::from(dist) / f64::from((mach * mach - 1.0).max(0.25).sqrt()))
+                    .min(seg_len);
+                closest_pt - (seg / seg_len) * back
+            } else {
+                closest_pt
+            };
             flyby_events.write(BulletFlybyEvent {
-                pos: closest_pt,
+                pos: emit_pt,
                 supersonic: true,
                 caliber_mm: proj.caliber_mm,
                 closest_dist_m: dist,
             });
         }
-        if !own_vehicle && !proj.whistle_played && proj.caliber_mm >= 100.0 && proj.vel[1] < -12.0 && dist < 65.0 {
+        if !own_vehicle
+            && !proj.flyby_played
+            && motor_burning
+            && proj.age_s >= 0.20
+            && dist <= 72.0
+        {
+            proj.flyby_played = true;
+            if let Some(bw) = ballistic_sounds.as_mut() {
+                bw.write(crate::audio::ballistics::BallisticSound {
+                    clip: "mlrs/rocket_flyby.ogg",
+                    pos: ppos,
+                    max_range_m: 96.0,
+                    base_gain: 1.05,
+                    rate: 0.96 + phys.next_casing_u01() * 0.08,
+                    enclosure_01: 0.0,
+                    is_local: false,
+                });
+            }
+        }
+        if !own_vehicle
+            && !proj.whistle_played
+            && !motor_burning
+            && proj.caliber_mm >= 145.0
+            && proj.vel[1] < -25.0
+            && dist <= 90.0
+        {
             proj.whistle_played = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "artillery/shell_whistle.ogg".to_owned(),
-            });
+            if let Some(bw) = ballistic_sounds.as_mut() {
+                bw.write(crate::audio::ballistics::BallisticSound {
+                    clip: "artillery/shell_whistle.ogg",
+                    pos: ppos,
+                    max_range_m: 110.0,
+                    base_gain: 1.10,
+                    rate: 0.96 + phys.next_casing_u01() * 0.08,
+                    enclosure_01: 0.0,
+                    is_local: false,
+                });
+            }
         }
     }
 
@@ -1140,5 +1686,66 @@ mod tests {
         );
         assert!((pt.z - 5.0).abs() < 1e-6);
         assert!((d2.sqrt() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn blast_wave_arrival_event_emits_after_speed_of_sound_delay() {
+        let listener = DVec3::new(0.0, 64.0, 0.0);
+        let origin = [34.3, 64.0, 0.0]; // 34.3 m -> 0.10 s acoustic delay
+        let delay = compute_acoustic_delay_s(34.3);
+        assert!((delay - 0.10).abs() < 1e-4);
+
+        let mut pending = vec![PendingBlastWave {
+            origin,
+            dir: [0.0, 1.0, 0.0],
+            directivity: 0.0,
+            tnt_eq_kg: 10.0,
+            max_radius_m: 120.0,
+            remaining_s: delay,
+        }];
+        // Halfway through acoustic transit: no arrival event yet.
+        let (shock_mid, arrived_mid) = advance_pending_blasts(&mut pending, listener, false, 0.05);
+        assert_eq!(shock_mid, 0.0);
+        assert!(arrived_mid.is_empty());
+        assert_eq!(pending.len(), 1);
+
+        // Acoustic wave arrives at `t = 0.10 s`.
+        let (shock_arr, arrived) = advance_pending_blasts(&mut pending, listener, false, 0.055);
+        assert!(pending.is_empty());
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0].origin, origin);
+        assert!(arrived[0].kpa > 1.0 && arrived[0].kpa.is_finite());
+        assert!(arrived[0].concussion > 0.1 && (arrived[0].concussion - shock_arr).abs() < 1e-6);
+        assert!((arrived[0].tnt_eq_kg - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn debris_rain_schedules_four_to_ten_verified_micro_impacts_within_45m() {
+        let mut st = SecondaryPhysicsState::default();
+        st.schedule_debris_rain(
+            DVec3::new(12.0, 64.0, 0.0),
+            DVec3::new(0.0, 65.6, 0.0),
+            12.0,
+            4.0,
+            0.035,
+            false,
+        );
+        assert!((4..=10).contains(&st.delayed_ballistics.len()));
+        for &(delay_s, ref sound) in &st.delayed_ballistics {
+            assert!(delay_s >= 0.05 && delay_s <= 3.0);
+            assert!(sound.base_gain > 0.0 && sound.base_gain <= 0.60);
+            assert!(sound.pos.is_finite());
+        }
+        // Beyond 45 m: no debris rain scheduled.
+        let before = st.delayed_ballistics.len();
+        st.schedule_debris_rain(
+            DVec3::new(60.0, 64.0, 0.0),
+            DVec3::new(0.0, 65.6, 0.0),
+            60.0,
+            4.0,
+            0.17,
+            false,
+        );
+        assert_eq!(st.delayed_ballistics.len(), before);
     }
 }

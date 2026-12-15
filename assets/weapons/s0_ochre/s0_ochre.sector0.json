@@ -1,0 +1,76 @@
+{
+  "id": "s0_ochre",
+  "display_name": "SCAR-H · Охра",
+  "units_per_meter": 32,
+  "render_scale": 1,
+  "length_m": 0.99375,
+  "base_barrel_len_m": 0.825,
+  "ads_iron_eye_offset_u": [
+    0,
+    4.61,
+    4.2
+  ],
+  "ads_iron_eye_relief_m": 0.24,
+  "anchors": {
+    "muzzle_point": [
+      0,
+      2.38,
+      -22.2
+    ],
+    "eject_port": [
+      -1.08,
+      2.32,
+      -2.14
+    ],
+    "hand_right_ik": [
+      0,
+      -1.15,
+      1.15
+    ],
+    "hand_left_ik": [
+      0,
+      0.55,
+      -11.3
+    ],
+    "slot_optic": [
+      0,
+      3.8,
+      -0.57
+    ],
+    "slot_muzzle": [
+      0,
+      2.38,
+      -22.2
+    ],
+    "slot_underbarrel": [
+      0,
+      0.55,
+      -11.3
+    ],
+    "slot_tactical_side": [
+      -1.07,
+      1.82,
+      -12.17
+    ],
+    "slot_mag": [
+      0,
+      0.36,
+      -4.16
+    ],
+    "slot_mag_extra": [
+      0,
+      0.36,
+      -4.16
+    ]
+  },
+  "view_offset_m": [
+    -0.015,
+    -0.008,
+    -0.052
+  ],
+  "view_rotation_deg": [
+    -0.32,
+    1.19,
+    -0.75
+  ]
+}

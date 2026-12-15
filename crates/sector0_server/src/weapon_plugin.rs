@@ -52,7 +52,9 @@ use sector0_protocol::messages::{
     BODY_ACTION_HOLSTER, BODY_ACTION_INSPECT, BODY_ACTION_ITEM_PLACE, BODY_ACTION_ITEM_RECOVER,
     BODY_ACTION_ITEM_THROW, BODY_ACTION_MAG_CHECK, BODY_ACTION_MAG_PACK, BODY_ACTION_MANTLE_1B,
     BODY_ACTION_MELEE_BASH, BODY_ACTION_MINE_BLOCK, BODY_ACTION_NONE, BODY_ACTION_PUNCH_AIR_L,
-    BODY_ACTION_PUNCH_AIR_R, BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC,
+    BODY_ACTION_PUNCH_AIR_R, BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_CANCEL,
+    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END,
+    BODY_ACTION_RELOAD_LOOP, BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC,
     BODY_ACTION_TAC_TOGGLE, BODY_FLAG_ADS, BODY_FLAG_AIRBORNE, BODY_FLAG_CRAWLING,
     BODY_FLAG_CROUCHING, BODY_FLAG_LIMP_SHIFT, BODY_FLAG_MOVING, BODY_FLAG_PRONE,
     BODY_FLAG_ROLL_PRONE, BODY_FLAG_ROLLING, BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING,
@@ -65,20 +67,25 @@ use sector0_protocol::messages::{
     MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING, MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg,
     MagPackSessionSyncMsg, NpcPosture, PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg,
     PlayerMovementEventMsg, PlayerStaminaSyncMsg, PlayerStanceRequestMsg, PlayerStanceSyncMsg,
-    PlayerVocalEventMsg, PlayerWeaponVisualSyncMsg, STAMINA_FLAG_ARM_EXHAUSTED,
-    STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY, STAMINA_FLAG_LEG_EXHAUSTED,
-    ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_FRACTURE,
-    WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
+    PlayerVocalEventMsg, PlayerWeaponVisualSyncMsg, RELOAD_PHASE_CYCLIC_CANCEL,
+    RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP,
+    RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, RELOAD_PHASE_TACTICAL,
+    STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
+    STAMINA_FLAG_LEG_EXHAUSTED, ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
+    VOCAL_PAIN_FRACTURE, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
     WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg, WeaponObstructionSyncMsg,
-    WeaponShotBroadcastMsg, WeaponStateSyncMsg,
+    WeaponShotBroadcastMsg, WeaponStateSyncMsg, pack_body_action_cycle, pack_reload_state,
 };
 use sector0_weapons::{
-    ActiveMagPackSession, AmmoDef, AttachSlotKind, BulletFlightState, FireReject, MAX_MAG_CAPACITY,
-    MagazineStack, MaterialImpactOutcome, PackReject, PlayerStaminaState, PlayerStance,
-    StaminaStepInput, StanceControllerState, StanceTransitionOutcome, TacticalMode,
-    VoxelMaterialClass, WeaponCatalog, WeaponInstanceState, compute_prone_wall_adjustment,
-    compute_prone_wall_push_xz, cool_barrel_heat, is_muzzle_shot_blocked,
-    resolve_anatomical_hit_for_stance, resolve_voxel_impact, to_medical_hit_input,
+    ActiveMagPackSession, AmmoBoxStack, AmmoDef, AttachSlotKind, BulletFlightState, FireReject,
+    MAX_MAG_CAPACITY, MagazineStack, MaterialImpactOutcome, PackReject, PlayerStaminaState,
+    PlayerStance, ReloadKind, STAMINA_MAX, StaminaStepInput, StanceControllerState,
+    StanceTransitionOutcome, TacticalMode, VoxelMaterialClass, WeaponCatalog, WeaponClass,
+    WeaponDef, WeaponDispersionInput, WeaponDispersionModel, WeaponInstanceState,
+    apply_dispersion_cone, bump_rapid_bloom, compute_prone_wall_adjustment,
+    compute_prone_wall_push_xz, cool_barrel_heat, default_base_moa, is_muzzle_shot_blocked,
+    resolve_anatomical_hit_for_stance, resolve_voxel_impact, step_dispersion_dynamics,
+    to_medical_hit_input,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -105,9 +112,9 @@ use crate::weapon_items::{
     ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
     ITEM_ID_MUZZLE_AWM_BRAKE, ITEM_ID_MUZZLE_AWM_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
     ITEM_ID_MUZZLE_PISTOL_9MM_SUPP, ITEM_ID_MUZZLE_SOCOM556_RC2, ITEM_ID_MUZZLE_SVDS_FLASH,
-    ITEM_ID_SVDS, ammo_box_id_for_ammo, build_ammo_box_stack, build_attachment_stack,
-    build_magazine_stack, build_weapon_stack, next_item_nonce, read_item_nonce, read_slot_ammo_box,
-    read_slot_attachment, read_slot_magazine, read_slot_weapon,
+    ITEM_ID_SVDS, ammo_box_id_for_ammo, build_ammo_box_stack_catalog, build_attachment_stack,
+    build_magazine_stack_catalog, build_weapon_stack_catalog, next_item_nonce, read_item_nonce,
+    read_slot_ammo_box_catalog, read_slot_attachment, read_slot_magazine, read_slot_weapon,
 };
 
 const EMBEDDED_WEAPONS_CATALOG: &str = include_str!("../../../assets/weapons/weapons_catalog.json");
@@ -252,14 +259,76 @@ impl Default for WeaponSimClock {
     }
 }
 
-/// Pending timed reload bound to exact `(weapon_slot, weapon_nonce)` and `(mag_slot, mag_nonce)`.
+/// Stage of a shell-by-shell cyclic reload (e.g. tubular-magazine shotguns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CyclicReloadStage {
+    Start,
+    EmptyStart,
+    Loop { cycle_index: u8 },
+    End { cycle_index: u8 },
+    Cancel { cycle_index: u8 },
+}
+
+impl CyclicReloadStage {
+    pub const fn wire_reload_state(self) -> u8 {
+        match self {
+            Self::Start => pack_reload_state(RELOAD_PHASE_CYCLIC_START, 0),
+            Self::EmptyStart => pack_reload_state(RELOAD_PHASE_CYCLIC_EMPTY_START, 0),
+            Self::Loop { cycle_index } => pack_reload_state(RELOAD_PHASE_CYCLIC_LOOP, cycle_index),
+            Self::End { cycle_index } => pack_reload_state(RELOAD_PHASE_CYCLIC_END, cycle_index),
+            Self::Cancel { cycle_index } => {
+                pack_reload_state(RELOAD_PHASE_CYCLIC_CANCEL, cycle_index)
+            }
+        }
+    }
+
+    pub const fn body_action_kind(self) -> u8 {
+        match self {
+            Self::Start => BODY_ACTION_RELOAD_START,
+            Self::EmptyStart => BODY_ACTION_RELOAD_EMPTY_START,
+            Self::Loop { .. } => BODY_ACTION_RELOAD_LOOP,
+            Self::End { .. } => BODY_ACTION_RELOAD_END,
+            Self::Cancel { .. } => BODY_ACTION_RELOAD_CANCEL,
+        }
+    }
+
+    pub const fn cycle_index(self) -> u8 {
+        match self {
+            Self::Start | Self::EmptyStart => 0,
+            Self::Loop { cycle_index }
+            | Self::End { cycle_index }
+            | Self::Cancel { cycle_index } => cycle_index,
+        }
+    }
+
+    pub const fn is_exiting(self) -> bool {
+        matches!(self, Self::End { .. } | Self::Cancel { .. })
+    }
+}
+
+/// Active reload architecture mode bound inside `PendingReload`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PendingReloadMode {
+    Magazine {
+        mag_slot: u8,
+        mag_nonce: u64,
+        dry: bool,
+    },
+    Cyclic {
+        stage: CyclicReloadStage,
+        box_slot: u8,
+        box_nonce: u64,
+        speed_scale: f32,
+        cancel_requested: bool,
+    },
+}
+
+/// Pending timed reload bound to exact `(weapon_slot, weapon_nonce)` and magazine/shell source.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PendingReload {
     pub weapon_slot: u8,
     pub weapon_nonce: u64,
-    pub mag_slot: u8,
-    pub mag_nonce: u64,
-    pub dry: bool,
+    pub mode: PendingReloadMode,
     pub remaining_s: f32,
     pub creative_infinite: bool,
 }
@@ -291,6 +360,11 @@ pub struct PlayerWeaponRuntime {
     pub last_body_sync_tick: u32,
     pub last_body_sync_flags: u16,
     pub last_body_sync_action: u8,
+    pub sprint_out_remaining_s: f32,
+    pub landing_shock_01: f32,
+    pub rapid_bloom_01: f32,
+    pub was_sprinting: bool,
+    pub was_airborne: bool,
 }
 
 impl PlayerWeaponRuntime {
@@ -475,25 +549,14 @@ pub fn classify_block_name_ballistics(
         return Some((VoxelMaterialClass::Water, 1.0));
     }
     if name.contains("leaves")
-        || name.contains("tall_grass")
-        || name.contains("short_grass")
-        || name == "grass"
-        || name.contains("fern")
         || name.contains("bush")
         || name.contains("vine")
         || name.contains("azalea")
-        || name.contains("sapling")
         || name == "cobweb"
         || name == "bamboo"
         || name == "cactus"
-        || name == "lily_pad"
-        || name.contains("dripleaf")
         || name == "sugar_cane"
         || name.contains("kelp")
-        || name.contains("seagrass")
-        || name == "moss_carpet"
-        || name == "hanging_roots"
-        || name == "spore_blossom"
     {
         return Some((VoxelMaterialClass::Foliage, 0.45));
     }
@@ -1637,6 +1700,16 @@ pub(crate) fn weapon_kind_wire(weapon_id: &str) -> u8 {
     }
 }
 
+pub(crate) fn weapon_kind_wire_with_catalog(weapon_id: &str, catalog: &WeaponCatalog) -> u8 {
+    if catalog
+        .weapon(weapon_id)
+        .is_some_and(|w| w.weapon_class == WeaponClass::Shotgun)
+    {
+        return 6;
+    }
+    weapon_kind_wire(weapon_id)
+}
+
 fn muzzle_kind_wire(muzzle_id: Option<&str>) -> u8 {
     match muzzle_id {
         None | Some("") => 0,
@@ -1662,6 +1735,172 @@ fn equipped_attachments_wire(state: &WeaponInstanceState) -> [String; 5] {
     ]
 }
 
+fn ensure_internal_tube(
+    weapon: &mut WeaponInstanceState,
+    weapon_def: &WeaponDef,
+    catalog: &WeaponCatalog,
+) {
+    if weapon.mag.is_some() {
+        return;
+    }
+    let Some(mag_id) = weapon_def.default_attachments.mag.as_deref() else {
+        return;
+    };
+    let Some(att) = catalog.attachment(mag_id) else {
+        return;
+    };
+    if att.slot != AttachSlotKind::Mag || att.capacity == 0 {
+        return;
+    }
+    let cap = att.capacity.min(MAX_MAG_CAPACITY as u8);
+    weapon.mag = Some(MagazineStack::new(att.id.clone(), cap));
+    weapon.attachments[AttachSlotKind::Mag.index()] = Some(att.id.clone());
+}
+
+fn weapon_default_ammo_id(
+    weapon: &WeaponInstanceState,
+    weapon_def: &WeaponDef,
+    catalog: &WeaponCatalog,
+) -> u8 {
+    weapon
+        .chamber_ammo
+        .or_else(|| weapon.mag.as_ref().and_then(MagazineStack::peek_top))
+        .or_else(|| {
+            catalog
+                .ammo
+                .iter()
+                .find(|a| a.caliber == weapon_def.caliber)
+                .map(|a| a.ammo_id)
+        })
+        .unwrap_or(1)
+}
+
+fn find_compatible_shell_box_masked(
+    slots: &Slots,
+    held_slot: u8,
+    preferred_slot: i8,
+    caliber: &str,
+    exhausted_mask: u64,
+    custom_data: &Query<&CustomData>,
+    catalog: &WeaponCatalog,
+) -> Option<(u8, String, AmmoBoxStack, u64)> {
+    let check_slot = |s: u16| -> Option<(u8, String, AmmoBoxStack, u64)> {
+        if s >= MAIN_INVENTORY_SLOTS
+            || s == u16::from(held_slot)
+            || (exhausted_mask & (1_u64 << s)) != 0
+        {
+            return None;
+        }
+        let (box_id, box_stack, nonce) =
+            read_slot_ammo_box_catalog(slots, s, custom_data, catalog)?;
+        if box_stack.count == 0 || box_stack.ammo_id == 0 {
+            return None;
+        }
+        let ammo = catalog.ammo(box_stack.ammo_id)?;
+        (ammo.caliber == caliber).then_some((s as u8, box_id, box_stack, nonce))
+    };
+    if preferred_slot >= 0
+        && let Some(found) = check_slot(preferred_slot as u16)
+    {
+        return Some(found);
+    }
+    for s in 0..MAIN_INVENTORY_SLOTS {
+        if let Some(found) = check_slot(s) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_compatible_shell_box(
+    slots: &Slots,
+    held_slot: u8,
+    preferred_slot: i8,
+    caliber: &str,
+    custom_data: &Query<&CustomData>,
+    catalog: &WeaponCatalog,
+) -> Option<(u8, String, AmmoBoxStack, u64)> {
+    find_compatible_shell_box_masked(slots, held_slot, preferred_slot, caliber, 0, custom_data, catalog)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consume_one_cyclic_shell(
+    creative_infinite: bool,
+    weapon: &WeaponInstanceState,
+    weapon_def: &WeaponDef,
+    slots: &Slots,
+    weapon_slot: u8,
+    box_slot: &mut u8,
+    box_nonce: &mut u64,
+    exhausted_mask: u64,
+    custom_data: &Query<&CustomData>,
+    catalog: &WeaponCatalog,
+) -> Option<(u8, Option<(u8, String, AmmoBoxStack, u64)>)> {
+    if creative_infinite {
+        return Some((weapon_default_ammo_id(weapon, weapon_def, catalog), None));
+    }
+    let locked_candidate = (*box_slot < MAIN_INVENTORY_SLOTS as u8
+        && *box_slot != weapon_slot
+        && (exhausted_mask & (1_u64 << *box_slot)) == 0)
+        .then(|| read_slot_ammo_box_catalog(slots, u16::from(*box_slot), custom_data, catalog))
+        .flatten()
+        .filter(|(_, bs, bn)| {
+            (*box_nonce == 0 || *bn == *box_nonce)
+                && bs.count > 0
+                && catalog
+                    .ammo(bs.ammo_id)
+                    .is_some_and(|a| a.caliber == weapon_def.caliber)
+        })
+        .map(|(bid, bs, bn)| (*box_slot, bid, bs, bn));
+
+    let chosen = locked_candidate.or_else(|| {
+        find_compatible_shell_box_masked(
+            slots,
+            weapon_slot,
+            -1,
+            &weapon_def.caliber,
+            exhausted_mask,
+            custom_data,
+            catalog,
+        )
+    })?;
+    let (slot_u8, box_id, mut box_stack, nonce) = chosen;
+    let ammo_id = box_stack.ammo_id;
+    box_stack.count = box_stack.count.saturating_sub(1);
+    *box_slot = slot_u8;
+    *box_nonce = if box_stack.count > 0 { nonce } else { 0 };
+    Some((ammo_id, Some((slot_u8, box_id, box_stack, nonce))))
+}
+
+fn has_remaining_cyclic_shell(
+    slots: &Slots,
+    weapon_slot: u8,
+    _box_slot: u8,
+    caliber: &str,
+    custom_data: &Query<&CustomData>,
+    catalog: &WeaponCatalog,
+    already_consumed_this_tick: usize,
+) -> bool {
+    let mut total: usize = 0;
+    for s in 0..MAIN_INVENTORY_SLOTS {
+        if s == u16::from(weapon_slot) {
+            continue;
+        }
+        if let Some((_, bs, _)) = read_slot_ammo_box_catalog(slots, s, custom_data, catalog)
+            && bs.count > 0
+            && catalog
+                .ammo(bs.ammo_id)
+                .is_some_and(|a| a.caliber == caliber)
+        {
+            total = total.saturating_add(usize::from(bs.count));
+            if total > already_consumed_this_tick {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn build_weapon_state_sync_msg(
     state: &WeaponInstanceState,
     runtime: &PlayerWeaponRuntime,
@@ -1676,15 +1915,23 @@ fn build_weapon_state_sync_msg(
         None => (String::new(), 0, 0),
     };
     let (reload_state, reload_remaining_ms) = match runtime.reload {
-        Some(rel) => (
-            if rel.dry {
-                RELOAD_STATE_DRY
-            } else {
-                RELOAD_STATE_TACTICAL
-            },
-            (rel.remaining_s.max(0.0) * 1000.0).round().min(60_000.0) as u16,
-        ),
-        None => (RELOAD_STATE_IDLE, 0),
+        Some(rel) => {
+            let state_byte = match rel.mode {
+                PendingReloadMode::Magazine { dry, .. } => {
+                    if dry {
+                        pack_reload_state(RELOAD_PHASE_DRY, 0)
+                    } else {
+                        pack_reload_state(RELOAD_PHASE_TACTICAL, 0)
+                    }
+                }
+                PendingReloadMode::Cyclic { stage, .. } => stage.wire_reload_state(),
+            };
+            (
+                state_byte,
+                (rel.remaining_s.max(0.0) * 1000.0).round().min(60_000.0) as u16,
+            )
+        }
+        None => (pack_reload_state(RELOAD_PHASE_IDLE, 0), 0),
     };
     WeaponStateSyncMsg {
         weapon_id: state.weapon_id.clone(),
@@ -1881,6 +2128,13 @@ fn build_body_anim_sync_msg(
     }
     if stance.last_vert_speed_mps.abs() > 0.65 {
         flags |= BODY_FLAG_AIRBORNE;
+    }
+    if let Some(PendingReload {
+        mode: PendingReloadMode::Cyclic { stage, .. },
+        ..
+    }) = runtime.reload
+    {
+        flags = pack_body_action_cycle(flags, stage.cycle_index());
     }
     let (action_kind, action_progress_q) = if runtime.active_action_kind != BODY_ACTION_NONE {
         (runtime.active_action_kind, runtime.body_action_progress_q())
@@ -2262,7 +2516,42 @@ fn handle_weapon_fire_request(
         runtime.last_shot_ms = 0;
     }
 
-    if runtime.reload.is_some() {
+    if let Some(mut rel) = runtime.reload {
+        // Cyclic-reload firearms (e.g. tube shotguns) allow LMB to interrupt into a clean `reload_cancel`
+        // whenever a shell is already chambered, preserving all confirmed shells.
+        if let PendingReloadMode::Cyclic {
+            stage,
+            speed_scale,
+            ref mut cancel_requested,
+            ..
+        } = rel.mode
+            && !stage.is_exiting()
+            && weapon.chamber_ammo.is_some()
+            && let Some(wdef) = catalog.weapon(&weapon.weapon_id)
+            && wdef.reload_profile.allow_fire_interrupt
+        {
+            *cancel_requested = true;
+            let cancel_s = (wdef.reload_profile.cancel_s * speed_scale).clamp(0.05, 2.0);
+            let next_stage = CyclicReloadStage::Cancel {
+                cycle_index: stage.cycle_index(),
+            };
+            rel.mode = PendingReloadMode::Cyclic {
+                stage: next_stage,
+                box_slot: match rel.mode {
+                    PendingReloadMode::Cyclic { box_slot, .. } => box_slot,
+                    _ => u8::MAX,
+                },
+                box_nonce: match rel.mode {
+                    PendingReloadMode::Cyclic { box_nonce, .. } => box_nonce,
+                    _ => 0,
+                },
+                speed_scale,
+                cancel_requested: true,
+            };
+            rel.remaining_s = cancel_s;
+            runtime.reload = Some(rel);
+            runtime.start_body_action(next_stage.body_action_kind(), cancel_s);
+        }
         send_sector0_to_player(
             packets,
             sender_session,
@@ -2368,7 +2657,8 @@ fn handle_weapon_fire_request(
     runtime.last_held_weapon_id = weapon.weapon_id.clone();
 
     if let Some(table_ref) = table
-        && let Some(updated_stack) = build_weapon_stack(&weapon, persist_nonce, table_ref)
+        && let Some(updated_stack) =
+            build_weapon_stack_catalog(&weapon, persist_nonce, catalog, table_ref)
     {
         let _ = replace_slot_stack(
             sender_entity,
@@ -2382,13 +2672,56 @@ fn handle_weapon_fire_request(
         );
     }
 
-    let aim_dir = aim.normalize();
+    let weapon_def = catalog.weapon(&weapon.weapon_id);
+    let weapon_class = weapon_def.map_or(WeaponClass::Rifle, |w| w.weapon_class);
+    let base_moa = weapon_def.map_or_else(|| default_base_moa(weapon_class), |w| w.base_moa);
+    let synced_ads = f32::from(runtime.last_ads_01_q) / 255.0;
+    let ads_01 = if req.ads_active {
+        if runtime.last_ads_01_q > 0 {
+            synced_ads.max(0.5)
+        } else {
+            1.0
+        }
+    } else {
+        synced_ads.min(0.5)
+    };
+    let mounted = (req.mounted
+        || stance.controller.mounted
+        || (stance.movement_flags & MOVEMENT_FLAG_MOUNTED) != 0)
+        && stance.steady_ground_ticks >= 2
+        && stance.last_horiz_speed_mps < 0.35;
+    let stamina_01 = if stance.stamina.creative_exempt {
+        1.0
+    } else {
+        (stance.stamina.arm_stamina / STAMINA_MAX).clamp(0.0, 1.0)
+    };
+    let dispersion = WeaponDispersionModel::evaluate(&WeaponDispersionInput {
+        weapon_class,
+        base_moa,
+        heat_01: fired.heat_01,
+        ads_01,
+        speed_mps: stance.last_horiz_speed_mps,
+        stance: stance.controller.current,
+        mounted,
+        steady_ground_ticks: stance.steady_ground_ticks,
+        sprint_out_remaining_s: runtime.sprint_out_remaining_s,
+        landing_shock_01: runtime.landing_shock_01,
+        rapid_bloom_01: runtime.rapid_bloom_01,
+        hipfire_spread_mult: stats.hipfire_spread_mult,
+        laser_active: weapon.tactical_mode.has_laser(),
+        arm_injury_mult: med.0.weapon_mods.aim_sway_mult,
+        stamina_01,
+    });
+    let bullet_seed = splitmix64(rng_state) ^ u64::from(req.shot_seq);
+    let aim_dir = DVec3::from_array(apply_dispersion_cone(
+        aim.normalize().to_array(),
+        dispersion.sigma_rad,
+        bullet_seed,
+    ));
     let bullet_state = BulletFlightState::spawn(safe_muzzle, aim_dir, ammo_def, stats.vel_mult);
     let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
-    let bullet_seed = splitmix64(rng_state) ^ u64::from(req.shot_seq);
-    let head_pop_unhelmeted = catalog
-        .weapon(&weapon.weapon_id)
-        .is_some_and(|w| w.head_pop_unhelmeted);
+    bump_rapid_bloom(&mut runtime.rapid_bloom_01, weapon_class);
+    let head_pop_unhelmeted = weapon_def.is_some_and(|w| w.head_pop_unhelmeted);
     commands.spawn(ActiveSmallArmsBullet {
         shooter: sender_entity,
         shooter_session: sender_session,
@@ -2405,7 +2738,7 @@ fn handle_weapon_fire_request(
     runtime.fire_seq = runtime.fire_seq.wrapping_add(1);
     let shot_msg = ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
         shooter_entity_id: sender_net_id,
-        weapon_kind: weapon_kind_wire(&weapon.weapon_id),
+        weapon_kind: weapon_kind_wire_with_catalog(&weapon.weapon_id, catalog),
         muzzle_kind: muzzle_kind_wire(weapon.attachment_id(AttachSlotKind::Muzzle)),
         ammo_id: fired.ammo_id,
         suppressed: stats.suppressed,
@@ -2502,6 +2835,115 @@ fn handle_weapon_action_request(
                 );
                 return;
             }
+            let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
+            let effective_weapon_nonce = if nonce != 0 {
+                nonce
+            } else if runtime.active_weapon_nonce != 0 {
+                runtime.active_weapon_nonce
+            } else {
+                let fresh = next_item_nonce();
+                runtime.active_weapon_nonce = fresh;
+                if let Some(table_ref) = table
+                    && let Some(updated_stack) =
+                        build_weapon_stack_catalog(&weapon, fresh, catalog, table_ref)
+                {
+                    let _ = replace_slot_stack(
+                        sender_entity,
+                        u16::from(held_slot),
+                        Some((updated_stack, 1)),
+                        gm,
+                        true,
+                        vanilla_present,
+                        fallback_src,
+                        commands,
+                    );
+                }
+                fresh
+            };
+            runtime.active_weapon_nonce = effective_weapon_nonce;
+            runtime.last_held_weapon_nonce = effective_weapon_nonce;
+
+            if weapon_def.reload_profile.kind == ReloadKind::CyclicShell {
+                ensure_internal_tube(&mut weapon, weapon_def, catalog);
+                let tube_full = weapon.mag.as_ref().is_none_or(MagazineStack::is_full);
+                if weapon.chamber_ammo.is_some() && tube_full {
+                    send_sector0_to_player(
+                        packets,
+                        sender_session,
+                        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                            &weapon,
+                            &runtime,
+                            REJECT_NONE,
+                        )),
+                    );
+                    return;
+                }
+                let chosen_box = find_compatible_shell_box(
+                    slots,
+                    held_slot,
+                    req.preferred_mag_slot,
+                    &weapon_def.caliber,
+                    custom_data,
+                    catalog,
+                );
+                let (box_slot, box_nonce, creative_infinite) =
+                    if let Some((bs, _, _, bn)) = chosen_box {
+                        (bs, bn, false)
+                    } else if is_creative {
+                        (u8::MAX, 0, true)
+                    } else {
+                        send_sector0_to_player(
+                            packets,
+                            sender_session,
+                            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                                &weapon,
+                                &runtime,
+                                REJECT_NO_COMPATIBLE_MAG,
+                            )),
+                        );
+                        return;
+                    };
+                let stats = weapon.effective_stats(catalog);
+                let med_reload_speed = med.0.weapon_mods.reload_speed_mult.clamp(0.35, 2.0);
+                let speed_scale = (stats.reload_time_mult / med_reload_speed).clamp(0.4, 2.5);
+                let rp = weapon_def.reload_profile;
+                let (stage, stage_s) = if weapon.chamber_ammo.is_none() {
+                    (
+                        CyclicReloadStage::EmptyStart,
+                        (rp.empty_start_s * speed_scale).clamp(0.05, 4.0),
+                    )
+                } else {
+                    (
+                        CyclicReloadStage::Start,
+                        (rp.start_s * speed_scale).clamp(0.05, 4.0),
+                    )
+                };
+                runtime.reload = Some(PendingReload {
+                    weapon_slot: held_slot,
+                    weapon_nonce: effective_weapon_nonce,
+                    mode: PendingReloadMode::Cyclic {
+                        stage,
+                        box_slot,
+                        box_nonce,
+                        speed_scale,
+                        cancel_requested: false,
+                    },
+                    remaining_s: stage_s,
+                    creative_infinite,
+                });
+                runtime.start_body_action(stage.body_action_kind(), stage_s);
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_NONE,
+                    )),
+                );
+                return;
+            }
+
             let mag_iface = weapon_def.slot_interfaces.mag.as_str();
             let chosen = if req.preferred_mag_slot >= 0 {
                 let s = req.preferred_mag_slot as u16;
@@ -2541,7 +2983,6 @@ fn handle_weapon_action_request(
                 best.map(|(_, s, mn, mult)| (s, mn, mult))
             };
 
-            let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
             let (mag_slot, mag_nonce, mag_reload_mult, creative_infinite) =
                 if let Some((ms, mn, mult)) = chosen {
                     (ms, mn, mult, false)
@@ -2576,37 +3017,14 @@ fn handle_weapon_action_request(
             };
             let med_reload_speed = med.0.weapon_mods.reload_speed_mult.clamp(0.35, 2.0);
             let remaining_s = (base_s * mag_reload_mult / med_reload_speed).clamp(0.4, 8.0);
-            let effective_weapon_nonce = if nonce != 0 {
-                nonce
-            } else if runtime.active_weapon_nonce != 0 {
-                runtime.active_weapon_nonce
-            } else {
-                let fresh = next_item_nonce();
-                runtime.active_weapon_nonce = fresh;
-                if let Some(table_ref) = table
-                    && let Some(updated_stack) = build_weapon_stack(&weapon, fresh, table_ref)
-                {
-                    let _ = replace_slot_stack(
-                        sender_entity,
-                        u16::from(held_slot),
-                        Some((updated_stack, 1)),
-                        gm,
-                        true,
-                        vanilla_present,
-                        fallback_src,
-                        commands,
-                    );
-                }
-                fresh
-            };
-            runtime.active_weapon_nonce = effective_weapon_nonce;
-            runtime.last_held_weapon_nonce = effective_weapon_nonce;
             runtime.reload = Some(PendingReload {
                 weapon_slot: held_slot,
                 weapon_nonce: effective_weapon_nonce,
-                mag_slot,
-                mag_nonce,
-                dry,
+                mode: PendingReloadMode::Magazine {
+                    mag_slot,
+                    mag_nonce,
+                    dry,
+                },
                 remaining_s,
                 creative_infinite,
             });
@@ -2629,14 +3047,45 @@ fn handle_weapon_action_request(
             );
         }
         ACTION_RELOAD_CANCEL => {
-            runtime.reload = None;
-            if matches!(
-                runtime.active_action_kind,
-                BODY_ACTION_RELOAD_TAC | BODY_ACTION_RELOAD_DRY
-            ) {
-                runtime.active_action_kind = BODY_ACTION_NONE;
-                runtime.active_action_elapsed_s = 0.0;
-                runtime.active_action_duration_s = 0.0;
+            if let Some(mut rel) = runtime.reload {
+                match rel.mode {
+                    PendingReloadMode::Magazine { .. } => {
+                        runtime.reload = None;
+                        if matches!(
+                            runtime.active_action_kind,
+                            BODY_ACTION_RELOAD_TAC | BODY_ACTION_RELOAD_DRY
+                        ) {
+                            runtime.active_action_kind = BODY_ACTION_NONE;
+                            runtime.active_action_elapsed_s = 0.0;
+                            runtime.active_action_duration_s = 0.0;
+                        }
+                    }
+                    PendingReloadMode::Cyclic {
+                        stage,
+                        box_slot,
+                        box_nonce,
+                        speed_scale,
+                        ..
+                    } => {
+                        if !stage.is_exiting() {
+                            let cancel_s =
+                                (weapon_def.reload_profile.cancel_s * speed_scale).clamp(0.05, 2.0);
+                            let next_stage = CyclicReloadStage::Cancel {
+                                cycle_index: stage.cycle_index(),
+                            };
+                            rel.mode = PendingReloadMode::Cyclic {
+                                stage: next_stage,
+                                box_slot,
+                                box_nonce,
+                                speed_scale,
+                                cancel_requested: true,
+                            };
+                            rel.remaining_s = cancel_s;
+                            runtime.reload = Some(rel);
+                            runtime.start_body_action(next_stage.body_action_kind(), cancel_s);
+                        }
+                    }
+                }
             }
             send_sector0_to_player(
                 packets,
@@ -2659,7 +3108,8 @@ fn handle_weapon_action_request(
                 weapon.fire_mode =
                     weapon_def.fire_modes[(cur_idx + 1) % weapon_def.fire_modes.len()];
                 if let Some(table_ref) = table
-                    && let Some(stack) = build_weapon_stack(&weapon, nonce, table_ref)
+                    && let Some(stack) =
+                        build_weapon_stack_catalog(&weapon, nonce, catalog, table_ref)
                 {
                     let _ = replace_slot_stack(
                         sender_entity,
@@ -2711,7 +3161,8 @@ fn handle_weapon_action_request(
                 runtime.last_tactical_flags = (weapon.tactical_mode.wire_tag() & 0x07)
                     | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
                 if let Some(table_ref) = table
-                    && let Some(stack) = build_weapon_stack(&weapon, nonce, table_ref)
+                    && let Some(stack) =
+                        build_weapon_stack_catalog(&weapon, nonce, catalog, table_ref)
                 {
                     let _ = replace_slot_stack(
                         sender_entity,
@@ -2868,7 +3319,7 @@ fn handle_weapon_attach_swap_request(
                 return;
             };
             weapon.attachments[AttachSlotKind::Mag.index()] = None;
-            build_magazine_stack(&old_mag, next_item_nonce(), table_ref)
+            build_magazine_stack_catalog(&old_mag, next_item_nonce(), catalog, table_ref)
         } else {
             match weapon.apply_attach_swap(catalog, slot_kind, None) {
                 Ok(Some(old_id)) => build_attachment_stack(&old_id, next_item_nonce(), table_ref),
@@ -2902,7 +3353,9 @@ fn handle_weapon_attach_swap_request(
         let Some(detached_stack) = detached_stack else {
             return;
         };
-        let Some(weapon_stack) = build_weapon_stack(&weapon, weapon_nonce, table_ref) else {
+        let Some(weapon_stack) =
+            build_weapon_stack_catalog(&weapon, weapon_nonce, catalog, table_ref)
+        else {
             return;
         };
 
@@ -2993,7 +3446,12 @@ fn handle_weapon_attach_swap_request(
             weapon.attachments[AttachSlotKind::Mag.index()] = Some(new_mag_id);
             match old_mag {
                 Some(old) => {
-                    let Some(old_stack) = build_magazine_stack(&old, next_item_nonce(), table_ref)
+                    let Some(old_stack) = build_magazine_stack_catalog(
+                        &old,
+                        next_item_nonce(),
+                        catalog,
+                        table_ref,
+                    )
                     else {
                         return;
                     };
@@ -3044,7 +3502,9 @@ fn handle_weapon_attach_swap_request(
             }
         };
 
-        let Some(weapon_stack) = build_weapon_stack(&weapon, weapon_nonce, table_ref) else {
+        let Some(weapon_stack) =
+            build_weapon_stack_catalog(&weapon, weapon_nonce, catalog, table_ref)
+        else {
             return;
         };
         let ok_w = replace_slot_stack(
@@ -3197,7 +3657,7 @@ fn handle_mag_pack_action(
                 return;
             }
             let Some((box_item_id, box_stack, box_nonce)) =
-                read_slot_ammo_box(slots, box_slot, custom_data, catalog)
+                read_slot_ammo_box_catalog(slots, box_slot, custom_data, catalog)
             else {
                 send_mag_pack_closed(
                     packets,
@@ -3211,7 +3671,7 @@ fn handle_mag_pack_action(
             let compatible = if box_stack.ammo_id != 0 {
                 catalog.mag_accepts_ammo(&mag.mag_id, box_stack.ammo_id)
             } else {
-                catalog.ammo_box(box_item_id).is_some_and(|def| {
+                catalog.ammo_box(&box_item_id).is_some_and(|def| {
                     def.supported_ammo_ids
                         .iter()
                         .any(|&aid| catalog.mag_accepts_ammo(&mag.mag_id, aid))
@@ -3308,7 +3768,7 @@ fn handle_mag_pack_action(
                 return;
             }
             let Some((box_item_id, box_stack, new_box_nonce)) =
-                read_slot_ammo_box(slots, new_box_slot, custom_data, catalog)
+                read_slot_ammo_box_catalog(slots, new_box_slot, custom_data, catalog)
             else {
                 let mag_cap = mag.effective_capacity() as u8;
                 send_sector0_to_player(
@@ -3332,7 +3792,7 @@ fn handle_mag_pack_action(
             let compat = if box_stack.ammo_id != 0 {
                 catalog.mag_accepts_ammo(&mag.mag_id, box_stack.ammo_id)
             } else {
-                catalog.ammo_box(box_item_id).is_some_and(|def| {
+                catalog.ammo_box(&box_item_id).is_some_and(|def| {
                     def.supported_ammo_ids
                         .iter()
                         .any(|&aid| catalog.mag_accepts_ammo(&mag.mag_id, aid))
@@ -3413,7 +3873,7 @@ fn handle_mag_pack_action(
                 None
             } else {
                 let Some((bid, bs, bn)) =
-                    read_slot_ammo_box(slots, u16::from(sess.box_slot), custom_data, catalog)
+                    read_slot_ammo_box_catalog(slots, u16::from(sess.box_slot), custom_data, catalog)
                 else {
                     runtime.mag_pack = None;
                     send_mag_pack_closed(
@@ -3443,13 +3903,13 @@ fn handle_mag_pack_action(
             // auto-route into an existing non-full matching box or create a fresh box in a free slot!
             if req.op == MAG_PACK_UNLOAD_ONE
                 && let Some(top_ammo) = mag.peek_top()
-                && resolved_box.is_none_or(|(_, bs, _)| {
+                && resolved_box.as_ref().is_none_or(|(_, bs, _)| {
                     bs.is_full() || (bs.ammo_id != 0 && bs.ammo_id != top_ammo)
                 })
             {
                 let mut found_partial: Option<(
                     u8,
-                    &'static str,
+                    String,
                     sector0_weapons::AmmoBoxStack,
                     u64,
                 )> = None;
@@ -3458,7 +3918,8 @@ fn handle_mag_pack_action(
                     if s == u16::from(sess.mag_slot) {
                         continue;
                     }
-                    if let Some((bid, bs, bn)) = read_slot_ammo_box(slots, s, custom_data, catalog)
+                    if let Some((bid, bs, bn)) =
+                        read_slot_ammo_box_catalog(slots, s, custom_data, catalog)
                     {
                         if bn != 0 && !bs.is_full() && (bs.ammo_id == top_ammo || bs.ammo_id == 0) {
                             found_partial = Some((s as u8, bid, bs, bn));
@@ -3473,8 +3934,17 @@ fn handle_mag_pack_action(
                     sess.box_nonce = bn;
                     resolved_box = Some((bid, bs, bn));
                 } else if let Some(fs) = free_slot {
-                    let new_box_id = ammo_box_id_for_ammo(top_ammo).unwrap_or(ITEM_ID_AMMO_BOX_556);
-                    let cap = catalog.ammo_box(new_box_id).map_or(30, |b| b.capacity);
+                    let new_box_id = catalog
+                        .ammo_boxes
+                        .iter()
+                        .find(|b| b.supported_ammo_ids.contains(&top_ammo))
+                        .map(|b| b.id.clone())
+                        .unwrap_or_else(|| {
+                            ammo_box_id_for_ammo(top_ammo)
+                                .unwrap_or(ITEM_ID_AMMO_BOX_556)
+                                .to_owned()
+                        });
+                    let cap = catalog.ammo_box(&new_box_id).map_or(30, |b| b.capacity);
                     let fresh_nonce = next_item_nonce();
                     sess.box_slot = fs;
                     sess.box_nonce = fresh_nonce;
@@ -3537,7 +4007,8 @@ fn handle_mag_pack_action(
 
             match step_res {
                 Ok(_) => {
-                    let Some(new_mag_stack) = build_magazine_stack(&mag, sess.mag_nonce, table_ref)
+                    let Some(new_mag_stack) =
+                        build_magazine_stack_catalog(&mag, sess.mag_nonce, catalog, table_ref)
                     else {
                         return;
                     };
@@ -3545,9 +4016,13 @@ fn handle_mag_pack_action(
                     let box_replacement = if box_depleted {
                         None
                     } else {
-                        let Some(bs) =
-                            build_ammo_box_stack(box_item_id, box_stack, sess.box_nonce, table_ref)
-                        else {
+                        let Some(bs) = build_ammo_box_stack_catalog(
+                            &box_item_id,
+                            box_stack,
+                            sess.box_nonce,
+                            catalog,
+                            table_ref,
+                        ) else {
                             return;
                         };
                         Some((bs, 1))
@@ -3791,6 +4266,29 @@ pub fn apply_weapon_draw_lockout(runtime: &mut PlayerWeaponRuntime, weapon_nonce
     true
 }
 
+fn scale_draw_timing_for_weapon(
+    runtime: &mut PlayerWeaponRuntime,
+    weapon_id: &str,
+    catalog: &WeaponCatalog,
+) {
+    let Some(def) = catalog.weapon(weapon_id) else {
+        return;
+    };
+    let mult = def.handling_feel.equip_speed_mult;
+    if !mult.is_finite() || (mult - 1.0).abs() <= 1e-4 {
+        return;
+    }
+    let scale = (1.0 / mult.clamp(0.4, 2.5)).clamp(0.4, 2.5);
+    runtime.draw_lockout_s = (runtime.draw_lockout_s * scale).clamp(0.15, 3.0);
+    if matches!(
+        runtime.active_action_kind,
+        BODY_ACTION_DRAW | BODY_ACTION_DRAW_FIRST
+    ) {
+        runtime.active_action_duration_s =
+            (runtime.active_action_duration_s * scale).clamp(0.20, 3.2);
+    }
+}
+
 /// Returns `true` when solid voxel geometry (walls, closed doors) blocks line-of-sight between
 /// a melee attacker's chest origin and the victim's torso center.
 pub fn is_melee_target_occluded(
@@ -3985,16 +4483,24 @@ fn handle_player_movement_event(
                     reload_canceled = true;
                 }
                 runtime.last_drawn_sync_nonce = 0;
-                runtime.start_body_action(BODY_ACTION_HOLSTER, 0.38);
+                let holster_s = held_weapon
+                    .as_ref()
+                    .and_then(|(w, _)| catalog.weapon(&w.weapon_id))
+                    .map_or(0.38, |def| {
+                        (0.38 / def.handling_feel.equip_speed_mult.clamp(0.4, 2.5))
+                            .clamp(0.18, 0.95)
+                    });
+                runtime.start_body_action(BODY_ACTION_HOLSTER, holster_s);
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_DRAW_START => {
-                if let Some((_, wn)) = held_weapon {
+                if let Some((ref w, wn)) = held_weapon {
                     // Ignore early DRAW_START that arrived before SetCarriedItem still pointing at the old weapon.
                     let is_switched_or_holstered = wn != runtime.last_held_weapon_nonce
                         || runtime.active_action_kind == BODY_ACTION_HOLSTER
                         || runtime.last_drawn_sync_nonce == 0;
                     if is_switched_or_holstered && apply_weapon_draw_lockout(&mut runtime, wn) {
+                        scale_draw_timing_for_weapon(&mut runtime, &w.weapon_id, catalog);
                         should_broadcast = true;
                     }
                 }
@@ -4549,95 +5055,495 @@ pub(crate) fn tick_weapon_runtimes(
             }
         }
 
-        // 3) Advance pending reload timer & commit swap cleanly on completion.
+        // 3) Advance pending reload timer & commit swap / confirmed cyclic shell cleanly.
         if let Some(mut rel) = runtime.reload {
             let held_slot = selected.map_or(0, |s| s.0);
             let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
-            let still_valid = able
+            let w_ok = able
                 && held_slot == rel.weapon_slot
                 && slots.is_some_and(|s| {
-                    let w_ok =
-                        read_slot_weapon(s, u16::from(rel.weapon_slot), &inv.custom_data, catalog)
-                            .is_some_and(|(_, wn)| {
-                                wn == rel.weapon_nonce
-                                    || (wn == 0 && rel.weapon_nonce == runtime.active_weapon_nonce)
-                            });
-                    let m_ok = if rel.creative_infinite {
-                        is_creative
-                    } else {
-                        read_slot_magazine(s, u16::from(rel.mag_slot), &inv.custom_data, catalog)
-                            .is_some_and(|(m, mn)| mn == rel.mag_nonce && !m.is_empty())
-                    };
-                    w_ok && m_ok
+                    read_slot_weapon(s, u16::from(rel.weapon_slot), &inv.custom_data, catalog)
+                        .is_some_and(|(_, wn)| {
+                            wn == rel.weapon_nonce
+                                || (wn == 0 && rel.weapon_nonce == runtime.active_weapon_nonce)
+                        })
                 });
-            if !still_valid {
-                runtime.reload = None;
-                if let Some(s) = slots
-                    && let Some((w, _)) =
-                        read_slot_weapon(s, u16::from(held_slot), &inv.custom_data, catalog)
-                {
-                    send_sector0_to_player(
-                        &mut packets,
-                        owner.0,
-                        &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
-                            &w,
-                            &runtime,
-                            REJECT_NONE,
-                        )),
-                    );
-                }
-            } else {
-                rel.remaining_s -= FIXED_TICK_DT_S;
-                if rel.remaining_s <= 0.0 {
-                    runtime.reload = None;
-                    if let (Some(s), Some(table_ref)) = (slots, inv.table.as_deref())
-                        && let Some((mut weapon, w_nonce)) = read_slot_weapon(
-                            s,
-                            u16::from(rel.weapon_slot),
-                            &inv.custom_data,
-                            catalog,
-                        )
-                        && let Some(weapon_def) = catalog.weapon(&weapon.weapon_id)
-                    {
-                        let next_mag = if rel.creative_infinite {
-                            let mag_id = weapon
-                                .mag
-                                .as_ref()
-                                .map(|m| m.mag_id.clone())
-                                .or_else(|| weapon_def.default_attachments.mag.clone())
-                                .unwrap_or_else(|| "mag_ak12_30".to_owned());
-                            let cap = catalog
-                                .attachment(&mag_id)
-                                .map_or(30u8, |a| a.capacity.clamp(1, MAX_MAG_CAPACITY as u8));
-                            let ammo_id = weapon
-                                .mag
-                                .as_ref()
-                                .and_then(|m| m.peek_top())
-                                .or(weapon.chamber_ammo)
-                                .unwrap_or_else(|| {
-                                    catalog
-                                        .ammo
-                                        .iter()
-                                        .find(|a| a.caliber == weapon_def.caliber)
-                                        .map_or(1, |a| a.ammo_id)
-                                });
-                            Some(MagazineStack::new_filled(mag_id, cap, ammo_id))
+            match rel.mode {
+                PendingReloadMode::Magazine {
+                    mag_slot,
+                    mag_nonce,
+                    dry,
+                } => {
+                    let m_ok = slots.is_some_and(|s| {
+                        if rel.creative_infinite {
+                            is_creative
                         } else {
-                            read_slot_magazine(
+                            read_slot_magazine(s, u16::from(mag_slot), &inv.custom_data, catalog)
+                                .is_some_and(|(m, mn)| mn == mag_nonce && !m.is_empty())
+                        }
+                    });
+                    if !(w_ok && m_ok) {
+                        runtime.reload = None;
+                        if let Some(s) = slots
+                            && let Some((w, _)) =
+                                read_slot_weapon(s, u16::from(held_slot), &inv.custom_data, catalog)
+                        {
+                            send_sector0_to_player(
+                                &mut packets,
+                                owner.0,
+                                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                                    &w,
+                                    &runtime,
+                                    REJECT_NONE,
+                                )),
+                            );
+                        }
+                    } else {
+                        rel.remaining_s -= FIXED_TICK_DT_S;
+                        if rel.remaining_s <= 0.0 {
+                            runtime.reload = None;
+                            if let (Some(s), Some(table_ref)) = (slots, inv.table.as_deref())
+                                && let Some((mut weapon, w_nonce)) = read_slot_weapon(
+                                    s,
+                                    u16::from(rel.weapon_slot),
+                                    &inv.custom_data,
+                                    catalog,
+                                )
+                                && let Some(weapon_def) = catalog.weapon(&weapon.weapon_id)
+                            {
+                                let next_mag = if rel.creative_infinite {
+                                    let mag_id = weapon
+                                        .mag
+                                        .as_ref()
+                                        .map(|m| m.mag_id.clone())
+                                        .or_else(|| weapon_def.default_attachments.mag.clone())
+                                        .unwrap_or_else(|| "mag_ak12_30".to_owned());
+                                    let cap = catalog.attachment(&mag_id).map_or(30u8, |a| {
+                                        a.capacity.clamp(1, MAX_MAG_CAPACITY as u8)
+                                    });
+                                    let ammo_id = weapon_default_ammo_id(&weapon, weapon_def, catalog);
+                                    Some(MagazineStack::new_filled(mag_id, cap, ammo_id))
+                                } else {
+                                    read_slot_magazine(
+                                        s,
+                                        u16::from(mag_slot),
+                                        &inv.custom_data,
+                                        catalog,
+                                    )
+                                    .map(|(m, _)| m)
+                                };
+                                if let Some(new_mag) = next_mag {
+                                    let old_mag = weapon.apply_reload(
+                                        new_mag,
+                                        dry,
+                                        weapon_def.has_bolt_hold_open,
+                                    );
+                                    if let Some(w_stack) = build_weapon_stack_catalog(
+                                        &weapon,
+                                        w_nonce,
+                                        catalog,
+                                        table_ref,
+                                    ) {
+                                        let _ = replace_slot_stack(
+                                            entity,
+                                            u16::from(rel.weapon_slot),
+                                            Some((w_stack, 1)),
+                                            gm,
+                                            true,
+                                            vanilla_present,
+                                            fallback_src,
+                                            &mut commands,
+                                        );
+                                        if !rel.creative_infinite {
+                                            let old_mag_replacement = old_mag.and_then(|m| {
+                                                build_magazine_stack_catalog(
+                                                    &m,
+                                                    next_item_nonce(),
+                                                    catalog,
+                                                    table_ref,
+                                                )
+                                                .map(|st| (st, 1))
+                                            });
+                                            let _ = replace_slot_stack(
+                                                entity,
+                                                u16::from(mag_slot),
+                                                old_mag_replacement,
+                                                gm,
+                                                true,
+                                                vanilla_present,
+                                                fallback_src,
+                                                &mut commands,
+                                            );
+                                        }
+                                    }
+                                    send_sector0_to_player(
+                                        &mut packets,
+                                        owner.0,
+                                        &ServerMessage::WeaponStateSync(
+                                            build_weapon_state_sync_msg(
+                                                &weapon,
+                                                &runtime,
+                                                REJECT_NONE,
+                                            ),
+                                        ),
+                                    );
+                                    let vis = ServerMessage::PlayerWeaponVisualSync(
+                                        build_visual_sync_msg(net_id, Some(&weapon), &runtime),
+                                    );
+                                    broadcast_within_range(
+                                        &mut packets,
+                                        actor_pos,
+                                        VISUAL_BROADCAST_RANGE_M,
+                                        &peer_positions,
+                                        &vis,
+                                    );
+                                    runtime.last_visual_broadcast_tick = clock.tick;
+                                }
+                            }
+                        } else {
+                            runtime.reload = Some(rel);
+                        }
+                    }
+                }
+                PendingReloadMode::Cyclic {
+                    stage,
+                    mut box_slot,
+                    mut box_nonce,
+                    speed_scale,
+                    cancel_requested,
+                } => {
+                    if !w_ok || (rel.creative_infinite && !is_creative) {
+                        runtime.reload = None;
+                        if matches!(
+                            runtime.active_action_kind,
+                            BODY_ACTION_RELOAD_START
+                                | BODY_ACTION_RELOAD_EMPTY_START
+                                | BODY_ACTION_RELOAD_LOOP
+                                | BODY_ACTION_RELOAD_END
+                                | BODY_ACTION_RELOAD_CANCEL
+                        ) {
+                            runtime.active_action_kind = BODY_ACTION_NONE;
+                            runtime.active_action_elapsed_s = 0.0;
+                            runtime.active_action_duration_s = 0.0;
+                        }
+                        if let Some(s) = slots
+                            && let Some((w, _)) =
+                                read_slot_weapon(s, u16::from(held_slot), &inv.custom_data, catalog)
+                        {
+                            send_sector0_to_player(
+                                &mut packets,
+                                owner.0,
+                                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                                    &w,
+                                    &runtime,
+                                    REJECT_NONE,
+                                )),
+                            );
+                        }
+                    } else {
+                        rel.remaining_s -= FIXED_TICK_DT_S;
+                        if rel.remaining_s > 0.0 {
+                            runtime.reload = Some(rel);
+                        } else if let (Some(s), Some(table_ref)) = (slots, inv.table.as_deref())
+                            && let Some((mut weapon, w_nonce)) = read_slot_weapon(
                                 s,
-                                u16::from(rel.mag_slot),
+                                u16::from(rel.weapon_slot),
                                 &inv.custom_data,
                                 catalog,
                             )
-                            .map(|(m, _)| m)
-                        };
-                        if let Some(new_mag) = next_mag {
-                            let old_mag = weapon.apply_reload(
-                                new_mag,
-                                rel.dry,
-                                weapon_def.has_bolt_hold_open,
-                            );
-                            if let Some(w_stack) = build_weapon_stack(&weapon, w_nonce, table_ref) {
+                            && let Some(weapon_def) = catalog.weapon(&weapon.weapon_id)
+                        {
+                            ensure_internal_tube(&mut weapon, weapon_def, catalog);
+                            let rp = weapon_def.reload_profile;
+                            let mut weapon_dirty = false;
+                            let next_stage_opt: Option<(CyclicReloadStage, f32)> = match stage {
+                                CyclicReloadStage::End { .. }
+                                | CyclicReloadStage::Cancel { .. } => {
+                                    // If tube-first empty reload finished with chamber still empty, rack top shell now.
+                                    if matches!(stage, CyclicReloadStage::End { .. })
+                                        && weapon.chamber_ammo.is_none()
+                                        && let Some(ref mut mag) = weapon.mag
+                                        && let Some(top) = mag.pop_round()
+                                    {
+                                        weapon.chamber_ammo = Some(top);
+                                        weapon.bolt_locked_open = false;
+                                        weapon_dirty = true;
+                                    }
+                                    None
+                                }
+                                CyclicReloadStage::EmptyStart => {
+                                    if rp.empty_start_loads_chamber && weapon.chamber_ammo.is_none() {
+                                        if let Some((ammo_id, used_box)) = consume_one_cyclic_shell(
+                                            rel.creative_infinite,
+                                            &weapon,
+                                            weapon_def,
+                                            s,
+                                            rel.weapon_slot,
+                                            &mut box_slot,
+                                            &mut box_nonce,
+                                            0,
+                                            &inv.custom_data,
+                                            catalog,
+                                        ) {
+                                            weapon.chamber_ammo = Some(ammo_id);
+                                            weapon.bolt_locked_open = false;
+                                            weapon_dirty = true;
+                                            if let Some((b_slot, b_id, b_stack, b_nonce)) = used_box {
+                                                let replacement = (b_stack.count > 0)
+                                                    .then(|| {
+                                                        build_ammo_box_stack_catalog(
+                                                            &b_id,
+                                                            b_stack,
+                                                            b_nonce,
+                                                            catalog,
+                                                            table_ref,
+                                                        )
+                                                        .map(|st| (st, 1))
+                                                    })
+                                                    .flatten();
+                                                let _ = replace_slot_stack(
+                                                    entity,
+                                                    u16::from(b_slot),
+                                                    replacement,
+                                                    gm,
+                                                    true,
+                                                    vanilla_present,
+                                                    fallback_src,
+                                                    &mut commands,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    let tube_has_space =
+                                        weapon.mag.as_ref().is_some_and(|m| !m.is_full());
+                                    let has_more_shells = rel.creative_infinite
+                                        || has_remaining_cyclic_shell(
+                                            s,
+                                            rel.weapon_slot,
+                                            box_slot,
+                                            &weapon_def.caliber,
+                                            &inv.custom_data,
+                                            catalog,
+                                            usize::from(weapon_dirty),
+                                        );
+                                    if cancel_requested {
+                                        Some((
+                                            CyclicReloadStage::Cancel { cycle_index: 0 },
+                                            (rp.cancel_s * speed_scale).clamp(0.05, 2.0),
+                                        ))
+                                    } else if tube_has_space && has_more_shells {
+                                        Some((
+                                            CyclicReloadStage::Loop { cycle_index: 0 },
+                                            (rp.loop_s * speed_scale).clamp(0.08, 4.0),
+                                        ))
+                                    } else {
+                                        Some((
+                                            CyclicReloadStage::End { cycle_index: 0 },
+                                            (rp.end_s * speed_scale).clamp(0.05, 4.0),
+                                        ))
+                                    }
+                                }
+                                CyclicReloadStage::Start => {
+                                    let tube_has_space =
+                                        weapon.mag.as_ref().is_some_and(|m| !m.is_full());
+                                    let has_more_shells = rel.creative_infinite
+                                        || find_compatible_shell_box(
+                                            s,
+                                            rel.weapon_slot,
+                                            i8::try_from(box_slot).unwrap_or(-1),
+                                            &weapon_def.caliber,
+                                            &inv.custom_data,
+                                            catalog,
+                                        )
+                                        .is_some();
+                                    if cancel_requested {
+                                        Some((
+                                            CyclicReloadStage::Cancel { cycle_index: 0 },
+                                            (rp.cancel_s * speed_scale).clamp(0.05, 2.0),
+                                        ))
+                                    } else if tube_has_space && has_more_shells {
+                                        Some((
+                                            CyclicReloadStage::Loop { cycle_index: 0 },
+                                            (rp.loop_s * speed_scale).clamp(0.08, 4.0),
+                                        ))
+                                    } else {
+                                        Some((
+                                            CyclicReloadStage::End { cycle_index: 0 },
+                                            (rp.end_s * speed_scale).clamp(0.05, 4.0),
+                                        ))
+                                    }
+                                }
+                                CyclicReloadStage::Loop { cycle_index } => {
+                                    // Commit up to `shells_per_loop` shells atomically from verified box -> tube.
+                                    let mut shells_committed: usize = 0;
+                                    let mut exhausted_mask: u64 = 0;
+                                    let mut pending_box_update: Option<(u8, String, AmmoBoxStack, u64)> = None;
+                                    let target_batch = usize::from(rp.shells_per_loop.clamp(1, 4));
+                                    for _ in 0..target_batch {
+                                        let can_push =
+                                            weapon.mag.as_ref().is_some_and(|m| !m.is_full());
+                                        if !can_push {
+                                            break;
+                                        }
+                                        if rel.creative_infinite {
+                                            let ammo_id =
+                                                weapon_default_ammo_id(&weapon, weapon_def, catalog);
+                                            if let Some(ref mut mag) = weapon.mag
+                                                && mag.push_round(ammo_id)
+                                            {
+                                                shells_committed += 1;
+                                                weapon_dirty = true;
+                                            }
+                                            continue;
+                                        }
+                                        // Use already-loaded box state first to avoid double-reading pre-command slot.
+                                        let taken = if let Some((cur_slot, _, ref mut bs, _)) =
+                                            pending_box_update
+                                            && bs.count > 0
+                                        {
+                                            bs.count -= 1;
+                                            if bs.count == 0 {
+                                                exhausted_mask |= 1_u64 << cur_slot;
+                                            }
+                                            Some(bs.ammo_id)
+                                        } else if let Some((ammo_id, used_box)) =
+                                            consume_one_cyclic_shell(
+                                                false,
+                                                &weapon,
+                                                weapon_def,
+                                                s,
+                                                rel.weapon_slot,
+                                                &mut box_slot,
+                                                &mut box_nonce,
+                                                exhausted_mask,
+                                                &inv.custom_data,
+                                                catalog,
+                                            )
+                                        {
+                                            // If we switched boxes mid-batch, flush previous box update first.
+                                            if let Some((prev_slot, prev_id, prev_bs, prev_n)) =
+                                                pending_box_update.take()
+                                            {
+                                                if prev_bs.count == 0 {
+                                                    exhausted_mask |= 1_u64 << prev_slot;
+                                                }
+                                                let rep = (prev_bs.count > 0)
+                                                    .then(|| {
+                                                        build_ammo_box_stack_catalog(
+                                                            &prev_id,
+                                                            prev_bs,
+                                                            prev_n,
+                                                            catalog,
+                                                            table_ref,
+                                                        )
+                                                        .map(|st| (st, 1))
+                                                    })
+                                                    .flatten();
+                                                let _ = replace_slot_stack(
+                                                    entity,
+                                                    u16::from(prev_slot),
+                                                    rep,
+                                                    gm,
+                                                    true,
+                                                    vanilla_present,
+                                                    fallback_src,
+                                                    &mut commands,
+                                                );
+                                            }
+                                            if let Some((u_slot, _, ref u_bs, _)) = used_box
+                                                && u_bs.count == 0
+                                            {
+                                                exhausted_mask |= 1_u64 << u_slot;
+                                            }
+                                            pending_box_update = used_box;
+                                            Some(ammo_id)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(ammo_id) = taken
+                                            && let Some(ref mut mag) = weapon.mag
+                                            && mag.push_round(ammo_id)
+                                        {
+                                            shells_committed += 1;
+                                            weapon_dirty = true;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if let Some((b_slot, b_id, b_stack, b_nonce)) = pending_box_update
+                                    {
+                                        let replacement = (b_stack.count > 0)
+                                            .then(|| {
+                                                build_ammo_box_stack_catalog(
+                                                    &b_id,
+                                                    b_stack,
+                                                    b_nonce,
+                                                    catalog,
+                                                    table_ref,
+                                                )
+                                                .map(|st| (st, 1))
+                                            })
+                                            .flatten();
+                                        let _ = replace_slot_stack(
+                                            entity,
+                                            u16::from(b_slot),
+                                            replacement,
+                                            gm,
+                                            true,
+                                            vanilla_present,
+                                            fallback_src,
+                                            &mut commands,
+                                        );
+                                    }
+                                    let next_cycle = cycle_index.saturating_add(1);
+                                    let tube_has_space =
+                                        weapon.mag.as_ref().is_some_and(|m| !m.is_full());
+                                    let has_more_shells = rel.creative_infinite
+                                        || has_remaining_cyclic_shell(
+                                            s,
+                                            rel.weapon_slot,
+                                            box_slot,
+                                            &weapon_def.caliber,
+                                            &inv.custom_data,
+                                            catalog,
+                                            shells_committed,
+                                        );
+                                    if cancel_requested {
+                                        Some((
+                                            CyclicReloadStage::Cancel {
+                                                cycle_index: next_cycle,
+                                            },
+                                            (rp.cancel_s * speed_scale).clamp(0.05, 2.0),
+                                        ))
+                                    } else if shells_committed > 0
+                                        && tube_has_space
+                                        && has_more_shells
+                                    {
+                                        Some((
+                                            CyclicReloadStage::Loop {
+                                                cycle_index: next_cycle,
+                                            },
+                                            (rp.loop_s * speed_scale).clamp(0.08, 4.0),
+                                        ))
+                                    } else {
+                                        Some((
+                                            CyclicReloadStage::End {
+                                                cycle_index: next_cycle,
+                                            },
+                                            (rp.end_s * speed_scale).clamp(0.05, 4.0),
+                                        ))
+                                    }
+                                }
+                            };
+
+                            if weapon_dirty
+                                && let Some(w_stack) = build_weapon_stack_catalog(
+                                    &weapon,
+                                    w_nonce,
+                                    catalog,
+                                    table_ref,
+                                )
+                            {
                                 let _ = replace_slot_stack(
                                     entity,
                                     u16::from(rel.weapon_slot),
@@ -4648,21 +5554,36 @@ pub(crate) fn tick_weapon_runtimes(
                                     fallback_src,
                                     &mut commands,
                                 );
-                                if !rel.creative_infinite {
-                                    let old_mag_replacement = old_mag.and_then(|m| {
-                                        build_magazine_stack(&m, next_item_nonce(), table_ref)
-                                            .map(|st| (st, 1))
-                                    });
-                                    let _ = replace_slot_stack(
-                                        entity,
-                                        u16::from(rel.mag_slot),
-                                        old_mag_replacement,
-                                        gm,
-                                        true,
-                                        vanilla_present,
-                                        fallback_src,
-                                        &mut commands,
-                                    );
+                            }
+
+                            if let Some((next_stage, next_s)) = next_stage_opt {
+                                runtime.reload = Some(PendingReload {
+                                    weapon_slot: rel.weapon_slot,
+                                    weapon_nonce: rel.weapon_nonce,
+                                    mode: PendingReloadMode::Cyclic {
+                                        stage: next_stage,
+                                        box_slot,
+                                        box_nonce,
+                                        speed_scale,
+                                        cancel_requested,
+                                    },
+                                    remaining_s: next_s,
+                                    creative_infinite: rel.creative_infinite,
+                                });
+                                runtime.start_body_action(next_stage.body_action_kind(), next_s);
+                            } else {
+                                runtime.reload = None;
+                                if matches!(
+                                    runtime.active_action_kind,
+                                    BODY_ACTION_RELOAD_START
+                                        | BODY_ACTION_RELOAD_EMPTY_START
+                                        | BODY_ACTION_RELOAD_LOOP
+                                        | BODY_ACTION_RELOAD_END
+                                        | BODY_ACTION_RELOAD_CANCEL
+                                ) {
+                                    runtime.active_action_kind = BODY_ACTION_NONE;
+                                    runtime.active_action_elapsed_s = 0.0;
+                                    runtime.active_action_duration_s = 0.0;
                                 }
                             }
                             send_sector0_to_player(
@@ -4674,23 +5595,23 @@ pub(crate) fn tick_weapon_runtimes(
                                     REJECT_NONE,
                                 )),
                             );
-                            let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
-                                net_id,
-                                Some(&weapon),
-                                &runtime,
-                            ));
-                            broadcast_within_range(
-                                &mut packets,
-                                actor_pos,
-                                VISUAL_BROADCAST_RANGE_M,
-                                &peer_positions,
-                                &vis,
-                            );
-                            runtime.last_visual_broadcast_tick = clock.tick;
+                            if weapon_dirty {
+                                let vis = ServerMessage::PlayerWeaponVisualSync(
+                                    build_visual_sync_msg(net_id, Some(&weapon), &runtime),
+                                );
+                                broadcast_within_range(
+                                    &mut packets,
+                                    actor_pos,
+                                    VISUAL_BROADCAST_RANGE_M,
+                                    &peer_positions,
+                                    &vis,
+                                );
+                                runtime.last_visual_broadcast_tick = clock.tick;
+                            }
+                        } else {
+                            runtime.reload = None;
                         }
                     }
-                } else {
-                    runtime.reload = Some(rel);
                 }
             }
         }
@@ -4718,6 +5639,7 @@ pub(crate) fn tick_weapon_runtimes(
                     runtime.last_shot_ms = 0;
                 }
                 apply_weapon_draw_lockout(&mut runtime, wn);
+                scale_draw_timing_for_weapon(&mut runtime, &w.weapon_id, catalog);
                 send_sector0_to_player(
                     &mut packets,
                     owner.0,
@@ -4850,6 +5772,22 @@ pub(crate) fn tick_weapon_runtimes(
             creative_exempt,
         };
         stance.stamina.step(stamina_input);
+        let held_class = held_weapon
+            .as_ref()
+            .and_then(|(w, _)| catalog.weapon(&w.weapon_id))
+            .map_or(WeaponClass::Rifle, |d| d.weapon_class);
+        let rt = runtime.as_mut();
+        step_dispersion_dynamics(
+            &mut rt.sprint_out_remaining_s,
+            &mut rt.landing_shock_01,
+            &mut rt.rapid_bloom_01,
+            &mut rt.was_sprinting,
+            &mut rt.was_airborne,
+            stamina_input.sprinting || stamina_input.tac_sprinting,
+            !stamina_input.on_ground,
+            held_class,
+            FIXED_TICK_DT_S,
+        );
         let stamina_sync = build_stamina_sync_msg(&stance.stamina);
         let stamina_changed = stance.last_stamina_sync != Some(stamina_sync);
         let stamina_hb_due = clock.tick.wrapping_sub(stance.last_stamina_sync_tick)
@@ -5123,6 +6061,7 @@ pub(crate) fn step_small_arms_bullets(
     seated_players: SeatedPlayerPeerQuery<'_, '_>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut smoke_ripples: Option<ResMut<crate::net_bridge::environment::PendingSmokeRipples>>,
     mut commands: Commands,
 ) {
     if bullets.is_empty() {
@@ -5186,6 +6125,7 @@ pub(crate) fn step_small_arms_bullets(
 
         bullet.age_s += FIXED_TICK_DT_S;
         let (mut seg_start, mut seg_end) = bullet.state.step(FIXED_TICK_DT_S);
+        let tick_origin = seg_start;
         let mut remaining_dt = FIXED_TICK_DT_S;
         let mut solid_substeps = 0usize;
         let mut foliage_passes = 0usize;
@@ -5593,23 +6533,30 @@ pub(crate) fn step_small_arms_bullets(
                                     || eval.effective_damage >= 20.0))
                             || eval.effective_damage >= med.0.total_hp());
 
-                    if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
-                        let ric_strength = if anat.zone == BodyZone::Head {
-                            0.58
-                        } else {
-                            0.38
-                        };
-                        send_sector0_to_player(
-                            &mut packets,
-                            target_owner.0,
-                            &ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
-                                attacker_id: 0,
-                                dir: seg_dir.as_vec3().to_array(),
-                                strength_01: ric_strength,
-                                cancel_ads: false,
-                            }),
-                        );
-                    } else {
+                    // Emit directional combat flinch on EVERY player bullet hit (unarmored, armor-stopped,
+                    // armor-penetrated, and ricochet), scaled by hit zone so head/chest hits feel unmistakable.
+                    let flinch_strength = match (anat.zone, eval.surface) {
+                        (BodyZone::Head, ArmorSurfaceResult::RicochetedOffArmor) => 0.62,
+                        (BodyZone::Head, ArmorSurfaceResult::StoppedByArmor) => 0.78,
+                        (BodyZone::Head, _) => 0.95,
+                        (BodyZone::Thorax | BodyZone::Stomach, ArmorSurfaceResult::RicochetedOffArmor) => 0.36,
+                        (BodyZone::Thorax | BodyZone::Stomach, ArmorSurfaceResult::StoppedByArmor) => 0.52,
+                        (BodyZone::Thorax | BodyZone::Stomach, _) => 0.72,
+                        (_, ArmorSurfaceResult::RicochetedOffArmor | ArmorSurfaceResult::StoppedByArmor) => 0.30,
+                        (_, _) => 0.46,
+                    };
+                    send_sector0_to_player(
+                        &mut packets,
+                        target_owner.0,
+                        &ServerMessage::PlayerCombatFlinch(PlayerCombatFlinchMsg {
+                            attacker_id: 0,
+                            dir: seg_dir.as_vec3().to_array(),
+                            strength_01: flinch_strength,
+                            cancel_ads: anat.zone == BodyZone::Head || eval.effective_damage >= 22.0,
+                        }),
+                    );
+
+                    if eval.surface != ArmorSurfaceResult::RicochetedOffArmor {
                         let unhelmeted_head_pop = bullet.head_pop_unhelmeted
                             && anat.zone == BodyZone::Head
                             && armor.0.helmet.is_none()
@@ -5627,7 +6574,11 @@ pub(crate) fn step_small_arms_bullets(
                             caliber_mm: effective_caliber_mm,
                             overpressure_kpa: 0.0,
                             blast_dist_m: 100.0,
-                            impulse: (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.35).to_array(),
+                            impulse: if anat.zone == BodyZone::Head {
+                                (seg_dir.as_vec3() * 3.5 - Vec3::Y * 0.35).to_array()
+                            } else {
+                                (seg_dir.as_vec3() * 2.0 + Vec3::Y * 0.20).to_array()
+                            },
                             ballistic_wound: Some(BallisticWoundParams {
                                 bleed_chance: eval.bleed_chance,
                                 fracture_chance: eval.fracture_chance,
@@ -5840,22 +6791,23 @@ pub(crate) fn step_small_arms_bullets(
                             )
                         };
                         npc.record_hit_context(anat.zone, horiz, false);
-                        let imp = horiz * 1.9 + Vec3::Y * 0.45;
+                        let imp = if anat.zone == BodyZone::Head {
+                            (horiz * 3.6 - Vec3::Y * 0.35).clamp_length_max(4.2)
+                        } else {
+                            (horiz * 2.1 + Vec3::Y * 0.18).clamp_length_max(3.5)
+                        };
                         npc.impulse = imp;
-                        npc.vel = (npc.vel + imp).clamp_length_max(3.5);
+                        npc.vel = (npc.vel + imp).clamp_length_max(4.2);
                         if outcome.life_state != LifeState::Alive {
                             npc.lean_dir_rad = angle_of_xz(horiz);
                         }
-                        npc.sync_posture_from_medical();
                         if outcome.life_state == LifeState::Dead
-                            && matches!(
-                                outcome.ragdoll,
-                                Some(DismembermentKind::ZoneDestroyed(BodyZone::Head))
-                            )
+                            && let Some(DismembermentKind::ZoneDestroyed(dz)) = outcome.ragdoll
                         {
                             npc.posture = NpcPosture::DeadTornOpen;
-                            npc.destroyed_zones_mask |= BodyZone::Head.bit();
+                            npc.destroyed_zones_mask |= dz.bit();
                         }
+                        npc.sync_posture_from_medical();
                         if outcome.life_state == LifeState::Alive {
                             npc.notify_incoming_fire(hit_pos - seg_dir * 10.0);
                         }
@@ -6023,7 +6975,7 @@ pub(crate) fn step_small_arms_bullets(
                         broadcast_within_range(
                             &mut packets,
                             vhit.pos,
-                            IMPACT_BROADCAST_RANGE_M,
+                            160.0,
                             &peer_positions,
                             &msg,
                         );
@@ -6052,7 +7004,11 @@ pub(crate) fn step_small_arms_bullets(
                                 material_class: vhit.material.wire_tag(),
                                 ammo_id: ammo.ammo_id,
                                 penetrated: true,
-                                exit_pos: Some(exit_pos.to_array()),
+                                exit_pos: if is_foliage {
+                                    None
+                                } else {
+                                    Some(exit_pos.to_array())
+                                },
                                 break_block,
                             });
                             broadcast_within_range(
@@ -6083,7 +7039,7 @@ pub(crate) fn step_small_arms_bullets(
                         broadcast_within_range(
                             &mut packets,
                             vhit.pos,
-                            IMPACT_BROADCAST_RANGE_M,
+                            160.0,
                             &peer_positions,
                             &msg,
                         );
@@ -6097,6 +7053,9 @@ pub(crate) fn step_small_arms_bullets(
             }
         }
 
+        if let Some(ripples) = smoke_ripples.as_deref_mut() {
+            ripples.push_streak(tick_origin, bullet.state.proj.pos);
+        }
         if !bullet.state.proj.alive || bullet.age_s >= bullet.max_age_s {
             commands.entity(bullet_entity).despawn();
         }
@@ -6158,7 +7117,8 @@ mod tests {
 
     use crate::weapon_items::{
         AMMO_ID_545_BS, AMMO_ID_545_PP, ITEM_ID_AMMO_BOX_545, ITEM_ID_GRIP_RK1_VERT,
-        ITEM_ID_MAG_AK12_30, ITEM_ID_OPTIC_1P87, ITEM_ID_OPTIC_EOTECH_EXPS3,
+        ITEM_ID_MAG_AK12_30, ITEM_ID_OPTIC_1P87, ITEM_ID_OPTIC_EOTECH_EXPS3, build_ammo_box_stack,
+        build_magazine_stack, build_weapon_stack, read_slot_ammo_box,
     };
 
     struct MapVoxelQuery {
@@ -8369,5 +9329,522 @@ mod tests {
         let muzzle = DVec3::new(0.5, 0.84, 0.85);
         assert!(validate_muzzle_not_wall_clipped(Some(&q), eye, muzzle));
         assert!(resolve_safe_muzzle_origin(Some(&q), eye, muzzle).is_some());
+    }
+
+    #[test]
+    fn player_fire_dispersion_stays_moa_tight_in_stationary_ads_and_widens_on_jump_or_sprint_out() {
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_PP),
+                    )
+                    .unwrap();
+                    let stack = build_weapon_stack(&ak12, next_item_nonce(), &table).unwrap();
+                    let _ = replace_slot_stack(
+                        player,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    );
+                },
+            )
+            .unwrap();
+        app.update();
+
+        let mut seen_bullets: HashSet<Entity> = HashSet::new();
+        let mut shot_seq: u32 = 1;
+        let mut fire_and_measure = |app: &mut App,
+                                    ads_active: bool,
+                                    ads_q: u8,
+                                    ground_ticks: u8,
+                                    sprint_out_s: f32|
+         -> f64 {
+            {
+                let mut clock = app.world_mut().resource_mut::<WeaponSimClock>();
+                clock.now_ms += 200;
+            }
+            if let Some(mut st) = app.world_mut().get_mut::<PlayerStanceServerState>(player) {
+                st.steady_ground_ticks = ground_ticks;
+                st.last_horiz_speed_mps = 0.0;
+                st.controller.current = PlayerStance::Standing;
+                st.controller.mounted = false;
+                st.movement_flags = 0;
+            }
+            if let Some(mut rt) = app.world_mut().get_mut::<PlayerWeaponRuntime>(player) {
+                rt.last_ads_01_q = ads_q;
+                rt.sprint_out_remaining_s = sprint_out_s;
+                rt.landing_shock_01 = 0.0;
+                rt.rapid_bloom_01 = 0.0;
+            }
+            app.world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>()
+                .write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                        shot_seq,
+                        muzzle_world: [0.5, 1.62, 0.0],
+                        aim_dir: [0.0, 0.0, -1.0],
+                        ads_active,
+                        mounted: false,
+                        obstruction_q: 0,
+                    }),
+                });
+            shot_seq += 1;
+            app.world_mut()
+                .run_system_cached(process_weapon_client_packets)
+                .unwrap();
+            app.update();
+
+            let mut new_angle = None;
+            let mut q = app.world_mut().query::<(Entity, &ActiveSmallArmsBullet)>();
+            for (ent, bullet) in q.iter(app.world()) {
+                if seen_bullets.insert(ent) {
+                    let dir = bullet.state.proj.vel.normalize();
+                    new_angle = Some(dir.dot(DVec3::NEG_Z).clamp(-1.0, 1.0).acos());
+                }
+            }
+            new_angle.expect("valid fire request must spawn a bullet")
+        };
+
+        let mut ads_max = 0.0_f64;
+        let mut ads_sum = 0.0_f64;
+        for _ in 0..8 {
+            let angle = fire_and_measure(&mut app, true, 255, 4, 0.0);
+            ads_max = ads_max.max(angle);
+            ads_sum += angle;
+        }
+        assert!(
+            app.world()
+                .get::<PlayerWeaponRuntime>(player)
+                .unwrap()
+                .rapid_bloom_01
+                > 0.0,
+            "firing must accumulate rapid_bloom_01"
+        );
+        let ads_mean = ads_sum / 8.0;
+        assert!(
+            ads_max < 0.002,
+            "stationary ADS must stay within barrel MOA cone, got max={ads_max:.5} rad"
+        );
+
+        let mut jump_sum = 0.0_f64;
+        for _ in 0..8 {
+            jump_sum += fire_and_measure(&mut app, false, 0, 0, 0.0);
+        }
+        let jump_mean = jump_sum / 8.0;
+        assert!(
+            jump_mean > ads_mean * 15.0 && jump_mean > 0.015,
+            "airborne jump shots must widen dispersion strongly: jump_mean={jump_mean:.5}, ads_mean={ads_mean:.5}"
+        );
+
+        let mut sprint_sum = 0.0_f64;
+        for _ in 0..8 {
+            sprint_sum += fire_and_measure(&mut app, false, 0, 4, 0.28);
+        }
+        let sprint_mean = sprint_sum / 8.0;
+        assert!(
+            sprint_mean > ads_mean * 10.0 && sprint_mean > 0.010,
+            "sprint-out shots must widen dispersion strongly: sprint_mean={sprint_mean:.5}, ads_mean={ads_mean:.5}"
+        );
+    }
+
+    #[test]
+    fn cyclic_shotgun_reload_confirms_shells_preserves_progress_on_cancel_slot_switch_and_creative()
+    {
+        use sector0_protocol::messages::{
+            reload_state_cycle, reload_state_phase, unpack_body_action_cycle,
+        };
+
+        let shotgun_catalog = WeaponCatalog::load_from_json(include_str!(
+            "../../../assets/weapons/shotgun_test_profile.json"
+        ))
+        .expect("shotgun test profile must parse");
+
+        let (mut app, player, session) = setup_inventory_test_app();
+        app.insert_resource(WeaponServerRegistry {
+            catalog: shotgun_catalog.clone(),
+        });
+
+        let send_client = |app: &mut App, msg: ClientMessage| -> Vec<ServerMessage> {
+            app.world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>()
+                .write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: msg,
+                });
+            app.world_mut()
+                .run_system_cached(process_weapon_client_packets)
+                .unwrap();
+            let out = decode_outbound_sector0(app);
+            app.update();
+            out
+        };
+        let step_ticks = |app: &mut App, n: usize| -> Vec<ServerMessage> {
+            let mut all = Vec::new();
+            for _ in 0..n {
+                app.world_mut()
+                    .run_system_cached(tick_weapon_runtimes)
+                    .unwrap();
+                all.extend(decode_outbound_sector0(app));
+                app.update();
+            }
+            all
+        };
+        let read_shell_totals = |app: &mut App, catalog: &WeaponCatalog| -> (u8, usize, usize) {
+            let world = app.world_mut();
+            let mut state = world.query::<(&Slots, &Selected)>();
+            let mut cd_q = world.query::<&CustomData>();
+            let slots = state.get(world, player).unwrap().0;
+            let cd_lens = cd_q.query(world);
+            let (w, _) = read_slot_weapon(slots, 0, &cd_lens, catalog).expect("shotgun in slot 0");
+            let chamber = u8::from(w.chamber_ammo.is_some());
+            let tube = w.mag.as_ref().map_or(0, MagazineStack::len);
+            let mut boxes = 0usize;
+            for s in 1..MAIN_INVENTORY_SLOTS {
+                if let Some((_, bs, _)) = read_slot_ammo_box_catalog(slots, s, &cd_lens, catalog) {
+                    boxes += usize::from(bs.count);
+                }
+            }
+            (chamber, tube, boxes)
+        };
+
+        // 1) Empty heavy cyclic shotgun (0 chamber, 0/7 tube) + two partial 12g boxes (2 + 4 = 6 shells).
+        let cat_init = shotgun_catalog.clone();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let mut sg = WeaponInstanceState::from_catalog_default(
+                        &cat_init,
+                        "shotgun_heavy_test",
+                        None,
+                    )
+                    .expect("shotgun_heavy_test");
+                    sg.chamber_ammo = None;
+                    sg.bolt_locked_open = true;
+                    if let Some(ref mut m) = sg.mag {
+                        m.rounds.clear();
+                    }
+                    let w_stack =
+                        build_weapon_stack_catalog(&sg, next_item_nonce(), &cat_init, &table)
+                            .unwrap();
+                    let b1 = build_ammo_box_stack_catalog(
+                        "ammo_box_12g_test",
+                        AmmoBoxStack {
+                            ammo_id: 201,
+                            count: 2,
+                            capacity: 20,
+                        },
+                        next_item_nonce(),
+                        &cat_init,
+                        &table,
+                    )
+                    .unwrap();
+                    let b2 = build_ammo_box_stack_catalog(
+                        "ammo_box_12g_test",
+                        AmmoBoxStack {
+                            ammo_id: 202,
+                            count: 4,
+                            capacity: 20,
+                        },
+                        next_item_nonce(),
+                        &cat_init,
+                        &table,
+                    )
+                    .unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((w_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                    assert!(replace_slot_stack(
+                        player,
+                        1,
+                        Some((b1, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                    assert!(replace_slot_stack(
+                        player,
+                        2,
+                        Some((b2, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+        let _ = decode_outbound_sector0(&mut app);
+
+        // Start dry cyclic reload -> enters CYCLIC_EMPTY_START; duplicate spam returns REJECT_RELOADING.
+        let mut msgs = send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_START,
+                preferred_mag_slot: -1,
+            }),
+        );
+        msgs.extend(send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_START,
+                preferred_mag_slot: -1,
+            }),
+        ));
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(ws)
+                    if reload_state_phase(ws.reload_state) == RELOAD_PHASE_CYCLIC_EMPTY_START
+                        && ws.reject_reason == REJECT_NONE
+            )),
+            "expected CYCLIC_EMPTY_START sync, got: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(ws) if ws.reject_reason == REJECT_RELOADING
+            )),
+            "expected REJECT_RELOADING on duplicate start, got: {msgs:?}"
+        );
+
+        // Step past empty_start (0.78 s = 16 ticks) -> 1 shell confirmed in chamber, enters Loop(0).
+        let _ = step_ticks(&mut app, 17);
+        let (ch, tube, boxes) = read_shell_totals(&mut app, &shotgun_catalog);
+        assert_eq!((ch, tube, boxes), (1, 0, 5), "empty_start must confirm chamber shell");
+
+        // Step through 2 loops (2 * 0.56 s ≈ 23 ticks) -> crosses box 1 -> box 2 cleanly!
+        let loop_msgs = step_ticks(&mut app, 24);
+        let (ch, tube, boxes) = read_shell_totals(&mut app, &shotgun_catalog);
+        assert_eq!(
+            usize::from(ch) + tube + boxes,
+            6,
+            "strict shell conservation across box rollover"
+        );
+        assert!(tube >= 2, "expected at least 2 shells confirmed in tube, got {tube}");
+
+        // Verify PlayerBodyAnimSync carried cyclic reload phase & cycle index > 0.
+        assert!(
+            loop_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::PlayerBodyAnimSync(b)
+                    if b.action_kind == BODY_ACTION_RELOAD_LOOP
+                        && unpack_body_action_cycle(b.locomotion_flags) >= 1
+            )),
+            "3P PlayerBodyAnimSync must replicate cyclic reload loop and repeat index"
+        );
+
+        // Interrupt mid-loop via ACTION_RELOAD_CANCEL -> enters CYCLIC_CANCEL and preserves confirmed shells!
+        let cancel_msgs = send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_CANCEL,
+                preferred_mag_slot: -1,
+            }),
+        );
+        assert!(cancel_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponStateSync(ws)
+                if reload_state_phase(ws.reload_state) == RELOAD_PHASE_CYCLIC_CANCEL
+        )));
+        let (ch_pre, tube_pre, boxes_pre) = read_shell_totals(&mut app, &shotgun_catalog);
+        let _ = step_ticks(&mut app, 10); // finish cancel_s (0.34 s)
+        let (ch_post, tube_post, boxes_post) = read_shell_totals(&mut app, &shotgun_catalog);
+        assert_eq!(
+            (ch_pre, tube_pre, boxes_pre),
+            (ch_post, tube_post, boxes_post),
+            "cancel must preserve confirmed shells with zero dupe or loss"
+        );
+        assert!(
+            app.world().get::<PlayerWeaponRuntime>(player).unwrap().reload.is_none(),
+            "reload must return to IDLE after cancel_s"
+        );
+
+        // 2) Fire-interrupt: start tactical cyclic reload, then fire mid-reload -> transitions to Cancel cleanly.
+        let start_msgs = send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_START,
+                preferred_mag_slot: -1,
+            }),
+        );
+        assert!(start_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponStateSync(ws)
+                if reload_state_phase(ws.reload_state) == RELOAD_PHASE_CYCLIC_START
+                    && reload_state_cycle(ws.reload_state) == 0
+        )));
+        let fire_int_msgs = send_client(
+            &mut app,
+            ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                shot_seq: 1,
+                aim_dir: [0.0, 0.0, -1.0],
+                muzzle_world: [0.5, 1.5, 0.1],
+                ads_active: false,
+                mounted: false,
+                obstruction_q: 0,
+            }),
+        );
+        assert!(fire_int_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponStateSync(ws)
+                if reload_state_phase(ws.reload_state) == RELOAD_PHASE_CYCLIC_CANCEL
+        )));
+        let _ = step_ticks(&mut app, 10);
+
+        // 3) Slot-switch abort mid-reload -> zero dupe, zero loss.
+        let _ = send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_START,
+                preferred_mag_slot: -1,
+            }),
+        );
+        app.world_mut().entity_mut(player).insert(Selected(5));
+        let _ = step_ticks(&mut app, 2);
+        assert!(app.world().get::<PlayerWeaponRuntime>(player).unwrap().reload.is_none());
+        let (ch_sw, tube_sw, boxes_sw) = read_shell_totals(&mut app, &shotgun_catalog);
+        assert_eq!(usize::from(ch_sw) + tube_sw + boxes_sw, 6);
+
+        // 4) Creative mode infinite cyclic reload with zero ammo boxes in inventory!
+        app.world_mut()
+            .entity_mut(player)
+            .insert((Selected(0), PlayerGameMode(GameMode::Creative)));
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    for s in 1..4u16 {
+                        let _ = replace_slot_stack(
+                            player,
+                            s,
+                            None,
+                            gm,
+                            true,
+                            false,
+                            Some(eq_src.0),
+                            &mut commands,
+                        );
+                    }
+                },
+            )
+            .unwrap();
+        app.update();
+        let _ = send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_START,
+                preferred_mag_slot: -1,
+            }),
+        );
+        let _ = step_ticks(&mut app, 140); // fill remaining tube slots to 8 + finish End
+        let (ch_c, tube_c, _) = read_shell_totals(&mut app, &shotgun_catalog);
+        assert_eq!((ch_c, tube_c), (1, 8), "Creative cyclic reload must fill full 8-shell tube");
+        assert!(app.world().get::<PlayerWeaponRuntime>(player).unwrap().reload.is_none());
+
+        // 5) Whole-magazine shotgun (`shotgun_magfed_test`) completes normal catalog-driven mag reload!
+        let cat_mag = shotgun_catalog.clone();
+        app.world_mut()
+            .entity_mut(player)
+            .insert(PlayerGameMode(GameMode::Survival));
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let mut mag_sg = WeaponInstanceState::from_catalog_default(
+                        &cat_mag,
+                        "shotgun_magfed_test",
+                        Some(201),
+                    )
+                    .expect("shotgun_magfed_test");
+                    if let Some(ref mut m) = mag_sg.mag {
+                        m.rounds.truncate(2);
+                    }
+                    let spare = MagazineStack::new_filled("mag_shotgun_box_8", 8, 202);
+                    let w_stack =
+                        build_weapon_stack_catalog(&mag_sg, next_item_nonce(), &cat_mag, &table)
+                            .unwrap();
+                    let m_stack =
+                        build_magazine_stack_catalog(&spare, next_item_nonce(), &cat_mag, &table)
+                            .unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((w_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                    assert!(replace_slot_stack(
+                        player,
+                        1,
+                        Some((m_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+        let _ = decode_outbound_sector0(&mut app);
+        let mag_start = send_client(
+            &mut app,
+            ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                action: ACTION_RELOAD_START,
+                preferred_mag_slot: 1,
+            }),
+        );
+        assert!(mag_start.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponStateSync(ws)
+                if reload_state_phase(ws.reload_state) == RELOAD_PHASE_TACTICAL
+        )));
+        let _ = step_ticks(&mut app, 60); // > 2.35 s reload_tactical_s
+        let (ch_m, tube_m, _) = read_shell_totals(&mut app, &shotgun_catalog);
+        assert_eq!((ch_m, tube_m), (1, 8), "box-fed shotgun must swap to full 8-shell magazine");
     }
 }

@@ -1,0 +1,882 @@
+{
+  "schema_version": 1,
+  "source": "Escape from Tarkov (D:/Tarkov)",
+  "weapons": {
+    "ak12_2023": {
+      "mag_release": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_release",
+            "peak_window_ms": 82.42
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_release",
+            "peak_window_ms": 21.27
+          }
+        ]
+      },
+      "mag_out": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_out",
+            "peak_window_ms": 62.31
+          },
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_out_tac.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_out_tac",
+            "peak_window_ms": 30.98
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_in",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_in",
+            "peak_window_ms": 62.67
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_hit",
+            "peak_window_ms": 66.46
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      },
+      "bolt_back": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_slider_up.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_slider_up",
+            "peak_window_ms": 62.62
+          },
+          {
+            "file": "weapon/tarkov_art09/akms_slider_up.ogg",
+            "sound_event": "weapon.tarkov_art09_akms_slider_up",
+            "peak_window_ms": 63.71
+          }
+        ]
+      },
+      "bolt_forward": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_slider_down.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_slider_down",
+            "peak_window_ms": 79.96
+          },
+          {
+            "file": "weapon/tarkov_art09/akms_slider_down.ogg",
+            "sound_event": "weapon.tarkov_art09_akms_slider_down",
+            "peak_window_ms": 62.73
+          }
+        ]
+      }
+    },
+    "m4a1_block2": {
+      "mag_release": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_release",
+            "peak_window_ms": 32.04
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_release",
+            "peak_window_ms": 21.27
+          }
+        ]
+      },
+      "mag_out": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_out1.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_out1",
+            "peak_window_ms": 62.67
+          },
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_out3.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_out3",
+            "peak_window_ms": 60.38
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_in1.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_in1",
+            "peak_window_ms": 62.52
+          },
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_in3.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_in3",
+            "peak_window_ms": 62.38
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_bolt_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_bolt_hit",
+            "peak_window_ms": 15.19
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      },
+      "bolt_release": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_bolt_release.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_bolt_release",
+            "peak_window_ms": 46.25
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_bolt_catch_btn.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_bolt_catch_btn",
+            "peak_window_ms": 53.48
+          }
+        ]
+      }
+    },
+    "svds": {
+      "mag_release": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/svd_mag_button.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_mag_button",
+            "peak_window_ms": 76.44
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_release",
+            "peak_window_ms": 21.27
+          }
+        ]
+      },
+      "mag_out": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/svd_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_mag_out",
+            "peak_window_ms": 74.52
+          },
+          {
+            "file": "weapon/tarkov_art09/svd_mag_out_quick.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_mag_out_quick",
+            "peak_window_ms": 23.04
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/svd_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_mag_in",
+            "peak_window_ms": 266.67
+          },
+          {
+            "file": "weapon/tarkov_art09/svd_mag_in_fast.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_mag_in_fast",
+            "peak_window_ms": 61.58
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_shaftlock.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_shaftlock",
+            "peak_window_ms": 51.23
+          }
+        ]
+      },
+      "bolt_back": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/svd_slider_out.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_slider_out",
+            "peak_window_ms": 59.96
+          },
+          {
+            "file": "weapon/tarkov_art09/svd_slider_chk_out.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_slider_chk_out",
+            "peak_window_ms": 62.1
+          }
+        ]
+      },
+      "bolt_forward": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/svd_slider_in.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_slider_in",
+            "peak_window_ms": 62.02
+          },
+          {
+            "file": "weapon/tarkov_art09/svd_slider_chk_in.ogg",
+            "sound_event": "weapon.tarkov_art09_svd_slider_chk_in",
+            "peak_window_ms": 62.73
+          }
+        ]
+      }
+    },
+    "awm_338": {
+      "mag_release": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/scar_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_scar_mag_release",
+            "peak_window_ms": 61.17
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_release",
+            "peak_window_ms": 21.27
+          }
+        ]
+      },
+      "mag_out": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/aiax_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_mag_out",
+            "peak_window_ms": 64.75
+          },
+          {
+            "file": "weapon/tarkov_art09/aiax_mag_out_fast.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_mag_out_fast",
+            "peak_window_ms": 62.4
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/aiax_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_mag_in",
+            "peak_window_ms": 62.62
+          },
+          {
+            "file": "weapon/tarkov_art09/aiax_mag_in_rattle.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_mag_in_rattle",
+            "peak_window_ms": 62.56
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_shaftlock.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_shaftlock",
+            "peak_window_ms": 51.23
+          }
+        ]
+      },
+      "bolt_back": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/aiax_bolt_out.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_bolt_out",
+            "peak_window_ms": 62.04
+          },
+          {
+            "file": "weapon/tarkov_art09/aiax_bolt_out_chk.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_bolt_out_chk",
+            "peak_window_ms": 62.62
+          }
+        ]
+      },
+      "bolt_close": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/aiax_bolt_in.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_bolt_in",
+            "peak_window_ms": 62.73
+          },
+          {
+            "file": "weapon/tarkov_art09/aiax_bolt_in_chk.ogg",
+            "sound_event": "weapon.tarkov_art09_aiax_bolt_in_chk",
+            "peak_window_ms": 224.12
+          }
+        ]
+      }
+    },
+    "s0_nocturne": {
+      "shell_in": {
+        "baseline_peak_ms": 122.42,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in1.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in1",
+            "peak_window_ms": 62.31
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in2.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in2",
+            "peak_window_ms": 62.27
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in3.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in3",
+            "peak_window_ms": 60.23
+          }
+        ]
+      },
+      "reload_start": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_out.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_out",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in_first.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in_first",
+            "peak_window_ms": 29.23
+          }
+        ]
+      },
+      "reload_end": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_in.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_in",
+            "peak_window_ms": 62.71
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_release.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_release",
+            "peak_window_ms": 41.79
+          }
+        ]
+      },
+      "reload_cancel": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_release.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_release",
+            "peak_window_ms": 41.79
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_in.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_in",
+            "peak_window_ms": 62.71
+          }
+        ]
+      }
+    },
+    "s0_taiga": {
+      "shell_in": {
+        "baseline_peak_ms": 100.71,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mr133_shell_in1.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_shell_in1",
+            "peak_window_ms": 62.6
+          },
+          {
+            "file": "weapon/tarkov_art09/mr133_shell_in2.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_shell_in2",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/mr133_shell_in3.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_shell_in3",
+            "peak_window_ms": 62.79
+          }
+        ]
+      },
+      "reload_start": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mr153_slider_up.ogg",
+            "sound_event": "weapon.tarkov_art09_mr153_slider_up",
+            "peak_window_ms": 62.67
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in_first.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in_first",
+            "peak_window_ms": 29.23
+          }
+        ]
+      },
+      "reload_end": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mr153_slider_down.ogg",
+            "sound_event": "weapon.tarkov_art09_mr153_slider_down",
+            "peak_window_ms": 77.04
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_in.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_in",
+            "peak_window_ms": 62.71
+          }
+        ]
+      },
+      "reload_cancel": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mr153_slider_down.ogg",
+            "sound_event": "weapon.tarkov_art09_mr153_slider_down",
+            "peak_window_ms": 77.04
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_bolt_release.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_bolt_release",
+            "peak_window_ms": 41.79
+          }
+        ]
+      }
+    },
+    "s0_rift": {
+      "shell_in": {
+        "baseline_peak_ms": 89.38,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mr133_shell_in2.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_shell_in2",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in1.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in1",
+            "peak_window_ms": 62.31
+          },
+          {
+            "file": "weapon/tarkov_art09/mr133_shell_in3.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_shell_in3",
+            "peak_window_ms": 62.79
+          }
+        ]
+      },
+      "rift_a": {
+        "baseline_peak_ms": 70.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/moss500_pump_out.ogg",
+            "sound_event": "weapon.tarkov_art09_moss500_pump_out",
+            "peak_window_ms": 62.38
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_pump_out.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_pump_out",
+            "peak_window_ms": 62.67
+          },
+          {
+            "file": "weapon/tarkov_art09/mr133_pump_out.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_pump_out",
+            "peak_window_ms": 62.92
+          }
+        ]
+      },
+      "rift_b": {
+        "baseline_peak_ms": 78.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/moss500_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_moss500_pump_in",
+            "peak_window_ms": 62.71
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_pump_in",
+            "peak_window_ms": 62.69
+          },
+          {
+            "file": "weapon/tarkov_art09/mr133_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_pump_in",
+            "peak_window_ms": 62.69
+          }
+        ]
+      },
+      "reload_start": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/moss500_pump_out.ogg",
+            "sound_event": "weapon.tarkov_art09_moss500_pump_out",
+            "peak_window_ms": 62.38
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_shell_in_first.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_shell_in_first",
+            "peak_window_ms": 29.23
+          }
+        ]
+      },
+      "reload_end": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/moss500_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_moss500_pump_in",
+            "peak_window_ms": 62.71
+          },
+          {
+            "file": "weapon/tarkov_art09/mr133_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_mr133_pump_in",
+            "peak_window_ms": 62.69
+          }
+        ]
+      },
+      "reload_cancel": {
+        "baseline_peak_ms": 0.0,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/moss500_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_moss500_pump_in",
+            "peak_window_ms": 62.71
+          },
+          {
+            "file": "weapon/tarkov_art09/m3_pump_in.ogg",
+            "sound_event": "weapon.tarkov_art09_m3_pump_in",
+            "peak_window_ms": 62.69
+          }
+        ]
+      }
+    },
+    "s0_storm": {
+      "mag_out": {
+        "baseline_peak_ms": 83.46,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/saiga_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_saiga_mag_out",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/saiga_mag_out_tac.ogg",
+            "sound_event": "weapon.tarkov_art09_saiga_mag_out_tac",
+            "peak_window_ms": 59.25
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 55.02,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/saiga_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_saiga_mag_in",
+            "peak_window_ms": 62.94
+          },
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_in",
+            "peak_window_ms": 62.65
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 63.52,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/saiga_mag_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_saiga_mag_hit",
+            "peak_window_ms": 66.46
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      }
+    },
+    "s0_cinder": {
+      "mag_out": {
+        "baseline_peak_ms": 91.71,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_out1.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_out1",
+            "peak_window_ms": 62.67
+          },
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_out2.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_out2",
+            "peak_window_ms": 62.1
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 51.04,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_in1.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_in1",
+            "peak_window_ms": 62.52
+          },
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_in2.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_in2",
+            "peak_window_ms": 62.73
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 51.77,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_bolt_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_bolt_hit",
+            "peak_window_ms": 15.19
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      }
+    },
+    "s0_slate": {
+      "mag_out": {
+        "baseline_peak_ms": 74.19,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_out",
+            "peak_window_ms": 62.31
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_out",
+            "peak_window_ms": 62.69
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 61.21,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_in",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_in",
+            "peak_window_ms": 62.67
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 73.52,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mutant_mag_release.ogg",
+            "sound_event": "weapon.tarkov_art09_mutant_mag_release",
+            "peak_window_ms": 20.96
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      }
+    },
+    "s0_ember": {
+      "mag_out": {
+        "baseline_peak_ms": 83.96,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_out",
+            "peak_window_ms": 62.31
+          },
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_out_tac.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_out_tac",
+            "peak_window_ms": 30.98
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 54.12,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_in",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/ak9a91_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_ak9a91_mag_in",
+            "peak_window_ms": 62.69
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 68.58,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/ak74_mag_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_ak74_mag_hit",
+            "peak_window_ms": 66.46
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      }
+    },
+    "s0_dune": {
+      "mag_out": {
+        "baseline_peak_ms": 83.38,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_out2.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_out2",
+            "peak_window_ms": 62.1
+          },
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_out3.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_out3",
+            "peak_window_ms": 60.38
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 62.52,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_in2.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_in2",
+            "peak_window_ms": 62.73
+          },
+          {
+            "file": "weapon/tarkov_art09/mcx_mag_in3.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_mag_in3",
+            "peak_window_ms": 62.38
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 68.02,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/mcx_bolt_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_mcx_bolt_hit",
+            "peak_window_ms": 15.19
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_shaftlock.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_shaftlock",
+            "peak_window_ms": 51.23
+          }
+        ]
+      }
+    },
+    "s0_ochre": {
+      "mag_out": {
+        "baseline_peak_ms": 92.9,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/scar_mag_out.ogg",
+            "sound_event": "weapon.tarkov_art09_scar_mag_out",
+            "peak_window_ms": 80.77
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_mag_pullout.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_mag_pullout",
+            "peak_window_ms": 60.65
+          }
+        ]
+      },
+      "mag_in": {
+        "baseline_peak_ms": 58.77,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/scar_mag_in.ogg",
+            "sound_event": "weapon.tarkov_art09_scar_mag_in",
+            "peak_window_ms": 62.65
+          },
+          {
+            "file": "weapon/tarkov_art09/scar_mag_in_check.ogg",
+            "sound_event": "weapon.tarkov_art09_scar_mag_in_check",
+            "peak_window_ms": 62.69
+          }
+        ]
+      },
+      "mag_slap": {
+        "baseline_peak_ms": 61.92,
+        "variants": [
+          {
+            "file": "weapon/tarkov_art09/scar_slider_catch.ogg",
+            "sound_event": "weapon.tarkov_art09_scar_slider_catch",
+            "peak_window_ms": 56.65
+          },
+          {
+            "file": "weapon/tarkov_art09/gen_hand_hit.ogg",
+            "sound_event": "weapon.tarkov_art09_gen_hand_hit",
+            "peak_window_ms": 10.54
+          }
+        ]
+      }
+    }
+  }
+}

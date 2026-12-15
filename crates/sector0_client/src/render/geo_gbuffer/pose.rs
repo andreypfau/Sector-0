@@ -13,7 +13,9 @@ use sector0_medical::body_pose::{
 use sector0_protocol::messages::{
     BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
     BODY_ACTION_MINE_BLOCK, BODY_ACTION_PUNCH_AIR_L, BODY_ACTION_PUNCH_AIR_R,
-    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
+    BODY_ACTION_PUNCH_HIT, BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY,
+    BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END, BODY_ACTION_RELOAD_LOOP,
+    BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
 };
 
 pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::BaseMotion {
@@ -243,6 +245,11 @@ pub(super) fn solve(
     let clip = match p.action {
         BODY_ACTION_RELOAD_DRY => ActiveWeaponClip::ReloadEmpty,
         BODY_ACTION_RELOAD_TAC => ActiveWeaponClip::ReloadTactical,
+        BODY_ACTION_RELOAD_START => ActiveWeaponClip::ReloadStart,
+        BODY_ACTION_RELOAD_EMPTY_START => ActiveWeaponClip::ReloadEmptyStart,
+        BODY_ACTION_RELOAD_LOOP => ActiveWeaponClip::ReloadLoop,
+        BODY_ACTION_RELOAD_END => ActiveWeaponClip::ReloadEnd,
+        BODY_ACTION_RELOAD_CANCEL => ActiveWeaponClip::ReloadCancel,
         BODY_ACTION_INSPECT => ActiveWeaponClip::Inspect,
         _ if p.bolt_cycle_t > 0.001 && clips.clips.contains_key("bolt_cycle") => {
             ActiveWeaponClip::BoltCycle
@@ -251,10 +258,7 @@ pub(super) fn solve(
     };
     let inspect = clip == ActiveWeaponClip::Inspect;
     let bolt_cycle = clip == ActiveWeaponClip::BoltCycle;
-    let reload = matches!(
-        clip,
-        ActiveWeaponClip::ReloadEmpty | ActiveWeaponClip::ReloadTactical
-    );
+    let reload = clip.is_reload();
     let t = if bolt_cycle {
         p.bolt_cycle_t
     } else if reload || inspect {
@@ -265,6 +269,8 @@ pub(super) fn solve(
     let authored_reload = reload && clips.drives_left_wrist(clip);
     let cant = if inspect || authored_reload || bolt_cycle {
         0.
+    } else if clip == ActiveWeaponClip::ReloadLoop {
+        1.0
     } else {
         (t * std::f32::consts::PI).sin().max(0.)
     };
@@ -283,6 +289,12 @@ pub(super) fn solve(
                 0.0
             } else {
                 p.kick * 0.035
+            },
+            reload_cycle_index: p.reload_cycle,
+            loop_variation_amp: if clip == ActiveWeaponClip::ReloadLoop {
+                0.14
+            } else {
+                0.0
             },
             ..Default::default()
         },
@@ -307,14 +319,15 @@ pub(super) fn solve(
         let i = *baked.bone_by_name.get(name)?;
         Some(*bones.get(i)? * Mat4::from_translation(baked.bones.get(i)?.pivot_m))
     };
+    let mag_slot = bone("slot_mag");
+    let has_internal_art_mag = baked.bone_by_name.contains_key("s0_art_v3");
     let slots = [
-        "slot_optic",
-        "slot_muzzle",
-        "slot_underbarrel",
-        "slot_tactical_side",
-        "slot_mag",
-    ]
-    .map(bone);
+        bone("slot_optic"),
+        bone("slot_muzzle"),
+        bone("slot_underbarrel"),
+        bone("slot_tactical_side"),
+        if has_internal_art_mag { None } else { mag_slot },
+    ];
     let mut r = bone("hand_right_ik").map_or(Vec3::ZERO, |m| m.w_axis.truncate());
     if bolt_cycle && let Some(handle) = bone("charging_handle") {
         let knob = handle.transform_point3(Vec3::new(2.12 / 32.0, -0.36 / 32.0, 0.0));
@@ -324,7 +337,7 @@ pub(super) fn solve(
     }
     let mut l = bone("hand_left_ik").map_or(r, |m| m.w_axis.truncate());
     if reload && !authored_reload {
-        l = crate::infantry::anim::fallback_wrist(l, slots[4], bone("charging_handle"), clip, t);
+        l = crate::infantry::anim::fallback_wrist(l, mag_slot, bone("charging_handle"), clip, t);
     }
     // On short props both wrist targets used to collapse onto the shoulder.
     // Use the rest pose so moving tracks never push the whole item around.
@@ -373,14 +386,36 @@ pub(super) fn solve(
         let shoulder =
             neck + spine * Vec3::new(side * if slim { 0.324 } else { 0.352 }, -0.115, -0.03);
         let pole = shoulder + Vec3::new(side * (0.36 + 0.74 * prone), -1., 0.05);
-        let mut elbow = solve_two_bone_ik(shoulder, target, pole, 0.35, 0.35);
+        let mut clamped_target = target;
+        if reload {
+            if prone > 0.01 {
+                clamped_target.y = clamped_target.y.max(0.08 * prone);
+            }
+            let to_target = clamped_target - shoulder;
+            let reach_dist = to_target.length();
+            if reach_dist > 0.695 {
+                clamped_target = shoulder + to_target * (0.695 / reach_dist);
+            }
+        }
+        let mut elbow = solve_two_bone_ik(shoulder, clamped_target, pole, 0.35, 0.35);
         let pull = p.prone * p.moving * side * (p.phase + 0.45).cos();
         elbow.z += 0.086 * pull;
         elbow.x += 0.040 * side * pull;
         elbow.y = elbow.y.max(0.14 + 0.05 * pull.max(0.));
+        let wrist_end = if reload {
+            let forearm = clamped_target - elbow;
+            let forearm_len = forearm.length();
+            if forearm_len > 0.375 {
+                elbow + forearm * (0.375 / forearm_len)
+            } else {
+                clamped_target
+            }
+        } else {
+            clamped_target
+        };
         let root = shoulder + (shoulder - elbow).normalize_or_zero() * 0.10;
-        let tip =
-            target + (target - elbow).normalize_or_zero() * if side < 0. { 0.032 } else { 0.055 };
+        let tip = wrist_end
+            + (wrist_end - elbow).normalize_or_zero() * if side < 0. { 0.032 } else { 0.055 };
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&limb(root, elbow, tip));
         }
@@ -893,6 +928,64 @@ mod tests {
                             palm.x.abs() < 0.13 && palm.z.abs() < 0.13 && palm.y.abs() < 0.16,
                             "{p:?} {name} {palm:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn authored_rifle_reloads_keep_3p_arms_unbounded_free_and_clear_in_standing_prone_and_motion() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = crate::infantry::catalog::ClientWeaponCatalog::load_from_assets(&root);
+        for id in ["ak12_2023", "m4a1_block2", "svds", "awm_338"] {
+            let raw =
+                std::fs::read_to_string(root.join(format!("weapons/{id}/{id}.geo.json"))).unwrap();
+            let mesh = bake_geo_model(&sector0_data::geo::parse_geo_json(&raw).unwrap(), 32.);
+            let clips = load_weapon_animation_set(&root, id);
+            let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
+            let span = rear - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
+            let scale = (catalog.render_specs[id].length_m / span.max(0.01)).clamp(0.65, 1.35);
+            for action in [BODY_ACTION_RELOAD_TAC, BODY_ACTION_RELOAD_DRY] {
+                for (prone, moving) in [(0., 0.), (0., 1.), (1., 0.), (1., 1.)] {
+                    let mut prev_l: Option<Vec3> = None;
+                    let mut prev_r: Option<Vec3> = None;
+                    for step in 0..=48 {
+                        let progress = step as f32 / 48.0;
+                        let p = Pose {
+                            prone,
+                            moving,
+                            phase: progress * std::f32::consts::TAU,
+                            action,
+                            progress,
+                            ..Default::default()
+                        };
+                        let s = solve(p, false, &mesh, &clips, false, scale, rear);
+                        assert!(s.body.iter().all(|m| m.is_finite()), "{id} {action} {step}");
+                        assert!(s.held.is_finite(), "{id} {action} {step}");
+                        assert_clear(id, p, &s, &mesh);
+                        // Forearm segments must not over-stretch or teleport between frames.
+                        for (sh_idx, el_idx, wr_idx, prev) in
+                            [(5, 6, 7, &mut prev_r), (8, 9, 10, &mut prev_l)]
+                        {
+                            let sh = s.body[sh_idx].w_axis.truncate();
+                            let el = s.body[el_idx].w_axis.truncate();
+                            let wr = s.body[wr_idx].w_axis.truncate();
+                            assert!(
+                                sh.distance(el) < 0.56 && el.distance(wr) < 0.44,
+                                "{id} {action} stretch sh-el={} el-wr={}",
+                                sh.distance(el),
+                                el.distance(wr)
+                            );
+                            if let Some(last) = *prev {
+                                assert!(
+                                    wr.distance(last) < 0.22,
+                                    "{id} {action} step={step} wrist jump={}",
+                                    wr.distance(last)
+                                );
+                            }
+                            *prev = Some(wr);
+                        }
                     }
                 }
             }

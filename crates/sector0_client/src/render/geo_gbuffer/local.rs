@@ -23,7 +23,9 @@ use mcrs_minecraft_entity_visual::{CameraMode, Equipment, SyncedData};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use sector0_protocol::messages::{
     BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_NONE,
-    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
+    BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_EMPTY_START,
+    BODY_ACTION_RELOAD_END, BODY_ACTION_RELOAD_LOOP, BODY_ACTION_RELOAD_START,
+    BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
 };
 use sector0_weapons::PlayerStance;
 
@@ -199,15 +201,16 @@ pub(super) fn animate(
         && device.is_none()
         && inf.using.is_none();
     let frame = motion.current;
+    let seated_vehicle = vehicle
+        .as_deref()
+        .is_some_and(VehicleControlState::is_seated);
     if dead
         || data.is_dying()
         || data.is_invisible()
         || (data.is_swimming() && !impaired)
         || data.is_fall_flying()
         || mode.is_some_and(|mode| mode.0 == GameMode::Spectator)
-        || vehicle
-            .as_deref()
-            .is_some_and(VehicleControlState::is_seated)
+        || seated_vehicle
         || native_item
         || !frame.position.is_finite()
         || !frame.yaw.is_finite()
@@ -215,7 +218,9 @@ pub(super) fn animate(
     {
         body.active = None;
         body.stumble = Default::default();
-        mask_native(dead);
+        // Mask mcrs's 20 Hz native player body when seated inside a vehicle (cab::animate
+        // renders visible crew for wheeled cabs; enclosed tanks must never show a lagging ghost).
+        mask_native(dead || seated_vehicle);
         return;
     }
     let slim = matches!(model, Some(PlayerModel::Slim));
@@ -340,6 +345,7 @@ pub(super) fn animate(
     p.ready = (-inf.fire_anim_s * 3.2).exp().min(1.);
     p.ledge = None;
     p.palm_side = None;
+    p.reload_cycle = vm.reload_cycle_index;
     (p.action, p.progress) = if let Some(action) = &inf.parkour {
         let [right, left] = action.palms;
         let inv = Quat::from_rotation_y(-body.yaw);
@@ -356,6 +362,13 @@ pub(super) fn animate(
         match vm.anim.clip {
             ActiveWeaponClip::ReloadTactical => (BODY_ACTION_RELOAD_TAC, vm.reload_progress_01),
             ActiveWeaponClip::ReloadEmpty => (BODY_ACTION_RELOAD_DRY, vm.reload_progress_01),
+            ActiveWeaponClip::ReloadStart => (BODY_ACTION_RELOAD_START, vm.reload_progress_01),
+            ActiveWeaponClip::ReloadEmptyStart => {
+                (BODY_ACTION_RELOAD_EMPTY_START, vm.reload_progress_01)
+            }
+            ActiveWeaponClip::ReloadLoop => (BODY_ACTION_RELOAD_LOOP, vm.reload_progress_01),
+            ActiveWeaponClip::ReloadEnd => (BODY_ACTION_RELOAD_END, vm.reload_progress_01),
+            ActiveWeaponClip::ReloadCancel => (BODY_ACTION_RELOAD_CANCEL, vm.reload_progress_01),
             ActiveWeaponClip::Inspect => {
                 let duration = held
                     .and_then(|w| catalog.authored_inspections.get(&w.weapon_id))
@@ -371,7 +384,7 @@ pub(super) fn animate(
     };
     let sample = world
         .motion_pose(id, treatment_ns)
-        .filter(|_| !impaired && inf.preview_speed().is_none());
+        .filter(|_| !impaired && inf.preview_speed().is_none() && inf.qa.force_stance.is_none());
     p.playback(sample, body.pos, body.yaw, true);
     body.stumble.advance(
         balance,
@@ -481,6 +494,8 @@ pub(super) fn extract(
         attachments,
         light: [block, sky],
         length,
+        destroyed_mask: 0,
+        crushed: false,
     };
     if let Some(bones) = body.stumble.palette(body.yaw, skin.slim) {
         draw.fallen = Some(bones);

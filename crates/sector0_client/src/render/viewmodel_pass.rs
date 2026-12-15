@@ -272,6 +272,7 @@ struct ExtractedViewmodel {
     prone_t: f32,
     look_pitch_deg: f32,
     weapon_id: String,
+    weapon_kind: u8,
     attachments: [String; 5],
     render_spec: Option<WeaponRenderSpec>,
     pose: ViewmodelPose,
@@ -306,6 +307,7 @@ impl Default for ExtractedViewmodel {
             prone_t: 0.0,
             look_pitch_deg: 0.0,
             weapon_id: String::new(),
+            weapon_kind: 0,
             attachments: Default::default(),
             render_spec: None,
             pose: ViewmodelPose::default(),
@@ -919,6 +921,11 @@ pub(super) fn extract_viewmodel_state(
         ex.active = true;
         ex.live_world_fov_deg = inf.active_fov_deg.clamp(8.0, 120.0);
         ex.weapon_id = ws.weapon_id.clone();
+        ex.weapon_kind = if cat.is_shotgun(&ws.weapon_id) {
+            6
+        } else {
+            super::vfx_pass::gunfire::weapon_kind_from_id(&ws.weapon_id)
+        };
         ex.attachments = ws.equipped_attachments.clone();
         let optic_def = cat.attachment_def(&ex.attachments[0]);
         ex.optic_mag = optic_def.map_or(0., |a| a.magnification);
@@ -2092,12 +2099,18 @@ fn first_person_arms(
     // so looking straight down never crams oversized bones into a hairpin elbow singularity.
     let ik_scale = 0.62 * (1.0 - ads) + 0.52 * ads;
     let seg = 3. * (0.125 * ik_scale);
-    let mut right_roll = (-16.0_f32 + 26.0 * bolt_hand_w).to_radians();
+    let r_lift = contacts.map_or(0.0, |c| {
+        let r = frame.inverse().transform_point3(r_base_local);
+        let u = ((r.y - c.right.y - 0.035) / 0.10).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    });
+    let r_action_w = bolt_hand_w.max(r_lift);
+    let mut right_roll = (-16.0_f32 + 26.0 * r_action_w).to_radians();
     let mut left_roll = (18.0_f32).to_radians();
     let pitch_rad = look_pitch_deg.to_radians();
     let gravity_down = Vec3::new(0.0, -pitch_rad.cos(), -pitch_rad.sin());
     let look_down_pole_w = look_down_01 * (1.0 - ads * 0.85) * (1.0 - prone_t) * (1.0 - cust_t);
-    let r_bend = (weapon_rot * Vec3::new(0.24 + 0.24 * bolt_hand_w, -0.34 + 0.14 * bolt_hand_w, 0.38))
+    let r_bend = (weapon_rot * Vec3::new(0.24 + 0.24 * r_action_w, -0.34 + 0.14 * r_action_w, 0.38))
         .lerp(
             Vec3::new(0.62, -0.18, 0.22) + gravity_down * 0.22,
             look_down_pole_w,
@@ -2135,7 +2148,18 @@ fn first_person_arms(
             true,
         );
         let rw = weight(r.distance(c.right)) * (1.0 - bolt_hand_w);
-        let lw = weight(l.distance(c.left));
+        // Pump-action fire clips slide handguard + hand_left_ik purely along Z; keep palm flush on
+        // the bottom rail instead of fading into the detached fallback mid-stroke.
+        let pump_slide = matches!(
+            pose.anim.clip,
+            ActiveWeaponClip::Fire | ActiveWeaponClip::FireAds | ActiveWeaponClip::FireLastRound
+        ) && (l.x - c.left.x).abs() < 0.005
+            && (l.y - c.left.y).abs() < 0.005;
+        let lw = if pump_slide {
+            1.0
+        } else {
+            weight(l.distance(c.left))
+        };
         right_roll += (right_angle - right_roll) * rw * (1. - release);
         left_roll += (left_angle - left_roll) * lw * (1. - release);
         (r_hand.lerp(right, rw), l_hand.lerp(left, lw))
@@ -2144,6 +2168,20 @@ fn first_person_arms(
     };
     let r_hand = reach(r_hand, 1.);
     let l_hand = reach(l_hand, -1.);
+    // Decoupled heavy-recoil hand lag (shotguns): hands trail slightly behind the weapon's
+    // sharp initial kick and catch up smoothly during the heavy return (`0` on all rifles).
+    let hand_lag_offset = if pose.hand_lag_z_m.abs() > 1e-5 || pose.hand_lag_pitch_deg.abs() > 1e-4
+    {
+        Vec3::new(
+            0.0,
+            (pose.hand_lag_pitch_deg * 0.0014).clamp(-0.022, 0.022),
+            (pose.hand_lag_z_m * 0.65).clamp(-0.032, 0.032),
+        )
+    } else {
+        Vec3::ZERO
+    };
+    let r_hand = r_hand + hand_lag_offset * 0.85;
+    let l_hand = l_hand + hand_lag_offset;
     let r_elbow = sleeve_elbow(r_shoulder, r_hand, r_bend, seg);
     let l_elbow = sleeve_elbow(l_shoulder, l_hand, l_bend, seg);
 
@@ -2560,7 +2598,10 @@ fn draw_viewmodel_1p(
         for (slot_idx, (att_id, (bone_name, anchor_u))) in
             extracted.0.attachments.iter().zip(slot_defs).enumerate()
         {
-            if att_id.is_empty() {
+            if att_id.is_empty()
+                || (slot_idx == 4
+                    && weapon_baked.is_some_and(|b| b.bone_by_name.contains_key("s0_art_v3")))
+            {
                 continue;
             }
             let local_m = Vec3::new(-anchor_u[0] / upm, anchor_u[1] / upm, anchor_u[2] / upm);
@@ -2711,7 +2752,7 @@ fn draw_viewmodel_1p(
             let muzzle_local = frame.transform_point3(Vec3::new(-x, y, z) / upm);
             let muzzle_view = weapon_model.transform_point3(muzzle_local);
             let expand = 1.0 - pose.muzzle_flash_01;
-            let w_kind = super::vfx_pass::gunfire::weapon_kind_from_id(&extracted.0.weapon_id);
+            let w_kind = extracted.0.weapon_kind;
             let m_kind =
                 super::vfx_pass::gunfire::muzzle_kind_from_attachment(&extracted.0.attachments[1]);
             let suppressed = m_kind == 3;
@@ -3125,6 +3166,15 @@ mod tests {
             "svds",
             "glock17",
             "deagle_50",
+            "s0_nocturne",
+            "s0_taiga",
+            "s0_rift",
+            "s0_storm",
+            "s0_cinder",
+            "s0_slate",
+            "s0_ember",
+            "s0_dune",
+            "s0_ochre",
         ] {
             let raw =
                 std::fs::read_to_string(root.join(format!("weapons/{id}/{id}.geo.json"))).unwrap();
@@ -3134,23 +3184,32 @@ mod tests {
             let mut max_reach = 0_f32;
             let mut max_crossing = f32::NEG_INFINITY;
             let mut max_delta = 0_f32;
-            for kind in [1, 2] {
-                let clip = if kind == 2 {
-                    "reload_empty"
-                } else {
-                    "reload_tactical"
+            let stages: &[u8] = if matches!(id, "s0_nocturne" | "s0_taiga" | "s0_rift") {
+                &[1, 2, 3, 4, 5, 6, 7]
+            } else {
+                &[1, 2]
+            };
+            for &kind in stages {
+                let clip = match kind {
+                    2 => "reload_empty",
+                    3 => "reload_start",
+                    4 => "reload_empty_start",
+                    5 => "reload_loop",
+                    6 => "reload_end",
+                    7 => "reload_cancel",
+                    _ => "reload_tactical",
                 };
                 let duration = clips.clips[clip].length_s;
-                assert_eq!(
-                    duration,
-                    catalog.reload_duration(id, kind == 2),
-                    "{id} {clip}"
+                assert!(
+                    (duration - catalog.reload_stage_duration(id, kind)).abs() < 1e-4,
+                    "{id} {clip}: clip={duration} catalog={}",
+                    catalog.reload_stage_duration(id, kind)
                 );
                 let mut last = None;
                 for i in 0..=(duration * 144.).ceil() as usize {
                     let ctrl = InfantryControlState {
                         reload_elapsed_s: i as f32 / 144.,
-                        reload_is_empty: kind == 2,
+                        reload_is_empty: matches!(kind, 2 | 4),
                         ..Default::default()
                     };
                     let pose = crate::infantry::state::compute_viewmodel_pose(

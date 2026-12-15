@@ -25,11 +25,57 @@ impl LookLag {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn update(&mut self, current: Option<[f32; 2]>, dt: f32) -> [f32; 2] {
-        self.follow(current, dt, [5.85, 4.55])
+        self.update_with_inertia(current, dt, 1.0)
     }
 
+    /// Updates camera-turn inertia lag scaled by `HandlingFeelProfile.turn_inertia_mult`
+    /// (`1.0` preserves identical behavior for all existing rifles).
+    pub(super) fn update_with_inertia(
+        &mut self,
+        current: Option<[f32; 2]>,
+        dt: f32,
+        inertia_mult: f32,
+    ) -> [f32; 2] {
+        self.update_with_zoom(current, dt, inertia_mult, 1.0)
+    }
+
+    /// Updates camera-turn inertia lag while compensating for ADS zoom sensitivity scaling so the
+    /// weapon barrel still trails naturally behind physical mouse movement instead of gluing to the viewport.
+    pub(super) fn update_with_zoom(
+        &mut self,
+        current: Option<[f32; 2]>,
+        dt: f32,
+        inertia_mult: f32,
+        speed_mult: f32,
+    ) -> [f32; 2] {
+        let m = if inertia_mult.is_finite() {
+            inertia_mult.clamp(0.4, 2.5)
+        } else {
+            1.0
+        };
+        let sm = if speed_mult.is_finite() {
+            speed_mult.clamp(1.0, 5.0)
+        } else {
+            1.0
+        };
+        self.follow_scaled(current, dt, [5.85 * m, 4.55 * m], m, sm)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn follow(&mut self, current: Option<[f32; 2]>, dt: f32, limits: [f32; 2]) -> [f32; 2] {
+        self.follow_scaled(current, dt, limits, 1.0, 1.0)
+    }
+
+    fn follow_scaled(
+        &mut self,
+        current: Option<[f32; 2]>,
+        dt: f32,
+        limits: [f32; 2],
+        inertia_mult: f32,
+        speed_mult: f32,
+    ) -> [f32; 2] {
         let Some(angles) = current.filter(|a| a.iter().all(|v| v.is_finite())) else {
             *self = Self::default();
             return [0.; 2];
@@ -51,17 +97,19 @@ impl LookLag {
         }
         // Default input is 0.15 degrees per unit. The old linear response was
         // 0.045 / 0.15 / 10 = 0.03 seconds. Both axes now start at half that slope.
-        let speed = delta.map(|d| d / dt);
+        let speed = delta.map(|d| (d / dt) * speed_mult);
+        let omega = 28. / inertia_mult.sqrt();
+        let bank_omega = 18. / inertia_mult.sqrt();
         for (i, limit) in limits.into_iter().enumerate() {
-            let target = -limit * (speed[i] * 0.015 / limit).tanh();
-            damp(&mut self.offset[i], &mut self.velocity[i], target, 28., dt);
+            let target = -limit * (speed[i] * 0.015 * inertia_mult / limit).tanh();
+            damp(&mut self.offset[i], &mut self.velocity[i], target, omega, dt);
         }
         // Keep a small, slower bank independent from the lateral travel.
         damp(
             &mut self.bank_deg,
             &mut self.bank_velocity,
-            0.85 * (speed[0] / 480.).tanh(),
-            18.,
+            0.85 * inertia_mult * (speed[0] / 480.).tanh(),
+            bank_omega,
             dt,
         );
         self.offset

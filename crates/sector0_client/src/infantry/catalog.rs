@@ -1,9 +1,15 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 use sector0_data::geo::parse_geo_json;
-use sector0_weapons::{AttachmentDef, WeaponCatalog, WeaponClass, WeaponDef};
+use sector0_protocol::messages::{
+    RELOAD_PHASE_CYCLIC_CANCEL, RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END,
+    RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY,
+};
+use sector0_weapons::{
+    AttachmentDef, HandlingFeelProfile, WeaponCatalog, WeaponClass, WeaponDef,
+};
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -72,6 +78,29 @@ fn default_relief() -> f32 {
     0.24
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FoleyVariantSpec {
+    pub file: String,
+    #[serde(default)]
+    pub sound_event: String,
+    #[serde(default)]
+    pub peak_window_ms: f32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FoleyEventBank {
+    #[serde(default)]
+    pub baseline_peak_ms: f32,
+    #[serde(default)]
+    pub variants: Vec<FoleyVariantSpec>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct WeaponFoleyBank {
+    #[serde(default)]
+    pub weapons: HashMap<String, HashMap<String, FoleyEventBank>>,
+}
+
 #[derive(Resource, Clone, Debug, Default)]
 pub struct ClientWeaponCatalog {
     /// Full-body inspect clips with animated contact points own their motion.
@@ -79,7 +108,10 @@ pub struct ClientWeaponCatalog {
     /// Weapons whose `.animation.json` provides an authored `draw` clip.
     pub authored_draws: HashSet<String>,
     pub reload_cues: HashMap<String, [Vec<(f32, String)>; 2]>,
+    pub reload_cam_sets: HashMap<String, super::anim::WeaponAnimSet>,
     pub bolt_cycle_clips: HashMap<String, (f32, Vec<(f32, String)>)>,
+    pub foley_bank: WeaponFoleyBank,
+    pub sounds_root: PathBuf,
     pub catalog: Option<WeaponCatalog>,
     pub render_specs: HashMap<String, WeaponRenderSpec>,
     /// Parsed `sight_iron_aim` bone pivot `[x, y, z]` in model units per weapon.
@@ -187,6 +219,7 @@ impl ClientWeaponCatalog {
         let mut authored_inspections = HashMap::new();
         let mut authored_draws = HashSet::new();
         let mut bolt_cycle_clips = HashMap::new();
+        let mut reload_cam_sets = HashMap::new();
         let reload_cues = render_specs
             .keys()
             .map(|id| {
@@ -213,22 +246,33 @@ impl ClientWeaponCatalog {
                 {
                     authored_inspections.insert(id.clone(), clip.length_s);
                 }
-                (
-                    id.clone(),
-                    ["reload_tactical", "reload_empty"].map(|name| {
-                        animations
-                            .clips
-                            .remove(name)
-                            .map_or_else(Vec::new, |c| c.cues)
-                    }),
-                )
+                let cues = ["reload_tactical", "reload_empty"].map(|name| {
+                    animations
+                        .clips
+                        .get(name)
+                        .map_or_else(Vec::new, |c| c.cues.clone())
+                });
+                reload_cam_sets.insert(id.clone(), animations);
+                (id.clone(), cues)
             })
             .collect();
+        let foley_bank_path = weapons_dir.join("weapon_foley_bank.json");
+        let foley_bank = std::fs::read_to_string(&foley_bank_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<WeaponFoleyBank>(&raw).ok())
+            .unwrap_or_default();
+        let sounds_root = assets_root
+            .parent()
+            .unwrap_or(assets_root)
+            .join("client/src/main/resources/assets/sector0/sounds");
         Self {
             authored_inspections,
             authored_draws,
             reload_cues,
+            reload_cam_sets,
             bolt_cycle_clips,
+            foley_bank,
+            sounds_root,
             catalog,
             render_specs,
             iron_eye_anchors,
@@ -241,6 +285,40 @@ impl ClientWeaponCatalog {
         self.catalog.as_ref()?.weapon(id)
     }
 
+    pub(crate) fn sample_clip_camera_deg(
+        &self,
+        weapon_id: &str,
+        clip_name: &str,
+        time_s: f32,
+    ) -> glam::Vec3 {
+        self.reload_cam_sets
+            .get(weapon_id)
+            .map_or(glam::Vec3::ZERO, |set| {
+                set.sample_camera_rot_deg(clip_name, time_s)
+            })
+    }
+
+    pub(crate) fn clip_cues(&self, weapon_id: &str, clip_name: &str) -> &[(f32, String)] {
+        self.reload_cam_sets
+            .get(weapon_id)
+            .and_then(|set| set.clips.get(clip_name))
+            .map_or(&[], |c| c.cues.as_slice())
+    }
+
+    pub(crate) fn has_clip(&self, weapon_id: &str, clip_name: &str) -> bool {
+        self.reload_cam_sets
+            .get(weapon_id)
+            .is_some_and(|set| set.clips.contains_key(clip_name))
+    }
+
+    pub(crate) fn foley_event_bank(&self, weapon_id: &str, event: &str) -> Option<&FoleyEventBank> {
+        self.foley_bank
+            .weapons
+            .get(weapon_id)
+            .and_then(|events| events.get(event))
+            .filter(|bank| !bank.variants.is_empty())
+    }
+
     pub(crate) fn reload_duration(&self, id: &str, empty: bool) -> f32 {
         self.weapon_def(id)
             .map_or(if empty { 2.60 } else { 2.15 }, |def| {
@@ -251,6 +329,53 @@ impl ClientWeaponCatalog {
                 }
             })
             .max(0.5)
+    }
+
+    /// Authoritative duration (seconds) for any magazine or cyclic reload phase (`0..=7`).
+    pub(crate) fn reload_stage_duration(&self, id: &str, phase: u8) -> f32 {
+        let Some(def) = self.weapon_def(id) else {
+            return match phase {
+                RELOAD_PHASE_DRY => 2.60,
+                RELOAD_PHASE_CYCLIC_START => 0.42,
+                RELOAD_PHASE_CYCLIC_EMPTY_START => 0.72,
+                RELOAD_PHASE_CYCLIC_LOOP => 0.50,
+                RELOAD_PHASE_CYCLIC_END => 0.44,
+                RELOAD_PHASE_CYCLIC_CANCEL => 0.30,
+                _ => 2.15,
+            };
+        };
+        let rp = def.reload_profile;
+        match phase {
+            RELOAD_PHASE_DRY => def.reload_dry_s.max(0.5),
+            RELOAD_PHASE_CYCLIC_START => rp.start_s.max(0.08),
+            RELOAD_PHASE_CYCLIC_EMPTY_START => rp.empty_start_s.max(0.08),
+            RELOAD_PHASE_CYCLIC_LOOP => rp.loop_s.max(0.08),
+            RELOAD_PHASE_CYCLIC_END => rp.end_s.max(0.08),
+            RELOAD_PHASE_CYCLIC_CANCEL => rp.cancel_s.max(0.08),
+            _ => def.reload_tactical_s.max(0.5),
+        }
+    }
+
+    pub fn handling_feel(&self, id: &str) -> HandlingFeelProfile {
+        self.weapon_def(id)
+            .map(|d| d.handling_feel)
+            .unwrap_or_default()
+    }
+
+    pub fn is_shotgun(&self, id: &str) -> bool {
+        self.weapon_def(id)
+            .is_some_and(|w| w.weapon_class == WeaponClass::Shotgun)
+    }
+
+    pub fn suppresses_clip_recoil(&self, id: &str) -> bool {
+        self.weapon_def(id)
+            .and_then(|d| d.visual_recoil)
+            .is_some_and(|v| v.suppress_clip_recoil)
+    }
+
+    pub fn loop_variation_amp(&self, id: &str) -> f32 {
+        self.weapon_def(id)
+            .map_or(0.0, |d| d.reload_profile.loop_variation_amp)
     }
 
     pub fn attachment_def(&self, id: &str) -> Option<&AttachmentDef> {

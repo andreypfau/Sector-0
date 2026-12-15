@@ -41,6 +41,8 @@ pub(crate) fn weapon_kind_from_id(weapon_id: &str) -> u8 {
         4
     } else if weapon_id.contains("deagle") {
         5
+    } else if weapon_id.contains("shotgun") {
+        6
     } else {
         0
     }
@@ -71,6 +73,7 @@ pub(crate) fn muzzle_fx_spec(weapon_kind: u8, muzzle_kind: u8, suppressed: bool)
         3 => 1.25, // SVDS 7.62x54R
         4 => 0.72, // Glock-17 9x19
         5 => 1.32, // Deagle .50 AE
+        6 => 1.40, // Shotgun 12g
         _ => 1.00, // AK-12 5.45
     };
     if suppressed || muzzle_kind == 3 {
@@ -1045,6 +1048,7 @@ pub(crate) fn emit_shell_casings(phys: &SecondaryPhysicsState, out: &mut Vec<Par
             CasingKind::Sniper338 => ([1.05, 0.80, 0.26], 0.030, 0.0072),
             CasingKind::Pistol9mm => ([0.94, 0.72, 0.24], 0.011, 0.0044),
             CasingKind::Pistol50Ae => ([1.02, 0.78, 0.26], 0.016, 0.0062),
+            CasingKind::Shotgun12g => ([0.82, 0.14, 0.12], 0.028, 0.0085),
             CasingKind::Artillery152 => ([1.08, 0.78, 0.24], 0.24, 0.068),
         };
         out.push(Particle {

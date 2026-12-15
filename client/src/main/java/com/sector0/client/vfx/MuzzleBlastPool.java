@@ -997,6 +997,13 @@ public final class MuzzleBlastPool {
 			radM = 0.34f;
 			sideM = 0.32f;
 			lifeS = 0.130f;
+		} else if (weaponKind == 6) {
+			// 12-gauge Shotgun: wide bright cone blast
+			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
+			lenM = 0.62f;
+			radM = 0.34f;
+			sideM = 0.22f;
+			lifeS = 0.125f;
 		} else if (weaponKind == 1 || muzzleKind == 2) {
 			style = MuzzleFlashStyle.M4_THREE_PRONG_STAR;
 			lenM = 0.42f;

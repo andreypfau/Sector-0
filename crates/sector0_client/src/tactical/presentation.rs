@@ -295,6 +295,10 @@ impl Device {
             "mavic_rc" => Self::Remote,
             "fpv_goggles" => Self::Goggles,
             "tactical_radio" => Self::Radio,
+            // 12g shotgun mags & ammo box reuse existing mag/box geo assets as held creative props.
+            "mag_shotgun_tube_8" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "mag_svds_10")?),
+            "mag_saiga12_8" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "mag_ak12_30")?),
+            "ammo_box_12g" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "ammo_box_762x54")?),
             other => Self::Prop(HELD_PROPS.iter().find(|p| p.id == other)?),
         })
     }
@@ -1020,6 +1024,15 @@ mod tests {
             "svds",
             "glock17",
             "deagle_50",
+            "s0_nocturne",
+            "s0_taiga",
+            "s0_rift",
+            "s0_storm",
+            "s0_cinder",
+            "s0_slate",
+            "s0_ember",
+            "s0_dune",
+            "s0_ochre",
         ];
         let mut count = 0;
         for (_, list) in data.as_object().unwrap() {
@@ -1044,7 +1057,10 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 80);
+        assert_eq!(count, 83);
+        assert!(Device::for_id("mag_shotgun_tube_8").is_some());
+        assert!(Device::for_id("mag_saiga12_8").is_some());
+        assert!(Device::for_id("ammo_box_12g").is_some());
         assert!(Device::for_id("m67_frag_grenade").unwrap().is_grenade());
         assert!(Device::for_id("f1_frag_grenade").unwrap().is_grenade());
     }

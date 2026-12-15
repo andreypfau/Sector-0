@@ -76,10 +76,57 @@ fn creative_stacks_match_authoritative_prototypes() {
     let catalog =
         WeaponCatalog::load_from_json(include_str!("../../../assets/weapons/weapons_catalog.json"))
             .unwrap();
-    let mut stacks = items::build_weapons_loadout_stacks(&catalog, &ItemTable::leak([]));
+    let table = ItemTable::leak([]);
+    let mut stacks = items::build_weapons_loadout_stacks(&catalog, &table);
     for &key in items::ALL_WEAPON_SYSTEM_ITEM_IDS {
         let item = if let Some(i) = stacks.iter().position(|s| id(s) == key) {
             stacks.remove(i)
+        } else if items::is_weapon_id(key) {
+            let w_def = catalog
+                .weapon(key)
+                .unwrap_or_else(|| panic!("missing weapon {key}"));
+            let default_ammo = catalog
+                .ammo
+                .iter()
+                .find(|a| a.caliber == w_def.caliber)
+                .map(|a| a.ammo_id);
+            let state = sector0_weapons::WeaponInstanceState::from_catalog_default(
+                &catalog,
+                key,
+                default_ammo,
+            )
+            .unwrap_or_else(|| panic!("failed to build weapon {key}"));
+            items::build_weapon_stack_catalog(&state, 1, &catalog, &table)
+                .unwrap_or_else(|| panic!("failed to build weapon stack {key}"))
+        } else if items::is_magazine_id(key) {
+            let att = catalog
+                .attachment(key)
+                .unwrap_or_else(|| panic!("missing magazine {key}"));
+            let default_ammo = catalog
+                .ammo
+                .iter()
+                .find(|a| catalog.mag_accepts_ammo(key, a.ammo_id))
+                .map(|a| a.ammo_id)
+                .unwrap_or(items::AMMO_ID_545_PP);
+            let mag = sector0_weapons::MagazineStack::new_filled(key, att.capacity, default_ammo);
+            items::build_magazine_stack_catalog(&mag, 1, &catalog, &table)
+                .unwrap_or_else(|| panic!("failed to build mag stack {key}"))
+        } else if items::is_ammo_box_id(key) {
+            let box_def = catalog
+                .ammo_box(key)
+                .unwrap_or_else(|| panic!("missing ammo box {key}"));
+            let ammo_id = box_def
+                .supported_ammo_ids
+                .first()
+                .copied()
+                .unwrap_or(items::AMMO_ID_545_PP);
+            let box_stack = sector0_weapons::AmmoBoxStack {
+                ammo_id,
+                count: box_def.capacity,
+                capacity: box_def.capacity,
+            };
+            items::build_ammo_box_stack_catalog(key, box_stack, 1, &catalog, &table)
+                .unwrap_or_else(|| panic!("failed to build ammo box stack {key}"))
         } else {
             items::build_attachment_stack_offline(key, 1).unwrap_or_else(|| panic!("{key}"))
         };

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use sector0_data::geo::bedrock_rotation_to_quat;
 
 use crate::geo_mesh::BakedGeoMesh;
@@ -44,6 +44,26 @@ impl WeaponAnimSet {
             .and_then(|c| c.bones.get("hand_left_ik"))
             .is_some_and(|track| !track.position.is_empty())
     }
+
+    /// Samples authored `"camera"` bone rotation (degrees) at `time_s` for subtle 1P camera follow.
+    #[must_use]
+    pub fn sample_camera_rot_deg(&self, clip_name: &str, time_s: f32) -> Vec3 {
+        let Some(clip) = self.clips.get(clip_name) else {
+            return Vec3::ZERO;
+        };
+        let Some(track) = clip.bones.get("camera") else {
+            return Vec3::ZERO;
+        };
+        if track.rotation.is_empty() {
+            return Vec3::ZERO;
+        }
+        let t = if clip.looped {
+            time_s.rem_euclid(clip.length_s)
+        } else {
+            time_s.clamp(0.0, clip.length_s)
+        };
+        sample_channel(&track.rotation, t)
+    }
 }
 
 /// Active weapon animation clip playback state evaluated by `viewmodel_pass`.
@@ -54,6 +74,12 @@ pub struct WeaponAnimPlayback {
     pub bolt_kick_m: f32,
     pub fire_mode_auto: bool,
     pub has_optic: bool,
+    /// Repeat counter for `ReloadLoop` (drives subtle per-shell variation).
+    pub reload_cycle_index: u8,
+    /// Variation amplitude from `ReloadProfile.loop_variation_amp` (0 = none).
+    pub loop_variation_amp: f32,
+    /// When true, `fire` / `fire_ads` skips `weapon_body` clip transform so procedural `RecoilSolverState` never double-stacks recoil.
+    pub suppress_clip_recoil: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -65,11 +91,17 @@ pub enum ActiveWeaponClip {
     Use(&'static str),
     Fire,
     FireAds,
+    FireLastRound,
     BoltCycle,
     LandSoft,
     LandHeavy,
     ReloadTactical,
     ReloadEmpty,
+    ReloadStart,
+    ReloadEmptyStart,
+    ReloadLoop,
+    ReloadEnd,
+    ReloadCancel,
     Inspect,
     MeleeBash,
 }
@@ -84,14 +116,46 @@ impl ActiveWeaponClip {
             Self::Use(name) => name,
             Self::Fire => "fire",
             Self::FireAds => "fire_ads",
+            Self::FireLastRound => "fire_last_round",
             Self::BoltCycle => "bolt_cycle",
             Self::LandSoft => "land_soft",
             Self::LandHeavy => "land_heavy",
             Self::ReloadTactical => "reload_tactical",
             Self::ReloadEmpty => "reload_empty",
+            Self::ReloadStart => "reload_start",
+            Self::ReloadEmptyStart => "reload_empty_start",
+            Self::ReloadLoop => "reload_loop",
+            Self::ReloadEnd => "reload_end",
+            Self::ReloadCancel => "reload_cancel",
             Self::Inspect => "inspect",
             Self::MeleeBash => "melee_bash",
         }
+    }
+
+    #[must_use]
+    pub const fn is_reload(self) -> bool {
+        matches!(
+            self,
+            Self::ReloadTactical
+                | Self::ReloadEmpty
+                | Self::ReloadStart
+                | Self::ReloadEmptyStart
+                | Self::ReloadLoop
+                | Self::ReloadEnd
+                | Self::ReloadCancel
+        )
+    }
+
+    #[must_use]
+    pub const fn is_cyclic_reload(self) -> bool {
+        matches!(
+            self,
+            Self::ReloadStart
+                | Self::ReloadEmptyStart
+                | Self::ReloadLoop
+                | Self::ReloadEnd
+                | Self::ReloadCancel
+        )
     }
 }
 
@@ -298,6 +362,18 @@ pub(crate) fn fallback_wrist(
         let t = ((phase - start) / (end - start)).clamp(0., 1.);
         t * t * (3. - 2. * t)
     };
+    if clip.is_cyclic_reload() {
+        let port = first.map_or(rest + Vec3::new(-0.02, -0.05, 0.04), |m| {
+            m.w_axis.truncate() + Vec3::new(-0.024, -0.032, 0.014)
+        });
+        let w = match clip {
+            ActiveWeaponClip::ReloadStart | ActiveWeaponClip::ReloadEmptyStart => blend(0.0, 0.85),
+            ActiveWeaponClip::ReloadLoop => 1.0 - 0.18 * (phase * std::f32::consts::PI).sin(),
+            ActiveWeaponClip::ReloadEnd | ActiveWeaponClip::ReloadCancel => 1.0 - blend(0.15, 0.98),
+            _ => 0.0,
+        };
+        return rest.lerp(port, w);
+    }
     let mut target = first.map_or(rest, |m| {
         m.w_axis.truncate() + Vec3::new(-0.027, -0.035, 0.015)
     });
@@ -342,6 +418,8 @@ pub fn evaluate_weapon_bones(
         } else {
             playback.time_s.clamp(0.0, c.length_s)
         }
+    } else if playback.clip == ActiveWeaponClip::ReloadLoop {
+        playback.time_s.clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -416,20 +494,38 @@ fn eval_bone_rec(
 
     let mut pos_m = Vec3::ZERO;
     let mut anim_rot = Quat::IDENTITY;
-    let mut anim_scale = Vec3::ONE;
-    if let Some(track) = clip.and_then(|c| c.bones.get(&bone.name)) {
-        // Provision and medical clips use scale for tearing the seal,
-        // hiding the cap and shrinking the visible contents.
-        if matches!(playback.clip, ActiveWeaponClip::Use(_)) && !track.scale.is_empty() {
+    // The marker opts this rig into the Art visibility convention. Hide the
+    // temporary pixel even when there is no clip, bone track or scale channel.
+    let art_pixel = bone.name == "pixel_round" && baked.bone_by_name.contains_key("s0_art_v3");
+    let hidden = Vec3::splat(0.0001);
+    let mut anim_scale = if art_pixel { hidden } else { Vec3::ONE };
+    let skip_clip_recoil = playback.suppress_clip_recoil
+        && matches!(
+            playback.clip,
+            ActiveWeaponClip::Fire | ActiveWeaponClip::FireAds | ActiveWeaponClip::FireLastRound
+        )
+        && bone.name == "weapon_body";
+    let duration = clip.map_or(1., |c| c.length_s.max(0.01));
+    if let Some(track) = clip.and_then(|c| c.bones.get(&bone.name))
+        && !skip_clip_recoil
+    {
+        if art_pixel && !track.scale.is_empty() {
+            let value = sample_channel(&track.scale, sample_t);
+            if value.is_finite() {
+                anim_scale = value.clamp(hidden, Vec3::ONE);
+            }
+        } else if matches!(playback.clip, ActiveWeaponClip::Use(_)) && !track.scale.is_empty() {
+            // Provision and medical clips retain their original range.
             anim_scale = sample_channel(&track.scale, sample_t).clamp(Vec3::ZERO, Vec3::splat(4.));
         }
-        let reload = matches!(
-            playback.clip,
-            ActiveWeaponClip::ReloadTactical | ActiveWeaponClip::ReloadEmpty
-        );
-        let duration = clip.map_or(1., |c| c.length_s.max(0.01));
+        let reload = playback.clip.is_reload();
         let sample = |keys: &[AnimKeyframe]| {
-            if reload && matches!(bone.name.as_str(), "weapon_body" | "hand_left_ik") {
+            if reload
+                && matches!(
+                    bone.name.as_str(),
+                    "weapon_body" | "hand_left_ik" | "hand_right_ik"
+                )
+            {
                 reload_track(keys, sample_t, duration)
             } else {
                 sample_channel(keys, sample_t)
@@ -437,16 +533,30 @@ fn eval_bone_rec(
         };
         if !track.position.is_empty() {
             let mut p_u = sample(&track.position);
-            if playback.clip == ActiveWeaponClip::ReloadEmpty && bone.name == "hand_left_ik" {
+            // The authored panel trajectory already includes the glove clearance.
+            if playback.clip == ActiveWeaponClip::ReloadEmpty
+                && bone.name == "hand_left_ik"
+                && !(baked.bone_by_name.contains_key("s0_art_v3")
+                    && baked.bone_by_name.contains_key("panel")
+                    && clip.and_then(|c| c.bones.get("panel")).is_some_and(|p| {
+                        !p.position.is_empty() || !p.rotation.is_empty()
+                    }))
+            {
                 // Point-like authored contacts cross the prop center on the
-                // return arc. Leave space for the actual square glove.
+                // return arc (AK-12 over-top charging reach). Leave space for
+                // the square glove without pulling forend-resting or left-side
+                // bolt-catch hands sideways.
                 let phase = sample_t / duration;
                 let u = ((phase - 0.55) / 0.11)
                     .min((0.97 - phase) / 0.10)
                     .clamp(0., 1.);
                 let side = u * u * (3. - 2. * u);
-                p_u.x += (2.35 - p_u.x).max(0.) * side;
-                p_u.y -= p_u.y.max(0.) * 0.45 * side;
+                let over_receiver = ((p_u.z - 4.0) / 3.0).clamp(0.0, 1.0);
+                let cross_push = (2.35 - p_u.x).max(0.0) * side * over_receiver;
+                p_u.x += cross_push;
+                if cross_push > 0.01 {
+                    p_u.y -= p_u.y.max(0.) * 0.45 * side * over_receiver;
+                }
             }
             // Bedrock bone animation position: X is mirrored into weapon-local right-handed meters.
             pos_m += Vec3::new(-p_u.x / u_per_m, p_u.y / u_per_m, p_u.z / u_per_m);
@@ -454,6 +564,35 @@ fn eval_bone_rec(
         if !track.rotation.is_empty() {
             let r_deg = sample(&track.rotation);
             anim_rot = mirror_x_quat(bedrock_rotation_to_quat([r_deg.x, r_deg.y, r_deg.z]));
+        }
+    }
+
+    // Subtle per-repeat organic variation on cyclic `reload_loop` (strictly zero at loop boundaries).
+    if playback.clip == ActiveWeaponClip::ReloadLoop
+        && playback.loop_variation_amp.is_finite()
+        && playback.loop_variation_amp > 1e-4
+    {
+        let u = (sample_t / duration).clamp(0.0, 1.0);
+        let env = (u * std::f32::consts::PI).sin().powi(2);
+        let amp = playback.loop_variation_amp.clamp(0.0, 0.25) * env;
+        let seed = (f32::from(playback.reload_cycle_index) + 1.0) * 1.618_034;
+        let a = (seed * 2.3).sin();
+        let b = (seed * 3.7).cos();
+        match bone.name.as_str() {
+            "weapon_body" => {
+                pos_m += Vec3::new(a * 0.005 * amp, b * 0.004 * amp, a * 0.0025 * amp);
+                let var_rot = Quat::from_euler(
+                    EulerRot::YXZ,
+                    (a * 6.5 * amp).to_radians(),
+                    (b * 5.0 * amp).to_radians(),
+                    (a * 12.0 * amp).to_radians(),
+                );
+                anim_rot = var_rot * anim_rot;
+            }
+            "hand_left_ik" | "hand_right_ik" => {
+                pos_m += Vec3::new(b * 0.0035 * amp, a * 0.004 * amp, -b * 0.0025 * amp);
+            }
+            _ => {}
         }
     }
 
@@ -533,21 +672,35 @@ mod tests {
                 ..Default::default()
             },
         );
+        let clip = &anims.clips["reload_tactical"];
+        let cue = |name: &str| {
+            clip.cues
+                .iter()
+                .find(|(_, id)| id == name)
+                .expect("missing animation cue")
+                .0
+        };
+        let on = clip.bones["slot_mag_extra"]
+            .scale
+            .windows(2)
+            .find(|pair| pair[0].value.x > 0.5 && pair[1].value.x <= 0.5)
+            .expect("missing replacement visibility interval");
+        let (show, hide) = (on[0].time_s, on[1].time_s);
+        assert!(cue("mag_out") < show && show < cue("mag_in"));
+        assert!(cue("mag_in") < cue("mag_slap") && cue("mag_slap") < hide);
+        assert!(hide < clip.length_s);
         let bones_mid = evaluate_weapon_bones(
             &baked,
             &anims,
             WeaponAnimPlayback {
                 clip: ActiveWeaponClip::ReloadTactical,
-                time_s: 0.85,
+                time_s: show.midpoint(cue("mag_in")),
                 ..Default::default()
             },
         );
         assert_ne!(bones_t0[mag_idx], bones_mid[mag_idx]);
         let extra = baked.bone_by_name["slot_mag_extra"];
-        assert_eq!(
-            anims.clips["reload_tactical"].cues[2],
-            (1.247, "mag_in".into())
-        );
+        assert_eq!(clip.cues[2].1, "mag_in");
         assert_eq!(
             bones_mid[mag_idx], bones_mid[extra],
             "the replacement track must drive the single visible attachment"
@@ -557,7 +710,7 @@ mod tests {
             &anims,
             WeaponAnimPlayback {
                 clip: ActiveWeaponClip::ReloadTactical,
-                time_s: 1.75,
+                time_s: hide.midpoint(clip.length_s),
                 ..Default::default()
             },
         );
