@@ -210,7 +210,11 @@ pub(super) fn draw_panels(
             screen
                 .batch
                 .rect(pad, mid - 7. * s, 2. * s, 15. * s, accent);
-            "[I] ВЫХОД    [Z] МАСШТАБ    [K] ТЕПЛОВИЗОР"
+            if w < 640. {
+                "[WASD] ПОЛЁТ  [Z] ЗУМ  [I] ВЫХОД"
+            } else {
+                "[WASD/SPACE] ПОЛЁТ  [Z] ЗУМ  [K] FLIR  [TAB] НАДИР  [ЛКМ] СБРОС  [R] ДОМОЙ  [I] ВЫХОД"
+            }
         }
         UavCameraKind::FpvQuad => {
             let mode = if t.uav_acro { "ACRO" } else { "STAB" };
@@ -231,7 +235,11 @@ pub(super) fn draw_panels(
                 screen.stick(pad, y, t.uav_stick_left);
                 screen.stick(right - 33. * s, y, t.uav_stick_right);
             }
-            "[I] ВЫХОД"
+            if w < 640. {
+                "[W/S] ГАЗ  [A/D] КУРС  [I] ВЫХОД"
+            } else {
+                "[W/S] ГАЗ  [A/D] КУРС  [МЫШЬ] КРЕН/ТАНГАЖ  [N] МОТОРЫ  [TAB] ACRO/STAB  [ЛКМ] ПОДРЫВ  [I] ВЫХОД"
+            }
         }
         UavCameraKind::PumaGimbal => {
             for (x, dx) in [(pad - 4. * s, 20. * s), (right + 4. * s, -20. * s)] {
@@ -247,7 +255,11 @@ pub(super) fn draw_panels(
                 .rect(right - 2. * s, top, 2. * s, 15. * s, accent);
             screen.label(Left, bottom - 2. * gap, mode, WHITE);
             screen.meters(bottom - 2. * gap, tel, accent);
-            "[I] ВЫХОД    [Z] МАСШТАБ    [K] ТЕПЛОВИЗОР"
+            if w < 640. {
+                "[SPACE] ФИКС  [Z] ЗУМ  [I] ВЫХОД"
+            } else {
+                "[SPACE] ФИКС  [Z] ЗУМ  [K] FLIR  [V] ДАЛЬНОМЕР  [X] МЕТКА  [I] ВЫХОД"
+            }
         }
         UavCameraKind::LancetNose | UavCameraKind::ShahedNose => {
             screen.label(Left, top, kind.label(), accent);
@@ -255,9 +267,9 @@ pub(super) fn draw_panels(
             screen.meters(top, tel, accent);
             screen.label(Left, bottom - 2. * gap, &sensor, WHITE);
             if kind.zoom_levels().len() > 1 {
-                "[I] ВЫХОД    [Z] МАСШТАБ"
+                "[ЛКМ/SPACE] ЗАХВАТ  [C] СБРОС  [Z] ЗУМ  [I] ВЫХОД"
             } else {
-                "[I] ВЫХОД"
+                "[ЛКМ/SPACE] ЗАХВАТ  [C] СБРОС  [I] ВЫХОД"
             }
         }
     };

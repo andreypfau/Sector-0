@@ -9,6 +9,7 @@ use glam::{Mat4, Quat, Vec3};
 pub(crate) struct Bounds {
     center: Vec3,
     span: f32,
+    height: f32,
 }
 impl Bounds {
     pub fn of(mesh: &BakedGeoMesh) -> Self {
@@ -21,6 +22,7 @@ impl Bounds {
         Self {
             center: (lo + hi) * 0.5,
             span: (hi - lo).max_element().max(0.001),
+            height: (hi.y - lo.y).max(0.001),
         }
     }
 }

@@ -77,6 +77,7 @@ impl Catalog {
         let battery = Bounds {
             center: (lo + hi) * 0.5,
             span: (hi - lo).max_element(),
+            height: (hi.y - lo.y).max(0.001),
         };
         if !battery.center.is_finite() || battery.span <= 0. {
             return None;
@@ -237,15 +238,14 @@ impl Tray {
     pub fn shade(self) -> f32 {
         ease(self.open) * 0.56
     }
+    fn belly_facing(self) -> bool {
+        (self.rotation() * Vec3::NEG_Y).z > 0.25
+    }
     pub fn flip(&mut self) {
         if self.closing || self.carry.is_some() {
             return;
         }
-        let pitch = if wrap(self.pose.y).abs() > 90. {
-            24.
-        } else {
-            -156.
-        };
+        let pitch = if self.belly_facing() { 24. } else { -156. };
         self.turn = Some((self.pose, Vec2::new(self.pose.x, pitch), 0.));
         self.orbit = false;
     }
@@ -296,7 +296,7 @@ impl Tray {
         if i == 0 {
             (self.rotation() * Vec3::Z).z > 0.0872
         } else {
-            wrap(self.pose.y).abs() > 85.
+            self.belly_facing()
         }
     }
     pub fn installed(self, i: usize) -> bool {
@@ -355,7 +355,8 @@ impl Tray {
                 } else if i == 0 {
                     Vec2::new(148., 14.)
                 } else {
-                    Vec2::new(self.pose.x, 156.)
+                    // Negative pitch rolls the underbelly directly toward the camera (belly.z = -sin(pitch) > 0).
+                    Vec2::new(self.pose.x, -138.)
                 };
                 let delta = target - self.pose;
                 self.turn = Some((
@@ -467,6 +468,16 @@ impl Tray {
         true
     }
 
+    fn payload_mount_scale(self) -> f32 {
+        // FPV warheads (PG-7VL, OG-7V) match the FPV frame 1:1 in geo units; Mavic drop
+        // munitions scale to 0.38 below `drop_mount` matching Java `UavWorkbenchPipRenderer`.
+        if self.catalog.id == "fpv_quad_10" {
+            1.0
+        } else {
+            0.38
+        }
+    }
+
     pub fn miniature(self, l: Layout, i: usize, bounds: Bounds, held: bool) -> Mat4 {
         let r = l.card(i);
         let b = if i == 0 { self.catalog.battery } else { bounds };
@@ -502,7 +513,7 @@ impl Tray {
                 let target = if i == 0 {
                     self.scale(l)
                 } else {
-                    self.scale(l) * self.catalog.body.span * 0.17 / b.span
+                    self.scale(l) * self.payload_mount_scale()
                 };
                 scale += (target - scale) * m;
             }
@@ -516,9 +527,15 @@ impl Tray {
             * Mat4::from_translation(-b.center)
     }
     pub fn mounted_item(self, l: Layout, bounds: Bounds) -> Mat4 {
+        let mount_scale = self.payload_mount_scale();
+        let hang_y = if self.catalog.id == "fpv_quad_10" {
+            -(bounds.height * 0.35)
+        } else {
+            -(bounds.height * mount_scale * 0.55 + 0.012)
+        };
         self.model(l)
-            * Mat4::from_translation(self.catalog.socket)
-            * Mat4::from_scale(Vec3::splat(self.catalog.body.span * 0.17 / bounds.span))
+            * Mat4::from_translation(self.catalog.socket + Vec3::new(0., hang_y, 0.))
+            * Mat4::from_scale(Vec3::splat(mount_scale))
             * Mat4::from_translation(-bounds.center)
     }
     /// One projected target supplies the mesh and the drop-state tint.
@@ -552,7 +569,7 @@ impl Tray {
         let returning = self.carry.is_some() && cursor.is_some_and(|p| p.x >= r.x);
         b.rect_outline(r.x, r.y, r.w, r.h, s, if returning { green } else { edge });
         b.rect(r.x + s, r.y + 16. * s, r.w - 2. * s, s, edge);
-        let inverted = wrap(self.pose.y).abs() > 85.;
+        let inverted = self.belly_facing();
         b.text_centered(
             r.x + r.w * 0.5,
             r.y + 4. * s,
@@ -784,5 +801,20 @@ mod tests {
         t.press(center(l.card(0)), l);
         assert!(t.carry.is_none());
         assert!(t.load.battery);
+    }
+
+    #[test]
+    fn payload_click_flips_belly_toward_camera_at_real_scale() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let mut t = Tray::open_for(&dir, "fpv_quad_10").unwrap();
+        t.open = 1.;
+        t.stock.creative = true;
+        let l = t.layout(1280., 720.);
+        assert!(!t.belly_facing());
+        t.press(center(l.card(1)), l);
+        t.animate(0.4);
+        assert!(t.belly_facing(), "payload click must flip belly toward camera, pose={:?}", t.pose);
+        assert!(t.accessible(1));
+        assert_eq!(t.payload_mount_scale(), 1.0);
     }
 }

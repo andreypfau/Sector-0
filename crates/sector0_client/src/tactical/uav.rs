@@ -308,6 +308,616 @@ pub struct QaUavPreview {
     pub telemetry: Option<FpvLinkTelemetryMsg>,
 }
 
+#[derive(Clone, Debug)]
+pub struct FpvFlightPredictor {
+    pub uav_id: Option<u32>,
+    pub mass_kg: f32,
+    pub acro_mode: bool,
+    pub mavic_mode: bool,
+    pub motors_armed: bool,
+    // Mode-2 Acro stick state
+    pub throttle01: f32,
+    pub yaw_axis: f32,
+    roll_axis_raw: f32,
+    pitch_axis_raw: f32,
+    pub roll_axis: f32,
+    pub pitch_axis: f32,
+    // Smooth Stabilized / Mavic stick state
+    pub forward_axis: f32,
+    pub strafe_axis: f32,
+    pub vertical_axis: f32,
+    stab_yaw_axis_raw: f32,
+    pub stab_yaw_axis: f32,
+    // 40 ms angular inertia LPF state (deg/s)
+    smooth_yaw_rate: f32,
+    smooth_pitch_rate: f32,
+    smooth_roll_rate: f32,
+    // Predicted body orientation (Acro)
+    pub body_orientation: glam::Quat,
+    pub orientation_initialized: bool,
+    // Tick-weighted mouse averages (20 Hz packet fidelity at 144+ Hz render rate)
+    tick_roll_sum: f32,
+    tick_pitch_sum: f32,
+    tick_stab_yaw_sum: f32,
+    tick_accum_dt_s: f32,
+    // DJI Mavic local yaw & gimbal pitch prediction
+    pub target_mavic_yaw_rad: f32,
+    pub predicted_mavic_yaw_rad: f32,
+    last_server_mavic_yaw_rad: f32,
+    pub mavic_yaw_initialized: bool,
+    pub target_mavic_pitch_deg: f32,
+    pub smooth_mavic_pitch_deg: f32,
+    mavic_mouse_idle_s: f32,
+    // Lancet-3 manual dive steering state
+    pub lancet_yaw_axis: f32,
+    pub lancet_pitch_axis: f32,
+    pub lancet_manual_engaged: bool,
+}
+
+impl Default for FpvFlightPredictor {
+    fn default() -> Self {
+        Self {
+            uav_id: None,
+            mass_kg: 1.05,
+            acro_mode: true,
+            mavic_mode: false,
+            motors_armed: false,
+            throttle01: 0.0,
+            yaw_axis: 0.0,
+            roll_axis_raw: 0.0,
+            pitch_axis_raw: 0.0,
+            roll_axis: 0.0,
+            pitch_axis: 0.0,
+            forward_axis: 0.0,
+            strafe_axis: 0.0,
+            vertical_axis: 0.0,
+            stab_yaw_axis_raw: 0.0,
+            stab_yaw_axis: 0.0,
+            smooth_yaw_rate: 0.0,
+            smooth_pitch_rate: 0.0,
+            smooth_roll_rate: 0.0,
+            body_orientation: glam::Quat::IDENTITY,
+            orientation_initialized: false,
+            tick_roll_sum: 0.0,
+            tick_pitch_sum: 0.0,
+            tick_stab_yaw_sum: 0.0,
+            tick_accum_dt_s: 0.0,
+            target_mavic_yaw_rad: 0.0,
+            predicted_mavic_yaw_rad: 0.0,
+            last_server_mavic_yaw_rad: 0.0,
+            mavic_yaw_initialized: false,
+            target_mavic_pitch_deg: -25.0,
+            smooth_mavic_pitch_deg: -25.0,
+            mavic_mouse_idle_s: 0.0,
+            lancet_yaw_axis: 0.0,
+            lancet_pitch_axis: 0.0,
+            lancet_manual_engaged: false,
+        }
+    }
+}
+
+impl FpvFlightPredictor {
+    const RC_RATE: f32 = 1.15;
+    const SUPER_RATE: f32 = 0.67;
+    const ANGULAR_INERTIA_TAU_S: f32 = 0.04;
+    const MAX_SUBSTEP_DT_S: f32 = 1.0 / 128.0;
+    const THROTTLE_RAMP_SPEED: f32 = 0.40;
+    const YAW_RAMP_SPEED: f32 = 2.0;
+    const YAW_DECAY_SPEED: f32 = 3.5;
+    const MOUSE_AXIS_SCALE: f32 = 0.067;
+    const DEFAULT_AIRBORNE_THROTTLE: f32 = 0.45;
+    const AUTO_ARM_THROTTLE_THRESHOLD: f32 = 0.10;
+    const STAB_MOVE_RAMP_SPEED: f32 = 3.5;
+    const STAB_MOVE_DECAY_SPEED: f32 = 5.0;
+    const MAVIC_CLIMB_RAMP_SPEED: f32 = 3.5;
+    const MAVIC_CLIMB_DECAY_SPEED: f32 = 5.5;
+    const MAVIC_LOOK_SENS_DEG_PER_DEG: f32 = 0.55;
+    const MAVIC_GIMBAL_SMOOTH_TAU_S: f32 = 0.035;
+    const MAVIC_YAW_KP_INV_DEG: f32 = 26.0;
+    const MAVIC_MAX_YAW_LEAD_RAD: f32 = std::f32::consts::FRAC_PI_3;
+    const ACRO_MOUSE_SMOOTH_TAU_S: f32 = 0.008;
+    const STAB_YAW_SMOOTH_TAU_S: f32 = 0.035;
+    const REFERENCE_FRAME_DT_S: f32 = 1.0 / 60.0;
+    const MAVIC_IDLE_RECONCILE_DELAY_S: f32 = 0.35;
+    const MAVIC_IDLE_RECONCILE_TAU_S: f32 = 0.40;
+    const MAVIC_DEFAULT_PITCH_DEG: f32 = -25.0;
+
+    fn bf_rate(input: f32) -> f32 {
+        if !input.is_finite() {
+            return 0.0;
+        }
+        let abs_in = input.abs();
+        let angle_rate = 200.0 * Self::RC_RATE * input;
+        let super_factor = 1.0 / (1.0 - abs_in * Self::SUPER_RATE).clamp(0.01, 1.0);
+        angle_rate * super_factor
+    }
+
+    fn move_toward(current: f32, target: f32, max_delta: f32) -> f32 {
+        let diff = target - current;
+        if diff.abs() <= max_delta {
+            target
+        } else {
+            current + max_delta.copysign(diff)
+        }
+    }
+
+    fn wrap_angle_rad(angle: f32) -> f32 {
+        if !angle.is_finite() {
+            return 0.0;
+        }
+        (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn reset_for_fpv_attach(
+        &mut self,
+        uav_id: u32,
+        initial_orientation: glam::Quat,
+        grounded_idle: bool,
+        fiber_optic: bool,
+    ) {
+        self.reset();
+        self.uav_id = Some(uav_id);
+        self.acro_mode = true;
+        self.mavic_mode = false;
+        self.mass_kg = if fiber_optic { 1.85 } else { 1.05 };
+        self.throttle01 = if grounded_idle {
+            0.0
+        } else {
+            Self::DEFAULT_AIRBORNE_THROTTLE
+        };
+        self.motors_armed = !grounded_idle;
+        self.body_orientation = initial_orientation.normalize();
+        self.orientation_initialized = true;
+    }
+
+    pub fn reset_for_mavic_attach(
+        &mut self,
+        uav_id: u32,
+        initial_yaw_rad: f32,
+        initial_gimbal_pitch_deg: f32,
+        grounded_idle: bool,
+    ) {
+        self.reset();
+        self.uav_id = Some(uav_id);
+        self.acro_mode = false;
+        self.mavic_mode = true;
+        self.motors_armed = !grounded_idle;
+        let wrapped = Self::wrap_angle_rad(initial_yaw_rad);
+        self.target_mavic_yaw_rad = wrapped;
+        self.predicted_mavic_yaw_rad = wrapped;
+        self.last_server_mavic_yaw_rad = wrapped;
+        self.mavic_yaw_initialized = true;
+        let clamped_pitch = if initial_gimbal_pitch_deg.is_finite() {
+            initial_gimbal_pitch_deg.clamp(-90.0, 0.0)
+        } else {
+            Self::MAVIC_DEFAULT_PITCH_DEG
+        };
+        self.target_mavic_pitch_deg = clamped_pitch;
+        self.smooth_mavic_pitch_deg = clamped_pitch;
+    }
+
+    pub fn reset_for_other(&mut self, uav_id: u32) {
+        self.reset();
+        self.uav_id = Some(uav_id);
+        self.acro_mode = false;
+    }
+
+    pub fn set_acro_mode(
+        &mut self,
+        acro: bool,
+        grounded_idle: bool,
+        server_orientation: glam::Quat,
+    ) {
+        self.acro_mode = acro;
+        self.mavic_mode = false;
+        if acro {
+            self.throttle01 = if grounded_idle {
+                0.0
+            } else {
+                Self::DEFAULT_AIRBORNE_THROTTLE
+            };
+            self.smooth_yaw_rate = 0.0;
+            self.smooth_pitch_rate = 0.0;
+            self.smooth_roll_rate = 0.0;
+            self.body_orientation = server_orientation.normalize();
+            self.orientation_initialized = true;
+        } else {
+            self.forward_axis = 0.0;
+            self.strafe_axis = 0.0;
+            self.vertical_axis = 0.0;
+            self.stab_yaw_axis_raw = 0.0;
+            self.stab_yaw_axis = 0.0;
+        }
+        self.yaw_axis = 0.0;
+        self.roll_axis_raw = 0.0;
+        self.pitch_axis_raw = 0.0;
+        self.roll_axis = 0.0;
+        self.pitch_axis = 0.0;
+        self.reset_tick_accumulators();
+    }
+
+    pub fn snap_mavic_pitch_deg(&mut self, pitch_deg: f32) {
+        let clamped = if pitch_deg.is_finite() {
+            pitch_deg.clamp(-90.0, 0.0)
+        } else {
+            Self::MAVIC_DEFAULT_PITCH_DEG
+        };
+        self.target_mavic_pitch_deg = clamped;
+        self.smooth_mavic_pitch_deg = clamped;
+    }
+
+    pub fn consume_mavic_mouse_delta(
+        &mut self,
+        dx_deg: f32,
+        dy_deg: f32,
+        zoom_factor: f32,
+        nadir_mode: bool,
+    ) {
+        if !dx_deg.is_finite() || !dy_deg.is_finite() {
+            return;
+        }
+        let sens = Self::MAVIC_LOOK_SENS_DEG_PER_DEG / zoom_factor.max(1.0);
+        if dx_deg.abs() > 1e-5 {
+            let raw_target =
+                Self::wrap_angle_rad(self.target_mavic_yaw_rad - (dx_deg * sens).to_radians());
+            let lead = Self::wrap_angle_rad(raw_target - self.last_server_mavic_yaw_rad)
+                .clamp(-Self::MAVIC_MAX_YAW_LEAD_RAD, Self::MAVIC_MAX_YAW_LEAD_RAD);
+            self.target_mavic_yaw_rad = Self::wrap_angle_rad(self.last_server_mavic_yaw_rad + lead);
+            self.mavic_mouse_idle_s = 0.0;
+        }
+        if !nadir_mode && dy_deg.abs() > 1e-5 {
+            self.target_mavic_pitch_deg = (self.target_mavic_pitch_deg - dy_deg * sens).clamp(-90.0, 0.0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_acro(
+        &mut self,
+        dt_s: f32,
+        dx_deg: f32,
+        dy_deg: f32,
+        throttle_up: bool,
+        throttle_down: bool,
+        yaw_left: bool,
+        yaw_right: bool,
+        grounded_idle: bool,
+        angular_locked: bool,
+        server_orientation: glam::Quat,
+    ) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let dt = dt_s.min(0.1);
+        let frame_scale = Self::REFERENCE_FRAME_DT_S / dt.clamp(1.0 / 480.0, 0.05);
+        let mouse_alpha = 1.0 - (-dt / Self::ACRO_MOUSE_SMOOTH_TAU_S).exp();
+
+        let raw_roll = if dx_deg.is_finite() && dx_deg.abs() > 1e-6 {
+            (dx_deg * Self::MOUSE_AXIS_SCALE * frame_scale).clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
+        self.roll_axis_raw += mouse_alpha * (raw_roll - self.roll_axis_raw);
+        if self.roll_axis_raw.abs() < 0.005 && raw_roll == 0.0 {
+            self.roll_axis_raw = 0.0;
+        }
+        self.roll_axis = self.roll_axis_raw.clamp(-1.0, 1.0);
+
+        let raw_pitch = if dy_deg.is_finite() && dy_deg.abs() > 1e-6 {
+            (dy_deg * Self::MOUSE_AXIS_SCALE * frame_scale).clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
+        self.pitch_axis_raw += mouse_alpha * (raw_pitch - self.pitch_axis_raw);
+        if self.pitch_axis_raw.abs() < 0.005 && raw_pitch == 0.0 {
+            self.pitch_axis_raw = 0.0;
+        }
+        self.pitch_axis = self.pitch_axis_raw.clamp(-1.0, 1.0);
+
+        if !grounded_idle {
+            self.motors_armed = true;
+        }
+        let thr_dir = f32::from(throttle_up) - f32::from(throttle_down);
+        let yaw_target = f32::from(yaw_right) - f32::from(yaw_left);
+        let mass_scale = (1.05 / self.mass_kg.max(0.25)).sqrt();
+
+        let sub_steps = ((dt / Self::MAX_SUBSTEP_DT_S).ceil() as usize).max(1);
+        let sub_dt = dt / (sub_steps as f32);
+        let lpf_alpha = sub_dt / (sub_dt + Self::ANGULAR_INERTIA_TAU_S);
+        let lock_ang = grounded_idle || angular_locked;
+
+        for _ in 0..sub_steps {
+            self.throttle01 =
+                (self.throttle01 + thr_dir * Self::THROTTLE_RAMP_SPEED * sub_dt).clamp(0.0, 1.0);
+            if grounded_idle && thr_dir > 0.0 && self.throttle01 > Self::AUTO_ARM_THROTTLE_THRESHOLD {
+                self.motors_armed = true;
+            }
+            let yaw_speed = if yaw_target != 0.0 {
+                Self::YAW_RAMP_SPEED
+            } else {
+                Self::YAW_DECAY_SPEED
+            };
+            self.yaw_axis = Self::move_toward(self.yaw_axis, yaw_target, yaw_speed * sub_dt);
+
+            if lock_ang {
+                self.smooth_yaw_rate = 0.0;
+                self.smooth_pitch_rate = 0.0;
+                self.smooth_roll_rate = 0.0;
+            } else {
+                let target_yaw = Self::bf_rate(self.yaw_axis) * mass_scale;
+                let target_pitch = Self::bf_rate(self.pitch_axis) * mass_scale;
+                let target_roll = Self::bf_rate(self.roll_axis) * mass_scale;
+                self.smooth_yaw_rate += lpf_alpha * (target_yaw - self.smooth_yaw_rate);
+                self.smooth_pitch_rate += lpf_alpha * (target_pitch - self.smooth_pitch_rate);
+                self.smooth_roll_rate += lpf_alpha * (target_roll - self.smooth_roll_rate);
+
+                let delta = Vec3::new(
+                    (-self.smooth_pitch_rate).to_radians(),
+                    (-self.smooth_yaw_rate).to_radians(),
+                    (-self.smooth_roll_rate).to_radians(),
+                ) * sub_dt;
+                self.body_orientation =
+                    (self.body_orientation * glam::Quat::from_scaled_axis(delta)).normalize();
+            }
+        }
+
+        let srv = server_orientation.normalize();
+        if !self.orientation_initialized {
+            self.body_orientation = srv;
+            self.orientation_initialized = true;
+        } else if lock_ang {
+            let blend = 1.0 - (-dt / 0.05).exp();
+            self.body_orientation = self.body_orientation.slerp(srv, blend).normalize();
+        } else {
+            let dot = self.body_orientation.dot(srv).abs().clamp(0.0, 1.0);
+            let err = 2.0 * dot.acos();
+            let tau = if err > 15.0_f32.to_radians() { 0.045 } else { 0.14 };
+            let blend = 1.0 - (-dt / tau).exp();
+            self.body_orientation = self.body_orientation.slerp(srv, blend).normalize();
+        }
+
+        self.tick_roll_sum += self.roll_axis * dt;
+        self.tick_pitch_sum += self.pitch_axis * dt;
+        self.tick_accum_dt_s += dt;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_stabilized(
+        &mut self,
+        dt_s: f32,
+        dx_deg: f32,
+        forward: bool,
+        backward: bool,
+        left: bool,
+        right: bool,
+        climb: bool,
+        descend: bool,
+        grounded_idle: bool,
+    ) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let dt = dt_s.min(0.1);
+        let frame_scale = Self::REFERENCE_FRAME_DT_S / dt.clamp(1.0 / 240.0, 0.05);
+        let fwd_t = f32::from(forward) - f32::from(backward);
+        let str_t = f32::from(right) - f32::from(left);
+        let vert_t = f32::from(climb) - f32::from(descend);
+
+        self.forward_axis = Self::move_toward(
+            self.forward_axis,
+            fwd_t,
+            if fwd_t != 0.0 {
+                Self::STAB_MOVE_RAMP_SPEED
+            } else {
+                Self::STAB_MOVE_DECAY_SPEED
+            } * dt,
+        );
+        self.strafe_axis = Self::move_toward(
+            self.strafe_axis,
+            str_t,
+            if str_t != 0.0 {
+                Self::STAB_MOVE_RAMP_SPEED
+            } else {
+                Self::STAB_MOVE_DECAY_SPEED
+            } * dt,
+        );
+        self.vertical_axis = Self::move_toward(
+            self.vertical_axis,
+            vert_t,
+            if vert_t != 0.0 {
+                Self::STAB_MOVE_RAMP_SPEED
+            } else {
+                Self::STAB_MOVE_DECAY_SPEED
+            } * dt,
+        );
+        if !grounded_idle || self.vertical_axis > Self::AUTO_ARM_THROTTLE_THRESHOLD {
+            self.motors_armed = true;
+        }
+
+        let raw_yaw = if dx_deg.is_finite() && dx_deg.abs() > 1e-6 {
+            (dx_deg * Self::MOUSE_AXIS_SCALE * frame_scale).clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
+        let alpha = 1.0 - (-dt / Self::STAB_YAW_SMOOTH_TAU_S).exp();
+        self.stab_yaw_axis_raw += alpha * (raw_yaw - self.stab_yaw_axis_raw);
+        if self.stab_yaw_axis_raw.abs() < 0.005 && raw_yaw == 0.0 {
+            self.stab_yaw_axis_raw = 0.0;
+        }
+        self.stab_yaw_axis = self.stab_yaw_axis_raw.clamp(-1.0, 1.0);
+        self.tick_stab_yaw_sum += self.stab_yaw_axis * dt;
+        self.tick_accum_dt_s += dt;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_mavic(
+        &mut self,
+        dt_s: f32,
+        forward: bool,
+        backward: bool,
+        left: bool,
+        right: bool,
+        climb: bool,
+        descend: bool,
+        grounded_idle: bool,
+        server_yaw_rad: f32,
+        nadir_mode: bool,
+        force_snap_yaw: bool,
+    ) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let dt = dt_s.min(0.1);
+        let fwd_t = f32::from(forward) - f32::from(backward);
+        let str_t = f32::from(right) - f32::from(left);
+        let vert_t = f32::from(climb) - f32::from(descend);
+
+        self.forward_axis = Self::move_toward(
+            self.forward_axis,
+            fwd_t,
+            if fwd_t != 0.0 {
+                Self::STAB_MOVE_RAMP_SPEED
+            } else {
+                Self::STAB_MOVE_DECAY_SPEED
+            } * dt,
+        );
+        self.strafe_axis = Self::move_toward(
+            self.strafe_axis,
+            str_t,
+            if str_t != 0.0 {
+                Self::STAB_MOVE_RAMP_SPEED
+            } else {
+                Self::STAB_MOVE_DECAY_SPEED
+            } * dt,
+        );
+        self.vertical_axis = Self::move_toward(
+            self.vertical_axis,
+            vert_t,
+            if vert_t != 0.0 {
+                Self::MAVIC_CLIMB_RAMP_SPEED
+            } else {
+                Self::MAVIC_CLIMB_DECAY_SPEED
+            } * dt,
+        );
+        if !grounded_idle || self.vertical_axis > Self::AUTO_ARM_THROTTLE_THRESHOLD {
+            self.motors_armed = true;
+        }
+
+        let srv_yaw = Self::wrap_angle_rad(server_yaw_rad);
+        self.last_server_mavic_yaw_rad = srv_yaw;
+        if !self.mavic_yaw_initialized || force_snap_yaw || grounded_idle {
+            self.target_mavic_yaw_rad = srv_yaw;
+            self.predicted_mavic_yaw_rad = srv_yaw;
+            self.mavic_yaw_initialized = true;
+        } else {
+            let lead = Self::wrap_angle_rad(self.target_mavic_yaw_rad - srv_yaw)
+                .clamp(-Self::MAVIC_MAX_YAW_LEAD_RAD, Self::MAVIC_MAX_YAW_LEAD_RAD);
+            self.target_mavic_yaw_rad = Self::wrap_angle_rad(srv_yaw + lead);
+            self.mavic_mouse_idle_s += dt;
+            if self.mavic_mouse_idle_s >= Self::MAVIC_IDLE_RECONCILE_DELAY_S {
+                let rec_tau = if lead.abs() > 20.0_f32.to_radians() {
+                    0.12
+                } else {
+                    Self::MAVIC_IDLE_RECONCILE_TAU_S
+                };
+                let rec_alpha = 1.0 - (-dt / rec_tau).exp();
+                self.target_mavic_yaw_rad =
+                    Self::wrap_angle_rad(self.target_mavic_yaw_rad - lead * rec_alpha);
+            }
+            let cam_alpha = 1.0 - (-dt / Self::MAVIC_GIMBAL_SMOOTH_TAU_S).exp();
+            let diff = Self::wrap_angle_rad(self.target_mavic_yaw_rad - self.predicted_mavic_yaw_rad);
+            self.predicted_mavic_yaw_rad =
+                Self::wrap_angle_rad(self.predicted_mavic_yaw_rad + diff * cam_alpha);
+        }
+
+        let desired_pitch = if nadir_mode {
+            -90.0
+        } else {
+            self.target_mavic_pitch_deg
+        };
+        let p_alpha = 1.0 - (-dt / Self::MAVIC_GIMBAL_SMOOTH_TAU_S).exp();
+        self.smooth_mavic_pitch_deg += (desired_pitch - self.smooth_mavic_pitch_deg) * p_alpha;
+
+        if grounded_idle || force_snap_yaw {
+            self.stab_yaw_axis = 0.0;
+        } else {
+            let yaw_err_deg = (-Self::wrap_angle_rad(self.target_mavic_yaw_rad - srv_yaw)).to_degrees();
+            self.stab_yaw_axis = if yaw_err_deg.abs() < 1e-4 {
+                0.0
+            } else {
+                (yaw_err_deg / Self::MAVIC_YAW_KP_INV_DEG).clamp(-1.0, 1.0)
+            };
+        }
+        self.tick_accum_dt_s += dt;
+    }
+
+    pub fn consume_tick_avg_roll(&self) -> f32 {
+        if self.tick_accum_dt_s > 1e-5 {
+            (self.tick_roll_sum / self.tick_accum_dt_s).clamp(-1.0, 1.0)
+        } else {
+            self.roll_axis
+        }
+    }
+
+    pub fn consume_tick_avg_pitch(&self) -> f32 {
+        if self.tick_accum_dt_s > 1e-5 {
+            (self.tick_pitch_sum / self.tick_accum_dt_s).clamp(-1.0, 1.0)
+        } else {
+            self.pitch_axis
+        }
+    }
+
+    pub fn consume_tick_avg_stab_yaw(&self) -> f32 {
+        if self.tick_accum_dt_s > 1e-5 {
+            (self.tick_stab_yaw_sum / self.tick_accum_dt_s).clamp(-1.0, 1.0)
+        } else {
+            self.stab_yaw_axis
+        }
+    }
+
+    pub fn reset_tick_accumulators(&mut self) {
+        self.tick_roll_sum = 0.0;
+        self.tick_pitch_sum = 0.0;
+        self.tick_stab_yaw_sum = 0.0;
+        self.tick_accum_dt_s = 0.0;
+    }
+
+    pub fn left_stick_x(&self) -> f32 {
+        if self.acro_mode && !self.mavic_mode {
+            self.yaw_axis
+        } else {
+            self.stab_yaw_axis
+        }
+    }
+
+    pub fn left_stick_y(&self) -> f32 {
+        if self.acro_mode && !self.mavic_mode {
+            self.throttle01 * 2.0 - 1.0
+        } else {
+            self.vertical_axis
+        }
+    }
+
+    pub fn right_stick_x(&self) -> f32 {
+        if self.acro_mode && !self.mavic_mode {
+            self.roll_axis
+        } else {
+            self.strafe_axis
+        }
+    }
+
+    pub fn right_stick_y(&self) -> f32 {
+        if self.acro_mode && !self.mavic_mode {
+            self.pitch_axis
+        } else {
+            self.forward_axis
+        }
+    }
+}
+
 #[derive(Resource, Debug)]
 pub struct UavControlState {
     pub(crate) lens: super::presentation::Lens,
@@ -333,6 +943,7 @@ pub struct UavControlState {
     pub stick_yaw: f32,
     pub stick_pitch: f32,
     pub stick_roll: f32,
+    pub predictor: FpvFlightPredictor,
     pub input_seq: u32,
     pub input_accum_s: f32,
     /// UAV Mission Tablet (`P`) — Variant 3 left sidebar + live right map.
@@ -392,6 +1003,7 @@ impl Default for UavControlState {
             stick_yaw: 0.0,
             stick_pitch: 0.0,
             stick_roll: 0.0,
+            predictor: FpvFlightPredictor::default(),
             input_seq: 0,
             input_accum_s: 0.0,
             tablet_open: false,
@@ -572,6 +1184,7 @@ impl UavControlState {
         self.flir_active = false;
         self.nadir_active = false;
         self.ground_lock = false;
+        self.predictor.reset();
     }
 }
 
@@ -1617,7 +2230,7 @@ pub(crate) fn poll_uav_controls(
                 .as_ref()
                 .filter(|s| s.drone_id == id);
             let battery_installed = snap.map_or(is_creative || carries_uav_battery, |s| {
-                s.battery_installed
+                s.battery_installed || is_creative || carries_uav_battery
             });
             let payload_id = snap.map_or_else(String::new, |s| s.item_id.clone());
             let _ = send_sector0_client_message(
@@ -2605,7 +3218,9 @@ pub(crate) fn poll_uav_controls(
     if let Some(mut conn) = connections.iter_mut().next() {
         let remote = match uav.held_display {
             Some(super::presentation::Device::Remote) => Some("mavic_3t"),
-            Some(super::presentation::Device::Controller) => Some("fpv_quad_10"),
+            Some(
+                super::presentation::Device::Controller | super::presentation::Device::Goggles,
+            ) => Some("fpv_quad_10"),
             _ => None,
         };
         let owner = other_ui
@@ -2616,7 +3231,6 @@ pub(crate) fn poll_uav_controls(
         if let Some((id, t)) = uav.camera_press.take()
             && let Some(rec) = world_state.uavs.get(&id)
             && remote == Some(rec.spec_id.as_str())
-            && rec.payload_id.is_empty()
             && Some(rec.owner_entity_id) == owner
             && !uav.is_live_feed()
             && !uav.tablet_open
@@ -2641,7 +3255,8 @@ pub(crate) fn poll_uav_controls(
             }
             return;
         }
-        if keys.just_pressed(KeyCode::KeyI) || (use_prop && remote.is_some()) {
+        let key_i_pressed = keys.just_pressed(KeyCode::KeyI);
+        if key_i_pressed || (use_prop && remote.is_some()) {
             if uav.live_feed_uav_id.is_some() {
                 let id = uav.live_feed_uav_id.unwrap_or(0);
                 let _ = send_sector0_client_message(
@@ -2660,15 +3275,14 @@ pub(crate) fn poll_uav_controls(
                 .filter(|(_, r)| {
                     r.team_id == 1
                         && uav_spec_supports_camera(&r.spec_id)
-                        && remote.is_none_or(|id| {
-                            r.spec_id == id
-                                && r.payload_id.is_empty()
-                                && Some(r.owner_entity_id) == owner
-                        })
+                        && (key_i_pressed
+                            || remote.is_none_or(|id| {
+                                r.spec_id == id && Some(r.owner_entity_id) == owner
+                            }))
                 })
                 .min_by_key(|(id, r)| (Some(r.owner_entity_id) != owner, std::cmp::Reverse(**id)))
             {
-                if remote.is_some() && use_prop {
+                if !key_i_pressed && remote.is_some() && use_prop {
                     uav.camera_press = Some((first_id, 0.));
                     return;
                 }
@@ -2704,11 +3318,6 @@ pub(crate) fn poll_uav_controls(
     let Some(active) = active_uav_record(&world_state, &uav).cloned() else {
         return;
     };
-    if !cursor_grabbed {
-        return;
-    }
-
-    let kind = UavCameraKind::from_spec_id(&active.spec_id);
     if keys.just_pressed(KeyCode::Escape) {
         keys.clear_just_pressed(KeyCode::Escape);
         if let Some(mut conn) = connections.iter_mut().next() {
@@ -2723,92 +3332,245 @@ pub(crate) fn poll_uav_controls(
         uav.detach_feed();
         return;
     }
+    if !cursor_grabbed {
+        return;
+    }
 
-    // Zoom (`Z` or wheel) / FPV cam tilt.
+    let kind = UavCameraKind::from_spec_id(&active.spec_id);
+    let grounded_idle = active.flight_phase == UavFlightPhase::GroundedIdle;
+    let server_body_rot = glam::Quat::from_euler(
+        glam::EulerRot::YXZ,
+        active.yaw_rad,
+        active.pitch_rad,
+        active.roll_rad,
+    );
+    if uav.predictor.uav_id != Some(active.uav_id) {
+        // Reset per-feed sensor/mode flags on every UAV switch so `,`/`.` cycling never leaks stale zoom/FLIR/nadir.
+        uav.zoom_index = 0;
+        uav.flir_active = false;
+        uav.nadir_active = false;
+        uav.ground_lock = false;
+        match kind {
+            UavCameraKind::FpvQuad => {
+                let g_deg = active.gimbal_pitch_rad.to_degrees();
+                uav.cam_tilt_deg = if (-15.0..=55.0).contains(&g_deg) && g_deg.abs() > 0.01 {
+                    g_deg
+                } else {
+                    25.0
+                };
+                uav.acro_mode = true;
+                let fiber = (active.flags & sector0_protocol::messages::UAV_FLAG_FIBER_OPTIC) != 0;
+                uav.predictor
+                    .reset_for_fpv_attach(active.uav_id, server_body_rot, grounded_idle, fiber);
+                uav.motors_armed = uav.predictor.motors_armed;
+            }
+            UavCameraKind::MavicGimbal => {
+                let g_deg = active.gimbal_pitch_rad.to_degrees();
+                let init_pitch = if (-90.0..=0.0).contains(&g_deg) && g_deg.abs() > 0.01 {
+                    g_deg
+                } else {
+                    -25.0
+                };
+                uav.acro_mode = false;
+                uav.cam_tilt_deg = init_pitch;
+                uav.nadir_active = init_pitch <= -88.0;
+                uav.gimbal_yaw_rad = active.yaw_rad;
+                uav.gimbal_pitch_rad = init_pitch.to_radians();
+                uav.predictor.reset_for_mavic_attach(
+                    active.uav_id,
+                    active.yaw_rad,
+                    init_pitch,
+                    grounded_idle,
+                );
+                uav.motors_armed = uav.predictor.motors_armed;
+            }
+            UavCameraKind::PumaGimbal => {
+                uav.acro_mode = false;
+                uav.gimbal_yaw_rad = active.gimbal_yaw_rad;
+                uav.gimbal_pitch_rad = active.gimbal_pitch_rad.clamp(-1.55, 0.175);
+                uav.predictor.reset_for_other(active.uav_id);
+            }
+            UavCameraKind::LancetNose | UavCameraKind::ShahedNose => {
+                uav.acro_mode = false;
+                uav.gimbal_yaw_rad = active.yaw_rad;
+                uav.gimbal_pitch_rad = active.pitch_rad;
+                uav.predictor.reset_for_other(active.uav_id);
+            }
+        }
+    }
+
+    // Zoom (`Z` cycles presets; scroll wheel clamps cleanly without wrapping) / FPV cam tilt (held PgUp/PgDn).
     if kind == UavCameraKind::FpvQuad {
-        if wheel_y.abs() > 0.01 {
-            uav.cam_tilt_deg = (uav.cam_tilt_deg + wheel_y * 5.0).clamp(-15.0, 55.0);
+        if keys.pressed(KeyCode::PageUp) {
+            uav.cam_tilt_deg = (uav.cam_tilt_deg + 50.0 * dt).clamp(-15.0, 55.0);
         }
-        if keys.just_pressed(KeyCode::PageUp) {
-            uav.cam_tilt_deg = (uav.cam_tilt_deg + 5.0).clamp(-15.0, 55.0);
+        if keys.pressed(KeyCode::PageDown) {
+            uav.cam_tilt_deg = (uav.cam_tilt_deg - 50.0 * dt).clamp(-15.0, 55.0);
         }
-        if keys.just_pressed(KeyCode::PageDown) {
-            uav.cam_tilt_deg = (uav.cam_tilt_deg - 5.0).clamp(-15.0, 55.0);
-        }
-    } else if keys.just_pressed(KeyCode::KeyZ) || wheel_y > 0.1 {
+    } else {
         let max_idx = kind.zoom_levels().len().saturating_sub(1) as u8;
-        uav.zoom_index = if uav.zoom_index >= max_idx {
-            0
-        } else {
-            uav.zoom_index + 1
-        };
-    } else if wheel_y < -0.1 && uav.zoom_index > 0 {
-        uav.zoom_index -= 1;
+        if keys.just_pressed(KeyCode::KeyZ) {
+            uav.zoom_index = if uav.zoom_index >= max_idx {
+                0
+            } else {
+                uav.zoom_index + 1
+            };
+        } else if wheel_y > 0.1 && uav.zoom_index < max_idx {
+            uav.zoom_index += 1;
+        } else if wheel_y < -0.1 && uav.zoom_index > 0 {
+            uav.zoom_index -= 1;
+        }
     }
 
     if keys.just_pressed(KeyCode::KeyK) && kind.supports_flir() {
         uav.flir_active = !uav.flir_active;
     }
-    if keys.just_pressed(KeyCode::KeyN) {
-        uav.motors_armed = !uav.motors_armed;
+    if keys.just_pressed(KeyCode::KeyN)
+        && matches!(kind, UavCameraKind::FpvQuad | UavCameraKind::MavicGimbal)
+    {
+        uav.predictor.motors_armed = !uav.predictor.motors_armed;
+        uav.motors_armed = uav.predictor.motors_armed;
     }
     let mut gimbal_action: u8 = 0;
     if keys.just_pressed(KeyCode::Tab) {
         if kind == UavCameraKind::FpvQuad {
             uav.acro_mode = !uav.acro_mode;
-        } else {
+            let acro = uav.acro_mode;
+            uav.predictor
+                .set_acro_mode(acro, grounded_idle, server_body_rot);
+        } else if kind == UavCameraKind::MavicGimbal {
             uav.nadir_active = !uav.nadir_active;
+            uav.cam_tilt_deg = if uav.nadir_active { -90.0 } else { -25.0 };
+            let tilt = uav.cam_tilt_deg;
+            uav.gimbal_pitch_rad = tilt.to_radians();
+            uav.predictor.snap_mavic_pitch_deg(tilt);
             gimbal_action = 2;
         }
     }
 
-    if kind != UavCameraKind::FpvQuad && mouse_motion.delta.is_finite() {
-        let sens = 0.0022 / uav.current_zoom(kind).max(1.0);
-        if kind == UavCameraKind::MavicGimbal {
-            uav.gimbal_yaw_rad = active.yaw_rad;
-        } else {
-            uav.gimbal_yaw_rad -= mouse_motion.delta.x * sens;
-        }
-        uav.gimbal_pitch_rad =
-            (uav.gimbal_pitch_rad - mouse_motion.delta.y * sens).clamp(-1.55, 0.25);
-    }
-
-    let throttle = (if keys.pressed(KeyCode::Space) {
-        1.0
+    // Java UavCameraState / FpvFlightPredictor parity: logical pixel motion -> screen degrees.
+    let (dx_deg, dy_deg) = if mouse_motion.delta.is_finite() {
+        (mouse_motion.delta.x * 0.15, mouse_motion.delta.y * 0.15)
     } else {
-        0.0
-    }) - (if keys.pressed(KeyCode::ShiftLeft) {
-        1.0
-    } else {
-        0.0
-    });
-    let pitch = (if keys.pressed(KeyCode::KeyW) {
-        1.0
-    } else {
-        0.0
-    }) - (if keys.pressed(KeyCode::KeyS) {
-        1.0
-    } else {
-        0.0
-    });
-    let roll = (if keys.pressed(KeyCode::KeyD) {
-        1.0
-    } else {
-        0.0
-    }) - (if keys.pressed(KeyCode::KeyA) {
-        1.0
-    } else {
-        0.0
-    });
-    let yaw = if kind == UavCameraKind::FpvQuad && mouse_motion.delta.is_finite() {
-        (mouse_motion.delta.x * 0.08).clamp(-1.0, 1.0)
-    } else {
-        0.0
+        (0.0, 0.0)
     };
-    uav.stick_throttle = throttle;
-    uav.stick_pitch = pitch;
-    uav.stick_roll = roll;
-    uav.stick_yaw = yaw;
+    let forward_down = keys.pressed(KeyCode::KeyW);
+    let backward_down = keys.pressed(KeyCode::KeyS);
+    let left_down = keys.pressed(KeyCode::KeyA);
+    let right_down = keys.pressed(KeyCode::KeyD);
+    let climb_down = keys.pressed(KeyCode::Space);
+    let descend_down = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+
+    match kind {
+        UavCameraKind::FpvQuad => {
+            let angular_locked = matches!(
+                active.flight_phase,
+                UavFlightPhase::GroundedIdle
+                    | UavFlightPhase::BurningSpiral
+                    | UavFlightPhase::FailsafeRthOrHover
+            );
+            if uav.acro_mode {
+                uav.predictor.step_acro(
+                    dt,
+                    dx_deg,
+                    dy_deg,
+                    forward_down,
+                    backward_down,
+                    left_down,
+                    right_down,
+                    grounded_idle,
+                    angular_locked,
+                    server_body_rot,
+                );
+            } else {
+                uav.cam_tilt_deg = (uav.cam_tilt_deg - dy_deg * 0.25).clamp(-15.0, 55.0);
+                uav.predictor.step_stabilized(
+                    dt,
+                    dx_deg,
+                    forward_down,
+                    backward_down,
+                    left_down,
+                    right_down,
+                    climb_down,
+                    descend_down,
+                    grounded_idle,
+                );
+            }
+            uav.motors_armed = uav.predictor.motors_armed;
+            uav.stick_yaw = uav.predictor.left_stick_x();
+            uav.stick_throttle = uav.predictor.left_stick_y();
+            uav.stick_roll = uav.predictor.right_stick_x();
+            uav.stick_pitch = uav.predictor.right_stick_y();
+        }
+        UavCameraKind::MavicGimbal => {
+            let zoom = uav.current_zoom(kind);
+            let nadir = uav.nadir_active;
+            uav.predictor
+                .consume_mavic_mouse_delta(dx_deg, dy_deg, zoom, nadir);
+            let force_snap = active.flight_phase == UavFlightPhase::FailsafeRthOrHover;
+            uav.predictor.step_mavic(
+                dt,
+                forward_down,
+                backward_down,
+                left_down,
+                right_down,
+                climb_down,
+                descend_down,
+                grounded_idle,
+                active.yaw_rad,
+                nadir,
+                force_snap,
+            );
+            uav.motors_armed = uav.predictor.motors_armed;
+            uav.gimbal_yaw_rad = uav.predictor.predicted_mavic_yaw_rad;
+            uav.gimbal_pitch_rad = uav.predictor.smooth_mavic_pitch_deg.to_radians();
+            if !uav.nadir_active {
+                uav.cam_tilt_deg = uav.predictor.target_mavic_pitch_deg;
+            }
+            uav.stick_yaw = uav.predictor.left_stick_x();
+            uav.stick_throttle = uav.predictor.left_stick_y();
+            uav.stick_roll = uav.predictor.right_stick_x();
+            uav.stick_pitch = uav.predictor.right_stick_y();
+        }
+        UavCameraKind::LancetNose => {
+            if dx_deg.abs() > 1e-4 || dy_deg.abs() > 1e-4 {
+                uav.predictor.lancet_manual_engaged = true;
+            }
+            uav.predictor.lancet_yaw_axis =
+                (uav.predictor.lancet_yaw_axis + dx_deg * 0.09).clamp(-1.0, 1.0);
+            // Server step_manual_lancet_kinematics adds pitch_in: mouse UP (-dy) -> +pitch raises nose.
+            uav.predictor.lancet_pitch_axis =
+                (uav.predictor.lancet_pitch_axis - dy_deg * 0.09).clamp(-1.0, 1.0);
+            let roll_key = f32::from(right_down) - f32::from(left_down);
+            uav.stick_throttle = if forward_down {
+                1.0
+            } else if backward_down {
+                0.4
+            } else {
+                0.7
+            };
+            uav.stick_roll = roll_key;
+            uav.stick_yaw = (uav.predictor.lancet_yaw_axis + roll_key * 0.65).clamp(-1.0, 1.0);
+            uav.stick_pitch = uav.predictor.lancet_pitch_axis;
+        }
+        UavCameraKind::PumaGimbal | UavCameraKind::ShahedNose => {
+            if kind == UavCameraKind::PumaGimbal && uav.ground_lock {
+                uav.gimbal_yaw_rad = active.gimbal_yaw_rad;
+                uav.gimbal_pitch_rad = active.gimbal_pitch_rad.clamp(-1.55, 0.175);
+                uav.cam_tilt_deg = uav.gimbal_pitch_rad.to_degrees();
+            } else if !uav.ground_lock && (dx_deg.abs() > 1e-5 || dy_deg.abs() > 1e-5) {
+                let sens_rad = (1.0 / uav.current_zoom(kind).max(1.0)).to_radians();
+                uav.gimbal_yaw_rad =
+                    FpvFlightPredictor::wrap_angle_rad(uav.gimbal_yaw_rad - dx_deg * sens_rad);
+                uav.gimbal_pitch_rad = (uav.gimbal_pitch_rad - dy_deg * sens_rad).clamp(-1.55, 0.175);
+                uav.cam_tilt_deg = uav.gimbal_pitch_rad.to_degrees();
+            }
+            uav.stick_throttle = 0.0;
+            uav.stick_pitch = 0.0;
+            uav.stick_roll = 0.0;
+            uav.stick_yaw = 0.0;
+        }
+    }
 
     let Some(mut conn) = connections.iter_mut().next() else {
         return;
@@ -2844,68 +3606,124 @@ pub(crate) fn poll_uav_controls(
     if kind == UavCameraKind::LancetNose && keys.just_pressed(KeyCode::KeyC) {
         gimbal_action = 4;
     }
-    if keys.just_pressed(KeyCode::KeyR) {
-        let _ = send_sector0_client_message(
-            &mut conn,
-            &ClientMessage::UavCommand(UavCommandMsg {
-                uav_id: active.uav_id,
-                action: 3,
-                new_target_pos: None,
-            }),
-        );
-    }
-    if keys.just_pressed(KeyCode::KeyX) {
-        let look = active_uav_camera_forward(&active, &uav);
+    let mavic_rth_tap = kind == UavCameraKind::MavicGimbal && keys.just_pressed(KeyCode::KeyR);
+    if keys.just_pressed(KeyCode::KeyX) || buttons.just_pressed(MouseButton::Middle) {
+        let (eye, rot) = feed_pose(&active, &uav);
+        let look = rot * bevy::math::Vec3::NEG_Z;
         let _ = send_sector0_client_message(
             &mut conn,
             &ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
-                eye_pos: active.pos,
+                eye_pos: eye.to_array(),
                 look_dir: [look.x, look.y, look.z],
                 flags: 1,
             }),
         );
     }
 
-    let manual_detonate = kind == UavCameraKind::FpvQuad && buttons.just_pressed(MouseButton::Left);
-    let stick_active = throttle.abs() > 0.01
-        || pitch.abs() > 0.01
-        || roll.abs() > 0.01
-        || yaw.abs() > 0.01
-        || manual_detonate
-        || keys.pressed(KeyCode::KeyR);
+    let manual_detonate = kind == UavCameraKind::FpvQuad
+        && (buttons.just_pressed(MouseButton::Left) || keys.just_pressed(KeyCode::Backslash));
 
     uav.input_accum_s += dt;
-    if uav.input_accum_s >= 0.05 || gimbal_action != 0 || manual_detonate {
-        uav.input_accum_s = 0.0;
-        let send_fpv = matches!(kind, UavCameraKind::FpvQuad | UavCameraKind::MavicGimbal)
-            || (kind == UavCameraKind::LancetNose && stick_active);
+    if uav.input_accum_s >= 0.05 || gimbal_action != 0 || manual_detonate || mavic_rth_tap {
+        uav.input_accum_s = (uav.input_accum_s - 0.05).clamp(0.0, 0.049);
+        let (send_fpv, flight_mode, send_thr, send_pitch, send_roll, send_yaw) = match kind {
+            UavCameraKind::FpvQuad => {
+                if uav.acro_mode {
+                    let thr = uav.predictor.throttle01;
+                    let yaw = uav.predictor.yaw_axis;
+                    let roll = uav.predictor.consume_tick_avg_roll();
+                    let pitch = uav.predictor.consume_tick_avg_pitch();
+                    uav.predictor.reset_tick_accumulators();
+                    (true, 1u8, thr, pitch, roll, yaw)
+                } else {
+                    let thr = uav.predictor.vertical_axis;
+                    let pitch = uav.predictor.forward_axis;
+                    let roll = uav.predictor.strafe_axis;
+                    let yaw = uav.predictor.consume_tick_avg_stab_yaw();
+                    uav.predictor.reset_tick_accumulators();
+                    (true, 0u8, thr, pitch, roll, yaw)
+                }
+            }
+            UavCameraKind::MavicGimbal => {
+                let thr = uav.predictor.vertical_axis;
+                let pitch = uav.predictor.forward_axis;
+                let roll = uav.predictor.strafe_axis;
+                let yaw = uav.predictor.stab_yaw_axis;
+                uav.predictor.reset_tick_accumulators();
+                (true, 2u8, thr, pitch, roll, yaw)
+            }
+            UavCameraKind::LancetNose => {
+                let optical_locked = active.flight_phase == UavFlightPhase::OpticalTerminalLock
+                    || (active.flags & sector0_protocol::messages::UAV_FLAG_OPTICAL_LOCK) != 0;
+                let mouse_yaw = uav.predictor.lancet_yaw_axis;
+                let mouse_pitch = uav.predictor.lancet_pitch_axis;
+                uav.predictor.lancet_yaw_axis *= 0.25;
+                uav.predictor.lancet_pitch_axis *= 0.25;
+                if uav.predictor.lancet_yaw_axis.abs() < 0.01 {
+                    uav.predictor.lancet_yaw_axis = 0.0;
+                }
+                if uav.predictor.lancet_pitch_axis.abs() < 0.01 {
+                    uav.predictor.lancet_pitch_axis = 0.0;
+                }
+                if optical_locked {
+                    uav.predictor.lancet_manual_engaged = false;
+                    (false, 0u8, 0.7, 0.0, 0.0, 0.0)
+                } else {
+                    if active.flight_phase == UavFlightPhase::ManualFpvFlight {
+                        uav.predictor.lancet_manual_engaged = true;
+                    }
+                    let any_key = forward_down
+                        || backward_down
+                        || left_down
+                        || right_down
+                        || climb_down
+                        || descend_down;
+                    let any_mouse = mouse_yaw.abs() > 0.01 || mouse_pitch.abs() > 0.01;
+                    if uav.predictor.lancet_manual_engaged || any_key || any_mouse {
+                        uav.predictor.lancet_manual_engaged = true;
+                        let thr = if forward_down {
+                            1.0
+                        } else if backward_down {
+                            0.4
+                        } else {
+                            0.7
+                        };
+                        let roll = f32::from(right_down) - f32::from(left_down);
+                        let yaw = (mouse_yaw + roll * 0.65).clamp(-1.0, 1.0);
+                        let pitch = mouse_pitch.clamp(-1.0, 1.0);
+                        (true, 0u8, thr, pitch, roll, yaw)
+                    } else {
+                        (false, 0u8, 0.7, 0.0, 0.0, 0.0)
+                    }
+                }
+            }
+            _ => (false, 0u8, 0.0, 0.0, 0.0, 0.0),
+        };
         if send_fpv {
             uav.input_seq = uav.input_seq.wrapping_add(1);
             let mut flags = 0u8;
-            if uav.motors_armed {
+            if matches!(kind, UavCameraKind::FpvQuad | UavCameraKind::MavicGimbal)
+                && uav.motors_armed
+            {
                 flags |= FPV_INPUT_FLAG_MOTORS_ARMED;
             }
             if manual_detonate {
                 flags |= FPV_INPUT_FLAG_DETONATE_MANUAL;
             }
-            if keys.pressed(KeyCode::KeyR) {
+            if kind == UavCameraKind::MavicGimbal && (mavic_rth_tap || keys.pressed(KeyCode::KeyR))
+            {
                 flags |= FPV_INPUT_FLAG_RTH_REQUEST;
             }
-            let flight_mode = match kind {
-                UavCameraKind::FpvQuad => u8::from(uav.acro_mode),
-                UavCameraKind::MavicGimbal => 2,
-                _ => 0,
-            };
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::FpvControlInput(FpvControlInputMsg {
                     uav_id: active.uav_id,
                     seq: uav.input_seq,
                     flight_mode,
-                    throttle,
-                    pitch,
-                    roll,
-                    yaw,
+                    throttle: send_thr,
+                    pitch: send_pitch,
+                    roll: send_roll,
+                    yaw: send_yaw,
                     cam_tilt_deg: uav.cam_tilt_deg,
                     flags,
                 }),
@@ -2917,12 +3735,14 @@ pub(crate) fn poll_uav_controls(
                 &ClientMessage::UavGimbalControl(UavGimbalControlMsg {
                     uav_id: active.uav_id,
                     gimbal_yaw_rad: if kind == UavCameraKind::MavicGimbal {
-                        active.yaw_rad
+                        uav.predictor.predicted_mavic_yaw_rad
                     } else {
                         uav.gimbal_yaw_rad
                     },
-                    gimbal_pitch_rad: if uav.nadir_active {
+                    gimbal_pitch_rad: if kind == UavCameraKind::MavicGimbal && uav.nadir_active {
                         -std::f32::consts::FRAC_PI_2
+                    } else if kind == UavCameraKind::MavicGimbal {
+                        uav.predictor.smooth_mavic_pitch_deg.to_radians()
                     } else {
                         uav.gimbal_pitch_rad
                     },
@@ -2939,7 +3759,6 @@ fn can_pick_up(r: &ClientUavRecord, feet: DVec3) -> bool {
     let d = DVec3::from_array(r.pos) - feet;
     r.flight_phase == UavFlightPhase::GroundedIdle
         || (matches!(r.spec_id.as_str(), "mavic_3t" | "fpv_quad_10")
-            && r.payload_id.is_empty()
             && d.length() <= 5.
             && d.y.abs() <= 2.5
             && Vec3::from_array(r.vel).length() <= 3.5)
@@ -2965,6 +3784,19 @@ pub(super) fn isolate_pilot_keys(
         KeyCode::KeyD,
         KeyCode::ShiftLeft,
         KeyCode::ControlLeft,
+        KeyCode::KeyE,
+        KeyCode::KeyQ,
+        KeyCode::KeyF,
+        KeyCode::F5,
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
     ] {
         if keys.pressed(k) {
             hidden.0.push((k, keys.just_pressed(k)));
@@ -3073,14 +3905,25 @@ pub fn active_uav_camera_forward(rec: &ClientUavRecord, uav: &UavControlState) -
             (rec.pitch_rad + uav.cam_tilt_deg.to_radians()).clamp(-1.55, 1.55),
         ),
         UavCameraKind::MavicGimbal => {
+            let gyaw = if uav.qa.active_uav.is_none()
+                && uav.predictor.uav_id == Some(rec.uav_id)
+                && uav.predictor.mavic_yaw_initialized
+            {
+                uav.predictor.predicted_mavic_yaw_rad
+            } else {
+                rec.yaw_rad
+            };
             let gpitch = if uav.nadir_active {
                 -std::f32::consts::FRAC_PI_2 + 0.02
             } else if uav.qa.active_uav.is_some() {
                 rec.gimbal_pitch_rad
+            } else if uav.predictor.uav_id == Some(rec.uav_id) && uav.predictor.mavic_yaw_initialized
+            {
+                uav.predictor.smooth_mavic_pitch_deg.to_radians()
             } else {
                 uav.gimbal_pitch_rad
             };
-            uav_server_forward(rec.yaw_rad, gpitch)
+            uav_server_forward(gyaw, gpitch)
         }
         UavCameraKind::PumaGimbal => {
             let gyaw = if uav.qa.active_uav.is_some() {
@@ -3116,10 +3959,29 @@ pub(crate) fn feed_pose(rec: &ClientUavRecord, uav: &UavControlState) -> (DVec3,
         UavCameraKind::ShahedNose => Vec3::ZERO,
     } / 16.0;
     let (yaw, _, _) = pose.body.to_euler(glam::EulerRot::YXZ);
-    let mount = if kind == UavCameraKind::MavicGimbal {
-        glam::Quat::from_rotation_y(yaw)
+    let mavic_pred_active = kind == UavCameraKind::MavicGimbal
+        && uav.qa.active_uav.is_none()
+        && uav.predictor.uav_id == Some(rec.uav_id)
+        && uav.predictor.mavic_yaw_initialized;
+    let fpv_pred_active = kind == UavCameraKind::FpvQuad
+        && uav.qa.active_uav.is_none()
+        && uav.acro_mode
+        && uav.predictor.uav_id == Some(rec.uav_id)
+        && uav.predictor.orientation_initialized;
+    let effective_body = if fpv_pred_active {
+        uav.predictor.body_orientation
     } else {
         pose.body
+    };
+    let effective_mavic_yaw = if mavic_pred_active {
+        uav.predictor.predicted_mavic_yaw_rad
+    } else {
+        yaw
+    };
+    let mount = if kind == UavCameraKind::MavicGimbal {
+        glam::Quat::from_rotation_y(effective_mavic_yaw)
+    } else {
+        effective_body
     };
     let rotation = match kind {
         UavCameraKind::FpvQuad => {
@@ -3127,13 +3989,13 @@ pub(crate) fn feed_pose(rec: &ClientUavRecord, uav: &UavControlState) -> (DVec3,
                 .lens
                 .current(rec.uav_id)
                 .map_or(uav.cam_tilt_deg, |l| l.tilt);
-            pose.body * glam::Quat::from_rotation_x(tilt.to_radians())
+            effective_body * glam::Quat::from_rotation_x(tilt.to_radians())
         }
         UavCameraKind::MavicGimbal | UavCameraKind::PumaGimbal => {
             let tracked = uav.qa.active_uav.is_some()
                 || (kind == UavCameraKind::PumaGimbal && uav.ground_lock);
             let y = if kind == UavCameraKind::MavicGimbal {
-                yaw
+                effective_mavic_yaw
             } else if tracked {
                 pose.gimbal_yaw
             } else {
@@ -3143,6 +4005,8 @@ pub(crate) fn feed_pose(rec: &ClientUavRecord, uav: &UavControlState) -> (DVec3,
                 -std::f32::consts::FRAC_PI_2 + 0.02
             } else if tracked {
                 pose.gimbal_pitch
+            } else if mavic_pred_active {
+                uav.predictor.smooth_mavic_pitch_deg.to_radians()
             } else {
                 uav.gimbal_pitch_rad
             };
@@ -3394,5 +4258,68 @@ mod tests {
         let warns = detect_sharp_turn_indices(Some([0.0, -60.0, 0.0]), &wps, None);
         assert_eq!(warns.len(), 1);
         assert_eq!(warns[0].0, 0);
+    }
+
+    #[test]
+    fn fpv_acro_and_mavic_predictor_match_java_controls() {
+        let mut pred = FpvFlightPredictor::default();
+        pred.reset_for_fpv_attach(10, glam::Quat::IDENTITY, true, false);
+        assert!(pred.acro_mode);
+        assert!(!pred.motors_armed);
+        assert_eq!(pred.throttle01, 0.0);
+
+        // Hold W (throttle up) from ground: sticky throttle ramps up & auto-arms motors.
+        for _ in 0..20 {
+            pred.step_acro(
+                0.02,
+                0.0,
+                0.0,
+                true,
+                false,
+                false,
+                false,
+                true,
+                true,
+                glam::Quat::IDENTITY,
+            );
+        }
+        assert!(pred.throttle01 > 0.14);
+        assert!(pred.motors_armed);
+
+        // Airborne: release W (throttle stays sticky), hold D (yaw right), move mouse right & down.
+        let thr_before = pred.throttle01;
+        pred.step_acro(
+            1.0 / 60.0,
+            6.0,
+            4.0,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            glam::Quat::IDENTITY,
+        );
+        assert!((pred.throttle01 - thr_before).abs() < 1e-5);
+        assert!(pred.yaw_axis > 0.0);
+        assert!(pred.roll_axis > 0.0);
+        assert!(pred.pitch_axis > 0.0);
+
+        // Mavic 3T: mouse X turns predicted yaw and emits non-zero yaw rate command!
+        pred.reset_for_mavic_attach(20, 0.0, -25.0, false);
+        assert!(!pred.acro_mode && pred.mavic_mode);
+        pred.consume_mavic_mouse_delta(20.0, 10.0, 1.0, false);
+        for _ in 0..10 {
+            pred.step_mavic(
+                0.016, false, false, false, false, false, false, false, 0.0, false, false,
+            );
+        }
+        assert!(
+            pred.stab_yaw_axis > 0.25,
+            "Mavic mouse X must command right yaw, got {}",
+            pred.stab_yaw_axis
+        );
+        assert!(pred.predicted_mavic_yaw_rad < -0.05);
+        assert!(pred.smooth_mavic_pitch_deg < -27.0);
     }
 }

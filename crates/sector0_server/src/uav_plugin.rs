@@ -442,8 +442,6 @@ fn camera_ready(held: Option<&str>, cfg: Option<&PreppedDroneConfig>) -> bool {
         held == Some(c.drone_id.as_str())
             && matches!(c.drone_id.as_str(), ITEM_ID_MAVIC_3T | ITEM_ID_FPV_QUAD_10)
             && c.battery_installed
-            && !c.fiber_spool
-            && c.payload_id.is_empty()
     })
 }
 
@@ -6325,8 +6323,6 @@ fn step_launchers_and_uavs(
             None
         };
         let camera_touchdown = is_quad
-            && uav.payload_id.is_empty()
-            && uav.fiber_track.is_none()
             && matches!(uav.spec_id.as_str(), ITEM_ID_MAVIC_3T | ITEM_ID_FPV_QUAD_10)
             && impact_speed_mps <= 12.0
             && uav.vel().y <= 0.0;
@@ -8054,7 +8050,9 @@ mod tests {
         assert!(camera_ready(Some(ITEM_ID_MAVIC_3T), Some(&config)));
         assert!(!camera_ready(Some(ITEM_ID_FPV_QUAD_10), Some(&config)));
         assert!(!camera_ready(Some(ITEM_ID_MAVIC_3T), None));
-        config.payload_id = "extra".into();
+        config.payload_id = "vog_17_drop".into();
+        assert!(camera_ready(Some(ITEM_ID_MAVIC_3T), Some(&config)));
+        config.battery_installed = false;
         assert!(!camera_ready(Some(ITEM_ID_MAVIC_3T), Some(&config)));
     }
 
