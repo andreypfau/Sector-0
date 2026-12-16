@@ -37,7 +37,6 @@ use crate::protocol_bridge::{
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::tactical::artillery::{ArtilleryMapState, sample_sat_tile_ground_y};
 use crate::tactical::gear_ui::GearUiState;
-use crate::tactical::hud_draw::launcher_deck::{self, LauncherDeckAnim, LauncherKnob};
 use crate::tactical::radio_ew::RadioEwState;
 use crate::tactical::{
     UiBtnStyle, UiRect, compute_required_stream_radius_chunks, cursor_to_ground_plane,
@@ -70,10 +69,31 @@ fn set_launcher_crosshair_hint(code: u8) {
 pub(crate) fn live_launcher_crosshair_hint() -> Option<&'static str> {
     match LAUNCHER_CROSSHAIR_HINT.load(Ordering::Relaxed) {
         LAUNCHER_HINT_RMB_LOAD => Some("[ПКМ] ЗАРЯДИТЬ БПЛА"),
-        LAUNCHER_HINT_E_EMPTY => Some("[E] ПУЛЬТ / ЗАРЯДИТЬ"),
-        LAUNCHER_HINT_E_DECK => Some("[E] ПУЛЬТ ПУСКОВОЙ"),
+        LAUNCHER_HINT_E_EMPTY => Some("[E] КАРТА ПУСКА  [R] ЗАРЯД  [SHFT+E] СВЕРН."),
+        LAUNCHER_HINT_E_DECK => Some("[E] КАРТА ПУСКА  [SHFT+E] СВЕРН."),
         _ => None,
     }
+}
+
+/// World-space target info for an aimed deployed Shahed/Lancet launcher (for 3D `WorldCallout`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AimedLauncherCallout {
+    pub id: u32,
+    pub pos: [f64; 3],
+    pub state: u8,
+    pub spec_id: String,
+    /// `true` when the player is holding a matching drone item to RMB-load this empty launcher.
+    pub holding_matching_drone: bool,
+    /// `true` when the launcher is empty (`state == 3`) and has no reserve drones (`reserve_drones == 0`).
+    pub needs_drone_item: bool,
+}
+
+/// World-space target info for an aimed landed/recoverable UAV (for 3D `WorldCallout`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AimedLandedUavCallout {
+    pub uav_id: u32,
+    pub pos: [f64; 3],
+    pub spec_id: String,
 }
 
 /// Responsive layout & typography metrics shared identically between `build_uav_tablet_layout`
@@ -155,7 +175,7 @@ pub fn uav_tablet_metrics(h: f32) -> UavTabletMetrics {
 }
 
 /// Computes deterministic visible `(selector_rows, waypoint_rows)` caps so the top sidebar stack
-/// never overlaps the bottom Launch / Reload / Warning controls at any viewport height.
+/// never overlaps the bottom Launch / Reload / PackUp / Warning controls at any viewport height.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn uav_tablet_visible_counts(
@@ -163,12 +183,11 @@ pub fn uav_tablet_visible_counts(
     entries_len: usize,
     show_selector: bool,
     is_in_flight: bool,
-    opened_from_launcher: bool,
     profile: UavProfile,
     terminal_mode: u8,
     waypoints_len: usize,
     has_target: bool,
-    launcher_empty: bool,
+    has_launcher_action_row: bool,
 ) -> (usize, usize) {
     let m = uav_tablet_metrics(h);
     let safe_h = if h.is_finite() { h.max(360.0) } else { 720.0 };
@@ -189,16 +208,13 @@ pub fn uav_tablet_visible_counts(
         bh
     } else {
         let mut bh = m.pad + m.primary_h + m.gap + m.warn_h + m.gap;
-        if launcher_empty {
+        if has_launcher_action_row {
             bh += m.btn_h + m.gap;
         }
         bh
     };
 
     let mut fixed_top = m.pad;
-    if opened_from_launcher {
-        fixed_top += m.row_h + m.gap;
-    }
     if show_selector {
         fixed_top += m.sec_h + m.gap;
     }
@@ -298,6 +314,60 @@ fn find_aimed_empty_catapult_launcher(
         })
         .min_by(|a, b| a.2.total_cmp(&b.2))
         .map(|(lid, lyaw, _)| (lid, lyaw))
+}
+
+fn find_aimed_launcher<'a>(
+    world_state: &'a Sector0ClientWorldState,
+    eye: DVec3,
+    look: Vec3,
+) -> Option<&'a UavLauncherStateMsg> {
+    if !eye.is_finite() || !look.is_finite() || look.length_squared() < 1e-4 {
+        return None;
+    }
+    let look_n = look.normalize_or_zero();
+    world_state
+        .uav_launchers
+        .values()
+        .filter(|l| l.state != 4)
+        .filter_map(|l| {
+            let lp = DVec3::from_array(l.pos) + DVec3::Y * 0.6;
+            if !lp.is_finite() {
+                return None;
+            }
+            let d = eye.distance(lp);
+            let dot = look_n.dot((lp - eye).as_vec3().normalize_or_zero());
+            (d.is_finite() && d <= 5.5 && dot.is_finite() && dot > 0.72).then_some((l, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(l, _)| l)
+}
+
+fn find_aimed_landed_uav<'a>(
+    world_state: &'a Sector0ClientWorldState,
+    ppos: [f64; 3],
+    eye: DVec3,
+    look: Vec3,
+) -> Option<&'a ClientUavRecord> {
+    if !eye.is_finite() || !look.is_finite() || look.length_squared() < 1e-4 {
+        return None;
+    }
+    let look_n = look.normalize_or_zero();
+    let feet = DVec3::from_array(ppos);
+    world_state
+        .uavs
+        .values()
+        .filter(|r| can_pick_up(r, feet))
+        .filter_map(|r| {
+            let up = DVec3::from_array(r.pos);
+            if !up.is_finite() {
+                return None;
+            }
+            let d = eye.distance(up);
+            let dot = look_n.dot((up - eye).as_vec3().normalize_or_zero());
+            (d.is_finite() && d <= 5.5 && dot.is_finite() && dot > 0.72).then_some((r, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(r, _)| r)
 }
 
 /// Server UAV / gimbal forward direction (`uav_plugin.rs`: yaw=0 -> -Z, +yaw -> CCW/left).
@@ -425,6 +495,35 @@ impl UavCameraKind {
     }
 
     #[must_use]
+    pub fn max_zoom(self) -> f32 {
+        self.zoom_levels().last().copied().unwrap_or(1.0)
+    }
+
+    /// Snaps to the next quick preset strictly above `current_zoom * 1.05`, or wraps to `1.0`.
+    #[must_use]
+    pub fn next_zoom_preset(self, current_zoom: f32) -> f32 {
+        if self.max_zoom() <= 1.0 {
+            return 1.0;
+        }
+        let threshold = current_zoom.max(1.0) * 1.05;
+        self.zoom_levels()
+            .iter()
+            .copied()
+            .find(|&z| z > threshold)
+            .unwrap_or(1.0)
+    }
+
+    #[must_use]
+    pub fn nearest_zoom_index(self, zoom: f32) -> u8 {
+        let z = zoom.max(1.0);
+        self.zoom_levels()
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (z / **a).ln().abs().total_cmp(&(z / **b).ln().abs()))
+            .map_or(0, |(i, _)| i as u8)
+    }
+
+    #[must_use]
     pub fn base_fov_deg(self) -> f32 {
         match self {
             Self::FpvQuad => 110.0,
@@ -514,7 +613,7 @@ pub enum UavTabletAction {
     ReturnHome,
     ResetPlan,
     ReloadLauncher,
-    BackToLauncherDeck,
+    PackUpLauncher,
 }
 
 #[derive(Clone, Debug)]
@@ -523,29 +622,6 @@ pub struct UavTabletButton {
     pub rect: UiRect,
     pub label: String,
     pub sub_label: String,
-    pub style: UiBtnStyle,
-    pub enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LauncherDeckAction {
-    RotateLeft,
-    RotateRight,
-    AltMinus,
-    AltPlus,
-    ToggleTerminal,
-    OpenTablet,
-    Reload,
-    PackUp,
-    DirectFire,
-    Close,
-}
-
-#[derive(Clone, Debug)]
-pub struct LauncherDeckButton {
-    pub action: LauncherDeckAction,
-    pub rect: UiRect,
-    pub label: String,
     pub style: UiBtnStyle,
     pub enabled: bool,
 }
@@ -1180,6 +1256,7 @@ pub struct UavControlState {
     /// Brief static hold (`0.65 s`) after live UAV detonation/crash.
     pub impact_static_s: f32,
     pub zoom_index: u8,
+    pub target_zoom: f32,
     pub flir_active: bool,
     pub nadir_active: bool,
     pub ground_lock: bool,
@@ -1216,16 +1293,16 @@ pub struct UavControlState {
     pub last_rmb_cursor: Option<Vec2>,
     pub last_mmb_cursor: Option<Vec2>,
     pub last_cursor_px: Option<Vec2>,
-    pub opened_from_launcher_id: Option<u32>,
     pub saved_plans: HashMap<UavTabletSelection, SavedUavPlan>,
     pub view_center_throttle_s: f32,
     pub last_view_center: Option<(i32, i32, u8)>,
     pub carries_rq20_puma: bool,
     pub carries_uav_tablet: bool,
-    /// Ground Launcher Control Deck (`E` when aiming at a deployed launcher).
-    pub launcher_panel_open: bool,
     pub active_launcher_id: Option<u32>,
-    pub launcher_deck_anim: LauncherDeckAnim,
+    /// Nearest aimed deployed launcher in interact range (for 3D `WorldCallout`).
+    pub aimed_launcher: Option<AimedLauncherCallout>,
+    /// Nearest aimed landed/recoverable UAV in pickup range (for 3D `WorldCallout`).
+    pub aimed_landed_uav: Option<AimedLandedUavCallout>,
     pub qa: QaUavPreview,
 }
 
@@ -1241,6 +1318,7 @@ impl Default for UavControlState {
             live_feed_uav_id: None,
             impact_static_s: 0.0,
             zoom_index: 0,
+            target_zoom: 1.0,
             flir_active: false,
             nadir_active: false,
             ground_lock: false,
@@ -1276,15 +1354,14 @@ impl Default for UavControlState {
             last_rmb_cursor: None,
             last_mmb_cursor: None,
             last_cursor_px: None,
-            opened_from_launcher_id: None,
             saved_plans: HashMap::new(),
             view_center_throttle_s: 0.0,
             last_view_center: None,
             carries_rq20_puma: false,
             carries_uav_tablet: false,
-            launcher_panel_open: false,
             active_launcher_id: None,
-            launcher_deck_anim: LauncherDeckAnim::default(),
+            aimed_launcher: None,
+            aimed_landed_uav: None,
             qa: QaUavPreview::default(),
         }
     }
@@ -1300,8 +1377,33 @@ impl UavControlState {
 
     #[must_use]
     pub fn current_zoom(&self, kind: UavCameraKind) -> f32 {
-        let levels = kind.zoom_levels();
-        levels[(self.zoom_index as usize).min(levels.len().saturating_sub(1))]
+        let max_z = kind.max_zoom();
+        if max_z <= 1.0 {
+            return 1.0;
+        }
+        if self.target_zoom.is_finite() && self.target_zoom > 1.0 {
+            self.target_zoom.clamp(1.0, max_z)
+        } else {
+            let levels = kind.zoom_levels();
+            levels[(self.zoom_index as usize).min(levels.len().saturating_sub(1))]
+                .clamp(1.0, max_z)
+        }
+    }
+
+    #[must_use]
+    pub fn live_zoom(&self, uav_id: u32, kind: UavCameraKind) -> f32 {
+        let max_z = kind.max_zoom();
+        if max_z <= 1.0 {
+            return 1.0;
+        }
+        if let Some(lens) = self.lens.current(uav_id)
+            && lens.fov.is_finite()
+            && lens.fov > 0.0
+        {
+            (kind.base_fov_deg() / lens.fov.max(1.0)).clamp(1.0, max_z)
+        } else {
+            self.current_zoom(kind)
+        }
     }
 
     #[must_use]
@@ -1431,6 +1533,7 @@ impl UavControlState {
         self.live_feed_uav_id = None;
         self.impact_static_s = 0.0;
         self.zoom_index = 0;
+        self.target_zoom = 1.0;
         self.flir_active = false;
         self.nadir_active = false;
         self.ground_lock = false;
@@ -1614,6 +1717,22 @@ pub fn uav_launch_disabled_reason(
     }
 }
 
+/// Returns `true` when the selected launcher is Idle/Armed (`0`) or Empty (`3`) and within `5.0 m`.
+#[must_use]
+pub fn launcher_can_pack_up(launcher: Option<&UavLauncherStateMsg>, player_pos: [f64; 3]) -> bool {
+    let Some(l) = launcher else {
+        return false;
+    };
+    if l.state != 0 && l.state != 3 {
+        return false;
+    }
+    let dx = l.pos[0] - player_pos[0];
+    let dy = l.pos[1] - player_pos[1];
+    let dz = l.pos[2] - player_pos[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    dist_sq.is_finite() && dist_sq <= 25.0
+}
+
 /// Builds the Variant-3 left sidebar layout (single source of truth for click hit-test + `hud_draw.rs`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -1629,7 +1748,6 @@ pub fn build_uav_tablet_layout(
     orbit_radius_m: f32,
     terminal_mode: u8,
     place_target_next: bool,
-    opened_from_launcher: bool,
     launcher: Option<&UavLauncherStateMsg>,
     player_pos: [f64; 3],
     carries_puma: bool,
@@ -1646,18 +1764,6 @@ pub fn build_uav_tablet_layout(
     let mut y = sy + m.pad;
     let mut btns = Vec::new();
 
-    if opened_from_launcher {
-        btns.push(UavTabletButton {
-            action: UavTabletAction::BackToLauncherDeck,
-            rect: UiRect::new(inner_x, y, inner_w, m.row_h),
-            label: "ПУЛЬТ ПУСКОВОЙ".to_owned(),
-            sub_label: String::new(),
-            style: UiBtnStyle::Normal,
-            enabled: true,
-        });
-        y += m.row_h + m.gap;
-    }
-
     let is_in_flight = matches!(selection, Some(UavTabletSelection::ActiveUav(_)));
     let show_selector = entries.len() > 1
         || matches!(
@@ -1665,17 +1771,18 @@ pub fn build_uav_tablet_layout(
             Some(UavTabletSelection::Launcher(_) | UavTabletSelection::ActiveUav(_))
         );
     let launcher_empty = !is_in_flight && launcher.is_some_and(|l| l.state == 3);
+    let can_pack_up = !is_in_flight && launcher_can_pack_up(launcher, player_pos);
+    let has_launcher_action_row = launcher_empty || can_pack_up;
     let (vis_sel, vis_wps) = uav_tablet_visible_counts(
         safe_h,
         entries.len(),
         show_selector,
         is_in_flight,
-        opened_from_launcher,
         profile,
         terminal_mode,
         waypoints.len(),
         target_pos.is_some(),
-        launcher_empty,
+        has_launcher_action_row,
     );
 
     // 1. Selector list (keep selected unit visible, prioritized: active UAVs -> Puma -> armed launchers).
@@ -1962,7 +2069,27 @@ pub fn build_uav_tablet_layout(
             enabled: has_any,
         });
 
-        if launcher_empty {
+        if launcher_empty && can_pack_up {
+            by -= m.gap + m.btn_h;
+            let pack_w = (108.0 * m.scale).round();
+            let reload_w = (inner_w - pack_w - m.gap).max(100.0);
+            btns.push(UavTabletButton {
+                action: UavTabletAction::ReloadLauncher,
+                rect: UiRect::new(inner_x, by, reload_w, m.btn_h),
+                label: "ЗАРЯДИТЬ БПЛА [R]".to_owned(),
+                sub_label: String::new(),
+                style: UiBtnStyle::PrimaryGreen,
+                enabled: true,
+            });
+            btns.push(UavTabletButton {
+                action: UavTabletAction::PackUpLauncher,
+                rect: UiRect::new(inner_x + reload_w + m.gap, by, pack_w, m.btn_h),
+                label: "[СВЕРНУТЬ]".to_owned(),
+                sub_label: String::new(),
+                style: UiBtnStyle::Normal,
+                enabled: true,
+            });
+        } else if launcher_empty {
             by -= m.gap + m.btn_h;
             btns.push(UavTabletButton {
                 action: UavTabletAction::ReloadLauncher,
@@ -1972,22 +2099,20 @@ pub fn build_uav_tablet_layout(
                 style: UiBtnStyle::PrimaryGreen,
                 enabled: true,
             });
+        } else if can_pack_up {
+            by -= m.gap + m.btn_h;
+            btns.push(UavTabletButton {
+                action: UavTabletAction::PackUpLauncher,
+                rect: UiRect::new(inner_x, by, inner_w, m.btn_h),
+                label: "[СВЕРНУТЬ]".to_owned(),
+                sub_label: String::new(),
+                style: UiBtnStyle::Normal,
+                enabled: true,
+            });
         }
     }
 
     (sidebar, btns)
-}
-
-/// Builds clickable buttons for the pseudo-3D Ground Launcher Control Deck (`E` at Shahed/Lancet).
-#[must_use]
-pub fn build_launcher_deck_layout(
-    w: f32,
-    h: f32,
-    launcher: &UavLauncherStateMsg,
-    alt_m: f32,
-    terminal_mode: u8,
-) -> (UiRect, Vec<LauncherDeckButton>) {
-    launcher_deck::build_layout(w, h, launcher, alt_m, terminal_mode, 1.0)
 }
 
 /// Computes `uav_signal_noise` (`0.0..=1.0`) from telemetry (fiber-optic stays clean `0.0`).
@@ -2225,6 +2350,31 @@ fn close_uav_tablet(uav: &mut UavControlState, conn: Option<&mut ClientConnectio
     }
 }
 
+/// Opens the UAV Mission Map (`P`) directly focused on a deployed Shahed/Lancet launcher.
+pub fn open_uav_tablet_for_launcher(
+    uav: &mut UavControlState,
+    launcher: &UavLauncherStateMsg,
+    world_state: &Sector0ClientWorldState,
+) {
+    uav.tablet_open = true;
+    uav.active_launcher_id = Some(launcher.launcher_id);
+    uav.select_tablet_unit(
+        UavTabletSelection::Launcher(launcher.launcher_id),
+        &launcher.spec_id,
+        world_state,
+    );
+    uav.tablet_center_x = launcher.pos[0];
+    uav.tablet_center_z = launcher.pos[2];
+    uav.tablet_ground_y = launcher.pos[1];
+    uav.tablet_cam_alt_m = UAV_TABLET_ALT_DEFAULT_M;
+    uav.tablet_cam_yaw_deg = 180.0;
+    uav.dragging = None;
+    uav.rmb_press_origin = None;
+    uav.last_rmb_cursor = None;
+    uav.last_mmb_cursor = None;
+    uav.last_view_center = None;
+}
+
 fn send_uav_launch_from_plan(
     uav: &UavControlState,
     selection: UavTabletSelection,
@@ -2377,6 +2527,8 @@ fn apply_uav_tablet_action(
                     }),
                 );
                 uav.live_feed_uav_id = Some(uid);
+                uav.zoom_index = 0;
+                uav.target_zoom = 1.0;
                 uav.gimbal_yaw_rad = rec.gimbal_yaw_rad;
                 uav.gimbal_pitch_rad = rec.gimbal_pitch_rad;
                 close_uav_tablet(uav, Some(conn));
@@ -2461,15 +2613,23 @@ fn apply_uav_tablet_action(
                 });
             }
         }
-        UavTabletAction::BackToLauncherDeck => {
-            let lid = uav.opened_from_launcher_id;
-            close_uav_tablet(uav, Some(conn));
-            if let Some(id) = lid
-                && let Some(l) = world_state.uav_launchers.get(&id).cloned()
+        UavTabletAction::PackUpLauncher => {
+            if let Some(l) = launcher
+                && launcher_can_pack_up(Some(l), ppos)
             {
-                uav.active_launcher_id = Some(id);
-                uav.launcher_panel_open = true;
-                uav.launcher_deck_anim.open(&l, uav.tablet_cruise_alt_m);
+                let _ = send_sector0_client_message(
+                    conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: l.launcher_id,
+                        action: 3, // PackUp
+                        target_yaw_rad: l.yaw_rad,
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "uav/drop_servo_click.ogg".to_owned(),
+                });
+                uav.active_launcher_id = None;
+                close_uav_tablet(uav, Some(conn));
             }
         }
     }
@@ -2501,6 +2661,8 @@ pub(crate) fn poll_uav_controls(
         uav.impact_static_s = (uav.impact_static_s - dt).max(0.0);
     }
     set_launcher_crosshair_hint(LAUNCHER_HINT_NONE);
+    uav.aimed_launcher = None;
+    uav.aimed_landed_uav = None;
 
     // Track carried RQ-20 Puma, UAV tablet, warheads & held catapult drones from player inventory.
     let mut carries_puma = false;
@@ -2581,7 +2743,6 @@ pub(crate) fn poll_uav_controls(
             )
         })
         .unwrap_or((false, None, Vec2::new(1280.0, 720.0)));
-    let prev_cursor_px = uav.last_cursor_px;
     uav.last_cursor_px = cursor_pos;
 
     let ppos = player_q
@@ -2593,8 +2754,6 @@ pub(crate) fn poll_uav_controls(
     if cursor_grabbed
         && !uav.is_live_feed()
         && !uav.tablet_open
-        && !uav.launcher_panel_open
-        && !world_state.uav_launchers.is_empty()
         && let Some(ptf) = player_q.iter().next()
     {
         let eye = DVec3::new(
@@ -2603,28 +2762,44 @@ pub(crate) fn poll_uav_controls(
             ptf.translation.z,
         );
         let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-        if let Some(drone_id) = uav.held_catapult_drone
-            && find_aimed_empty_catapult_launcher(&world_state, eye, look, drone_id).is_some()
+        if !world_state.uav_launchers.is_empty() {
+            if let Some(drone_id) = uav.held_catapult_drone
+                && let Some((lid, _)) =
+                    find_aimed_empty_catapult_launcher(&world_state, eye, look, drone_id)
+                && let Some(l) = world_state.uav_launchers.get(&lid)
+            {
+                set_launcher_crosshair_hint(LAUNCHER_HINT_RMB_LOAD);
+                uav.aimed_launcher = Some(AimedLauncherCallout {
+                    id: l.launcher_id,
+                    pos: l.pos,
+                    state: l.state,
+                    spec_id: l.spec_id.clone(),
+                    holding_matching_drone: true,
+                    needs_drone_item: l.reserve_drones == 0,
+                });
+            } else if let Some(l) = find_aimed_launcher(&world_state, eye, look) {
+                set_launcher_crosshair_hint(if l.state == 3 {
+                    LAUNCHER_HINT_E_EMPTY
+                } else {
+                    LAUNCHER_HINT_E_DECK
+                });
+                uav.aimed_launcher = Some(AimedLauncherCallout {
+                    id: l.launcher_id,
+                    pos: l.pos,
+                    state: l.state,
+                    spec_id: l.spec_id.clone(),
+                    holding_matching_drone: false,
+                    needs_drone_item: l.state == 3 && l.reserve_drones == 0,
+                });
+            }
+        }
+        if !world_state.uavs.is_empty()
+            && let Some(r) = find_aimed_landed_uav(&world_state, ppos, eye, look)
         {
-            set_launcher_crosshair_hint(LAUNCHER_HINT_RMB_LOAD);
-        } else if let Some(lstate) = world_state
-            .uav_launchers
-            .values()
-            .filter(|l| l.state != 4)
-            .filter_map(|l| {
-                let lp = DVec3::from_array(l.pos) + DVec3::Y * 0.6;
-                let d = eye.distance(lp);
-                let dot = look.dot((lp - eye).as_vec3().normalize_or_zero());
-                (d.is_finite() && d <= 5.5 && dot.is_finite() && dot > 0.72)
-                    .then_some((l.state, d))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(st, _)| st)
-        {
-            set_launcher_crosshair_hint(if lstate == 3 {
-                LAUNCHER_HINT_E_EMPTY
-            } else {
-                LAUNCHER_HINT_E_DECK
+            uav.aimed_landed_uav = Some(AimedLandedUavCallout {
+                uav_id: r.uav_id,
+                pos: r.pos,
+                spec_id: r.spec_id.clone(),
             });
         }
     }
@@ -2632,7 +2807,6 @@ pub(crate) fn poll_uav_controls(
     let use_prop = cursor_grabbed
         && !uav.is_live_feed()
         && !uav.tablet_open
-        && !uav.launcher_panel_open
         && buttons.just_pressed(MouseButton::Right)
         && !keys.pressed(KeyCode::ShiftLeft)
         && !keys.pressed(KeyCode::ShiftRight);
@@ -2747,12 +2921,10 @@ pub(crate) fn poll_uav_controls(
         }
     }
 
-    // On-foot interaction (`E`) with nearby UAV Launchers or grounded recoverable UAVs.
+    // On-foot interaction (`E`, `SHIFT+E`, quick `R` on empty launcher) with nearby UAV Launchers or grounded recoverable UAVs.
     if !uav.is_live_feed()
         && !uav.tablet_open
-        && !uav.launcher_panel_open
         && cursor_grabbed
-        && keys.just_pressed(KeyCode::KeyE)
         && let Some(ptf) = player_q.iter().next()
         && let Some(mut conn) = connections.iter_mut().next()
     {
@@ -2762,434 +2934,92 @@ pub(crate) fn poll_uav_controls(
             ptf.translation.z,
         );
         let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        let holding_firearm =
+            crate::infantry::control::active_weapon_state(&world_state, &other_ui.inf).is_some();
 
-        let aimed_launcher = world_state
-            .uav_launchers
-            .values()
-            .filter_map(|l| {
-                let lp = DVec3::from_array(l.pos) + DVec3::Y * 0.6;
-                let d = eye.distance(lp);
-                let dot = look.dot((lp - eye).as_vec3().normalize_or_zero());
-                (d <= 5.5 && dot > 0.72).then_some((
-                    l.launcher_id,
-                    l.yaw_rad,
-                    l.state,
-                    l.spec_id.clone(),
-                    d,
-                ))
-            })
-            .min_by(|a, b| a.4.total_cmp(&b.4));
-
-        if let Some((lid, lyaw, lstate, lspec, _)) = aimed_launcher {
-            keys.clear_just_pressed(KeyCode::KeyE);
-            if shift {
-                if lstate == 0 || lstate == 3 {
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-                            launcher_id: lid,
-                            action: 3, // PackUp
-                            target_yaw_rad: lyaw,
-                        }),
-                    );
-                    cues.write(InterfaceCue {
-                        clip: "uav/drop_servo_click.ogg",
-                        gain: 0.80,
-                        rate: 1.0,
-                    });
-                }
-            } else {
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-                        launcher_id: lid,
-                        action: 0, // OpenTablet / Inspect Deck
-                        target_yaw_rad: lyaw,
-                    }),
-                );
-                uav.launcher_panel_open = true;
-                uav.active_launcher_id = Some(lid);
-                uav.select_tablet_unit(UavTabletSelection::Launcher(lid), &lspec, &world_state);
-                if let Some(l) = world_state.uav_launchers.get(&lid) {
-                    let alt_m = uav.tablet_cruise_alt_m;
-                    uav.launcher_deck_anim.open(l, alt_m);
-                }
-                cues.write(InterfaceCue {
-                    clip: "radio/power_on.ogg",
-                    gain: 0.85,
-                    rate: 1.0,
-                });
-            }
-            return;
-        }
-
-        let aimed_grounded = world_state
-            .uavs
-            .values()
-            .filter(|r| can_pick_up(r, DVec3::from_array(ppos)))
-            .filter_map(|r| {
-                let up = DVec3::from_array(r.pos);
-                let d = eye.distance(up);
-                let dot = look.dot((up - eye).as_vec3().normalize_or_zero());
-                (d <= 5.5 && dot > 0.72).then_some((r.uav_id, r.spec_id.clone(), d))
-            })
-            .min_by(|a, b| a.2.total_cmp(&b.2));
-
-        if let Some((uid, spec_id, _)) = aimed_grounded {
-            keys.clear_just_pressed(KeyCode::KeyE);
+        // Quick `[R]` reloads an empty aimed launcher in-world when not holding a firearm.
+        if !holding_firearm
+            && keys.just_pressed(KeyCode::KeyR)
+            && let Some(l) = find_aimed_launcher(&world_state, eye, look)
+            && l.state == 3
+        {
+            keys.clear_just_pressed(KeyCode::KeyR);
             let _ = send_sector0_client_message(
                 &mut conn,
-                &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
-                    action: 4, // RecoverUav
-                    target_uav_id: uid,
-                    eye_pos: [eye.x, eye.y, eye.z],
-                    look_dir: [look.x, look.y, look.z],
-                    drone_id: spec_id,
-                    battery_installed: false,
-                    payload_id: String::new(),
-                    fiber_spool: false,
+                &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                    launcher_id: l.launcher_id,
+                    action: 2, // RELOAD_DRONE
+                    target_yaw_rad: l.yaw_rad,
                 }),
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "ui/uav_launch_beep.ogg".to_owned(),
-            });
-            return;
-        }
-    }
-
-    // Ground Launcher Control Deck (pseudo-3D hardware console + animated keys + rotary dials + authored audio).
-    if uav.launcher_panel_open {
-        let Some(lid) = uav.active_launcher_id else {
-            uav.launcher_panel_open = false;
-            uav.launcher_deck_anim.reset();
-            return;
-        };
-        let Some(launcher) = world_state.uav_launchers.get(&lid).cloned() else {
-            uav.launcher_panel_open = false;
-            uav.active_launcher_id = None;
-            uav.launcher_deck_anim.reset();
-            return;
-        };
-        let target_azm_deg = launcher_deck::launcher_compass_deg(launcher.yaw_rad);
-        let target_alt_m = uav.tablet_cruise_alt_m;
-        if uav
-            .launcher_deck_anim
-            .step(dt, target_azm_deg, target_alt_m)
-        {
-            uav.launcher_panel_open = false;
-            uav.active_launcher_id = None;
-            return;
-        }
-        if uav.launcher_deck_anim.closing {
-            keys.clear_just_pressed(KeyCode::Escape);
-            keys.clear_just_pressed(KeyCode::KeyE);
-            return;
-        }
-
-        let profile = UavProfile::for_spec(&launcher.spec_id);
-        let lift = uav.launcher_deck_anim.lift();
-        let (panel_rect, deck_btns) = launcher_deck::build_layout(
-            viewport_px.x,
-            viewport_px.y,
-            &launcher,
-            uav.tablet_cruise_alt_m,
-            uav.tablet_terminal_mode,
-            lift,
-        );
-        let dist_m = DVec3::from_array(ppos).distance(DVec3::from_array(launcher.pos));
-        let close_requested = if keys.just_pressed(KeyCode::Escape) {
-            keys.clear_just_pressed(KeyCode::Escape);
-            true
-        } else {
-            dist_m > 6.0
-                || (buttons.just_pressed(MouseButton::Right)
-                    && cursor_pos.is_some_and(|p| !panel_rect.contains(p)))
-        };
-        if close_requested {
-            uav.launcher_deck_anim.begin_close();
             cues.write(InterfaceCue {
-                clip: "radio/power_off.ogg",
-                gain: 0.85,
+                clip: "uav/drop_servo_click.ogg",
+                gain: 0.72,
                 rate: 1.0,
             });
             return;
         }
 
-        if !buttons.pressed(MouseButton::Left) {
-            uav.launcher_deck_anim.held_action = None;
-            uav.launcher_deck_anim.drag_knob = None;
-            uav.launcher_deck_anim.drag_accum_px = 0.0;
-        }
-
-        let mut triggered: Option<LauncherDeckAction> = None;
-        if buttons.just_pressed(MouseButton::Left)
-            && let Some(cpos) = cursor_pos
-        {
-            if let Some(btn) = deck_btns.iter().find(|b| b.rect.contains(cpos)) {
-                if btn.enabled {
-                    uav.launcher_deck_anim.held_action = Some(btn.action);
-                    triggered = Some(btn.action);
-                } else {
-                    cues.write(InterfaceCue {
-                        clip: "radio/ptt_click_out.ogg",
-                        gain: 0.45,
-                        rate: 0.92,
-                    });
-                }
-            } else if let Some(knob) =
-                launcher_deck::hit_knob(viewport_px.x, viewport_px.y, lift, cpos)
-            {
-                let knob_enabled = knob == LauncherKnob::Altitude
-                    || launcher.state == 0
-                    || launcher.state == 3;
-                if knob_enabled {
-                    uav.launcher_deck_anim.drag_knob = Some(knob);
-                    uav.launcher_deck_anim.drag_accum_px = 0.0;
-                } else {
-                    cues.write(InterfaceCue {
-                        clip: "radio/ptt_click_out.ogg",
-                        gain: 0.45,
-                        rate: 0.92,
-                    });
-                }
-            }
-        }
-        if triggered.is_none()
-            && buttons.pressed(MouseButton::Left)
-            && let Some(knob) = uav.launcher_deck_anim.drag_knob
-            && let (Some(cur), Some(prev)) = (cursor_pos, prev_cursor_px)
-        {
-            const KNOB_STEP_PX: f32 = 18.0;
-            uav.launcher_deck_anim.drag_accum_px += (cur.x - prev.x) - (cur.y - prev.y);
-            if uav.launcher_deck_anim.drag_accum_px >= KNOB_STEP_PX {
-                uav.launcher_deck_anim.drag_accum_px -= KNOB_STEP_PX;
-                triggered = Some(match knob {
-                    LauncherKnob::Azimuth => LauncherDeckAction::RotateRight,
-                    LauncherKnob::Altitude => LauncherDeckAction::AltPlus,
-                });
-            } else if uav.launcher_deck_anim.drag_accum_px <= -KNOB_STEP_PX {
-                uav.launcher_deck_anim.drag_accum_px += KNOB_STEP_PX;
-                triggered = Some(match knob {
-                    LauncherKnob::Azimuth => LauncherDeckAction::RotateLeft,
-                    LauncherKnob::Altitude => LauncherDeckAction::AltMinus,
-                });
-            }
-        }
-        if triggered.is_none()
-            && wheel_y.abs() > 0.01
-            && let Some(cpos) = cursor_pos
-            && let Some(knob) = launcher_deck::hit_knob(viewport_px.x, viewport_px.y, lift, cpos)
-        {
-            triggered = Some(match (knob, wheel_y > 0.0) {
-                (LauncherKnob::Azimuth, true) => LauncherDeckAction::RotateRight,
-                (LauncherKnob::Azimuth, false) => LauncherDeckAction::RotateLeft,
-                (LauncherKnob::Altitude, true) => LauncherDeckAction::AltPlus,
-                (LauncherKnob::Altitude, false) => LauncherDeckAction::AltMinus,
-            });
-        }
-        if triggered.is_none() {
-            if keys.just_pressed(KeyCode::ArrowLeft) {
-                triggered = Some(LauncherDeckAction::RotateLeft);
-            } else if keys.just_pressed(KeyCode::ArrowRight) {
-                triggered = Some(LauncherDeckAction::RotateRight);
-            } else if keys.just_pressed(KeyCode::KeyQ) {
-                triggered = Some(LauncherDeckAction::AltMinus);
-            } else if keys.just_pressed(KeyCode::KeyE) {
+        if keys.just_pressed(KeyCode::KeyE) {
+            let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+            if let Some(l) = find_aimed_launcher(&world_state, eye, look) {
                 keys.clear_just_pressed(KeyCode::KeyE);
-                triggered = Some(LauncherDeckAction::AltPlus);
-            } else if keys.just_pressed(KeyCode::Tab) {
-                triggered = Some(LauncherDeckAction::ToggleTerminal);
-            } else if keys.just_pressed(KeyCode::KeyR) {
-                triggered = Some(LauncherDeckAction::Reload);
-            } else if keys.just_pressed(KeyCode::KeyP) {
-                triggered = Some(LauncherDeckAction::PackUp);
-            } else if keys.just_pressed(KeyCode::Enter) {
-                triggered = Some(LauncherDeckAction::OpenTablet);
-            } else if keys.just_pressed(KeyCode::Space) {
-                triggered = Some(LauncherDeckAction::DirectFire);
-            }
-        }
-
-        if let (Some(act), Some(mut conn)) = (triggered, connections.iter_mut().next()) {
-            let step = 15.0_f32.to_radians();
-            let mut accepted = true;
-            match act {
-                LauncherDeckAction::RotateLeft if launcher.state == 0 || launcher.state == 3 => {
-                    let target_yaw_rad = uav
-                        .launcher_deck_anim
-                        .step_commanded_yaw(launcher.yaw_rad, step);
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-                            launcher_id: lid,
-                            action: 1,
-                            target_yaw_rad,
-                        }),
-                    );
-                    let rate = uav.launcher_deck_anim.next_detent_rate(LauncherKnob::Azimuth);
-                    cues.write(InterfaceCue {
-                        clip: "radio/knob_tick.ogg",
-                        gain: 0.72,
-                        rate,
-                    });
-                }
-                LauncherDeckAction::RotateRight if launcher.state == 0 || launcher.state == 3 => {
-                    let target_yaw_rad = uav
-                        .launcher_deck_anim
-                        .step_commanded_yaw(launcher.yaw_rad, -step);
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-                            launcher_id: lid,
-                            action: 1,
-                            target_yaw_rad,
-                        }),
-                    );
-                    let rate = uav.launcher_deck_anim.next_detent_rate(LauncherKnob::Azimuth);
-                    cues.write(InterfaceCue {
-                        clip: "radio/knob_tick.ogg",
-                        gain: 0.72,
-                        rate,
-                    });
-                }
-                LauncherDeckAction::AltMinus => {
-                    uav.tablet_cruise_alt_m = (uav.tablet_cruise_alt_m - 10.0)
-                        .clamp(profile.min_alt_m, profile.max_alt_m);
-                    uav.save_current_plan();
-                    let rate = uav
-                        .launcher_deck_anim
-                        .next_detent_rate(LauncherKnob::Altitude);
-                    cues.write(InterfaceCue {
-                        clip: "radio/knob_tick.ogg",
-                        gain: 0.72,
-                        rate,
-                    });
-                }
-                LauncherDeckAction::AltPlus => {
-                    uav.tablet_cruise_alt_m = (uav.tablet_cruise_alt_m + 10.0)
-                        .clamp(profile.min_alt_m, profile.max_alt_m);
-                    uav.save_current_plan();
-                    let rate = uav
-                        .launcher_deck_anim
-                        .next_detent_rate(LauncherKnob::Altitude);
-                    cues.write(InterfaceCue {
-                        clip: "radio/knob_tick.ogg",
-                        gain: 0.72,
-                        rate,
-                    });
-                }
-                LauncherDeckAction::ToggleTerminal => {
-                    if profile.supports_direct_dive {
-                        uav.tablet_terminal_mode ^= 1;
-                        uav.save_current_plan();
-                        let rate = if uav.tablet_terminal_mode == 0 {
-                            1.06
-                        } else {
-                            0.94
-                        };
+                if shift {
+                    if l.state == 0 || l.state == 3 {
+                        let _ = send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                                launcher_id: l.launcher_id,
+                                action: 3, // PackUp
+                                target_yaw_rad: l.yaw_rad,
+                            }),
+                        );
                         cues.write(InterfaceCue {
-                            clip: "radio/toggle_clunk.ogg",
-                            gain: 0.78,
-                            rate,
+                            clip: "uav/drop_servo_click.ogg",
+                            gain: 0.80,
+                            rate: 1.0,
                         });
-                    } else {
-                        accepted = false;
                     }
-                }
-                LauncherDeckAction::Reload if launcher.state == 3 => {
+                } else {
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-                            launcher_id: lid,
-                            action: 2,
-                            target_yaw_rad: launcher.yaw_rad,
+                            launcher_id: l.launcher_id,
+                            action: 0, // OpenTablet
+                            target_yaw_rad: l.yaw_rad,
                         }),
                     );
+                    open_uav_tablet_for_launcher(&mut uav, l, &world_state);
                     cues.write(InterfaceCue {
-                        clip: "weapon/mag_load_click.ogg",
-                        gain: 0.82,
-                        rate: 1.0,
-                    });
-                }
-                LauncherDeckAction::PackUp if launcher.state == 0 || launcher.state == 3 => {
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
-                            launcher_id: lid,
-                            action: 3,
-                            target_yaw_rad: launcher.yaw_rad,
-                        }),
-                    );
-                    cues.write(InterfaceCue {
-                        clip: "uav/drop_servo_click.ogg",
-                        gain: 0.80,
-                        rate: 1.0,
-                    });
-                    uav.launcher_panel_open = false;
-                    uav.active_launcher_id = None;
-                    uav.launcher_deck_anim.reset();
-                }
-                LauncherDeckAction::OpenTablet => {
-                    cues.write(InterfaceCue {
-                        clip: "radio/button_press.ogg",
+                        clip: "ui/uav_launch_beep.ogg",
                         gain: 0.78,
                         rate: 1.0,
                     });
-                    uav.launcher_panel_open = false;
-                    uav.launcher_deck_anim.reset();
-                    uav.tablet_open = true;
-                    uav.opened_from_launcher_id = Some(lid);
-                    uav.select_tablet_unit(
-                        UavTabletSelection::Launcher(lid),
-                        &launcher.spec_id,
-                        &world_state,
-                    );
-                    uav.tablet_center_x = launcher.pos[0];
-                    uav.tablet_center_z = launcher.pos[2] - 40.0;
-                    uav.tablet_ground_y = launcher.pos[1];
                 }
-                LauncherDeckAction::DirectFire if launcher.state == 0 => {
-                    send_uav_launch_from_plan(
-                        &uav,
-                        UavTabletSelection::Launcher(lid),
-                        profile,
-                        ppos,
-                        Some(&launcher),
-                        &mut conn,
-                    );
-                    cues.write(InterfaceCue {
-                        clip: "radio/toggle_clunk.ogg",
-                        gain: 0.82,
-                        rate: 0.88,
-                    });
-                    sound_requests.write(PlaySoundRequest {
-                        relative_path: "ui/uav_launch_beep.ogg".to_owned(),
-                    });
-                }
-                LauncherDeckAction::Close => {
-                    uav.launcher_deck_anim.begin_close();
-                    cues.write(InterfaceCue {
-                        clip: "radio/power_off.ogg",
-                        gain: 0.85,
-                        rate: 1.0,
-                    });
-                }
-                _ => {
-                    accepted = false;
-                }
+                return;
             }
-            if accepted {
-                uav.launcher_deck_anim.trigger_press(act);
-            } else {
-                cues.write(InterfaceCue {
-                    clip: "radio/ptt_click_out.ogg",
-                    gain: 0.45,
-                    rate: 0.92,
+
+            if let Some(r) = find_aimed_landed_uav(&world_state, ppos, eye, look) {
+                keys.clear_just_pressed(KeyCode::KeyE);
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
+                        action: 4, // RecoverUav
+                        target_uav_id: r.uav_id,
+                        eye_pos: [eye.x, eye.y, eye.z],
+                        look_dir: [look.x, look.y, look.z],
+                        drone_id: r.spec_id.clone(),
+                        battery_installed: false,
+                        payload_id: String::new(),
+                        fiber_spool: false,
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "ui/uav_launch_beep.ogg".to_owned(),
                 });
+                return;
             }
         }
-        return;
     }
 
     // Toggle UAV Mission Tablet (`P`).
@@ -3200,22 +3030,23 @@ pub(crate) fn poll_uav_controls(
             return;
         }
         uav.tablet_open = true;
-        uav.opened_from_launcher_id = None;
         uav.tablet_center_x = ppos[0];
         uav.tablet_center_z = ppos[2] - 40.0;
         uav.tablet_ground_y = ppos[1];
         uav.tablet_cam_alt_m = UAV_TABLET_ALT_DEFAULT_M;
         uav.tablet_cam_yaw_deg = 180.0;
-        if let Some(uid) = uav.live_feed_uav_id.take()
-            && let Some(mut conn) = connections.iter_mut().next()
-        {
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
-                    action: 1,
-                    uav_id: uid,
-                }),
-            );
+        if let Some(uid) = uav.live_feed_uav_id.take() {
+            uav.zoom_index = 0;
+            uav.target_zoom = 1.0;
+            if let Some(mut conn) = connections.iter_mut().next() {
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+                        action: 1,
+                        uav_id: uid,
+                    }),
+                );
+            }
         }
         let entries = build_uav_selector_entries(&world_state, uav.carries_rq20_puma);
         let keep_sel = uav
@@ -3324,7 +3155,6 @@ pub(crate) fn poll_uav_controls(
             uav.tablet_orbit_radius_m,
             uav.tablet_terminal_mode,
             uav.place_target_next,
-            uav.opened_from_launcher_id.is_some(),
             selected_launcher,
             ppos,
             uav.carries_rq20_puma,
@@ -3712,7 +3542,6 @@ pub(crate) fn poll_uav_controls(
             && Some(rec.owner_entity_id) == owner
             && !uav.is_live_feed()
             && !uav.tablet_open
-            && !uav.launcher_panel_open
             && cursor_grabbed
             && !keys.just_pressed(KeyCode::Escape)
         {
@@ -3720,6 +3549,8 @@ pub(crate) fn poll_uav_controls(
             if t < 1. {
                 uav.camera_press = Some((id, t));
             } else {
+                uav.zoom_index = 0;
+                uav.target_zoom = 1.0;
                 uav.gimbal_yaw_rad = rec.gimbal_yaw_rad;
                 uav.gimbal_pitch_rad = rec.gimbal_pitch_rad;
                 // Telemetry confirms entry. A rejected request must not leave a phantom camera.
@@ -3772,6 +3603,8 @@ pub(crate) fn poll_uav_controls(
                     }),
                 );
                 uav.live_feed_uav_id = Some(first_id);
+                uav.zoom_index = 0;
+                uav.target_zoom = 1.0;
                 uav.gimbal_yaw_rad = rec.gimbal_yaw_rad;
                 uav.gimbal_pitch_rad = rec.gimbal_pitch_rad;
             }
@@ -3825,6 +3658,7 @@ pub(crate) fn poll_uav_controls(
     if uav.predictor.uav_id != Some(active.uav_id) {
         // Reset per-feed sensor/mode flags on every UAV switch so `,`/`.` cycling never leaks stale zoom/FLIR/nadir.
         uav.zoom_index = 0;
+        uav.target_zoom = 1.0;
         uav.flir_active = false;
         uav.nadir_active = false;
         uav.ground_lock = false;
@@ -3877,7 +3711,7 @@ pub(crate) fn poll_uav_controls(
         }
     }
 
-    // Zoom (`Z` cycles presets; scroll wheel clamps cleanly without wrapping) / FPV cam tilt (held PgUp/PgDn).
+    // Zoom (continuous wheel, motorized `=`/`-`, `Z` quick preset glide) / FPV cam tilt (held PgUp/PgDn).
     if kind == UavCameraKind::FpvQuad {
         if keys.pressed(KeyCode::PageUp) {
             uav.cam_tilt_deg = (uav.cam_tilt_deg + 50.0 * dt).clamp(-15.0, 55.0);
@@ -3886,17 +3720,30 @@ pub(crate) fn poll_uav_controls(
             uav.cam_tilt_deg = (uav.cam_tilt_deg - 50.0 * dt).clamp(-15.0, 55.0);
         }
     } else {
-        let max_idx = kind.zoom_levels().len().saturating_sub(1) as u8;
-        if keys.just_pressed(KeyCode::KeyZ) {
-            uav.zoom_index = if uav.zoom_index >= max_idx {
-                0
-            } else {
-                uav.zoom_index + 1
-            };
-        } else if wheel_y > 0.1 && uav.zoom_index < max_idx {
-            uav.zoom_index += 1;
-        } else if wheel_y < -0.1 && uav.zoom_index > 0 {
-            uav.zoom_index -= 1;
+        let max_z = kind.max_zoom();
+        if max_z > 1.0 {
+            let mut next_zoom = uav.current_zoom(kind);
+            let mut changed = false;
+            if keys.just_pressed(KeyCode::KeyZ) {
+                next_zoom = kind.next_zoom_preset(next_zoom);
+                changed = true;
+            }
+            if wheel_y.abs() > 1e-3 {
+                next_zoom =
+                    (next_zoom * 1.22_f32.powf(wheel_y.clamp(-3.0, 3.0))).clamp(1.0, max_z);
+                changed = true;
+            }
+            let zoom_in = keys.pressed(KeyCode::Equal) || keys.pressed(KeyCode::NumpadAdd);
+            let zoom_out = keys.pressed(KeyCode::Minus) || keys.pressed(KeyCode::NumpadSubtract);
+            let dir = f32::from(zoom_in) - f32::from(zoom_out);
+            if dir != 0.0 && dt > 0.0 {
+                next_zoom = (next_zoom * (dir * 1.85 * dt).exp()).clamp(1.0, max_z);
+                changed = true;
+            }
+            if changed {
+                uav.target_zoom = next_zoom;
+                uav.zoom_index = kind.nearest_zoom_index(next_zoom);
+            }
         }
     }
 
@@ -3981,7 +3828,7 @@ pub(crate) fn poll_uav_controls(
             uav.stick_pitch = uav.predictor.right_stick_y();
         }
         UavCameraKind::MavicGimbal => {
-            let zoom = uav.current_zoom(kind);
+            let zoom = uav.live_zoom(active.uav_id, kind);
             let nadir = uav.nadir_active;
             uav.predictor
                 .consume_mavic_mouse_delta(dx_deg, dy_deg, zoom, nadir);
@@ -4037,7 +3884,7 @@ pub(crate) fn poll_uav_controls(
                 uav.gimbal_pitch_rad = active.gimbal_pitch_rad.clamp(-1.55, 0.175);
                 uav.cam_tilt_deg = uav.gimbal_pitch_rad.to_degrees();
             } else if !uav.ground_lock && (dx_deg.abs() > 1e-5 || dy_deg.abs() > 1e-5) {
-                let sens_rad = (1.0 / uav.current_zoom(kind).max(1.0)).to_radians();
+                let sens_rad = (1.0 / uav.live_zoom(active.uav_id, kind).max(1.0)).to_radians();
                 uav.gimbal_yaw_rad =
                     FpvFlightPredictor::wrap_angle_rad(uav.gimbal_yaw_rad - dx_deg * sens_rad);
                 uav.gimbal_pitch_rad = (uav.gimbal_pitch_rad - dy_deg * sens_rad).clamp(-1.55, 0.175);
@@ -4336,11 +4183,7 @@ pub fn sync_uav_render_fx(
     mut hud_vis: Option<ResMut<HudVisibility>>,
     mut owned_uav_fx: Local<bool>,
 ) {
-    if uav.is_live_feed()
-        || uav.tablet_open
-        || uav.launcher_panel_open
-        || gear_ui.bench.is_some()
-    {
+    if uav.is_live_feed() || uav.tablet_open || gear_ui.bench.is_some() {
         if uav.is_live_feed() {
             let tel = active_uav_telemetry(&world_state, &uav);
             render_cfg.uav_signal_noise = compute_uav_signal_noise(tel, uav.impact_static_s);
@@ -4636,6 +4479,31 @@ mod tests {
         st.zoom_index = 3;
         assert!((st.current_zoom(UavCameraKind::MavicGimbal) - 28.0).abs() < 0.01);
         assert_eq!(st.current_fov_deg(UavCameraKind::MavicGimbal), 62.0 / 28.0);
+
+        // Continuous target_zoom overrides discrete index and clamps to kind.max_zoom().
+        st.target_zoom = 6.5;
+        assert!((st.current_zoom(UavCameraKind::MavicGimbal) - 6.5).abs() < 1e-4);
+        assert!((st.current_zoom(UavCameraKind::LancetNose) - 4.0).abs() < 1e-4);
+        assert_eq!(st.current_zoom(UavCameraKind::FpvQuad), 1.0);
+
+        // Quick preset cycling (`Z`) jumps to next preset strictly above target_zoom * 1.05 or wraps.
+        assert_eq!(UavCameraKind::MavicGimbal.next_zoom_preset(1.0), 4.0);
+        assert_eq!(UavCameraKind::MavicGimbal.next_zoom_preset(3.9), 12.0);
+        assert_eq!(UavCameraKind::MavicGimbal.next_zoom_preset(28.0), 1.0);
+        assert_eq!(UavCameraKind::PumaGimbal.next_zoom_preset(8.0), 16.0);
+        assert_eq!(UavCameraKind::PumaGimbal.next_zoom_preset(16.0), 1.0);
+        assert_eq!(UavCameraKind::LancetNose.next_zoom_preset(2.0), 4.0);
+        assert_eq!(UavCameraKind::LancetNose.next_zoom_preset(4.0), 1.0);
+
+        // Live zoom reads smoothed lens FOV instead of snapping immediately to target_zoom.
+        st.lens.advance(42, 62.0, 0.0, 0.016);
+        st.lens.advance(42, 62.0 / 12.0, 0.0, 0.016);
+        let live = st.live_zoom(42, UavCameraKind::MavicGimbal);
+        assert!(live > 1.05 && live < 12.0, "expected smoothed live zoom, got {live}");
+
+        st.detach_feed();
+        assert_eq!(st.target_zoom, 1.0);
+        assert_eq!(st.zoom_index, 0);
     }
 
     #[test]
@@ -4660,7 +4528,6 @@ mod tests {
             120.0,
             0,
             false,
-            false,
             None,
             [0.0; 3],
             false,
@@ -4682,7 +4549,6 @@ mod tests {
             75.0,
             90.0,
             1,
-            false,
             false,
             None,
             [0.0; 3],
@@ -4839,7 +4705,6 @@ mod tests {
             120.0,
             0,
             false,
-            false,
             Some(&empty_launcher),
             [0.0, -60.0, 2.0],
             false,
@@ -4851,11 +4716,18 @@ mod tests {
             .expect("empty launcher must show clickable ReloadLauncher button");
         assert!(reload_btn.enabled);
         assert_eq!(reload_btn.label, "ЗАРЯДИТЬ БПЛА [R]");
+        let pack_empty = btns_empty
+            .iter()
+            .find(|b| b.action == UavTabletAction::PackUpLauncher)
+            .expect("nearby empty launcher must expose PackUpLauncher button");
+        assert!(pack_empty.enabled);
+        assert_eq!(pack_empty.label, "[СВЕРНУТЬ]");
         let launch_btn = btns_empty
             .iter()
             .find(|b| b.action == UavTabletAction::PrimaryLaunchOrDive)
             .expect("launch button");
         assert!(reload_btn.rect.y + reload_btn.rect.h < launch_btn.rect.y);
+        assert!(pack_empty.rect.y + pack_empty.rect.h < launch_btn.rect.y);
 
         let (_, btns_armed) = build_uav_tablet_layout(
             1080.0,
@@ -4869,7 +4741,6 @@ mod tests {
             120.0,
             0,
             false,
-            false,
             Some(&armed_launcher),
             [0.0, -60.0, 2.0],
             false,
@@ -4879,6 +4750,51 @@ mod tests {
                 .iter()
                 .any(|b| b.action == UavTabletAction::ReloadLauncher)
         );
+        assert!(
+            btns_armed
+                .iter()
+                .any(|b| b.action == UavTabletAction::PackUpLauncher && b.enabled)
+        );
+
+        // Beyond 5 m or while firing/reloading, PackUpLauncher must stay hidden.
+        let (_, btns_far) = build_uav_tablet_layout(
+            1080.0,
+            &[],
+            Some(UavTabletSelection::Launcher(7)),
+            prof,
+            &[],
+            None,
+            None,
+            70.0,
+            120.0,
+            0,
+            false,
+            Some(&armed_launcher),
+            [0.0, -60.0, 8.0],
+            false,
+        );
+        assert!(
+            !btns_far
+                .iter()
+                .any(|b| b.action == UavTabletAction::PackUpLauncher)
+        );
+
+        // Pressing `E` on a launcher opens the UAV tablet directly centered on launcher.pos.
+        let mut world = Sector0ClientWorldState::default();
+        world.uav_launchers.insert(7, armed_launcher.clone());
+        let mut st = UavControlState {
+            tablet_cam_alt_m: 310.0,
+            tablet_cam_yaw_deg: 45.0,
+            ..Default::default()
+        };
+        open_uav_tablet_for_launcher(&mut st, &armed_launcher, &world);
+        assert!(st.tablet_open);
+        assert_eq!(st.tablet_selection, Some(UavTabletSelection::Launcher(7)));
+        assert_eq!(st.active_launcher_id, Some(7));
+        assert_eq!(st.tablet_center_x, armed_launcher.pos[0]);
+        assert_eq!(st.tablet_center_z, armed_launcher.pos[2]);
+        assert_eq!(st.tablet_cam_alt_m, UAV_TABLET_ALT_DEFAULT_M);
+        assert_eq!(st.tablet_cam_yaw_deg, 180.0);
     }
 
     #[test]

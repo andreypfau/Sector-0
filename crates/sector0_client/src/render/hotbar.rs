@@ -1,6 +1,7 @@
 //! Shared physical-pixel layout, reveal animation and native inventory models.
-use super::{ExtractedHudState, HotbarSlotVisual};
+use super::{ExtractedHudState, HotbarSlotVisual, HudBatch};
 use crate::menu::{HotbarMode, Sector0MenuState};
+use crate::tactical::UiRect;
 use crate::tactical::gear_ui::GearPanelKind;
 use bevy::prelude::*;
 use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
@@ -118,7 +119,6 @@ impl FootHud {
             || t.uav_live.is_some()
             || t.uav_impact_static
             || t.uav_tablet_open
-            || t.uav_launcher_open
             || t.arty_open
             || t.bench.is_some()
             || t.gear_panel != GearPanelKind::None
@@ -185,6 +185,213 @@ impl FootHud {
             }
         }
         Some(hud)
+    }
+}
+
+/// Compact interactive 9-slot hotbar dock kept visible at the bottom of `Backpack` (`B`),
+/// `PlateCarrier` (`G`), and Medical Inspect (`` ` ``) modals without showing compass/XYZ/vitals.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ModalHotbarDock {
+    pub gui_scale: u32,
+    native: Vec<GuiVertex>,
+}
+
+impl ModalHotbarDock {
+    pub(super) fn extract(
+        main: &World,
+        st: &mut ExtractedHudState,
+        position: [f64; 3],
+    ) -> Option<Self> {
+        let t = &st.tactical;
+        let dock_modal = st.infantry_med_inspect_open
+            || matches!(
+                t.gear_panel,
+                GearPanelKind::Backpack | GearPanelKind::PlateCarrier
+            );
+        if !dock_modal
+            || st.is_spectator
+            || main
+                .get_resource::<ScreenStack>()
+                .is_some_and(|s| !s.is_empty())
+            || t.uav_live.is_some()
+            || t.uav_impact_static
+            || t.uav_tablet_open
+            || t.arty_open
+            || t.bench.is_some()
+            || t.radio_panel_open
+            || t.ew_panel_open
+            || !position.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let gui = main.get_resource::<mcrs_minecraft_gui_scene::GuiSize>();
+        let gui_scale = gui.map_or(1, |g| g.scale.max(1));
+        let mut dock = Self {
+            gui_scale,
+            native: Vec::new(),
+        };
+        if let (Some(gui), Some(meshes)) = (gui, main.get_resource::<IconMeshes>()) {
+            let scale = gui_scale as f32;
+            let size = main
+                .try_query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
+                .and_then(|mut q| q.single(main).ok())
+                .map_or(
+                    Vec2::new(gui.width as f32, gui.height as f32) * scale,
+                    |w| Vec2::new(w.physical_width() as f32, w.physical_height() as f32),
+                );
+            let rects = modal_hotbar_slot_rects(size.x, size.y, gui_scale);
+            for (i, slot) in st.hotbar_slots.iter_mut().enumerate() {
+                let Some(slot) = slot else { continue };
+                let Some(icon) = slot.native else { continue };
+                let r = rects[i];
+                let center = Vec2::new(r.x + r.w * 0.5, r.y + r.h * 0.5);
+                let symbol = (r.w * 0.66).round().max(1.0);
+                let start = dock.native.len();
+                for layer in icon.icon.layers() {
+                    for quad in meshes.get(layer.model).into_iter().flatten() {
+                        let [a, b, c, d] = quad.tinted(&layer.tints).map(|mut v| {
+                            let [x, y, z] = v.pos;
+                            let xy =
+                                (center + (Vec2::new(x, y) - Vec2::splat(8.)) * (symbol / 16.))
+                                    / scale;
+                            v.pos = [xy.x, xy.y, z];
+                            v
+                        });
+                        dock.native.extend([a, b, c, a, c, d]);
+                    }
+                }
+                if dock.native.len() == start {
+                    slot.native = None;
+                }
+            }
+        } else {
+            for slot in st.hotbar_slots.iter_mut().flatten() {
+                slot.native = None;
+            }
+        }
+        Some(dock)
+    }
+}
+
+/// Shared physical-pixel slot rectangles for the interactive 9-slot modal hotbar dock.
+#[must_use]
+pub(crate) fn modal_hotbar_slot_rects(w: f32, h: f32, gui_scale: u32) -> [UiRect; 9] {
+    let unit = (h / 720.0).min(w / 960.0).clamp(0.65, 2.5);
+    let gap = (4.0 * unit).round().max(2.0);
+    let pad = (6.0 * unit).round().max(3.0);
+    let max_slot = ((w - 2.0 * (pad + 4.0) - 8.0 * gap) / 9.0)
+        .floor()
+        .max(18.0);
+    let cell = (46.0 * unit)
+        .max(16.0 * gui_scale.max(1) as f32)
+        .min(0.082 * h)
+        .min(max_slot)
+        .floor()
+        .max(18.0);
+    let total_w = 9.0 * cell + 8.0 * gap;
+    let x0 = ((w - total_w) * 0.5)
+        .round()
+        .clamp(pad, (w - total_w - pad).max(pad));
+    let y0 = (h - cell - (14.0 * unit).round().max(pad + 2.0))
+        .round()
+        .clamp(pad, (h - cell - pad).max(pad));
+    std::array::from_fn(|i| UiRect::new(x0 + i as f32 * (cell + gap), y0, cell, cell))
+}
+
+/// Draws the frosted-glass 9-slot interactive hotbar dock at the bottom of `B`/`G`/`` ` `` modals.
+pub(super) fn draw_modal_hotbar_dock(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) {
+    let gui_scale = st.modal_hotbar.as_ref().map_or(1, |m| m.gui_scale);
+    let unit = (h / 720.0).min(w / 960.0).clamp(0.65, 2.5);
+    let pad = (6.0 * unit).round().max(3.0);
+    let rects = modal_hotbar_slot_rects(w, h, gui_scale);
+    let first = rects[0];
+    let last = rects[8];
+    let dock_x = (first.x - pad).clamp(0.0, w);
+    let dock_y = (first.y - pad).clamp(0.0, h);
+    let dock_w = (last.x + last.w + pad - dock_x).clamp(0.0, (w - dock_x).max(0.0));
+    let dock_h = (first.h + 2.0 * pad).clamp(0.0, (h - dock_y).max(0.0));
+
+    b.ui_panel(
+        dock_x,
+        dock_y,
+        dock_w,
+        dock_h,
+        -(5.0 * unit),
+        [0.080, 0.096, 0.068, 0.80],
+        [0.54, 0.59, 0.42, 0.84],
+        true,
+        w,
+        h,
+    );
+
+    let line = unit.round().max(1.0);
+    let digit_scale = (1.15 * first.w / 44.0).clamp(0.9, 2.0);
+    let ivory = [0.96, 0.95, 0.88, 1.0];
+    let muted = [0.76, 0.80, 0.70, 0.90];
+    let amber = [0.96, 0.76, 0.30, 1.0];
+
+    for (i, r) in rects.into_iter().enumerate() {
+        let active = usize::from(st.selected_hotbar_slot) == i;
+        let corner = (3.5 * unit).min(r.w * 0.22);
+        let (top_col, bot_col, border_col, bw) = if active {
+            (
+                [0.245, 0.268, 0.155, 0.92],
+                [0.155, 0.172, 0.098, 0.94],
+                amber,
+                (1.5 * unit).clamp(1.2, 2.4),
+            )
+        } else {
+            (
+                [0.062, 0.075, 0.056, 0.78],
+                [0.045, 0.055, 0.042, 0.84],
+                [0.44, 0.49, 0.36, 0.62],
+                1.0,
+            )
+        };
+        b.sdf_rect_grad(r.x, r.y, r.w, r.h, corner, top_col, bot_col);
+        b.sdf_border(r.x, r.y, r.w, r.h, corner, bw, border_col);
+
+        if let Some(slot) = &st.hotbar_slots[i] {
+            if let Some(native) = &slot.native {
+                if let Some(wear) = native.overlay.durability.filter(|d| d.max_damage > 0) {
+                    let ratio = (1.0 - wear.damage as f32 / wear.max_damage as f32).clamp(0.0, 1.0);
+                    b.rect(
+                        r.x + r.w * 0.15,
+                        r.y + r.h - 4.0 * line,
+                        r.w * 0.70 * ratio,
+                        2.0 * line,
+                        [1.0 - ratio, ratio, 0.19, 1.0],
+                    );
+                }
+            } else {
+                let icon_sz = (r.w * 0.68).round().max(1.0);
+                b.item_icon(
+                    &slot.item_id,
+                    r.x + (r.w - icon_sz) * 0.5,
+                    r.y + (r.h - icon_sz) * 0.5,
+                    icon_sz,
+                    1.0,
+                );
+            }
+            if let Some(qty) = slot.quantity() {
+                let text = qty.to_string();
+                let sc = digit_scale.min((r.w - 4.0 * line).max(1.0) / (text.len() as f32 * 6.0));
+                b.text_shadow(
+                    (r.x + r.w - 2.0 * line - text.len() as f32 * 6.0 * sc).round(),
+                    (r.y + r.h - 2.0 * line - 7.0 * sc).round(),
+                    sc,
+                    &text,
+                    ivory,
+                );
+            }
+        }
+        b.text_shadow(
+            (r.x + 3.0 * line).round(),
+            (r.y + 2.0 * line).round(),
+            digit_scale,
+            &(i + 1).to_string(),
+            if active { amber } else { muted },
+        );
     }
 }
 
@@ -340,14 +547,18 @@ pub(super) fn append_native(
         batch.draws.pop();
         batch.vertices.truncate(draw.range.start as usize);
     }
-    let Some(hud) = &hud.0.foot else {
+    let (gui_scale, native) = if let Some(hud) = &hud.0.foot {
+        (hud.gui_scale, hud.native.as_slice())
+    } else if let Some(dock) = &hud.0.modal_hotbar {
+        (dock.gui_scale, dock.native.as_slice())
+    } else {
         return;
     };
-    if hud.native.is_empty() || batch.scale != hud.gui_scale {
+    if native.is_empty() || batch.scale != gui_scale {
         return;
     }
     let start = batch.vertices.len() as u32;
-    batch.vertices.extend_from_slice(&hud.native);
+    batch.vertices.extend_from_slice(native);
     let end = batch.vertices.len() as u32;
     let draw = GuiDraw {
         range: start..end,
@@ -602,6 +813,54 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn modal_hotbar_dock_stays_live_for_backpack_plate_carrier_and_med_inspect() {
+        let world = World::new();
+        let mut st = ExtractedHudState::default();
+        let sample_icon = crate::item_pack::ICONS.first().map_or("ak12", |(id, _)| *id);
+        st.hotbar_slots[0] = Some(HotbarSlotVisual {
+            item_id: sample_icon.into(),
+            count: 3,
+            ..default()
+        });
+        st.selected_hotbar_slot = 0;
+
+        assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_none());
+
+        st.tactical.gear_panel = GearPanelKind::Backpack;
+        assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_some());
+        assert!(st.hotbar_slots[0].is_some());
+
+        st.tactical.gear_panel = GearPanelKind::PlateCarrier;
+        assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_some());
+
+        st.tactical.gear_panel = GearPanelKind::WeaponCustomize;
+        assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_none());
+
+        st.tactical.gear_panel = GearPanelKind::None;
+        st.infantry_med_inspect_open = true;
+        st.modal_hotbar = ModalHotbarDock::extract(&world, &mut st, [0.; 3]);
+        assert!(st.modal_hotbar.is_some());
+
+        for (w, h) in [(320.0, 240.0), (1280.0, 720.0), (3840.0, 2160.0)] {
+            let mut b = HudBatch::new();
+            draw_modal_hotbar_dock(&mut b, &st, w, h);
+            assert!(b.verts.iter().any(|v| v.mode == 14.0));
+            assert!(b.verts.iter().any(|v| v.mode == 9.0));
+            assert!(
+                b.verts.iter().all(|v| {
+                    v.pos_px[0].is_finite()
+                        && v.pos_px[1].is_finite()
+                        && v.pos_px[0] >= 0.0
+                        && v.pos_px[0] <= w
+                        && v.pos_px[1] >= 0.0
+                        && v.pos_px[1] <= h
+                }),
+                "out-of-bounds modal hotbar dock vertex at {w}x{h}"
+            );
         }
     }
 }

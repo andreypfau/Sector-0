@@ -1524,7 +1524,6 @@ pub fn poll_artillery_controls(
     if screen_open
         || guard.uav.is_live_feed()
         || guard.uav.tablet_open
-        || guard.uav.launcher_panel_open
         || guard.radio.radio_panel_open
         || guard.radio.ew_panel_open
         || guard.gear_ui.is_open()

@@ -735,6 +735,8 @@ pub(super) struct MedicalBody<'a> {
     pub zones: &'a [DetailedZoneEntry; 7],
     pub life_state: LifeStateKind,
     pub limp_mode: u8,
+    pub selected_zone: Option<usize>,
+    pub hovered_zone: Option<usize>,
 }
 
 impl<'a> From<&'a MedicalDetailedStateMsg> for MedicalBody<'a> {
@@ -743,6 +745,8 @@ impl<'a> From<&'a MedicalDetailedStateMsg> for MedicalBody<'a> {
             zones: &det.zones,
             life_state: det.life_state,
             limp_mode: det.limp_mode,
+            selected_zone: None,
+            hovered_zone: None,
         }
     }
 }
@@ -797,7 +801,7 @@ fn emit_medical_body_geometry(
         ),
     ];
 
-    for (zone_kind, base_center, full_size) in defs {
+    for (zone_idx, (zone_kind, base_center, full_size)) in defs.into_iter().enumerate() {
         let entry = det
             .zones
             .iter()
@@ -811,7 +815,9 @@ fn emit_medical_body_geometry(
                 dressings_mask: 0,
                 wounds: Vec::new(),
             });
-        let (core_opt, rim_lin, shell_lin) = medical_zone_colors(&entry, time_s);
+        let (core_opt, mut rim_lin, mut shell_lin) = medical_zone_colors(&entry, time_s);
+        let is_selected = det.selected_zone == Some(zone_idx);
+        let is_hovered = det.hovered_zone == Some(zone_idx);
         let half = full_size * 0.5;
 
         let mut center = base_center;
@@ -842,8 +848,36 @@ fn emit_medical_body_geometry(
             let core_half = Vec3::new(half.x * 0.78, half.y * 0.84, half.z * 0.78);
             push_obb(opaque_verts, xform, core_half, core_lin, 0.0);
         }
-        // Pass 1: Inverted-hull silhouette rim (+0.024 healthy, +0.042 injured).
-        let pad = if core_opt.is_some() { 0.042 } else { 0.024 };
+        // Pass 1: Inverted-hull silhouette rim (+0.024 healthy, +0.042 injured, boosted on selection/hover).
+        let mut pad: f32 = if core_opt.is_some() { 0.042 } else { 0.024 };
+        if is_selected {
+            let pulse = 0.78 + 0.22 * (time_s * 6.0).sin().abs();
+            let sel_rim_srgb = if is_hovered {
+                [1.0, (0.90 * pulse).min(1.0), (0.48 * pulse).min(1.0), 0.99]
+            } else {
+                [1.0 * pulse, 0.80 * pulse, 0.26 * pulse, 0.96]
+            };
+            let sel_shell_lin = srgb_to_lin([0.98, 0.86, 0.44, 0.62]);
+            rim_lin = srgb_to_lin(sel_rim_srgb);
+            shell_lin = [
+                shell_lin[0] + (sel_shell_lin[0] - shell_lin[0]) * 0.52,
+                shell_lin[1] + (sel_shell_lin[1] - shell_lin[1]) * 0.52,
+                shell_lin[2] + (sel_shell_lin[2] - shell_lin[2]) * 0.52,
+                0.62,
+            ];
+            pad = pad.max(0.050);
+        } else if is_hovered {
+            let hov_rim_srgb = [0.76, 0.98, 1.0, 0.94];
+            let hov_shell_lin = srgb_to_lin([0.72, 0.95, 1.0, 0.54]);
+            rim_lin = srgb_to_lin(hov_rim_srgb);
+            shell_lin = [
+                shell_lin[0] + (hov_shell_lin[0] - shell_lin[0]) * 0.42,
+                shell_lin[1] + (hov_shell_lin[1] - shell_lin[1]) * 0.42,
+                shell_lin[2] + (hov_shell_lin[2] - shell_lin[2]) * 0.42,
+                0.54,
+            ];
+            pad = pad.max(0.044);
+        }
         push_obb(outline_verts, xform, half + Vec3::splat(pad), rim_lin, 1.0);
         // Pass 2: Translucent Fresnel exterior body shell (unlit=2.0 invokes Java Fresnel shader).
         push_obb(shell_verts, xform, half, shell_lin, 2.0);

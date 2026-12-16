@@ -86,11 +86,163 @@ impl ActiveParkourAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToastKind {
+    #[default]
+    Info,
+    Mode,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ToastIcon {
+    #[default]
+    None,
+    Ammo,
+    FireMode,
+    Nvg,
+    Bipod,
+    Medical,
+    Radio,
+    Warning,
+}
+
 #[derive(Clone, Debug)]
 pub struct DiegeticToast {
     pub text: String,
     pub color: [f32; 4],
+    pub kind: ToastKind,
+    pub icon: ToastIcon,
     pub remaining_s: f32,
+    pub duration_s: f32,
+    pub age_s: f32,
+    pub repeat_count: u16,
+    pub pulse_t: f32,
+}
+
+/// Shared DPI-aware layout for the medical inspection modal (`` ` ``), used identically by
+/// `infantry/control.rs` (mouse hit-testing) and `render/hud_2d.rs` (rendering).
+#[derive(Clone, Copy, Debug)]
+pub struct MedInspectLayout {
+    pub scale: f32,
+    pub panel: [f32; 4],              // [x, y, w, h]
+    pub pip: [f32; 4],                // 3D mannequin PiP rect
+    pub zone_rows: [[f32; 4]; 7],     // 7 clickable zone cards
+    pub pip_zone_rects: [[f32; 4]; 7], // 7 clickable limb boxes on 3D mannequin
+    pub vitals: [f32; 4],             // vitals strip under mannequin
+    pub held_strip: [f32; 4],         // bottom held med-item bar
+}
+
+#[must_use]
+pub fn compute_med_inspect_layout(w: f32, h: f32) -> MedInspectLayout {
+    let vw = if w.is_finite() { w.max(16.0) } else { 1280.0 };
+    let vh = if h.is_finite() { h.max(16.0) } else { 720.0 };
+    let base_w = 576.0_f32;
+    let base_h = 376.0_f32;
+    let margin = (vh * 0.02).clamp(4.0, 12.0);
+    let hotbar_reserve = (vh * 0.115).clamp(24.0, 88.0).min((vh - 24.0).max(0.0));
+    let avail_w = (vw - margin * 2.0).max(16.0);
+    let avail_h = (vh - hotbar_reserve - margin * 2.0).max(16.0);
+    let dpi = (vh / 720.0).clamp(0.70, 1.55);
+    let fit = (avail_w / base_w).min(avail_h / base_h);
+    let scale = dpi.min(fit).max(0.05);
+
+    let pw = (base_w * scale).min(avail_w).max(16.0);
+    let ph = (base_h * scale).min(avail_h).max(16.0);
+    let px = ((vw - pw) * 0.5).clamp(0.0, (vw - pw).max(0.0));
+    let py = (margin + (avail_h - ph) * 0.5).clamp(0.0, (vh - ph).max(0.0));
+    let panel = [px, py, pw, ph];
+
+    let pad = (12.0 * scale).min(pw * 0.08).min(ph * 0.08);
+    let header_h = (34.0 * scale).min(ph * 0.18);
+    let held_h = (44.0 * scale).min(ph * 0.18);
+    let held_strip = [
+        px + pad,
+        (py + ph - pad - held_h).max(py + pad),
+        (pw - pad * 2.0).max(1.0),
+        held_h.max(1.0),
+    ];
+
+    let body_y = py + header_h + 4.0 * scale;
+    let body_bot = (held_strip[1] - 8.0 * scale).max(body_y + 14.0);
+    let body_h = (body_bot - body_y).max(14.0);
+    let inner_w = (pw - pad * 2.0).max(16.0);
+    let col_gap = (10.0 * scale).min(inner_w * 0.06);
+    let left_w = ((inner_w - col_gap) * 0.61).max(8.0);
+    let right_x = px + pad + left_w + col_gap;
+    let right_w = (inner_w - left_w - col_gap).max(8.0);
+
+    let row_gap = (4.0 * scale).min(body_h * 0.025);
+    let row_h = ((body_h - row_gap * 6.0) / 7.0).max(1.0);
+    let zone_rows = std::array::from_fn(|i| {
+        [
+            px + pad,
+            body_y + i as f32 * (row_h + row_gap),
+            left_w,
+            row_h,
+        ]
+    });
+
+    let vitals_gap = (6.0 * scale).min(body_h * 0.05);
+    let vitals_h = (body_h * 0.25).clamp(14.0 * scale, 74.0 * scale).min(body_h * 0.35);
+    let pip_avail_h = (body_h - vitals_h - vitals_gap).max(4.0);
+    let pip_aspect = 128.0_f32 / 184.0_f32;
+    let pip_h = pip_avail_h.min(right_w / pip_aspect).max(4.0);
+    let pip_w = (pip_h * pip_aspect).min(right_w).max(4.0);
+    let pip_x = right_x + (right_w - pip_w) * 0.5;
+    let pip_y = body_y + (pip_avail_h - pip_h) * 0.5;
+    let pip = [pip_x, pip_y, pip_w, pip_h];
+
+    // Normalized [u0, v0, uw, vh] boxes matching xray_pip.rs 7-zone 128x184 orthographic projection.
+    const NORM_LIMBS: [[f32; 4]; 7] = [
+        [0.34, 0.05, 0.32, 0.22], // 0: Head
+        [0.33, 0.27, 0.34, 0.19], // 1: Thorax
+        [0.33, 0.46, 0.34, 0.14], // 2: Stomach
+        [0.14, 0.27, 0.19, 0.33], // 3: LeftArm
+        [0.67, 0.27, 0.19, 0.33], // 4: RightArm
+        [0.32, 0.60, 0.18, 0.34], // 5: LeftLeg
+        [0.50, 0.60, 0.18, 0.34], // 6: RightLeg
+    ];
+    let pip_zone_rects = std::array::from_fn(|i| {
+        let [u0, v0, uw, vh_n] = NORM_LIMBS[i];
+        [
+            pip_x + u0 * pip_w,
+            pip_y + v0 * pip_h,
+            (uw * pip_w).max(1.0),
+            (vh_n * pip_h).max(1.0),
+        ]
+    });
+
+    let vitals = [
+        right_x,
+        (body_y + pip_avail_h + vitals_gap).min(body_bot - 1.0),
+        right_w,
+        vitals_h.max(1.0),
+    ];
+
+    MedInspectLayout {
+        scale,
+        panel,
+        pip,
+        zone_rows,
+        pip_zone_rects,
+        vitals,
+        held_strip,
+    }
+}
+
+/// Target camera-space framing `(pos_m, rot_deg)` for each of the 5 weapon customization rails.
+#[must_use]
+pub fn customize_slot_target_pose(slot: u8) -> (Vec3, Vec3) {
+    match slot {
+        0 => (Vec3::new(-0.03, -0.12, -0.46), Vec3::new(-4.0, 40.0, -4.0)),
+        1 => (Vec3::new(0.08, -0.09, -0.52), Vec3::new(2.0, 34.0, -5.0)),
+        2 => (Vec3::new(0.04, -0.05, -0.49), Vec3::new(10.0, 42.0, -14.0)),
+        3 => (Vec3::new(0.05, -0.09, -0.49), Vec3::new(3.0, 52.0, -6.0)),
+        4 => (Vec3::new(-0.02, -0.04, -0.46), Vec3::new(9.0, 46.0, -12.0)),
+        _ => (Vec3::new(-0.04, -0.10, -0.48), Vec3::new(4.0, 44.0, -7.0)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -180,6 +332,16 @@ pub struct InfantryControlState {
     pub customize_open: bool,
     pub customize_blend_01: f32,
     pub customize_slot: u8,
+    pub customize_pose_pos: Vec3,
+    pub customize_pose_pos_vel: Vec3,
+    pub customize_pose_rot: Vec3,
+    pub customize_pose_rot_vel: Vec3,
+    pub customize_orbit_yaw_deg: f32,
+    pub customize_orbit_pitch_deg: f32,
+    pub customize_cursor_parallax: Vec2,
+    pub customize_kick_01: f32,
+    pub customize_preview: Option<(u8, String)>,
+    pub customize_saved_slot: Option<u8>,
     pub recoil: RecoilSolverState,
     pub applied_recoil_pitch_deg: f32,
     pub applied_recoil_yaw_deg: f32,
@@ -241,12 +403,15 @@ pub struct InfantryControlState {
     pub air_space_released: bool,
     pub active_fov_deg: f32,
     pub viewmodel_pose: ViewmodelPose,
-    pub toast: Option<DiegeticToast>,
+    pub toasts: Vec<DiegeticToast>,
     pub med_inspect_open: bool,
     /// (target kind, network id) persists while waiting for the server.
     pub med_inspect_target: Option<(u8, u32)>,
     pub med_selected_zone: usize,
     pub med_zone_explicit: bool,
+    pub med_hovered_zone: Option<usize>,
+    pub med_cursor_px: Option<Vec2>,
+    pub med_panel_open_t: f32,
     pub syringe_held_id: Option<String>,
     /// Selected syringe injection dose in hundredths of ml (`25 | 50 | 75 | 100`, default `50`).
     pub syringe_dose_units: u8,
@@ -358,6 +523,16 @@ impl Default for InfantryControlState {
             customize_open: false,
             customize_blend_01: 0.0,
             customize_slot: 0,
+            customize_pose_pos: Vec3::ZERO,
+            customize_pose_pos_vel: Vec3::ZERO,
+            customize_pose_rot: Vec3::ZERO,
+            customize_pose_rot_vel: Vec3::ZERO,
+            customize_orbit_yaw_deg: 0.0,
+            customize_orbit_pitch_deg: 0.0,
+            customize_cursor_parallax: Vec2::ZERO,
+            customize_kick_01: 0.0,
+            customize_preview: None,
+            customize_saved_slot: None,
             recoil: RecoilSolverState::default(),
             applied_recoil_pitch_deg: 0.0,
             applied_recoil_yaw_deg: 0.0,
@@ -417,11 +592,14 @@ impl Default for InfantryControlState {
             air_space_released: false,
             active_fov_deg: 70.0,
             viewmodel_pose: ViewmodelPose::default(),
-            toast: None,
+            toasts: Vec::new(),
             med_inspect_open: false,
             med_inspect_target: None,
             med_selected_zone: 1,
             med_zone_explicit: false,
+            med_hovered_zone: None,
+            med_cursor_px: None,
+            med_panel_open_t: 0.0,
             syringe_held_id: None,
             syringe_dose_units: 50,
             grenade_pin_pulled: false,
@@ -775,12 +953,249 @@ impl InfantryControlState {
         due
     }
 
-    pub fn show_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
-        self.toast = Some(DiegeticToast {
-            text: text.into(),
+    pub fn trigger_customize_kick(&mut self) {
+        self.customize_kick_01 = 1.0;
+    }
+
+    /// Advances the 2nd-order spring (`omega = 13.0, zeta = 0.88`) for live 3D weapon
+    /// customization framing, subtle cursor parallax (`±2.5 deg`), RMB-drag inspection orbit
+    /// (`±22 deg` yaw / `±14 deg` pitch with smooth return), and tactile equip recoil kick.
+    pub fn step_customize_inspection(
+        &mut self,
+        dt: f32,
+        active: bool,
+        cursor_ndc: Option<Vec2>,
+        rmb_held: bool,
+        mouse_delta_px: Vec2,
+    ) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let target_blend = if active { 1.0 } else { 0.0 };
+        let blend_alpha = 1.0 - (-dt * 10.0).exp();
+        let next_blend = self.customize_blend_01 + (target_blend - self.customize_blend_01) * blend_alpha;
+        self.customize_blend_01 = if next_blend.is_finite() {
+            if !active && next_blend < 1e-4 {
+                0.0
+            } else {
+                next_blend.clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+
+        if self.customize_blend_01 <= 1e-4 && !active {
+            self.customize_pose_pos = Vec3::ZERO;
+            self.customize_pose_pos_vel = Vec3::ZERO;
+            self.customize_pose_rot = Vec3::ZERO;
+            self.customize_pose_rot_vel = Vec3::ZERO;
+            self.customize_orbit_yaw_deg = 0.0;
+            self.customize_orbit_pitch_deg = 0.0;
+            self.customize_cursor_parallax = Vec2::ZERO;
+            self.customize_kick_01 = 0.0;
+            self.customize_preview = None;
+            return;
+        }
+
+        let (target_pos, target_rot) = customize_slot_target_pose(self.customize_slot);
+        if self.customize_pose_pos == Vec3::ZERO && self.customize_pose_rot == Vec3::ZERO {
+            self.customize_pose_pos = target_pos;
+            self.customize_pose_rot = target_rot;
+            self.customize_pose_pos_vel = Vec3::ZERO;
+            self.customize_pose_rot_vel = Vec3::ZERO;
+        } else {
+            const OMEGA: f32 = 13.0;
+            const ZETA: f32 = 0.88;
+            let k = OMEGA * OMEGA;
+            let c = 2.0 * ZETA * OMEGA;
+            let mut rem = dt.min(0.1);
+            while rem > 0.0 {
+                let sub = rem.min(0.01);
+                let acc_p =
+                    -k * (self.customize_pose_pos - target_pos) - c * self.customize_pose_pos_vel;
+                self.customize_pose_pos_vel += acc_p * sub;
+                self.customize_pose_pos += self.customize_pose_pos_vel * sub;
+
+                let acc_r =
+                    -k * (self.customize_pose_rot - target_rot) - c * self.customize_pose_rot_vel;
+                self.customize_pose_rot_vel += acc_r * sub;
+                self.customize_pose_rot += self.customize_pose_rot_vel * sub;
+
+                if !self.customize_pose_pos.is_finite()
+                    || !self.customize_pose_pos_vel.is_finite()
+                    || !self.customize_pose_rot.is_finite()
+                    || !self.customize_pose_rot_vel.is_finite()
+                {
+                    self.customize_pose_pos = target_pos;
+                    self.customize_pose_pos_vel = Vec3::ZERO;
+                    self.customize_pose_rot = target_rot;
+                    self.customize_pose_rot_vel = Vec3::ZERO;
+                    break;
+                }
+                rem -= sub;
+            }
+        }
+
+        let target_parallax = if active {
+            cursor_ndc.map_or(Vec2::ZERO, |ndc| {
+                let x = if ndc.x.is_finite() {
+                    ndc.x.clamp(-1.0, 1.0) * 2.5
+                } else {
+                    0.0
+                };
+                let y = if ndc.y.is_finite() {
+                    -ndc.y.clamp(-1.0, 1.0) * 2.5
+                } else {
+                    0.0
+                };
+                Vec2::new(x, y)
+            })
+        } else {
+            Vec2::ZERO
+        };
+        let par_alpha = 1.0 - (-10.0 * dt).exp();
+        self.customize_cursor_parallax = self
+            .customize_cursor_parallax
+            .lerp(target_parallax, par_alpha)
+            .clamp(Vec2::splat(-2.5), Vec2::splat(2.5));
+        if !self.customize_cursor_parallax.is_finite() {
+            self.customize_cursor_parallax = Vec2::ZERO;
+        }
+
+        if active && rmb_held {
+            let dx = if mouse_delta_px.x.is_finite() {
+                mouse_delta_px.x
+            } else {
+                0.0
+            };
+            let dy = if mouse_delta_px.y.is_finite() {
+                mouse_delta_px.y
+            } else {
+                0.0
+            };
+            self.customize_orbit_yaw_deg =
+                (self.customize_orbit_yaw_deg + dx * 0.16).clamp(-22.0, 22.0);
+            self.customize_orbit_pitch_deg =
+                (self.customize_orbit_pitch_deg + dy * 0.12).clamp(-14.0, 14.0);
+        } else {
+            let decay = (-9.0 * dt).exp();
+            self.customize_orbit_yaw_deg *= decay;
+            self.customize_orbit_pitch_deg *= decay;
+            if !self.customize_orbit_yaw_deg.is_finite()
+                || self.customize_orbit_yaw_deg.abs() < 1e-3
+            {
+                self.customize_orbit_yaw_deg = 0.0;
+            }
+            if !self.customize_orbit_pitch_deg.is_finite()
+                || self.customize_orbit_pitch_deg.abs() < 1e-3
+            {
+                self.customize_orbit_pitch_deg = 0.0;
+            }
+        }
+
+        if self.customize_kick_01.is_finite() && self.customize_kick_01 > 0.0 {
+            self.customize_kick_01 =
+                (self.customize_kick_01 * (-11.0 * dt).exp() - dt * 0.35).max(0.0);
+            if self.customize_kick_01 < 1e-4 {
+                self.customize_kick_01 = 0.0;
+            }
+        } else {
+            self.customize_kick_01 = 0.0;
+        }
+    }
+
+    pub fn push_toast(
+        &mut self,
+        text: impl Into<String>,
+        color: [f32; 4],
+        kind: ToastKind,
+        icon: ToastIcon,
+    ) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        const DURATION_S: f32 = 2.4;
+        if let Some(pos) = self.toasts.iter().position(|t| t.text == text) {
+            let mut existing = self.toasts.remove(pos);
+            existing.color = color;
+            existing.kind = kind;
+            existing.icon = icon;
+            existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.remaining_s = existing.duration_s.max(DURATION_S);
+            existing.pulse_t = 1.0;
+            self.toasts.push(existing);
+            return;
+        }
+        self.toasts.push(DiegeticToast {
+            text,
             color,
-            remaining_s: 2.2,
+            kind,
+            icon,
+            remaining_s: DURATION_S,
+            duration_s: DURATION_S,
+            age_s: 0.0,
+            repeat_count: 1,
+            pulse_t: 0.0,
         });
+        while self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    pub fn show_toast(&mut self, text: impl Into<String>, color: [f32; 4]) {
+        let text = text.into();
+        let upper = text.to_uppercase();
+        let kind = if color[0] >= 0.90 && color[1] <= 0.45 && color[2] <= 0.35 {
+            ToastKind::Danger
+        } else if color[0] >= 0.88 && color[1] >= 0.65 && color[2] <= 0.50 {
+            ToastKind::Warning
+        } else if upper.contains("РЕЖИМ")
+            || upper.contains("ПНВ")
+            || upper.contains("ЛАЗЕР")
+            || upper.contains("ФОНАРЬ")
+            || upper.contains("ТАКТ")
+            || upper.contains("ПОДСВЕТ")
+            || upper.contains("NVG")
+            || upper.contains("MODE")
+        {
+            ToastKind::Mode
+        } else {
+            ToastKind::Info
+        };
+        let icon = if upper.contains("ПНВ") || upper.contains("NVG") {
+            ToastIcon::Nvg
+        } else if upper.contains("РЕЖИМ") || upper.contains("MODE") {
+            ToastIcon::FireMode
+        } else if upper.contains("УПОР") || upper.contains("СОШК") {
+            ToastIcon::Bipod
+        } else if upper.contains("РАЦ") || upper.contains("РЭБ") || upper.contains("ЧАСТОТ") {
+            ToastIcon::Radio
+        } else if upper.contains("МАГАЗИН")
+            || upper.contains("ПАТРОН")
+            || upper.contains("ПАЧК")
+            || upper.contains("ПУСТ")
+            || upper.contains("ПОЛОН")
+            || upper.contains("ПОЛОВИН")
+            || upper.contains("КАЛИБР")
+            || upper.contains("ЩЕЛЧ")
+            || upper.contains("ПЕРЕЗАР")
+        {
+            ToastIcon::Ammo
+        } else if upper.contains("МЕД")
+            || upper.contains("ЛЕЧ")
+            || upper.contains("ЗОН")
+            || upper.contains("ЦЕЛЬ")
+            || upper.contains("ЦЕЛИ")
+            || upper.contains("ВОЗРОЖД")
+        {
+            ToastIcon::Medical
+        } else if matches!(kind, ToastKind::Warning | ToastKind::Danger) {
+            ToastIcon::Warning
+        } else {
+            ToastIcon::None
+        };
+        self.push_toast(text, color, kind, icon);
     }
 
     pub fn stance_eye_offset_target_m(&self) -> f32 {
@@ -1015,22 +1430,22 @@ pub fn compute_ads_duration_s(
 pub fn verbal_mag_fullness(mag_count: u8, mag_cap: u8, chamber_loaded: bool) -> &'static str {
     if mag_cap == 0 || mag_count == 0 {
         return if chamber_loaded {
-            "MAG EMPTY (1 IN CHAMBER)"
+            "МАГАЗИН ПУСТ (1 В ПАТРОННИКЕ)"
         } else {
-            "EMPTY"
+            "МАГАЗИН ПУСТ"
         };
     }
     let ratio = f32::from(mag_count) / f32::from(mag_cap);
     if ratio >= 0.95 {
-        "MAG FULL"
+        "МАГАЗИН ПОЛОН"
     } else if ratio >= 0.65 {
-        "MORE THAN HALF"
+        "БОЛЬШЕ ПОЛОВИНЫ"
     } else if ratio >= 0.40 {
-        "ABOUT HALF"
+        "ОКОЛО ПОЛОВИНЫ"
     } else if ratio >= 0.15 {
-        "LESS THAN HALF"
+        "МЕНЬШЕ ПОЛОВИНЫ"
     } else {
-        "ALMOST EMPTY"
+        "ПОЧТИ ПУСТ"
     }
 }
 
@@ -1494,7 +1909,7 @@ pub fn compute_viewmodel_pose(
     let reload_cycle = reload_state_cycle(reload_state);
     let reloading_active = reload_phase != RELOAD_PHASE_IDLE;
 
-    // Live 3D weapon customization pose: smooth blend into angled in-hand inspection framing the selected slot.
+    // Live 3D weapon customization pose: smooth 2nd-order spring framing + parallax + RMB orbit + kick.
     let cust_raw = if ctrl.customize_blend_01.is_finite() {
         ctrl.customize_blend_01.clamp(0.0, 1.0)
     } else {
@@ -1502,14 +1917,53 @@ pub fn compute_viewmodel_pose(
     };
     if cust_raw > 1e-4 && !reloading_active {
         let cust_t = cust_raw * cust_raw * (3.0 - 2.0 * cust_raw);
-        let (cust_pos, cust_rot) = match ctrl.customize_slot {
-            0 => (Vec3::new(-0.03, -0.12, -0.46), Vec3::new(-4.0, 40.0, -4.0)),
-            1 => (Vec3::new(0.08, -0.09, -0.52), Vec3::new(2.0, 34.0, -5.0)),
-            2 => (Vec3::new(0.04, -0.05, -0.49), Vec3::new(10.0, 42.0, -14.0)),
-            3 => (Vec3::new(0.05, -0.09, -0.49), Vec3::new(3.0, 52.0, -6.0)),
-            4 => (Vec3::new(-0.02, -0.04, -0.46), Vec3::new(9.0, 46.0, -12.0)),
-            _ => (Vec3::new(-0.04, -0.10, -0.48), Vec3::new(4.0, 44.0, -7.0)),
+        let fallback = customize_slot_target_pose(ctrl.customize_slot);
+        let (base_pos, base_rot) =
+            if ctrl.customize_pose_pos == Vec3::ZERO && ctrl.customize_pose_rot == Vec3::ZERO {
+                fallback
+            } else {
+                (
+                    if ctrl.customize_pose_pos.is_finite() {
+                        ctrl.customize_pose_pos
+                    } else {
+                        fallback.0
+                    },
+                    if ctrl.customize_pose_rot.is_finite() {
+                        ctrl.customize_pose_rot
+                    } else {
+                        fallback.1
+                    },
+                )
+            };
+        let par = if ctrl.customize_cursor_parallax.is_finite() {
+            ctrl.customize_cursor_parallax
+                .clamp(Vec2::splat(-2.5), Vec2::splat(2.5))
+        } else {
+            Vec2::ZERO
         };
+        let orb_yaw = if ctrl.customize_orbit_yaw_deg.is_finite() {
+            ctrl.customize_orbit_yaw_deg.clamp(-22.0, 22.0)
+        } else {
+            0.0
+        };
+        let orb_pitch = if ctrl.customize_orbit_pitch_deg.is_finite() {
+            ctrl.customize_orbit_pitch_deg.clamp(-14.0, 14.0)
+        } else {
+            0.0
+        };
+        let kick = if ctrl.customize_kick_01.is_finite() {
+            ctrl.customize_kick_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let kick_sin = (kick * std::f32::consts::PI).sin();
+        let cust_pos = base_pos + Vec3::new(-0.004 * kick_sin, 0.008 * kick_sin, 0.016 * kick_sin);
+        let cust_rot = base_rot
+            + Vec3::new(
+                par.y + orb_pitch + 2.8 * kick_sin,
+                par.x + orb_yaw - 1.6 * kick_sin,
+                -3.2 * kick_sin,
+            );
         pos = pos.lerp(cust_pos, cust_t);
         rot = rot.lerp(cust_rot, cust_t);
     }
@@ -2040,13 +2494,16 @@ mod tests {
 
     #[test]
     fn verbal_mag_fullness_brackets_match_tarkov_bands() {
-        assert_eq!(verbal_mag_fullness(30, 30, true), "MAG FULL");
-        assert_eq!(verbal_mag_fullness(22, 30, true), "MORE THAN HALF");
-        assert_eq!(verbal_mag_fullness(15, 30, true), "ABOUT HALF");
-        assert_eq!(verbal_mag_fullness(8, 30, true), "LESS THAN HALF");
-        assert_eq!(verbal_mag_fullness(2, 30, true), "ALMOST EMPTY");
-        assert_eq!(verbal_mag_fullness(0, 30, true), "MAG EMPTY (1 IN CHAMBER)");
-        assert_eq!(verbal_mag_fullness(0, 30, false), "EMPTY");
+        assert_eq!(verbal_mag_fullness(30, 30, true), "МАГАЗИН ПОЛОН");
+        assert_eq!(verbal_mag_fullness(22, 30, true), "БОЛЬШЕ ПОЛОВИНЫ");
+        assert_eq!(verbal_mag_fullness(15, 30, true), "ОКОЛО ПОЛОВИНЫ");
+        assert_eq!(verbal_mag_fullness(8, 30, true), "МЕНЬШЕ ПОЛОВИНЫ");
+        assert_eq!(verbal_mag_fullness(2, 30, true), "ПОЧТИ ПУСТ");
+        assert_eq!(
+            verbal_mag_fullness(0, 30, true),
+            "МАГАЗИН ПУСТ (1 В ПАТРОННИКЕ)"
+        );
+        assert_eq!(verbal_mag_fullness(0, 30, false), "МАГАЗИН ПУСТ");
     }
 
     #[test]
@@ -2958,5 +3415,88 @@ mod tests {
             pistol.carry_sprint,
             sniper.carry_sprint
         );
+    }
+
+    #[test]
+    fn toast_stack_deduplicates_and_caps_at_three() {
+        let mut inf = InfantryControlState::default();
+        inf.push_toast("ЩЕЛЧОК — ПУСТО", [1.0, 0.35, 0.28, 1.0], ToastKind::Warning, ToastIcon::Ammo);
+        assert_eq!(inf.toasts.len(), 1);
+        assert_eq!(inf.toasts[0].repeat_count, 1);
+        assert_eq!(inf.toasts[0].pulse_t, 0.0);
+
+        inf.push_toast("ЩЕЛЧОК — ПУСТО", [1.0, 0.35, 0.28, 1.0], ToastKind::Warning, ToastIcon::Ammo);
+        assert_eq!(inf.toasts.len(), 1);
+        assert_eq!(inf.toasts[0].repeat_count, 2);
+        assert_eq!(inf.toasts[0].pulse_t, 1.0);
+
+        inf.show_toast("ПНВ: ВКЛ", [0.35, 1.0, 0.55, 1.0]);
+        assert_eq!(inf.toasts.last().unwrap().kind, ToastKind::Mode);
+        assert_eq!(inf.toasts.last().unwrap().icon, ToastIcon::Nvg);
+
+        inf.push_toast("РЕЖИМ: АВТО", [0.95, 0.78, 0.30, 1.0], ToastKind::Mode, ToastIcon::FireMode);
+        inf.push_toast("МАГАЗИН ПОЛОН", [0.92, 0.96, 0.90, 1.0], ToastKind::Info, ToastIcon::Ammo);
+        assert_eq!(inf.toasts.len(), 3);
+        assert_eq!(inf.toasts[0].text, "ПНВ: ВКЛ");
+        assert_eq!(inf.toasts[2].text, "МАГАЗИН ПОЛОН");
+    }
+
+    #[test]
+    fn med_inspect_layout_fits_in_bounds_across_resolutions() {
+        let check_rect = |r: [f32; 4], w: f32, h: f32, label: &str| {
+            assert!(r.iter().all(|v| v.is_finite()), "{label} non-finite at {w}x{h}: {r:?}");
+            assert!(
+                r[2] > 0.0 && r[3] > 0.0,
+                "{label} degenerate at {w}x{h}: {r:?}"
+            );
+            assert!(
+                r[0] >= -0.01 && r[1] >= -0.01 && r[0] + r[2] <= w + 0.01 && r[1] + r[3] <= h + 0.01,
+                "{label} out of bounds at {w}x{h}: {r:?}"
+            );
+        };
+        for (w, h) in [
+            (320.0, 240.0),
+            (640.0, 360.0),
+            (1280.0, 720.0),
+            (1920.0, 1080.0),
+            (2520.0, 1080.0),
+        ] {
+            let l = compute_med_inspect_layout(w, h);
+            assert!(l.scale.is_finite() && l.scale > 0.0);
+            check_rect(l.panel, w, h, "panel");
+            check_rect(l.pip, w, h, "pip");
+            check_rect(l.vitals, w, h, "vitals");
+            check_rect(l.held_strip, w, h, "held_strip");
+            for (i, r) in l.zone_rows.iter().enumerate() {
+                check_rect(*r, w, h, &format!("zone_row[{i}]"));
+            }
+            for (i, r) in l.pip_zone_rects.iter().enumerate() {
+                check_rect(*r, w, h, &format!("pip_zone[{i}]"));
+            }
+        }
+    }
+
+    #[test]
+    fn customize_inspection_spring_orbit_parallax_and_kick_converge() {
+        let mut inf = InfantryControlState::default();
+        inf.customize_open = true;
+        inf.customize_slot = 0;
+        inf.step_customize_inspection(0.016, true, Some(Vec2::new(1.0, -1.0)), true, Vec2::new(500.0, -500.0));
+        assert!((inf.customize_orbit_yaw_deg - 22.0).abs() < 1e-4);
+        assert!((inf.customize_orbit_pitch_deg + 14.0).abs() < 1e-4);
+
+        inf.customize_slot = 3;
+        inf.trigger_customize_kick();
+        assert_eq!(inf.customize_kick_01, 1.0);
+        let (target_pos, target_rot) = customize_slot_target_pose(3);
+        for _ in 0..90 {
+            inf.step_customize_inspection(0.016, true, Some(Vec2::new(1.0, 0.0)), false, Vec2::ZERO);
+        }
+        assert!(inf.customize_pose_pos.distance(target_pos) < 0.002);
+        assert!(inf.customize_pose_rot.distance(target_rot) < 0.15);
+        assert!(inf.customize_orbit_yaw_deg.abs() < 0.05);
+        assert!(inf.customize_orbit_pitch_deg.abs() < 0.05);
+        assert!(inf.customize_cursor_parallax.x > 2.2);
+        assert_eq!(inf.customize_kick_01, 0.0);
     }
 }

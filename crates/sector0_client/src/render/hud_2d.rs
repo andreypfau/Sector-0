@@ -38,7 +38,9 @@ use crate::render::config::OpticsMode;
 use crate::render::post_chain::run_post_chain;
 use crate::render::xray_pip::{XRayPipTargets, has_any_body_injury};
 use crate::tactical::artillery::{ArtilleryMapState, ArtilleryTheme};
-use crate::tactical::gear_ui::{GearUiState, active_backpack, active_local_gear, active_mag_pack};
+use crate::tactical::gear_ui::{
+    GearPanelKind, GearUiState, active_backpack, active_local_gear, active_mag_pack,
+};
 use crate::tactical::hud_draw::{ExtractedTacticalHud, draw_tactical_hud_2d};
 use crate::tactical::radio_ew::RadioEwState;
 use crate::tactical::uav::{
@@ -56,7 +58,11 @@ use crate::vehicle::reticle::{
     project_relative_to_screen,
 };
 
+#[allow(unused_imports)]
+pub(crate) use hotbar::modal_hotbar_slot_rects;
+
 const MAX_HUD_VERTS: usize = 32_768;
+const UI_BLUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const FONT_COLS: usize = 16;
 const FONT_ROWS: usize = 8;
 const CELL_W: usize = 6;
@@ -79,13 +85,13 @@ const CREAM_MUTED: [f32; 4] = [0.76, 0.78, 0.67, 0.94];
 const XRAY_TERRACOTTA: [f32; 4] = [0.90, 0.36, 0.22, 1.0];
 
 #[derive(Clone, Debug, Default)]
-struct HotbarSlotVisual {
-    item_id: String,
-    kind: u16,
-    native: Option<mcrs_minecraft_gui_primitives::SlotIcon>,
-    count: u8,
-    mag_rounds: Option<i32>,
-    med_charges: Option<i32>,
+pub(crate) struct HotbarSlotVisual {
+    pub(crate) item_id: String,
+    pub(crate) kind: u16,
+    pub(crate) native: Option<mcrs_minecraft_gui_primitives::SlotIcon>,
+    pub(crate) count: u8,
+    pub(crate) mag_rounds: Option<i32>,
+    pub(crate) med_charges: Option<i32>,
 }
 
 #[repr(C)]
@@ -102,6 +108,119 @@ pub struct HudVertex {
     pub uv: [f32; 2],
     pub color: [f32; 4],
     pub mode: f32,
+    pub params: [f32; 4],
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PanelAnim {
+    pub open_t: f32,
+    pub closing: bool,
+    pub press_t: f32,
+    pub elapsed_s: f32,
+}
+
+impl Default for PanelAnim {
+    fn default() -> Self {
+        Self {
+            open_t: 1.0,
+            closing: false,
+            press_t: 0.0,
+            elapsed_s: 0.0,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl PanelAnim {
+    pub(crate) const fn closed() -> Self {
+        Self {
+            open_t: 0.0,
+            closing: false,
+            press_t: 0.0,
+            elapsed_s: 0.0,
+        }
+    }
+
+    pub(crate) fn advance(&mut self, open: bool, dt: f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        self.elapsed_s += dt;
+        self.closing = !open && self.open_t > 0.0;
+        if open {
+            self.open_t = (self.open_t + dt / 0.130).min(1.0);
+        } else {
+            self.open_t = (self.open_t - dt / 0.100).max(0.0);
+        }
+        self.press_t = (self.press_t - dt / 0.120).max(0.0);
+    }
+
+    pub(crate) fn trigger_press(&mut self) {
+        self.press_t = 1.0;
+    }
+
+    pub(crate) fn ease_out(&self) -> f32 {
+        let t = self.open_t.clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        1.0 - inv * inv * inv
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        0.95 + 0.05 * self.ease_out()
+    }
+
+    pub(crate) fn offset_y(&self) -> f32 {
+        10.0 * (1.0 - self.ease_out())
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.open_t > 0.005
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Resource, Clone, Debug, Default)]
+pub(crate) struct UiMotionState {
+    pub backpack: PanelAnim,
+    pub plate_carrier: PanelAnim,
+    pub mag_pack: PanelAnim,
+    pub ew_panel: PanelAnim,
+    pub med_inspect: PanelAnim,
+    pub customize: PanelAnim,
+    pub arty_map: PanelAnim,
+    pub uav_tablet: PanelAnim,
+    pub hover_id: Option<u64>,
+    pub hover_t: f32,
+    pub hover_values: std::collections::HashMap<u64, f32>,
+}
+
+#[allow(dead_code)]
+impl UiMotionState {
+    pub(crate) fn smooth_hover(&mut self, active_id: Option<u64>, dt: f32) {
+        let k = 1.0 - (-18.0 * dt.clamp(0.0, 0.1)).exp();
+        if self.hover_id != active_id {
+            self.hover_id = active_id;
+            self.hover_t = active_id
+                .and_then(|id| self.hover_values.get(&id).copied())
+                .unwrap_or(0.0);
+        }
+        if let Some(id) = active_id {
+            self.hover_t += (1.0 - self.hover_t) * k;
+            let entry = self.hover_values.entry(id).or_insert(0.0);
+            *entry += (1.0 - *entry) * k;
+        } else {
+            self.hover_t += (0.0 - self.hover_t) * k;
+        }
+        self.hover_values.retain(|&id, v| {
+            if Some(id) != active_id {
+                *v += (0.0 - *v) * k;
+            }
+            *v > 0.004
+        });
+    }
+
+    pub(crate) fn hover_alpha(&self, id: u64) -> f32 {
+        self.hover_values.get(&id).copied().unwrap_or(0.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,7 +260,7 @@ struct ExtractedHudState {
     hunter_killer_active: bool,
     optic_smoke_veil_s: f32,
     boarding_prompt: Option<String>,
-    infantry_toast: Option<(String, [f32; 4], f32)>,
+    infantry_toasts: Vec<crate::infantry::state::DiegeticToast>,
     infantry_mounted_ads: bool,
     infantry_ads_progress: f32,
     infantry_optic_id: String,
@@ -152,6 +271,8 @@ struct ExtractedHudState {
     infantry_med_inspect_open: bool,
     infantry_med_inspect_waiting: bool,
     infantry_med_selected_zone: usize,
+    infantry_med_hovered_zone: Option<usize>,
+    infantry_med_open_t: f32,
     infantry_med_zone_explicit: bool,
     infantry_syringe_id: Option<String>,
     infantry_syringe_dose: u8,
@@ -159,8 +280,9 @@ struct ExtractedHudState {
     infantry_med_preparing: bool,
     infantry_med_motion: Option<(usize, f32, f32)>,
     foot: Option<hotbar::FootHud>,
-    hotbar_slots: [Option<HotbarSlotVisual>; 9],
-    selected_hotbar_slot: u8,
+    modal_hotbar: Option<hotbar::ModalHotbarDock>,
+    pub(crate) hotbar_slots: [Option<HotbarSlotVisual>; 9],
+    pub(crate) selected_hotbar_slot: u8,
     player_connected: bool,
     is_spectator: bool,
     latest_xray_hit: Option<(XRayHitMsg, f32)>,
@@ -192,7 +314,7 @@ impl Default for ExtractedHudState {
             hunter_killer_active: false,
             optic_smoke_veil_s: 0.0,
             boarding_prompt: None,
-            infantry_toast: None,
+            infantry_toasts: Vec::new(),
             infantry_mounted_ads: false,
             infantry_ads_progress: 0.0,
             infantry_optic_id: String::new(),
@@ -203,6 +325,8 @@ impl Default for ExtractedHudState {
             infantry_med_inspect_open: false,
             infantry_med_inspect_waiting: false,
             infantry_med_selected_zone: 1,
+            infantry_med_hovered_zone: None,
+            infantry_med_open_t: 1.0,
             infantry_med_zone_explicit: false,
             infantry_syringe_id: None,
             infantry_syringe_dose: 50,
@@ -210,6 +334,7 @@ impl Default for ExtractedHudState {
             infantry_med_preparing: false,
             infantry_med_motion: None,
             foot: None,
+            modal_hotbar: None,
             hotbar_slots: std::array::from_fn(|_| None),
             selected_hotbar_slot: 0,
             player_connected: false,
@@ -233,6 +358,10 @@ impl ExtractedHudRes {
         if st.seated_vehicle.is_some() || st.infantry_med_inspect_waiting {
             return None;
         }
+        let selected_zone = st
+            .infantry_med_inspect_open
+            .then_some(st.infantry_med_selected_zone);
+        let hovered_zone = st.infantry_med_hovered_zone;
         if st.infantry_med_inspect_open
             && let Some(target) = &st.infantry_med_inspect
         {
@@ -241,10 +370,17 @@ impl ExtractedHudRes {
                 life_state: target.life_state,
                 // On-demand inspection packets don't carry gait information.
                 limp_mode: 0,
+                selected_zone,
+                hovered_zone,
             });
         }
         let det = st.infantry_medical_detailed.as_ref()?;
-        (st.infantry_med_inspect_open || has_any_body_injury(det)).then(|| det.into())
+        (st.infantry_med_inspect_open || has_any_body_injury(det)).then(|| {
+            let mut body: super::xray_pip::MedicalBody<'_> = det.into();
+            body.selected_zone = selected_zone;
+            body.hovered_zone = hovered_zone;
+            body
+        })
     }
 }
 
@@ -263,12 +399,22 @@ pub(crate) struct Hud2dPipeline {
     pip_sampler: wgpu::Sampler,
     empty_pip_view: wgpu::TextureView,
     _empty_pip_tex: wgpu::Texture,
+    // Lazy quarter-res dual-Kawase blur resources for frosted-glass panels (mode 14).
+    blur_down_pipe: wgpu::RenderPipeline,
+    blur_up_pipe: wgpu::RenderPipeline,
+    blur_bgl: wgpu::BindGroupLayout,
+    blur_u_buf_a: wgpu::Buffer,
+    blur_u_buf_b: wgpu::Buffer,
+    blur_size: [u32; 2],
+    ui_blur_a: Option<(wgpu::Texture, wgpu::TextureView)>,
+    ui_blur_b: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
 pub struct Sector0Hud2dPlugin;
 
 impl Plugin for Sector0Hud2dPlugin {
     fn build(&self, app: &mut App) {
+        app.init_resource::<UiMotionState>();
         // Suppress vanilla hearts/hotbar without disabling the crosshair or chat.
         app.add_systems(
             PostUpdate,
@@ -560,10 +706,9 @@ fn extract_hud_state(
             }
         }
         if let Some(inf) = main.get_resource::<InfantryControlState>() {
-            if let Some(ref toast) = inf.toast {
-                let alpha = (toast.remaining_s / 0.45).clamp(0.0, 1.0);
-                state.infantry_toast = Some((toast.text.clone(), toast.color, alpha));
-            }
+            state.infantry_toasts = inf.toasts.clone();
+            state.infantry_med_hovered_zone = inf.med_hovered_zone;
+            state.infantry_med_open_t = inf.med_panel_open_t;
             state.infantry_mounted_ads = inf.mounted && inf.ads_progress_01 > 0.5;
             state.infantry_ads_progress = if main
                 .get_resource::<mcrs_minecraft_entity_visual::CameraMode>()
@@ -659,7 +804,6 @@ fn extract_hud_state(
         state.tactical.uav_tablet_selected_wp = uav.selected_wp;
         state.tactical.uav_tablet_target_pos = uav.tablet_target_pos;
         state.tactical.uav_tablet_place_target = uav.place_target_next;
-        state.tactical.uav_tablet_from_launcher = uav.opened_from_launcher_id.is_some();
         state.tactical.uav_tablet_cursor_px = uav.last_cursor_px;
         state.tactical.uav_tablet_carries_puma = uav.carries_rq20_puma;
         if let Some((Some(ptf), _, _, _)) = players.iter().next() {
@@ -673,11 +817,8 @@ fn extract_hud_state(
             .filter(|r| r.team_id == 1 && crate::tactical::uav::is_strategic_uav_spec(&r.spec_id))
             .cloned()
             .collect();
-        state.tactical.uav_launcher_open = uav.launcher_panel_open;
-        state.tactical.uav_launcher_anim = uav.launcher_deck_anim;
         state.tactical.uav_launcher = uav
             .active_launcher_id
-            .or(uav.launcher_deck_anim.last_launcher_id)
             .and_then(|id| world_state.uav_launchers.get(&id).cloned());
         state.tactical.uav_launcher_out_of_range =
             state.tactical.uav_launcher.as_ref().is_some_and(|l| {
@@ -775,9 +916,7 @@ fn extract_hud_state(
         state.tactical.bench = gear_ui.bench;
         state.tactical.inspect_hint = main
             .get_resource::<UavControlState>()
-            .filter(|u| {
-                !gear_ui.is_open() && !u.is_live_feed() && !u.tablet_open && !u.launcher_panel_open
-            })
+            .filter(|u| !gear_ui.is_open() && !u.is_live_feed() && !u.tablet_open)
             .and_then(|u| match (u.held_model, u.held_launcher, u.held_display) {
                 (Some("mavic_3t" | "fpv_quad_10"), _, _) => {
                     Some("[ПКМ] ПОСТАВИТЬ    [C] ВЕРСТАК")
@@ -808,17 +947,24 @@ fn extract_hud_state(
         {
             state.tactical.active_weapon_attachments = ws.equipped_attachments.clone();
         }
+        if gear_ui.active_panel == GearPanelKind::WeaponCustomize {
+            let live_anchors = crate::render::viewmodel_pass::latest_customize_rail_anchors();
+            if live_anchors.iter().any(Option::is_some) {
+                state.tactical.weapon_customize_slot_anchors = live_anchors;
+            }
+        }
     }
 
     if let Some((position, yaw)) = foot_pose {
         state.foot = hotbar::FootHud::extract(&main, &mut state, &mut reveal, position, yaw);
+        state.modal_hotbar = hotbar::ModalHotbarDock::extract(&main, &mut state, position);
     } else {
         reveal.reset();
     }
     out.0 = state;
 }
 
-/// Maps ASCII `32..96`, Cyrillic `'А'..='Я'`, `'Ё'`, `'°'`, `'—'` into the 16×8 glyph atlas.
+/// Maps ASCII `32..96`, Cyrillic `'А'..='Я'`, `'Ё'`, `'°'`, `'—'`, and UI symbols into the 16×8 glyph atlas.
 fn glyph_index(ch: char) -> Option<usize> {
     let up = match ch {
         'a'..='z' => ch.to_ascii_uppercase(),
@@ -831,14 +977,22 @@ fn glyph_index(ch: char) -> Option<usize> {
         Some((u - 32) as usize)
     } else if ('А'..='Я').contains(&up) {
         Some(64 + (u - 'А' as u32) as usize)
-    } else if up == 'Ё' {
-        Some(96)
-    } else if up == '°' {
-        Some(97)
-    } else if up == '—' || up == '–' {
-        Some(98)
     } else {
-        None
+        match up {
+            'Ё' => Some(96),
+            '°' => Some(97),
+            '—' | '–' => Some(98),
+            '·' | '•' => Some(100),
+            '←' => Some(101),
+            '→' => Some(102),
+            '«' => Some(103),
+            '»' => Some(104),
+            '×' => Some(105),
+            '∅' => Some(106),
+            '↑' => Some(107),
+            '↓' => Some(108),
+            _ => None,
+        }
     }
 }
 
@@ -907,6 +1061,7 @@ fn glyph_rows_5x7(ch: char) -> [u8; 7] {
         '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
         ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
@@ -918,6 +1073,18 @@ fn glyph_rows_5x7(ch: char) -> [u8; 7] {
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '·' | '•' => [0x00, 0x00, 0x04, 0x0E, 0x04, 0x00, 0x00],
+        '←' => [0x00, 0x04, 0x08, 0x1F, 0x08, 0x04, 0x00],
+        '→' => [0x00, 0x04, 0x02, 0x1F, 0x02, 0x04, 0x00],
+        '«' => [0x00, 0x05, 0x0A, 0x14, 0x0A, 0x05, 0x00],
+        '»' => [0x00, 0x14, 0x0A, 0x05, 0x0A, 0x14, 0x00],
+        '×' => [0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x00],
+        '∅' => [0x01, 0x0E, 0x13, 0x15, 0x19, 0x0E, 0x10],
+        '↑' => [0x04, 0x0E, 0x15, 0x04, 0x04, 0x04, 0x04],
+        '↓' => [0x04, 0x04, 0x04, 0x04, 0x15, 0x0E, 0x04],
         _ => [0x00; 7],
     }
 }
@@ -947,7 +1114,52 @@ fn build_font_atlas_bytes() -> Vec<u8> {
     blit(96, 'Ё');
     blit(97, '°');
     blit(98, '—');
+    blit(100, '·');
+    blit(101, '←');
+    blit(102, '→');
+    blit(103, '«');
+    blit(104, '»');
+    blit(105, '×');
+    blit(106, '∅');
+    blit(107, '↑');
+    blit(108, '↓');
     bytes
+}
+
+fn lift_srgb(col: [f32; 4], delta: f32) -> [f32; 4] {
+    [
+        (col[0] + delta).clamp(0.0, 1.0),
+        (col[1] + delta).clamp(0.0, 1.0),
+        (col[2] + delta).clamp(0.0, 1.0),
+        col[3],
+    ]
+}
+
+fn lerp_srgb(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+        a[3] + (b[3] - a[3]) * t,
+    ]
+}
+
+pub(crate) fn scale_verts_from(verts: &mut [HudVertex], start: usize, scale: f32) {
+    if let Some(slice) = verts.get_mut(start..) {
+        for v in slice {
+            v.pos_px[0] *= scale;
+            v.pos_px[1] *= scale;
+            if v.mode >= 11.0 {
+                v.uv[0] *= scale;
+                v.uv[1] *= scale;
+                v.params[0] *= scale;
+                v.params[1] *= scale;
+                v.params[2] *= scale;
+                v.params[3] *= scale;
+            }
+        }
+    }
 }
 
 pub(crate) struct HudBatch {
@@ -973,32 +1185,53 @@ impl HudBatch {
         color: [f32; 4],
         mode: f32,
     ) {
+        self.push_quad_sdf(x0, y0, x1, y1, uv0, uv1, color, color, mode, [0.0; 4]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_quad_sdf(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        top_color: [f32; 4],
+        bot_color: [f32; 4],
+        mode: f32,
+        params: [f32; 4],
+    ) {
         if self.verts.len() + 6 > MAX_HUD_VERTS {
             return;
         }
         let v0 = HudVertex {
             pos_px: [x0, y0],
             uv: uv0,
-            color,
+            color: top_color,
             mode,
+            params,
         };
         let v1 = HudVertex {
             pos_px: [x1, y0],
             uv: [uv1[0], uv0[1]],
-            color,
+            color: top_color,
             mode,
+            params,
         };
         let v2 = HudVertex {
             pos_px: [x1, y1],
             uv: uv1,
-            color,
+            color: bot_color,
             mode,
+            params,
         };
         let v3 = HudVertex {
             pos_px: [x0, y1],
             uv: [uv0[0], uv1[1]],
-            color,
+            color: bot_color,
             mode,
+            params,
         };
         self.verts.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
     }
@@ -1017,6 +1250,7 @@ impl HudBatch {
                 uv: [0.; 2],
                 color,
                 mode: 0.,
+                params: [0.; 4],
             })
         };
         let mut last = edge(0);
@@ -1081,6 +1315,7 @@ impl HudBatch {
             uv: [0.0, 0.0],
             color,
             mode: 0.0,
+            params: [0.0; 4],
         };
         self.verts
             .extend_from_slice(&[mk(p0), mk(p1), mk(p2), mk(p0), mk(p2), mk(p3)]);
@@ -1117,7 +1352,7 @@ impl HudBatch {
         }
     }
 
-    fn push_tri(&mut self, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], color: [f32; 4]) {
+    pub(crate) fn push_tri(&mut self, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], color: [f32; 4]) {
         if self.verts.len() + 3 > MAX_HUD_VERTS {
             return;
         }
@@ -1126,8 +1361,340 @@ impl HudBatch {
             uv: [0.0, 0.0],
             color,
             mode: 0.0,
+            params: [0.0; 4],
         };
         self.verts.extend_from_slice(&[mk(p0), mk(p1), mk(p2)]);
+    }
+
+    /// AA SDF filled rectangle with vertical top->bottom gradient (`corner >= 0` rounded, `< 0` 45° chamfer).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sdf_rect_grad(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        top_col: [f32; 4],
+        bot_col: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 || (top_col[3] <= 0.001 && bot_col[3] <= 0.001) {
+            return;
+        }
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        self.push_quad_sdf(
+            x,
+            y,
+            x + w,
+            y + h,
+            [-hw, -hh],
+            [hw, hh],
+            top_col,
+            bot_col,
+            11.0,
+            [hw, hh, corner, 0.0],
+        );
+    }
+
+    /// AA SDF perimeter border with subtle 1px top highlight (`corner >= 0` rounded, `< 0` 45° chamfer).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sdf_border(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        border_px: f32,
+        col: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 || border_px <= 0.0 || col[3] <= 0.001 {
+            return;
+        }
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        self.push_quad_sdf(
+            x,
+            y,
+            x + w,
+            y + h,
+            [-hw, -hh],
+            [hw, hh],
+            col,
+            col,
+            12.0,
+            [hw, hh, corner, border_px],
+        );
+    }
+
+    /// Soft SDF drop shadow padded by `blur_px * 1.5` and strictly clamped into `[0..vp_w, 0..vp_h]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sdf_shadow_clamped(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        blur_px: f32,
+        offset_y: f32,
+        col: [f32; 4],
+        vp_w: f32,
+        vp_h: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || blur_px <= 0.0 || col[3] <= 0.001 || vp_w <= 0.0 || vp_h <= 0.0 {
+            return;
+        }
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        let cx = x + hw;
+        let cy = y + hh + offset_y;
+        let pad = blur_px * 1.5;
+        let qx0 = (x - pad).clamp(0.0, vp_w);
+        let qy0 = (y + offset_y - pad).clamp(0.0, vp_h);
+        let qx1 = (x + w + pad).clamp(0.0, vp_w);
+        let qy1 = (y + h + offset_y + pad).clamp(0.0, vp_h);
+        if qx1 <= qx0 || qy1 <= qy0 {
+            return;
+        }
+        self.push_quad_sdf(
+            qx0,
+            qy0,
+            qx1,
+            qy1,
+            [qx0 - cx, qy0 - cy],
+            [qx1 - cx, qy1 - cy],
+            col,
+            col,
+            13.0,
+            [hw, hh, corner, blur_px],
+        );
+    }
+
+    /// Frosted-glass blurred backdrop masked by SDF (`mode = 14.0`, zero GPU cost when unused).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sdf_frosted(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        tint: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 || tint[3] <= 0.001 {
+            return;
+        }
+        let hw = w * 0.5;
+        let hh = h * 0.5;
+        self.push_quad_sdf(
+            x,
+            y,
+            x + w,
+            y + h,
+            [-hw, -hh],
+            [hw, hh],
+            tint,
+            tint,
+            14.0,
+            [hw, hh, corner, 0.0],
+        );
+    }
+
+    /// Unified tactical UI panel: clamped drop shadow + frosted/gradient SDF body + AA top-sheen border.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ui_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        tint: [f32; 4],
+        border: [f32; 4],
+        frosted: bool,
+        vp_w: f32,
+        vp_h: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let shadow_a = 0.42 * tint[3].clamp(0.0, 1.0);
+        if shadow_a > 0.005 {
+            self.sdf_shadow_clamped(
+                x,
+                y,
+                w,
+                h,
+                corner,
+                10.0,
+                3.0,
+                [0.0, 0.0, 0.0, shadow_a],
+                vp_w,
+                vp_h,
+            );
+        }
+        if frosted {
+            self.sdf_frosted(x, y, w, h, corner, tint);
+        } else {
+            self.sdf_rect_grad(
+                x,
+                y,
+                w,
+                h,
+                corner,
+                lift_srgb(tint, 0.025),
+                lift_srgb(tint, -0.015),
+            );
+        }
+        if border[3] > 0.001 {
+            self.sdf_border(x, y, w, h, corner, 1.25, border);
+        }
+    }
+
+    /// Unified tactical interactive button with hover/active SDF shading and crisp shadowed label.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn ui_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        corner: f32,
+        label: &str,
+        scale: f32,
+        hovered: bool,
+        active: bool,
+        accent: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let (top_col, bot_col, border_col, border_w, fg) = if active {
+            let base = lerp_srgb(OLIVE_BG_SEL, accent, 0.28);
+            (
+                lift_srgb(base, 0.04),
+                lift_srgb(base, -0.03),
+                [accent[0], accent[1], accent[2], 0.98],
+                1.5,
+                CREAM_TEXT,
+            )
+        } else if hovered {
+            let base = lerp_srgb(OLIVE_BG, accent, 0.14);
+            (
+                lift_srgb(base, 0.05),
+                lift_srgb(base, -0.01),
+                lerp_srgb(OLIVE_BORDER, accent, 0.55),
+                1.35,
+                CREAM_TEXT,
+            )
+        } else {
+            (
+                lift_srgb(OLIVE_BG, 0.02),
+                lift_srgb(OLIVE_BG_DARK, -0.01),
+                OLIVE_BORDER,
+                1.15,
+                CREAM_MUTED,
+            )
+        };
+        self.sdf_rect_grad(x, y, w, h, corner, top_col, bot_col);
+        self.sdf_border(x, y, w, h, corner, border_w, border_col);
+        if active {
+            let inset = corner.abs().min(w * 0.25).max(3.0);
+            let bar_w = (w - inset * 2.0).max(4.0);
+            self.rect(
+                x + (w - bar_w) * 0.5,
+                y + h - 2.5,
+                bar_w,
+                2.5,
+                [accent[0], accent[1], accent[2], 0.96],
+            );
+        }
+        let chars = label.chars().count().max(1) as f32;
+        let fit = scale.min(((w - 10.0).max(6.0) / (chars * 6.0)).max(0.75));
+        let tw = chars * 6.0 * fit;
+        self.text_shadow(x + (w - tw) * 0.5, y + (h - 7.0 * fit) * 0.5, fit, label, fg);
+    }
+
+    /// Compact SDF status/key pill badge with centered shadowed text.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn ui_pill(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: &str,
+        scale: f32,
+        bg: [f32; 4],
+        border: [f32; 4],
+        fg: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let corner = (h * 0.35).min(6.0);
+        self.sdf_rect_grad(x, y, w, h, corner, lift_srgb(bg, 0.02), lift_srgb(bg, -0.015));
+        if border[3] > 0.001 {
+            self.sdf_border(x, y, w, h, corner, 1.1, border);
+        }
+        let chars = text.chars().count().max(1) as f32;
+        let fit = scale.min(((w - 8.0).max(6.0) / (chars * 6.0)).max(0.75));
+        let tw = chars * 6.0 * fit;
+        self.text_shadow(x + (w - tw) * 0.5, y + (h - 7.0 * fit) * 0.5, fit, text, fg);
+    }
+
+    /// Rounded AA SDF progress bar (`frac` clamped to `0..=1`).
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn ui_progress_bar(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        frac: f32,
+        bg: [f32; 4],
+        fill: [f32; 4],
+        border: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let r = (h * 0.45).min(4.0);
+        self.sdf_rect_grad(x, y, w, h, r, bg, bg);
+        let fw = w * frac.clamp(0.0, 1.0);
+        if fw > 0.5 {
+            self.sdf_rect_grad(
+                x,
+                y,
+                fw,
+                h,
+                r.min(fw * 0.5),
+                lift_srgb(fill, 0.05),
+                lift_srgb(fill, -0.04),
+            );
+        }
+        if border[3] > 0.001 {
+            self.sdf_border(x, y, w, h, r, 1.0, border);
+        }
+    }
+
+    /// Draws an authored 32×32 GPU item sprite from `item_pack::ICONS` (`mode = 9`) or fallback icon.
+    pub(crate) fn item_icon(&mut self, item_id: &str, x: f32, y: f32, size: f32, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if size <= 0.0 || a <= 0.001 {
+            return;
+        }
+        let radius = size * 0.5;
+        draw_hotbar_item_icon(
+            self,
+            x + radius,
+            y + radius,
+            radius,
+            item_id,
+            [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], a],
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1143,40 +1710,30 @@ impl HudBatch {
         border_w: f32,
     ) {
         let c = cut.min(w * 0.35).min(h * 0.35).max(0.0);
-        // Octagonal chamfered fill: center band + top/bottom strips + 4 corner triangles.
-        self.rect(x, y + c, w, (h - 2.0 * c).max(0.0), fill);
-        if c > 0.2 {
-            self.rect(x + c, y, (w - 2.0 * c).max(0.0), c, fill);
-            self.rect(x + c, y + h - c, (w - 2.0 * c).max(0.0), c, fill);
-            self.push_tri([x + c, y], [x + c, y + c], [x, y + c], fill);
-            self.push_tri([x + w - c, y], [x + w, y + c], [x + w - c, y + c], fill);
-            self.push_tri([x, y + h - c], [x + c, y + h - c], [x + c, y + h], fill);
-            self.push_tri(
-                [x + w - c, y + h - c],
-                [x + w, y + h - c],
-                [x + w - c, y + h],
-                fill,
-            );
-        }
-        // Crisp chamfered perimeter border.
-        let pts = [
-            [x + c, y],
-            [x + w - c, y],
-            [x + w, y + c],
-            [x + w, y + h - c],
-            [x + w - c, y + h],
-            [x + c, y + h],
-            [x, y + h - c],
-            [x, y + c],
-        ];
-        for i in 0..8 {
-            let a = pts[i];
-            let b = pts[(i + 1) % 8];
-            self.line(a[0], a[1], b[0], b[1], border_w, border);
+        let corner = -c;
+        self.sdf_rect_grad(
+            x,
+            y,
+            w,
+            h,
+            corner,
+            lift_srgb(fill, 0.022),
+            lift_srgb(fill, -0.014),
+        );
+        if border[3] > 0.001 && border_w > 0.0 {
+            self.sdf_border(x, y, w, h, corner, border_w.max(1.0), border);
         }
     }
 
-    pub(crate) fn text(&mut self, mut x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+    fn text_with_mode(
+        &mut self,
+        mut x: f32,
+        y: f32,
+        scale: f32,
+        text: &str,
+        color: [f32; 4],
+        mode: f32,
+    ) {
         let adv = 6.0 * scale;
         let gw = 5.0 * scale;
         let gh = 7.0 * scale;
@@ -1190,10 +1747,48 @@ impl HudBatch {
                 let v0 = (row * CELL_H) as f32 / ATLAS_H as f32;
                 let u1 = (col * CELL_W + 5) as f32 / ATLAS_W as f32;
                 let v1 = (row * CELL_H + 7) as f32 / ATLAS_H as f32;
-                self.push_quad(x, y, x + gw, y + gh, [u0, v0], [u1, v1], color, 1.0);
+                self.push_quad(x, y, x + gw, y + gh, [u0, v0], [u1, v1], color, mode);
             }
             x += adv;
         }
+    }
+
+    pub(crate) fn text(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+        self.text_with_mode(x, y, scale, text, color, 1.0);
+    }
+
+    /// Draws text with a drop shadow emitted in `mode = 1.25` (keeps `v.mode == 1.0` legibility tests exact).
+    pub(crate) fn text_shadow(&mut self, x: f32, y: f32, scale: f32, text: &str, color: [f32; 4]) {
+        let off = (scale * 0.6).round().max(1.0);
+        let sh = [0.02, 0.03, 0.04, (0.78 * color[3]).clamp(0.0, 1.0)];
+        self.text_with_mode(x + off, y + off, scale, text, sh, 1.25);
+        self.text_with_mode(x, y, scale, text, color, 1.0);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn text_shadow_centered(
+        &mut self,
+        cx: f32,
+        y: f32,
+        scale: f32,
+        text: &str,
+        color: [f32; 4],
+    ) {
+        let w = text.chars().count() as f32 * 6.0 * scale;
+        self.text_shadow(cx - w * 0.5, y, scale, text, color);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn text_shadow_right(
+        &mut self,
+        rx: f32,
+        y: f32,
+        scale: f32,
+        text: &str,
+        color: [f32; 4],
+    ) {
+        let w = text.chars().count() as f32 * 6.0 * scale;
+        self.text_shadow(rx - w, y, scale, text, color);
     }
 
     pub(crate) fn text_centered(
@@ -1405,7 +2000,8 @@ fn draw_hotbar_item_icon(
     col: [f32; 4],
 ) {
     let icons = crate::item_pack::ICONS;
-    if let Ok(index) = icons.binary_search_by(|(id, _)| id.cmp(&item_id)) {
+    let key = item_id.strip_prefix("sector0:").unwrap_or(item_id);
+    if let Ok(index) = icons.binary_search_by(|(id, _)| id.cmp(&key)) {
         let rows = HUD_ATLAS_HEIGHT as f32 / ICON_SIZE as f32;
         let x = (index as u32 % ICON_COLS) as f32;
         let y = (index as u32 / ICON_COLS) as f32;
@@ -1512,18 +2108,27 @@ fn build_vehicle_hud_vertices_with_scope(
     }
 
     if st.seated_vehicle.is_none() {
-        draw_infantry_hud_2d(&mut b, st, w, h, med_pip_active, live_scope);
+        draw_infantry_hud_2d(
+            &mut b,
+            st,
+            w,
+            h,
+            clip_from_rel,
+            cam_sec,
+            med_pip_active,
+            live_scope,
+        );
         if let Some((ref xray, ttl)) = st.latest_xray_hit {
             let ui_scale = (h / 720.0).clamp(1.0, 3.0);
             let start_v = b.verts.len();
             draw_xray_hitcam_card(&mut b, xray, ttl, w / ui_scale, hit_pip_active);
-            for v in &mut b.verts[start_v..] {
-                v.pos_px[0] *= ui_scale;
-                v.pos_px[1] *= ui_scale;
-            }
+            scale_verts_from(&mut b.verts, start_v, ui_scale);
         }
         if st.tactical.has_any_overlay() {
             draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
+        }
+        if st.modal_hotbar.is_some() {
+            hotbar::draw_modal_hotbar_dock(&mut b, st, w, h);
         }
         return (b.verts, aperture_u);
     }
@@ -2380,10 +2985,7 @@ fn build_vehicle_hud_vertices_with_scope(
 
     // Transform logical 720p vehicle HUD vertices + aperture uniform to physical framebuffer pixels.
     if (ui_scale - 1.0).abs() > 1e-4 {
-        for v in &mut b.verts {
-            v.pos_px[0] *= ui_scale;
-            v.pos_px[1] *= ui_scale;
-        }
+        scale_verts_from(&mut b.verts, 0, ui_scale);
         aperture_u[0] *= ui_scale;
         aperture_u[1] *= ui_scale;
         aperture_u[2] *= ui_scale;
@@ -2585,6 +3187,7 @@ fn create_hud_pipeline(
             tex_entry(7),
             tex_entry(8),
             tex_entry(9),
+            tex_entry(10),
         ],
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2622,6 +3225,11 @@ fn create_hud_pipeline(
                         format: wgpu::VertexFormat::Float32,
                         offset: 32,
                         shader_location: 3,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x4,
+                        offset: 36,
+                        shader_location: 4,
                     },
                 ],
             })],
@@ -2779,6 +3387,79 @@ fn create_hud_pipeline(
         mapped_at_creation: false,
     });
 
+    let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sector0_hud_blur_wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/bloom.wgsl").into()),
+    });
+    let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_hud_blur_bgl"),
+        entries: &[
+            tex_entry(0),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("sector0_hud_blur_layout"),
+        bind_group_layouts: &[Some(&blur_bgl)],
+        immediate_size: 0,
+    });
+    let mk_blur_pipe = |label: &str, entry: &str| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&blur_layout),
+            vertex: wgpu::VertexState {
+                module: &blur_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blur_shader,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: UI_BLUR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let blur_down_pipe = mk_blur_pipe("sector0_hud_blur_down", "fs_down");
+    let blur_up_pipe = mk_blur_pipe("sector0_hud_blur_up", "fs_up");
+    let blur_u_buf_a = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_hud_blur_u_a"),
+        size: std::mem::size_of::<[f32; 4]>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let blur_u_buf_b = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sector0_hud_blur_u_b"),
+        size: std::mem::size_of::<[f32; 4]>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
     Hud2dPipeline {
         pipeline,
         format,
@@ -2793,6 +3474,14 @@ fn create_hud_pipeline(
         empty_pip_view,
         _empty_pip_tex: empty_pip_tex,
         title_view,
+        blur_down_pipe,
+        blur_up_pipe,
+        blur_bgl,
+        blur_u_buf_a,
+        blur_u_buf_b,
+        blur_size: [0, 0],
+        ui_blur_a: None,
+        ui_blur_b: None,
     }
 }
 
@@ -2880,11 +3569,14 @@ fn push_clipped_line(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_infantry_hud_2d(
     b: &mut HudBatch,
     st: &ExtractedHudState,
     w: f32,
     h: f32,
+    _clip_from_rel: Option<Mat4>,
+    _cam_sec: [i32; 3],
     med_pip_active: bool,
     live_scope: Option<super::viewmodel_pass::LiveScopeProjection>,
 ) {
@@ -3273,7 +3965,7 @@ fn draw_infantry_hud_2d(
         .infantry_med_motion
         .filter(|_| !st.infantry_med_inspect_open)
     {
-        let toast = st.infantry_toast.as_ref().is_some_and(|t| t.2 > 0.01);
+        let toast = st.infantry_toasts.iter().any(|t| t.remaining_s > 0.01);
         let occupied = u8::from(toast) + u8::from(st.infantry_mounted_ads);
         let y = (toast_y - 32. * f32::from(occupied)).max(0.);
         b.rect(cx - 74., y, 148., 24., [0.035, 0.048, 0.043, 0.76 * alpha]);
@@ -3419,9 +4111,16 @@ fn draw_infantry_hud_2d(
             for vertex in b.verts.iter_mut().skip(first) {
                 let [x, y] = vertex.pos_px;
                 vertex.pos_px = [cx + (x - cx) * fit, cy + (y - cy) * fit];
+                if vertex.mode >= 11.0 {
+                    vertex.uv[0] *= fit;
+                    vertex.uv[1] *= fit;
+                    vertex.params[0] *= fit;
+                    vertex.params[1] *= fit;
+                    vertex.params[2] *= fit;
+                    vertex.params[3] *= fit;
+                }
             }
         }
-        return;
     }
 
     // 2b. Java-parity Syringe Dose Dialer card when holding adrenaline/morphine syringe.
@@ -3514,8 +4213,9 @@ fn draw_infantry_hud_2d(
         );
     }
 
-    // 3. Vehicle boarding prompt if looking at an open vehicle (hidden during ADS).
-    if st.infantry_ads_progress <= 0.35
+    // 3. Vehicle boarding prompt if looking at an open vehicle (hidden during ADS or medical inspect).
+    if !st.infantry_med_inspect_open
+        && st.infantry_ads_progress <= 0.35
         && let Some(prompt) = &st.boarding_prompt
     {
         let pw = prompt.chars().count() as f32 * 12.0 + 24.0;
@@ -3533,11 +4233,18 @@ fn draw_infantry_hud_2d(
     }
 
     // 4. `[ MOUNT ]` chip when weapon is stabilized on cover & ADS.
-    if st.infantry_mounted_ads {
+    let visible_toasts: Vec<&crate::infantry::state::DiegeticToast> = st
+        .infantry_toasts
+        .iter()
+        .rev()
+        .filter(|t| t.remaining_s > 0.01)
+        .take(3)
+        .collect();
+    if !st.infantry_med_inspect_open && st.infantry_mounted_ads {
         let txt = "[ MOUNT ]";
         let mw = txt.chars().count() as f32 * 10.0 + 18.0;
-        let mount_y = if st.infantry_toast.is_some() {
-            toast_y - 27.
+        let mount_y = if !visible_toasts.is_empty() {
+            toast_y - 27.0 - (visible_toasts.len().saturating_sub(1) as f32) * 32.0
         } else {
             toast_y
         };
@@ -3554,38 +4261,53 @@ fn draw_infantry_hud_2d(
         b.text_centered(cx, mount_y + 5., 1.5, txt, CREAM_TEXT);
     }
 
-    // 5. Keep transient messages clear of the compass at every GUI scale.
-    if let Some((text, accent, alpha)) = &st.infantry_toast
-        && *alpha > 0.01
-    {
-        let tw = (text.chars().count() as f32 * 11.0 + 28.0).max(120.0);
-        let x0 = cx - tw * 0.5;
-        let y0 = toast_y;
-        b.rect(
+    // 5. Keep transient toast stack clear of the compass at every GUI scale (up to 3 stacked).
+    for (idx, toast) in visible_toasts.iter().enumerate() {
+        let alpha = (toast.remaining_s / 0.26).clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            continue;
+        }
+        let label = if toast.repeat_count > 1 {
+            format!("{} ×{}", toast.text, toast.repeat_count)
+        } else {
+            toast.text.clone()
+        };
+        let accent = toast.color;
+        let tw = (label.chars().count() as f32 * 11.0 + 28.0).max(120.0).min((w - 16.0).max(60.0));
+        let x0 = (cx - tw * 0.5).clamp(8.0, (w - tw - 8.0).max(8.0));
+        let y0 = (toast_y - idx as f32 * 32.0).clamp(8.0, (h - 32.0).max(8.0));
+        b.sdf_rect_grad(
             x0,
             y0,
             tw,
             28.0,
+            -4.0,
             [
                 OLIVE_BG_DARK[0],
                 OLIVE_BG_DARK[1],
                 OLIVE_BG_DARK[2],
-                0.84 * alpha,
+                0.86 * alpha,
+            ],
+            [
+                OLIVE_BG_DARK[0] * 0.85,
+                OLIVE_BG_DARK[1] * 0.85,
+                OLIVE_BG_DARK[2] * 0.85,
+                0.90 * alpha,
             ],
         );
         b.rect(
             x0,
             y0,
-            tw,
-            2.5,
+            3.0,
+            28.0,
             [accent[0], accent[1], accent[2], accent[3] * alpha],
         );
-        b.text_centered(
-            cx,
+        b.text_shadow_centered(
+            x0 + tw * 0.5,
             y0 + 8.0,
             1.75,
-            text,
-            [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], *alpha],
+            &label,
+            [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha],
         );
     }
 }
@@ -3607,9 +4329,10 @@ pub(crate) fn draw_vehicle_hud_2d(
 ) {
     let live_scope = viewmodel.as_deref().map(|vm| vm.1);
     let has_infantry_hud = (extracted.0.player_connected && !extracted.0.is_spectator)
-        || extracted.0.infantry_toast.is_some()
+        || !extracted.0.infantry_toasts.is_empty()
         || extracted.0.infantry_mounted_ads
         || extracted.0.infantry_med_inspect_open
+        || extracted.0.modal_hotbar.is_some()
         || (extracted.0.infantry_ads_progress > 0.64 && !extracted.0.infantry_optic_id.is_empty())
         || live_scope.is_some_and(|l| l.active && l.ads_alpha > 0.01)
         || extracted
@@ -3644,9 +4367,10 @@ pub(crate) fn draw_vehicle_hud_2d(
         commands.insert_resource(create_hud_pipeline(wgpu_dev, wgpu_queue, format));
         return;
     }
-    let Some(pipe) = pipe_opt else {
+    let Some(mut pipe) = pipe_opt else {
         return;
     };
+    let pipe = &mut *pipe;
 
     let (clip_from_rel, cam_sec) = match frame_view.as_deref() {
         Some(fv) => (
@@ -3692,6 +4416,125 @@ pub(crate) fn draw_vehicle_hud_2d(
     wgpu_queue.write_buffer(&pipe.uniform_buf, 0, bytemuck::bytes_of(&u));
     wgpu_queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
 
+    let needs_blur = verts.iter().any(|v| v.mode > 13.5);
+    if needs_blur {
+        let bw = (size.width / 4).max(1);
+        let bh = (size.height / 4).max(1);
+        if pipe.blur_size != [bw, bh] || pipe.ui_blur_a.is_none() || pipe.ui_blur_b.is_none() {
+            let mk_blur_tex = |label: &str| {
+                let tex = wgpu_dev.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: bw,
+                        height: bh,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: UI_BLUR_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                (tex, view)
+            };
+            pipe.ui_blur_a = Some(mk_blur_tex("sector0_ui_blur_a"));
+            pipe.ui_blur_b = Some(mk_blur_tex("sector0_ui_blur_b"));
+            pipe.blur_size = [bw, bh];
+        }
+        if let (Some((_, view_a)), Some((_, view_b))) = (&pipe.ui_blur_a, &pipe.ui_blur_b) {
+            let u_down: [f32; 4] = [1.0 / w, 1.0 / h, 0.0, 1.75];
+            let u_up: [f32; 4] = [1.0 / bw as f32, 1.0 / bh as f32, 0.0, 1.45];
+            wgpu_queue.write_buffer(&pipe.blur_u_buf_a, 0, bytemuck::bytes_of(&u_down));
+            wgpu_queue.write_buffer(&pipe.blur_u_buf_b, 0, bytemuck::bytes_of(&u_up));
+
+            let bg_a = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sector0_hud_blur_bg_a"),
+                layout: &pipe.blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(target.main_texture_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&pipe.pip_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pipe.blur_u_buf_a.as_entire_binding(),
+                    },
+                ],
+            });
+            let bg_b = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sector0_hud_blur_bg_b"),
+                layout: &pipe.blur_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(view_a),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&pipe.pip_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: pipe.blur_u_buf_b.as_entire_binding(),
+                    },
+                ],
+            });
+            {
+                let mut blur_pass_a =
+                    ctx.command_encoder()
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("sector0_hud_ui_blur_a"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: view_a,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                blur_pass_a.set_pipeline(&pipe.blur_down_pipe);
+                blur_pass_a.set_bind_group(0, &bg_a, &[]);
+                blur_pass_a.draw(0..3, 0..1);
+            }
+            {
+                let mut blur_pass_b =
+                    ctx.command_encoder()
+                        .begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("sector0_hud_ui_blur_b"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: view_b,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                blur_pass_b.set_pipeline(&pipe.blur_up_pipe);
+                blur_pass_b.set_bind_group(0, &bg_b, &[]);
+                blur_pass_b.draw(0..3, 0..1);
+            }
+        }
+    }
+
     let own_view = xray_pip
         .as_deref()
         .map(|p| &p.own_view)
@@ -3704,6 +4547,13 @@ pub(crate) fn draw_vehicle_hud_2d(
         .as_deref()
         .map(|p| &p.med_view)
         .unwrap_or(&pipe.empty_pip_view);
+    let blur_view = if needs_blur {
+        pipe.ui_blur_b
+            .as_ref()
+            .map_or(&pipe.empty_pip_view, |(_, v)| v)
+    } else {
+        &pipe.empty_pip_view
+    };
 
     let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sector0_hud_2d_bg"),
@@ -3748,6 +4598,10 @@ pub(crate) fn draw_vehicle_hud_2d(
             wgpu::BindGroupEntry {
                 binding: 9,
                 resource: wgpu::BindingResource::TextureView(&pipe.item_icons_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(blur_view),
             },
         ],
     });
@@ -3821,10 +4675,19 @@ mod tests {
         let atlas = build_font_atlas_bytes();
         assert_eq!(atlas.len(), ATLAS_W * ATLAS_H);
         assert!(atlas.iter().filter(|&&b| b == 255).count() > 600);
-        assert!(glyph_index('П').is_some());
-        assert!(glyph_index('я').is_some());
-        assert!(glyph_index('Ё').is_some());
-        assert!(glyph_index('°').is_some());
+        for ch in [
+            'П', 'я', 'Ё', '°', ',', '·', '←', '→', '<', '>', '«', '»', '?', '×', '∅',
+        ] {
+            let code = glyph_index(ch).expect("glyph mapped");
+            let ox = (code % FONT_COLS) * CELL_W;
+            let oy = (code / FONT_COLS) * CELL_H;
+            let atlas_ref = &atlas;
+            let lit = (0..7)
+                .flat_map(|y| (0..5).map(move |x| atlas_ref[(oy + y) * ATLAS_W + (ox + x)]))
+                .filter(|&b| b == 255)
+                .count();
+            assert!(lit > 0, "glyph {ch:?} (slot {code}) has no lit pixels");
+        }
     }
 
     #[test]
@@ -3864,7 +4727,9 @@ mod tests {
             };
             let y = top(&state);
             assert!(y > 0.67 * 720. && y + 24. < 695., "{y}");
-            state.infantry_toast = Some(("status".into(), [1.; 4], 1.));
+            let mut inf = InfantryControlState::default();
+            inf.show_toast("status", [1.; 4]);
+            state.infantry_toasts = inf.toasts;
             assert!(top(&state) + 28. <= y);
         }
     }
@@ -3951,6 +4816,8 @@ mod tests {
 
     #[test]
     fn infantry_hud_builds_bottom_hotbar_and_java_3d_medical_xray() {
+        let mut inf = InfantryControlState::default();
+        inf.show_toast("МАГАЗИН ПОЛОН", [0.9, 0.95, 0.9, 1.0]);
         let mut st = ExtractedHudState {
             foot: Some(hotbar::FootHud::visible()),
             player_connected: true,
@@ -3959,7 +4826,7 @@ mod tests {
             infantry_optic_id: "optic_acog_ta31".to_owned(),
             infantry_optic_mag: 4.0,
             infantry_mounted_ads: true,
-            infantry_toast: Some(("MAG FULL".to_owned(), [0.9, 0.95, 0.9, 1.0], 1.0)),
+            infantry_toasts: inf.toasts,
             infantry_medical: Some(crate::infantry::state::sample_injured_medical_state()),
             ..ExtractedHudState::default()
         };
@@ -4037,5 +4904,79 @@ mod tests {
                 && v.pos_px[1] >= 0.0
                 && v.pos_px[1] <= 720.0
         }));
+    }
+
+    #[test]
+    fn sdf_ui_engine_layout_clamping_scaling_shadow_mode_and_motion_work() {
+        assert_eq!(std::mem::size_of::<HudVertex>(), 52);
+
+        let mut b = HudBatch::new();
+        b.ui_panel(
+            2.0,
+            2.0,
+            180.0,
+            80.0,
+            -6.0,
+            OLIVE_BG,
+            OLIVE_BORDER,
+            true,
+            200.0,
+            100.0,
+        );
+        b.ui_button(10.0, 10.0, 120.0, 28.0, 4.0, "ТЕСТ", 1.4, true, true, [0.95, 0.72, 0.25, 1.0]);
+        b.ui_pill(10.0, 44.0, 80.0, 18.0, "БР4", 1.2, OLIVE_BG_DARK, OLIVE_BORDER, CREAM_TEXT);
+        b.ui_progress_bar(10.0, 68.0, 100.0, 6.0, 0.65, OLIVE_BG_DARK, [0.4, 0.9, 0.5, 1.0], OLIVE_BORDER);
+        let sample_icon = crate::item_pack::ICONS.first().map_or("ak12", |(id, _)| *id);
+        b.item_icon(sample_icon, 136.0, 12.0, 28.0, 1.0);
+
+        assert!(b.verts.iter().any(|v| v.mode == 14.0));
+        assert!(b.verts.iter().any(|v| v.mode == 13.0));
+        assert!(b.verts.iter().any(|v| v.mode == 12.0));
+        assert!(b.verts.iter().any(|v| v.mode == 11.0));
+        assert!(b.verts.iter().any(|v| v.mode == 1.0));
+        assert!(b.verts.iter().any(|v| v.mode == 1.25));
+        assert!(b.verts.iter().any(|v| v.mode == 9.0));
+        assert!(b.verts.iter().all(|v| {
+            v.pos_px[0].is_finite()
+                && v.pos_px[1].is_finite()
+                && v.pos_px[0] >= 0.0
+                && v.pos_px[0] <= 200.0
+                && v.pos_px[1] >= 0.0
+                && v.pos_px[1] <= 100.0
+        }));
+
+        // Post-scaling scales uv and params for mode >= 11.0 while keeping font UVs intact.
+        let mut scaled = b.verts.clone();
+        scale_verts_from(&mut scaled, 0, 2.0);
+        for (orig, s) in b.verts.iter().zip(&scaled) {
+            assert_eq!(s.pos_px, [orig.pos_px[0] * 2.0, orig.pos_px[1] * 2.0]);
+            if orig.mode >= 11.0 {
+                assert_eq!(s.uv, [orig.uv[0] * 2.0, orig.uv[1] * 2.0]);
+                assert_eq!(s.params, orig.params.map(|p| p * 2.0));
+            } else {
+                assert_eq!(s.uv, orig.uv);
+            }
+        }
+
+        // PanelAnim defaults to open_t == 1.0 for unit tests and eases open/closed cleanly.
+        assert_eq!(PanelAnim::default().open_t, 1.0);
+        assert_eq!(PanelAnim::default().scale(), 1.0);
+        assert_eq!(PanelAnim::default().offset_y(), 0.0);
+        let mut anim = PanelAnim::closed();
+        assert!(!anim.is_visible());
+        anim.advance(true, 0.065);
+        assert!(anim.open_t > 0.45 && anim.open_t < 0.55);
+        assert!(anim.scale() > 0.95 && anim.scale() < 1.0);
+        assert!(anim.offset_y() > 0.0 && anim.offset_y() < 10.0);
+        anim.advance(true, 0.1);
+        assert_eq!(anim.open_t, 1.0);
+        anim.advance(false, 0.05);
+        assert!(anim.closing && anim.open_t < 0.6);
+
+        let mut motion = UiMotionState::default();
+        motion.smooth_hover(Some(7), 0.05);
+        assert!(motion.hover_alpha(7) > 0.5 && motion.hover_alpha(7) < 1.0);
+        motion.smooth_hover(None, 0.05);
+        assert!(motion.hover_alpha(7) < 0.5);
     }
 }

@@ -1,5 +1,6 @@
 use bevy::camera::CameraUpdateSystems;
 use bevy::ecs::system::SystemParam;
+use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use glam::{DVec3, Vec3, Vec3Swizzles};
@@ -21,6 +22,8 @@ use mcrs_minecraft_entity_visual::{ClientEntity, Motion as EntityMotion, PlayerP
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_protocol::WritePacket;
+use mcrs_minecraft_protocol_game::serverbound::ServerboundSetCarriedItem;
 use mcrs_minecraft_render::CameraOrigin;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
@@ -48,8 +51,9 @@ use crate::audio::{
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::state::{
     ActiveParkourAction, InfantryControlState, LOCAL_PLAYER_CASTER_ID, ParkourActionKind,
-    compute_ads_duration_s, compute_effective_weapon_stats, compute_viewmodel_pose,
-    tactical_has_flashlight, tactical_mode_from_u8, tactical_mode_to_u8, verbal_mag_fullness,
+    ToastIcon, ToastKind, compute_ads_duration_s, compute_effective_weapon_stats,
+    compute_med_inspect_layout, compute_viewmodel_pose, tactical_has_flashlight,
+    tactical_mode_from_u8, tactical_mode_to_u8, verbal_mag_fullness,
 };
 use crate::protocol_bridge::{
     Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
@@ -61,6 +65,7 @@ use crate::render::glass_pass::GlassColumnCache;
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
 use crate::render::vfx_pass::{BlockChipParticle, Particle, ParticleKind, Sector0VfxPool};
 use crate::tactical::TacticalInputGuard;
+use crate::tactical::gear_ui::{GearPanelKind, GearUiState};
 use crate::tactical::physics::{BlastWaveArrivalEvent, CasingKind, SecondaryPhysicsState};
 use crate::vehicle::camera::mc_orientation;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir, raycast_solid_voxels};
@@ -508,7 +513,7 @@ pub struct InfantryWorldParams<'w, 's> {
         Query<'w, 's, (&'static PhysicsTransform, Option<&'static LocalMotion>), With<Player>>,
     movement: Query<'w, 's, (&'static PreviousPosition, &'static Sprint), With<Player>>,
     fixed: Res<'w, Time<Fixed>>,
-    selected_q: Query<'w, 's, &'static Selected, With<Player>>,
+    selected_q: Query<'w, 's, &'static mut Selected, With<Player>>,
     slots: Query<'w, 's, &'static Slots, With<Player>>,
     data: Query<'w, 's, &'static CustomData>,
     peers: Query<
@@ -522,6 +527,9 @@ pub struct InfantryWorldParams<'w, 's> {
     menu: Option<Res<'w, crate::menu::Sector0MenuState>>,
     medical: Local<'s, MedicalInput>,
     crouch_sent: Local<'s, bool>,
+    prev_customize_attach: Local<'s, Option<(String, [String; 5], String)>>,
+    mouse_motion: Option<Res<'w, AccumulatedMouseMotion>>,
+    wheel: MessageReader<'w, 's, MouseWheel>,
     focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
     camera_mode: Option<Res<'w, CameraMode>>,
     connections: Query<'w, 's, &'static mut ClientConnection>,
@@ -875,6 +883,146 @@ pub(super) fn reserve_inspection_digits(
     );
 }
 
+/// Consumes `Digit1..Digit5` (selecting weapon attachment rail `0..4`) and `Digit6..Digit9`
+/// before mcrs reads hotbar digits in `RunFixedMainLoop` so `WeaponCustomize` never switches slots.
+fn capture_customize_digits(
+    keys: &mut ButtonInput<KeyCode>,
+    active: bool,
+    slot: &mut u8,
+) -> bool {
+    if !active {
+        return false;
+    }
+    let mut changed = false;
+    for (idx, code) in [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if keys.clear_just_pressed(code) {
+            let next = idx as u8;
+            if *slot != next {
+                *slot = next;
+                changed = true;
+            }
+        }
+    }
+    for code in [
+        KeyCode::Digit6,
+        KeyCode::Digit7,
+        KeyCode::Digit8,
+        KeyCode::Digit9,
+    ] {
+        keys.clear_just_pressed(code);
+    }
+    changed
+}
+
+/// PreUpdate hotbar lock while `GearPanelKind::WeaponCustomize` is open:
+/// consumes `Digit1..Digit5` (mapping directly to rail slots) + `Digit6..Digit9` and pins `Selected`
+/// to `inf.customize_saved_slot` so hotbar switching and scroll-wheel drift never close the menu.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lock_customize_hotbar(
+    mut keys: ResMut<ButtonInput<KeyCode>>,
+    mut inf: ResMut<InfantryControlState>,
+    mut gear_ui: Option<ResMut<GearUiState>>,
+    mut selected_q: Query<&mut Selected, With<Player>>,
+    screens: Option<Res<ScreenStack>>,
+    screen: Option<Res<Screen>>,
+    menu: Option<Res<crate::menu::Sector0MenuState>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+) {
+    let active = gear_ui
+        .as_deref()
+        .map_or(inf.customize_open, |g| {
+            g.active_panel == GearPanelKind::WeaponCustomize
+        });
+    if !active {
+        if let Some(saved) = inf.customize_saved_slot.take()
+            && let Some(mut sel) = selected_q.iter_mut().next()
+        {
+            sel.set_if_neq(Selected(saved));
+        }
+        return;
+    }
+    if let Some(mut sel) = selected_q.iter_mut().next() {
+        let saved = *inf.customize_saved_slot.get_or_insert(sel.0.min(8));
+        sel.set_if_neq(Selected(saved));
+    }
+    let can_capture_digits = !screens.as_ref().is_some_and(|s| !s.is_empty())
+        && !screen.as_deref().is_some_and(|s| *s != Screen::None)
+        && !menu.as_deref().is_some_and(|m| m.visible || m.paused)
+        && window.iter().any(|w| w.focused);
+    if !can_capture_digits {
+        return;
+    }
+    let mut slot = gear_ui
+        .as_deref()
+        .map_or(inf.customize_slot, |g| g.customize_slot);
+    capture_customize_digits(&mut keys, true, &mut slot);
+    inf.customize_slot = slot;
+    if let Some(ref mut g) = gear_ui {
+        g.customize_slot = slot;
+    }
+}
+
+/// Pins `Selected` across `FixedPreUpdate` / `FixedPostUpdate` so scroll-wheel inputs inside
+/// `WeaponCustomize` never change the held mcrs hotbar slot or desync the server.
+pub(super) fn enforce_customize_hotbar_lock(
+    mut inf: ResMut<InfantryControlState>,
+    gear_ui: Option<Res<GearUiState>>,
+    mut selected_q: Query<&mut Selected, With<Player>>,
+    mut connections: Query<&mut ClientConnection>,
+) {
+    let active = gear_ui
+        .as_deref()
+        .map_or(inf.customize_open, |g| {
+            g.active_panel == GearPanelKind::WeaponCustomize
+        });
+    if !active {
+        return;
+    }
+    if let Some(mut sel) = selected_q.iter_mut().next() {
+        let saved = *inf.customize_saved_slot.get_or_insert(sel.0.min(8));
+        if sel.0 != saved {
+            sel.set_if_neq(Selected(saved));
+            if let Some(mut conn) = connections.iter_mut().next() {
+                let _ = conn.write_packet_fallible(&ServerboundSetCarriedItem {
+                    slot: u16::from(saved),
+                });
+            }
+        }
+    }
+}
+
+/// Finds the next/previous hotbar slot (`0..9`) containing a usable medical or provision item.
+fn next_medical_hotbar_slot(
+    current: u8,
+    dir: i32,
+    is_med: impl Fn(usize) -> bool,
+) -> Option<u8> {
+    if dir == 0 {
+        return None;
+    }
+    let cur = usize::from(current.min(8));
+    for step in 1..=9 {
+        let cand = if dir > 0 {
+            (cur + step) % 9
+        } else {
+            (cur + 9 - step) % 9
+        };
+        if is_med(cand) {
+            return Some(cand as u8);
+        }
+    }
+    None
+}
+
 /// Polls infantry weapon, stance, parkour, tactical, NVG, and medical inputs when on foot.
 #[allow(clippy::too_many_arguments)]
 pub fn poll_infantry_controls(
@@ -900,6 +1048,18 @@ pub fn poll_infantry_controls(
     mut shot_fx: InfantryShotFxParams,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
+    let wheel_turns: f32 = world
+        .wheel
+        .read()
+        .map(|ev| match ev.unit {
+            MouseScrollUnit::Pixel => ev.y / 60.0,
+            MouseScrollUnit::Line => ev.y,
+        })
+        .sum();
+    let mouse_delta_px = world
+        .mouse_motion
+        .as_deref()
+        .map_or(Vec2::ZERO, |m| m.delta);
     inf.breath_phase_s += dt;
     inf.fire_cooldown_s = (inf.fire_cooldown_s - dt).max(0.0);
     inf.dive_fire_lockout_s = (inf.dive_fire_lockout_s - dt).max(0.0);
@@ -963,12 +1123,12 @@ pub fn poll_infantry_controls(
     inf.flinch_roll_deg *= (-10.0 * dt).exp();
     inf.flinch_yaw_deg *= (-10.0 * dt).exp();
 
-    if let Some(toast) = inf.toast.as_mut() {
+    inf.toasts.retain_mut(|toast| {
+        toast.age_s += dt;
         toast.remaining_s -= dt;
-        if toast.remaining_s <= 0.0 {
-            inf.toast = None;
-        }
-    }
+        toast.pulse_t = (toast.pulse_t - dt * 4.5).max(0.0);
+        toast.remaining_s > 0.0
+    });
     if let Some(ref mut pk) = inf.parkour {
         pk.elapsed_s += dt;
         if pk.elapsed_s >= pk.duration_s {
@@ -1007,6 +1167,9 @@ pub fn poll_infantry_controls(
             }
         }
         inf.med_inspect_open = false;
+        inf.med_hovered_zone = None;
+        inf.med_cursor_px = None;
+        inf.med_panel_open_t = 0.0;
         inf.ads_wobble_01 = 0.0;
         if inf.med_inspect_target.take().is_some() {
             world_state.expect_medical_inspection(None);
@@ -1026,6 +1189,17 @@ pub fn poll_infantry_controls(
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
         inf.customize_blend_01 = 0.0;
+        inf.customize_pose_pos = Vec3::ZERO;
+        inf.customize_pose_pos_vel = Vec3::ZERO;
+        inf.customize_pose_rot = Vec3::ZERO;
+        inf.customize_pose_rot_vel = Vec3::ZERO;
+        inf.customize_orbit_yaw_deg = 0.0;
+        inf.customize_orbit_pitch_deg = 0.0;
+        inf.customize_cursor_parallax = Vec2::ZERO;
+        inf.customize_kick_01 = 0.0;
+        inf.customize_preview = None;
+        inf.customize_saved_slot = None;
+        *world.prev_customize_attach = None;
         inf.hold_breath_active = false;
         inf.hold_breath_fov_delta_deg = 0.0;
         inf.mounted = false;
@@ -1508,7 +1682,12 @@ pub fn poll_infantry_controls(
     {
         let _ = send_sector0_client_message(&mut conn, &ClientMessage::MedicalRespawnRequest);
         inf.med_inspect_open = false;
-        inf.show_toast("RESPAWNING...", [0.45, 0.92, 1.0, 1.0]);
+        inf.push_toast(
+            "ВОЗРОЖДЕНИЕ...",
+            [0.45, 0.92, 1.0, 1.0],
+            ToastKind::Info,
+            ToastIcon::Medical,
+        );
     }
 
     // Inspection is optional. Only a fresh right-button press on the actual
@@ -1562,10 +1741,129 @@ pub fn poll_infantry_controls(
                 }),
             );
         } else {
-            inf.show_toast("Нет цели в пределах 2,5 м", [1., 0.76, 0.44, 1.]);
+            inf.push_toast(
+                "НЕТ ЦЕЛИ В ПРЕДЕЛАХ 2.5 М",
+                [1.0, 0.76, 0.44, 1.0],
+                ToastKind::Warning,
+                ToastIcon::Medical,
+            );
         }
     }
-    let held_slot = world.selected_q.iter().next().map_or(0, |s| s.0);
+    {
+        let med_target = if inf.med_inspect_open { 1.0 } else { 0.0 };
+        let med_rate = if inf.med_inspect_open { 16.0 } else { 20.0 };
+        inf.med_panel_open_t = (inf.med_panel_open_t
+            + (med_target - inf.med_panel_open_t) * (1.0 - (-med_rate * dt).exp()))
+        .clamp(0.0, 1.0);
+        if !inf.med_inspect_open && inf.med_panel_open_t < 1e-3 {
+            inf.med_panel_open_t = 0.0;
+        }
+    }
+    let mut held_slot = world.selected_q.iter().next().map_or(0, |s| s.0);
+    if inf.med_inspect_open && !modal && focused {
+        // The QA bridge can also inject a shortcut after PreUpdate.
+        let locked = world.medical.held.is_some();
+        capture_zone(&mut keys, &mut inf, locked);
+        let prev_zone =
+            keys.just_pressed(KeyCode::ArrowLeft) || keys.just_pressed(KeyCode::ArrowUp);
+        let next_zone =
+            keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowDown);
+        if !locked && (prev_zone || next_zone) {
+            inf.med_selected_zone = (inf.med_selected_zone + if prev_zone { 6 } else { 1 }) % 7;
+            inf.med_zone_explicit = true;
+        }
+
+        let (win_w, win_h, cursor_px) = primary
+            .map(|(_, w, _)| {
+                (
+                    w.physical_width() as f32,
+                    w.physical_height() as f32,
+                    w.physical_cursor_position(),
+                )
+            })
+            .unwrap_or((1280.0, 720.0, None));
+        inf.med_cursor_px = cursor_px;
+        let layout = compute_med_inspect_layout(win_w, win_h);
+        let hit_rect = |r: [f32; 4], p: Vec2| {
+            p.x >= r[0] && p.x <= r[0] + r[2] && p.y >= r[1] && p.y <= r[1] + r[3]
+        };
+        inf.med_hovered_zone = cursor_px.and_then(|p| {
+            layout
+                .zone_rows
+                .iter()
+                .position(|&r| hit_rect(r, p))
+                .or_else(|| layout.pip_zone_rects.iter().position(|&r| hit_rect(r, p)))
+        });
+        let lmb_just = buttons.just_pressed(MouseButton::Left);
+        if !locked
+            && lmb_just
+            && let Some(idx) = inf.med_hovered_zone
+        {
+            inf.med_selected_zone = idx;
+            inf.med_zone_explicit = true;
+        }
+
+        // Mouse wheel or clicking left/right halves of held_strip cycles held medical item without closing `` ` ``.
+        let mut med_cycle_dir = if wheel_turns > 0.01 {
+            -1
+        } else if wheel_turns < -0.01 {
+            1
+        } else {
+            0
+        };
+        if !locked
+            && med_cycle_dir == 0
+            && lmb_just
+            && let Some(p) = cursor_px
+            && hit_rect(layout.held_strip, p)
+        {
+            med_cycle_dir = if p.x < layout.held_strip[0] + layout.held_strip[2] * 0.5 {
+                -1
+            } else {
+                1
+            };
+        }
+        let next_med_slot = if !locked && med_cycle_dir != 0 {
+            next_medical_hotbar_slot(held_slot, med_cycle_dir, |idx| {
+                world
+                    .slots
+                    .iter()
+                    .next()
+                    .and_then(|s| s.get(idx))
+                    .and_then(|id| world.data.get(id).ok())
+                    .and_then(|entry| entry.0.get_string("sector0_item_id"))
+                    .is_some_and(|id| {
+                        sector0_medical::MedItemKind::from_item_id(id).is_some()
+                            || Kind::from_id(id).is_some()
+                    })
+            })
+        } else {
+            None
+        };
+        if let Some(next_slot) = next_med_slot
+            && next_slot != held_slot
+        {
+            held_slot = next_slot;
+            if let Some(mut sel) = world.selected_q.iter_mut().next() {
+                sel.set_if_neq(Selected(next_slot));
+            }
+            if let Some(mut conn) = world.connections.iter_mut().next() {
+                let _ = conn.write_packet_fallible(&ServerboundSetCarriedItem {
+                    slot: u16::from(next_slot),
+                });
+            }
+            if let Some(cw) = cues.as_mut() {
+                cw.write(InterfaceCue {
+                    clip: "radio/knob_tick.ogg",
+                    gain: 0.14,
+                    rate: 1.2,
+                });
+            }
+        }
+    } else if !inf.med_inspect_open {
+        inf.med_hovered_zone = None;
+        inf.med_cursor_px = None;
+    }
     let stack = world
         .slots
         .iter()
@@ -1579,23 +1877,6 @@ pub fn poll_infantry_controls(
             entry.0.get_string("sector0_item_id")?,
         ))
     });
-    if inf.med_inspect_open && !modal && focused {
-        // The QA bridge can also inject a shortcut after PreUpdate.
-        let locked = world.medical.held.is_some();
-        capture_zone(&mut keys, &mut inf, locked);
-        if !locked
-            && (keys.just_pressed(KeyCode::ArrowRight) || keys.just_pressed(KeyCode::ArrowLeft))
-        {
-            inf.med_selected_zone = (inf.med_selected_zone
-                + if keys.just_pressed(KeyCode::ArrowLeft) {
-                    6
-                } else {
-                    1
-                })
-                % 7;
-            inf.med_zone_explicit = true;
-        }
-    }
 
     // Inspection shortcuts remain available. Direct use requires an actual
     // selected provision, a new press, and a continuous hold until contact.
@@ -2333,22 +2614,33 @@ pub fn poll_infantry_controls(
             }
         }
     }
-    let cust_target = if inf.customize_open && !reloading && active_ws.is_some() {
-        1.0
-    } else {
-        0.0
-    };
-    let cust_alpha = 1.0 - (-dt * 10.0).exp();
-    let next_cust = inf.customize_blend_01 + (cust_target - inf.customize_blend_01) * cust_alpha;
-    inf.customize_blend_01 = if next_cust.is_finite() {
-        if cust_target == 0.0 && next_cust < 1e-4 {
-            0.0
-        } else {
-            next_cust.clamp(0.0, 1.0)
+    let cust_active = inf.customize_open && !reloading && active_ws.is_some();
+    let cust_cursor_ndc = primary.and_then(|(_, w, _)| {
+        let pos = w.physical_cursor_position()?;
+        let ww = (w.physical_width() as f32).max(1.0);
+        let wh = (w.physical_height() as f32).max(1.0);
+        Some(Vec2::new(pos.x / ww * 2.0 - 1.0, pos.y / wh * 2.0 - 1.0))
+    });
+    let cust_rmb_held = cust_active && focused && buttons.pressed(MouseButton::Right);
+    inf.step_customize_inspection(dt, cust_active, cust_cursor_ndc, cust_rmb_held, mouse_delta_px);
+    if cust_active
+        && let Some(ref ws) = active_ws
+    {
+        let cur_sig = (
+            ws.weapon_id.clone(),
+            ws.equipped_attachments.clone(),
+            ws.mag_id.clone(),
+        );
+        if let Some(ref prev) = *world.prev_customize_attach
+            && prev.0 == cur_sig.0
+            && (prev.1 != cur_sig.1 || prev.2 != cur_sig.2)
+        {
+            inf.trigger_customize_kick();
         }
+        *world.prev_customize_attach = Some(cur_sig);
     } else {
-        0.0
-    };
+        *world.prev_customize_attach = None;
+    }
 
     // Hold breath (`LCtrl` while ADS; shortened when arms are fractured/blacked out).
     let hold_breath_limit_s = match inf.med_impaired_arm_flags.count_ones() {
@@ -2714,11 +3006,16 @@ pub fn poll_infantry_controls(
                 }),
             );
             let nvg_lbl = if inf.infantry_nvg_active {
-                "NVG: ON"
+                "ПНВ: ВКЛ"
             } else {
-                "NVG: OFF"
+                "ПНВ: ВЫКЛ"
             };
-            inf.show_toast(nvg_lbl, [0.35, 1.0, 0.55, 1.0]);
+            inf.push_toast(
+                nvg_lbl,
+                [0.35, 1.0, 0.55, 1.0],
+                ToastKind::Mode,
+                ToastIcon::Nvg,
+            );
             sound_requests.write(PlaySoundRequest {
                 relative_path: if inf.infantry_nvg_active {
                     "weapon/nvg_toggle_on.ogg".to_owned()
@@ -2894,11 +3191,20 @@ pub fn poll_infantry_controls(
                     }),
                 );
                 let next_auto = ws.fire_mode == 0;
-                let next_mode = if next_auto { "AUTO" } else { "SEMI" };
+                let next_mode = match ws.fire_mode {
+                    0 => "РЕЖИМ: АВТО",
+                    2 => "РЕЖИМ: ОТСЕЧКА",
+                    _ => "РЕЖИМ: ОДИН.",
+                };
                 inf.fire_selector_target = if next_auto { 1.0 } else { 0.0 };
                 inf.fire_selector_optimistic_s = 0.35;
                 inf.fire_selector_roll_vel += if next_auto { -42.0 } else { 42.0 };
-                inf.show_toast(format!("MODE: {next_mode}"), [0.95, 0.78, 0.30, 1.0]);
+                inf.push_toast(
+                    next_mode,
+                    [0.95, 0.78, 0.30, 1.0],
+                    ToastKind::Mode,
+                    ToastIcon::FireMode,
+                );
                 sound_requests.write(PlaySoundRequest {
                     relative_path: "weapon/selector_click.ogg".to_owned(),
                 });
@@ -2919,13 +3225,28 @@ pub fn poll_infantry_controls(
                     );
                     inf.tactical_mode = next_mode;
                     inf.tactical_optimistic_s = 0.45;
-                    inf.show_toast(tactical_mode_toast_ru(next_mode), [0.45, 0.92, 1.0, 1.0]);
+                    let tac_icon = if matches!(next_mode, TacticalMode::LaserIr | TacticalMode::IrFlood) {
+                        ToastIcon::Nvg
+                    } else {
+                        ToastIcon::FireMode
+                    };
+                    inf.push_toast(
+                        tactical_mode_toast_ru(next_mode),
+                        [0.45, 0.92, 1.0, 1.0],
+                        ToastKind::Mode,
+                        tac_icon,
+                    );
                     sound_requests.write(PlaySoundRequest {
                         relative_path: "weapon/tactical_switch.ogg".to_owned(),
                     });
                 } else {
                     inf.tactical_mode = TacticalMode::Off;
-                    inf.show_toast("НЕТ ТАКТ. БЛОКА (НАЖМИ [C])", [0.95, 0.72, 0.28, 1.0]);
+                    inf.push_toast(
+                        "НЕТ ТАКТ. БЛОКА (НАЖМИ [C])",
+                        [0.95, 0.72, 0.28, 1.0],
+                        ToastKind::Warning,
+                        ToastIcon::Warning,
+                    );
                     sound_requests.write(PlaySoundRequest {
                         relative_path: "weapon/selector_click.ogg".to_owned(),
                     });
@@ -2944,7 +3265,12 @@ pub fn poll_infantry_controls(
                     inf.mag_check_elapsed_s = Some(0.0);
                 }
                 let txt = verbal_mag_fullness(ws.mag_count, ws.mag_cap, ws.chamber_ammo_id != 0);
-                inf.show_toast(txt, [0.92, 0.96, 0.90, 1.0]);
+                inf.push_toast(
+                    txt,
+                    [0.92, 0.96, 0.90, 1.0],
+                    ToastKind::Info,
+                    ToastIcon::Ammo,
+                );
                 sound_requests.write(PlaySoundRequest {
                     relative_path: "weapon/mag_check.ogg".to_owned(),
                 });
@@ -3034,7 +3360,12 @@ pub fn poll_infantry_controls(
                         inf.dry_fire_latched = true;
                         inf.fire_cooldown_s = 0.25;
                         inf.dry_fire_anim_s = Some(0.0);
-                        inf.show_toast("CLICK — EMPTY", [1.0, 0.35, 0.28, 1.0]);
+                        inf.push_toast(
+                            "ЩЕЛЧОК — ПУСТО",
+                            [1.0, 0.35, 0.28, 1.0],
+                            ToastKind::Warning,
+                            ToastIcon::Ammo,
+                        );
                         sound_requests.write(PlaySoundRequest {
                             relative_path: "weapon/tarkov_dry_fire.ogg".to_owned(),
                         });
@@ -3875,46 +4206,51 @@ pub fn handle_infantry_server_events(
             }
             ServerMessage::MedicalSessionAck(ack) if ack.status >= 4 => {
                 let reason = match ack.status {
-                    4 => "Недостаточно места",
-                    5 => "Цель занята",
-                    6 => "Слишком далеко",
-                    _ => "Нет подходящей зоны или запаса",
+                    4 => "НЕДОСТАТОЧНО МЕСТА",
+                    5 => "ЦЕЛЬ ЗАНЯТА",
+                    6 => "СЛИШКОМ ДАЛЕКО",
+                    _ => "НЕТ ПОДХОДЯЩЕЙ ЗОНЫ ИЛИ ЗАПАСА",
                 };
-                inf.show_toast(reason, [1., 0.76, 0.44, 1.]);
+                inf.push_toast(
+                    reason,
+                    [1.0, 0.76, 0.44, 1.0],
+                    ToastKind::Warning,
+                    ToastIcon::Medical,
+                );
             }
             ServerMessage::WeaponStateSync(ws) if ws.reject_reason != 0 => {
                 // Exact server `weapon_plugin.rs` `REJECT_*` constants.
-                let msg = match ws.reject_reason {
-                    1 => "CANNOT FIRE",
-                    2 => "CHAMBER EMPTY",
-                    3 => "WALL OBSTRUCTED",
-                    4 => "STANCE LOCKOUT",
-                    5 => "RELOADING",
-                    6 => "INVALID WEAPON",
-                    7 => "INCOMPATIBLE ATTACH",
-                    8 => "INVENTORY FULL",
-                    9 => "INVALID SLOT",
-                    10 => "NO SPARE MAG",
-                    _ => "ACTION REJECTED",
+                let (msg, kind, icon) = match ws.reject_reason {
+                    1 => ("НЕЛЬЗЯ СТРЕЛЯТЬ", ToastKind::Warning, ToastIcon::Warning),
+                    2 => ("ПАТРОННИК ПУСТ", ToastKind::Warning, ToastIcon::Ammo),
+                    3 => ("СТВОЛ УПЁРСЯ В СТЕНУ", ToastKind::Warning, ToastIcon::Warning),
+                    4 => ("НЕЛЬЗЯ В ЭТОЙ СТОЙКЕ", ToastKind::Warning, ToastIcon::Warning),
+                    5 => ("ИДЁТ ПЕРЕЗАРЯДКА", ToastKind::Info, ToastIcon::Ammo),
+                    6 => ("НЕВЕРНОЕ ОРУЖИЕ", ToastKind::Danger, ToastIcon::Warning),
+                    7 => ("НЕСОВМЕСТИМЫЙ ОБВЕС", ToastKind::Warning, ToastIcon::Warning),
+                    8 => ("ИНВЕНТАРЬ ПЕРЕПОЛНЕН", ToastKind::Warning, ToastIcon::Warning),
+                    9 => ("НЕВЕРНЫЙ СЛОТ", ToastKind::Warning, ToastIcon::Warning),
+                    10 => ("НЕТ ЗАПАСНОГО МАГАЗИНА", ToastKind::Warning, ToastIcon::Ammo),
+                    _ => ("ДЕЙСТВИЕ ОТКЛОНЕНО", ToastKind::Warning, ToastIcon::Warning),
                 };
-                inf.show_toast(msg, [1.0, 0.42, 0.26, 1.0]);
+                inf.push_toast(msg, [1.0, 0.42, 0.26, 1.0], kind, icon);
             }
             ServerMessage::MagPackSessionSync(mp) if mp.reject_reason != 0 => {
                 // Exact server `weapon_plugin.rs` `PACK_REJECT_*` constants.
-                let msg = match mp.reject_reason {
-                    1 => "SESSION CLOSED",
-                    2 => "TOO FAST",
-                    3 => "SLOT CHANGED",
-                    4 => "WRONG CALIBER",
-                    5 => "MAG FULL",
-                    6 => "AMMO BOX EMPTY",
-                    7 => "MAG EMPTY",
-                    8 => "AMMO BOX FULL",
-                    9 => "AMMO MISMATCH",
-                    10 => "INVALID SLOT",
-                    _ => "PACK REJECTED",
+                let (msg, kind, icon) = match mp.reject_reason {
+                    1 => ("СЕССИЯ ЗАКРЫТА", ToastKind::Info, ToastIcon::Ammo),
+                    2 => ("СЛИШКОМ БЫСТРО", ToastKind::Warning, ToastIcon::Warning),
+                    3 => ("СЛОТ ИЗМЕНЁН", ToastKind::Warning, ToastIcon::Warning),
+                    4 => ("НЕВЕРНЫЙ КАЛИБР", ToastKind::Warning, ToastIcon::Ammo),
+                    5 => ("МАГАЗИН ПОЛОН", ToastKind::Info, ToastIcon::Ammo),
+                    6 => ("ПАЧКА ПАТРОНОВ ПУСТА", ToastKind::Warning, ToastIcon::Ammo),
+                    7 => ("МАГАЗИН ПУСТ", ToastKind::Warning, ToastIcon::Ammo),
+                    8 => ("ПАЧКА ПАТРОНОВ ПОЛНА", ToastKind::Info, ToastIcon::Ammo),
+                    9 => ("ДРУГОЙ ТИП ПАТРОНОВ", ToastKind::Warning, ToastIcon::Ammo),
+                    10 => ("НЕВЕРНЫЙ СЛОТ", ToastKind::Warning, ToastIcon::Warning),
+                    _ => ("НЕЛЬЗЯ СНАРЯДИТЬ", ToastKind::Warning, ToastIcon::Ammo),
                 };
-                inf.show_toast(msg, [1.0, 0.42, 0.26, 1.0]);
+                inf.push_toast(msg, [1.0, 0.42, 0.26, 1.0], kind, icon);
             }
             ServerMessage::WeaponBulletImpact(imp) => {
                 if imp.pos.iter().all(|v| v.is_finite()) {
@@ -5115,8 +5451,16 @@ pub fn apply_infantry_camera_effects(
     } else {
         0.0
     };
+    let cust_fov_delta = if is_first_person && inf.customize_blend_01.is_finite() {
+        let cb = inf.customize_blend_01.clamp(0.0, 1.0);
+        let cs = cb * cb * (3.0 - 2.0 * cb);
+        -6.5 * cs
+    } else {
+        0.0
+    };
     let out_fov_deg = (base_fov * fov_mult
         + breath_fov_delta
+        + cust_fov_delta
         + inf.fov_punch_deg * (1.0 - 0.55 * ads_t))
         .clamp(8.0, 120.0);
     if let Projection::Perspective(ref mut perspective) = *proj {
@@ -5647,5 +5991,35 @@ mod medical_input_tests {
         assert_eq!(bolt_lock_sfx_for_weapon("s0_cinder", 1), "weapon/bolt_lock_m4.ogg");
         assert_eq!(bolt_lock_sfx_for_weapon("glock17", 4), "weapon/tarkov_bolt_lock.ogg");
         assert_eq!(bolt_lock_sfx_for_weapon("s0_ochre", 3), "weapon/tarkov_bolt_lock.ogg");
+    }
+
+    #[test]
+    fn customize_digits_capture_rails_without_leaking_to_hotbar() {
+        let mut keys = ButtonInput::default();
+        let mut slot = 0u8;
+        keys.press(KeyCode::Digit3);
+        assert!(!capture_customize_digits(&mut keys, false, &mut slot));
+        assert!(keys.just_pressed(KeyCode::Digit3));
+        assert_eq!(slot, 0);
+
+        assert!(capture_customize_digits(&mut keys, true, &mut slot));
+        assert!(!keys.just_pressed(KeyCode::Digit3));
+        assert_eq!(slot, 2);
+
+        keys.press(KeyCode::Digit8);
+        assert!(!capture_customize_digits(&mut keys, true, &mut slot));
+        assert!(!keys.just_pressed(KeyCode::Digit8));
+        assert_eq!(slot, 2);
+    }
+
+    #[test]
+    fn medical_hotbar_wheel_cycles_only_medical_slots_and_wraps() {
+        let is_med = |idx: usize| matches!(idx, 2 | 5 | 7);
+        assert_eq!(next_medical_hotbar_slot(0, 1, is_med), Some(2));
+        assert_eq!(next_medical_hotbar_slot(2, 1, is_med), Some(5));
+        assert_eq!(next_medical_hotbar_slot(7, 1, is_med), Some(2));
+        assert_eq!(next_medical_hotbar_slot(2, -1, is_med), Some(7));
+        assert_eq!(next_medical_hotbar_slot(0, -1, is_med), Some(7));
+        assert_eq!(next_medical_hotbar_slot(0, 1, |_| false), None);
     }
 }

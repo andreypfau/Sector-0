@@ -96,6 +96,63 @@ impl Screen<'_> {
         self.batch.text(x + 5. * s, y + 4. * s, s, text, color);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sensor_with_zoom(
+        &mut self,
+        edge: Edge,
+        y: f32,
+        text: &str,
+        color: Color,
+        kind: UavCameraKind,
+        live_zoom: f32,
+        stripe: Option<Edge>,
+    ) {
+        let max_z = kind.max_zoom();
+        let has_bar = max_z > 1.0 && live_zoom.is_finite() && live_zoom > 0.0;
+        let s = self.s;
+        let width = (text.chars().count() as f32 * 6. + 10.) * s;
+        let x = match edge {
+            Edge::Left => self.left,
+            Edge::Middle => ((self.left + self.right - width) * 0.5).round(),
+            Edge::Right => self.right - width,
+        };
+        self.batch.rect(x, y, width, 15. * s, INK);
+        if let Some(side) = stripe {
+            let sx = match side {
+                Edge::Right => x + width - 2. * s,
+                Edge::Left | Edge::Middle => x,
+            };
+            self.batch.rect(sx, y, 2. * s, 15. * s, color);
+        }
+        let text_y = if has_bar { y + 3. * s } else { y + 4. * s };
+        self.batch.text(x + 5. * s, text_y, s, text, color);
+        if has_bar {
+            let track_x = x + 5. * s;
+            let track_w = (width - 10. * s).max(4. * s);
+            let track_y = y + 12. * s;
+            let track_h = 2. * s;
+            self.batch
+                .rect(track_x, track_y, track_w, track_h, [0.22, 0.28, 0.32, 0.88]);
+            let log_max = max_z.ln().max(1e-4);
+            let ratio = (live_zoom.clamp(1.0, max_z).ln() / log_max).clamp(0.0, 1.0);
+            let fill_w = (track_w * ratio).round();
+            if fill_w > 0.0 {
+                self.batch.rect(track_x, track_y, fill_w, track_h, color);
+            }
+            for &preset in kind.zoom_levels() {
+                if preset <= 1.0 || preset >= max_z {
+                    continue;
+                }
+                let frac = (preset.ln() / log_max).clamp(0.0, 1.0);
+                let tx = (track_x + (track_w - s) * frac).round();
+                self.batch
+                    .rect(tx, track_y, s, track_h, [0.70, 0.78, 0.80, 0.75]);
+            }
+            let pip_x = (track_x + (track_w - 2. * s) * ratio).round();
+            self.batch.rect(pip_x, y + 11. * s, 2. * s, 3. * s, WHITE);
+        }
+    }
+
     fn meters(&mut self, y: f32, tel: Option<&FpvLinkTelemetryMsg>, accent: Color) {
         let Some(tel) = tel else { return };
         let s = self.s;
@@ -198,18 +255,23 @@ pub(super) fn draw_panels(
         "СВОБОДНАЯ КАМЕРА"
     };
     let mut sensor = if thermal(t, rec) { "FLIR" } else { "EO" }.to_owned();
-    if kind.zoom_levels().len() > 1 && t.uav_zoom.is_finite() && t.uav_zoom > 0. {
-        sensor.push_str(&format!("  {:.1}X", t.uav_zoom));
+    if kind.max_zoom() > 1.0 && t.uav_zoom.is_finite() && t.uav_zoom > 0. {
+        sensor.push_str(&format!("  {:.1}X", t.uav_zoom.clamp(1.0, kind.max_zoom())));
     }
     let hint = match kind {
         UavCameraKind::MavicGimbal => {
             screen.label(Left, top, kind.label(), WHITE);
             screen.meters(top, tel, accent);
             screen.label(Left, top + gap, mode, WHITE);
-            screen.label(Left, mid - 7. * s, &sensor, accent);
-            screen
-                .batch
-                .rect(pad, mid - 7. * s, 2. * s, 15. * s, accent);
+            screen.sensor_with_zoom(
+                Left,
+                mid - 7. * s,
+                &sensor,
+                accent,
+                kind,
+                t.uav_zoom,
+                Some(Left),
+            );
             if w < 640. {
                 "[WASD] ПОЛЁТ  [Z] ЗУМ  [I] ВЫХОД"
             } else {
@@ -249,10 +311,7 @@ pub(super) fn draw_panels(
                 }
             }
             screen.label(Left, top, kind.label(), WHITE);
-            screen.label(Right, top, &sensor, accent);
-            screen
-                .batch
-                .rect(right - 2. * s, top, 2. * s, 15. * s, accent);
+            screen.sensor_with_zoom(Right, top, &sensor, accent, kind, t.uav_zoom, Some(Right));
             screen.label(Left, bottom - 2. * gap, mode, WHITE);
             screen.meters(bottom - 2. * gap, tel, accent);
             if w < 640. {
@@ -265,8 +324,16 @@ pub(super) fn draw_panels(
             screen.label(Left, top, kind.label(), accent);
             screen.label(Left, top + gap, "БОРТОВАЯ КАМЕРА", WHITE);
             screen.meters(top, tel, accent);
-            screen.label(Left, bottom - 2. * gap, &sensor, WHITE);
-            if kind.zoom_levels().len() > 1 {
+            screen.sensor_with_zoom(
+                Left,
+                bottom - 2. * gap,
+                &sensor,
+                WHITE,
+                kind,
+                t.uav_zoom,
+                None,
+            );
+            if kind.max_zoom() > 1.0 {
                 "[ЛКМ/SPACE] ЗАХВАТ  [C] СБРОС  [Z] ЗУМ  [I] ВЫХОД"
             } else {
                 "[ЛКМ/SPACE] ЗАХВАТ  [C] СБРОС  [I] ВЫХОД"

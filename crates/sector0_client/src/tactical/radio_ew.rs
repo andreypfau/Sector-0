@@ -452,7 +452,6 @@ pub fn poll_radio_ew_controls(
     let modal_blocked = screen_open
         || guard.uav.is_live_feed()
         || guard.uav.tablet_open
-        || guard.uav.launcher_panel_open
         || guard.arty.open
         || guard.gear_ui.is_open()
         || guard.inf.med_inspect_open;

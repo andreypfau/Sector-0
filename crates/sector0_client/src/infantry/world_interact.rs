@@ -208,7 +208,6 @@ impl InteractUiGuard<'_, '_> {
             && !self.vehicle_ctrl.is_seated()
             && !self.uav.is_live_feed()
             && !self.uav.tablet_open
-            && !self.uav.launcher_panel_open
             && !self.arty.open
             && !self.radio.radio_panel_open
             && !self.radio.ew_panel_open

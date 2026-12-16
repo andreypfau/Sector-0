@@ -19,6 +19,7 @@ pub mod vfx_pass;
 pub mod viewmodel_pass;
 pub mod water_pass;
 mod wind;
+pub(crate) mod world_callout;
 pub mod xray_pip;
 
 use std::path::PathBuf;

@@ -1013,7 +1013,6 @@ pub fn poll_gear_ui_controls(
         || guard.vehicle_ctrl.is_seated()
         || guard.uav.is_live_feed()
         || guard.uav.tablet_open
-        || guard.uav.launcher_panel_open
         || guard.arty.open
         || guard.radio.radio_panel_open
         || guard.radio.ew_panel_open

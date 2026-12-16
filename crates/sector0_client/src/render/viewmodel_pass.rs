@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
@@ -289,6 +290,8 @@ struct ExtractedViewmodel {
     local_block_light: f32,
     player_skin: Option<(String, std::sync::Arc<[u8]>, bool)>,
     customize_slot: Option<u8>,
+    customize_blend_01: f32,
+    customize_preview: Option<(u8, String)>,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
 }
@@ -327,6 +330,8 @@ impl Default for ExtractedViewmodel {
             local_block_light: 0.0,
             player_skin: None,
             customize_slot: None,
+            customize_blend_01: 0.0,
+            customize_preview: None,
             assets_root: PathBuf::from("assets"),
             config: Sector0RenderConfig::default(),
         }
@@ -673,6 +678,26 @@ pub struct LiveMuzzlePoseShare(
     pub std::sync::Arc<std::sync::RwLock<Option<(glam::DVec3, Vec3)>>>,
 );
 
+static CUSTOMIZE_RAIL_ANCHORS: OnceLock<RwLock<[Option<[f32; 2]>; 5]>> = OnceLock::new();
+
+fn customize_rail_anchors_lock() -> &'static RwLock<[Option<[f32; 2]>; 5]> {
+    CUSTOMIZE_RAIL_ANCHORS.get_or_init(|| RwLock::new([None; 5]))
+}
+
+fn publish_customize_rail_anchors(anchors: [Option<[f32; 2]>; 5]) {
+    if let Ok(mut guard) = customize_rail_anchors_lock().write() {
+        *guard = anchors;
+    }
+}
+
+/// Latest exact 5 animated weapon rail bone projections in physical viewport pixels.
+#[allow(dead_code)]
+pub(crate) fn latest_customize_rail_anchors() -> [Option<[f32; 2]>; 5] {
+    customize_rail_anchors_lock()
+        .read()
+        .map_or([None; 5], |g| *g)
+}
+
 impl Plugin for Sector0ViewmodelPlugin {
     fn build(&self, app: &mut App) {
         let share = LiveMuzzlePoseShare::default();
@@ -1000,7 +1025,7 @@ pub(super) fn extract_viewmodel_state(
         .is_some_and(VehicleControlState::is_seated);
     let tactical_cam_active = main
         .get_resource::<UavControlState>()
-        .is_some_and(|uav| uav.tablet_open || uav.is_live_feed() || uav.launcher_panel_open)
+        .is_some_and(|uav| uav.tablet_open || uav.is_live_feed())
         || main
             .get_resource::<ArtilleryMapState>()
             .is_some_and(|a| a.open);
@@ -1024,6 +1049,15 @@ pub(super) fn extract_viewmodel_state(
         return;
     };
     ex.prone_t = f32::from(inf.stance == sector0_weapons::PlayerStance::Prone);
+    ex.customize_blend_01 = if inf.customize_blend_01.is_finite() {
+        inf.customize_blend_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ex.customize_preview = inf.customize_preview.clone();
+    if ex.customize_slot.is_none() && inf.customize_open {
+        ex.customize_slot = Some(inf.customize_slot);
+    }
     let current = active_weapon_state(world, inf);
     let desired = main
         .get_resource::<UavControlState>()
@@ -1140,6 +1174,11 @@ pub(super) fn extract_viewmodel_state(
         ];
         if !ws.mag_id.is_empty() && inf.qa.weapon_override.is_none() {
             ex.attachments[4].clone_from(&ws.mag_id);
+        }
+        if let Some((slot, ref att_id)) = ex.customize_preview
+            && usize::from(slot) < ex.attachments.len()
+        {
+            ex.attachments[usize::from(slot)] = att_id.clone();
         }
         ex.render_spec = cat.render_spec(&ws.weapon_id).cloned();
         if let Some(spec) = &ex.render_spec {
@@ -2425,6 +2464,7 @@ fn draw_viewmodel_1p(
 ) {
     extracted.1 = LiveScopeProjection::default();
     if !extracted.0.active {
+        publish_customize_rail_anchors([None; 5]);
         return;
     }
     let target = view.into_inner();
@@ -2606,7 +2646,13 @@ fn draw_viewmodel_1p(
     let flat_bones: [[[f32; 4]; 4]; MAX_WEAPON_BONES] = bone_mats.map(|m| m.to_cols_array_2d());
     wgpu_queue.write_buffer(&gpu.bones_buf, 0, bytemuck::cast_slice(&flat_bones));
 
-    // Java FirstPersonArmRenderer uses 70.0 deg vertical hand FOV.
+    // Java FirstPersonArmRenderer uses 70.0 deg vertical hand FOV, zooming in gently during WeaponCustomize.
+    let cust_blend = if extracted.0.customize_blend_01.is_finite() {
+        extracted.0.customize_blend_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cust_smooth = cust_blend * cust_blend * (3.0 - 2.0 * cust_blend);
     let aspect = size.x as f32 / size.y as f32;
     let proj = if radio.is_some() {
         crate::tactical::radio_ui::model::Pose::projection(aspect)
@@ -2620,7 +2666,8 @@ fn draw_viewmodel_1p(
             -4. * l.h,
         )
     } else {
-        reverse_z_perspective_rh(70.0_f32.to_radians(), aspect, 0.03)
+        let vm_fov_deg = (70.0 - 6.5 * cust_smooth).clamp(55.0, 75.0);
+        reverse_z_perspective_rh(vm_fov_deg.to_radians(), aspect, 0.03)
     };
     let pose = extracted.0.pose;
     let weapon_rot = Quat::from_euler(
@@ -2645,8 +2692,12 @@ fn draw_viewmodel_1p(
     let weapon_baked = active_model.and_then(|m| m.baked.as_ref());
     // Near-plane safety push (hipfire/sprint only): keep rear receiver/top-cover vertices in front
     // of the -0.03 m viewmodel near plane during sprint/landing without ever popping/teleporting
-    // the weapon in ADS (where rear stock/mount intentionally sits near the eye).
-    let hip_near_w = (1.0 - pose.ads_t * 4.0).clamp(0.0, 1.0);
+    // the weapon in ADS or WeaponCustomize inspection.
+    let hip_near_w = if cust_blend > 0.01 {
+        0.0
+    } else {
+        (1.0 - pose.ads_t * 4.0).clamp(0.0, 1.0)
+    };
     let weapon_model = if hip_near_w > 0.001
         && item_pose.is_none()
         && radio.is_none()
@@ -2781,6 +2832,11 @@ fn draw_viewmodel_1p(
     let mut vm_muzzle_light = [0.08_f32, -0.06, -0.55, 0.0];
     let mut live_scope = LiveScopeProjection::default();
 
+    let mut rail_anchors: [Option<[f32; 2]>; 5] = [None; 5];
+    let can_project_rails = item.is_none()
+        && radio.is_none()
+        && bench.is_none()
+        && extracted.0.display.is_none();
     if let Some(ref rs) = extracted.0.render_spec {
         let upm = rs.units_per_meter.max(1.0);
         let slot_defs: [(&str, [f32; 3]); 5] = [
@@ -2793,12 +2849,6 @@ fn draw_viewmodel_1p(
         for (slot_idx, (att_id, (bone_name, anchor_u))) in
             extracted.0.attachments.iter().zip(slot_defs).enumerate()
         {
-            if att_id.is_empty()
-                || (slot_idx == 4
-                    && weapon_baked.is_some_and(|b| b.bone_by_name.contains_key("s0_art_v3")))
-            {
-                continue;
-            }
             let local_m = Vec3::new(-anchor_u[0] / upm, anchor_u[1] / upm, anchor_u[2] / upm);
             let slot_mat = if let Some(baked) = weapon_baked
                 && let Some(&bidx) = baked.bone_by_name.get(bone_name)
@@ -2809,6 +2859,29 @@ fn draw_viewmodel_1p(
                 Mat4::from_translation(local_m)
             };
             let m = weapon_model * slot_mat;
+            if can_project_rails {
+                let cam_p = m.transform_point3(Vec3::ZERO);
+                if cam_p.is_finite() && cam_p.z < -0.04 {
+                    let clip = proj * cam_p.extend(1.0);
+                    if clip.is_finite() && clip.w.abs() > 1e-5 {
+                        let ndc_x = clip.x / clip.w;
+                        let ndc_y = clip.y / clip.w;
+                        if ndc_x.is_finite() && ndc_y.is_finite() {
+                            let sx = (ndc_x * 0.5 + 0.5) * target_size.x as f32;
+                            let sy = (0.5 - ndc_y * 0.5) * target_size.y as f32;
+                            if sx.is_finite() && sy.is_finite() {
+                                rail_anchors[slot_idx] = Some([sx, sy]);
+                            }
+                        }
+                    }
+                }
+            }
+            if att_id.is_empty()
+                || (slot_idx == 4
+                    && weapon_baked.is_some_and(|b| b.bone_by_name.contains_key("s0_art_v3")))
+            {
+                continue;
+            }
             if slot_idx == 0 && radio.is_none() && tray.is_none() && pose.ads_t > 0.55 {
                 let akey = format!("attach:{att_id}");
                 let extra_y = if att_id == "optic_eotech_exps3" {
@@ -2861,8 +2934,26 @@ fn draw_viewmodel_1p(
                     extracted.0.recoil_eyebox,
                 );
             }
+            let is_preview_slot = extracted
+                .0
+                .customize_preview
+                .as_ref()
+                .is_some_and(|(s, id)| usize::from(*s) == slot_idx && !id.is_empty());
             let selected_slot = extracted.0.customize_slot == Some(slot_idx as u8);
-            let att_tint = if selected_slot {
+            let att_tint = if is_preview_slot {
+                let pulse = if extracted.0.elapsed_s.is_finite() {
+                    0.92 + 0.08 * (extracted.0.elapsed_s * 6.0).sin()
+                } else {
+                    1.0
+                };
+                // Subtle teal-white emissive highlight for live 3D hover attachment preview.
+                [
+                    1.28 * pulse,
+                    1.82 * pulse,
+                    1.88 * pulse,
+                    (0.42 * pulse).clamp(0.28, 0.52),
+                ]
+            } else if selected_slot {
                 let pulse = if extracted.0.elapsed_s.is_finite() {
                     0.92 + 0.08 * (extracted.0.elapsed_s * 5.2).sin()
                 } else {
@@ -2918,7 +3009,7 @@ fn draw_viewmodel_1p(
         let bolt_cycle_dur_s = active_model
             .and_then(|m| m.anims.clips.get("bolt_cycle"))
             .map_or(1.28, |c| c.length_s);
-        let cust_t = f32::from(extracted.0.customize_slot.is_some());
+        let cust_t = cust_smooth;
         let (arm_verts, arm_idxs) = first_person_arms(
             pose,
             weapon_rot,
@@ -3013,6 +3104,7 @@ fn draw_viewmodel_1p(
         }
     }
     extracted.1 = live_scope;
+    publish_customize_rail_anchors(rail_anchors);
 
     if let Some((skin_key, skin_px, slim)) = extracted.0.player_skin.as_ref()
         && gpu.player_skin_key != *skin_key
@@ -3155,6 +3247,8 @@ fn draw_viewmodel_1p(
                 [l.panel.x, l.panel.y, l.s, t.shade()]
             } else if let Some(pose) = radio {
                 [0., 0., 0., pose.dim]
+            } else if cust_blend > 1e-4 && bench.is_none() && slot == 0 {
+                [0.0, 0.0, 0.0, (cust_smooth * 0.34).clamp(0.0, 0.5)]
             } else if extracted.1.active
                 && extracted.1.magnified
                 && extracted.1.radius_h > 0.0
@@ -3272,7 +3366,11 @@ fn draw_viewmodel_1p(
             multiview_mask: None,
         });
 
-    if tray.is_some() || radio.is_some_and(|p| p.dim > 1e-4) {
+    if !draw_list.is_empty()
+        && (tray.is_some()
+            || radio.is_some_and(|p| p.dim > 1e-4)
+            || (cust_blend > 1e-4 && bench.is_none()))
+    {
         pass.set_pipeline(backdrop);
         pass.set_bind_group(0, &u_bg, &[0]);
         pass.set_bind_group(1, &gpu.flash_tex_bg, &[]);

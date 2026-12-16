@@ -20,15 +20,15 @@ use crate::tactical::gear_ui::{
 };
 use crate::tactical::radio_ew::ew_mode_label;
 use crate::tactical::uav::{
-    UavCameraKind, UavProfile, UavSelectorEntry, UavTabletSelection, build_uav_tablet_layout,
-    detect_sharp_turn_indices, live_launcher_crosshair_hint, uav_launch_disabled_reason,
-    uav_tablet_metrics, uav_tablet_visible_counts,
+    AimedLandedUavCallout, AimedLauncherCallout, UavCameraKind, UavProfile, UavSelectorEntry,
+    UavTabletSelection, build_uav_tablet_layout, detect_sharp_turn_indices, launcher_can_pack_up,
+    live_launcher_crosshair_hint, uav_launch_disabled_reason, uav_tablet_metrics,
+    uav_tablet_visible_counts,
 };
 use crate::tactical::{UiBtnStyle, UiRect};
 use crate::vehicle::reticle::project_relative_to_screen;
 
 mod camera;
-pub(crate) mod launcher_deck;
 
 const TAC_OLIVE_BG: [f32; 4] = [0.12, 0.14, 0.08, 0.86];
 const TAC_OLIVE_DARK: [f32; 4] = [0.08, 0.10, 0.06, 0.90];
@@ -79,17 +79,16 @@ pub struct ExtractedTacticalHud {
     pub uav_tablet_selected_wp: Option<usize>,
     pub uav_tablet_target_pos: Option<[f64; 3]>,
     pub uav_tablet_place_target: bool,
-    pub uav_tablet_from_launcher: bool,
     pub uav_tablet_cursor_px: Option<Vec2>,
     pub uav_tablet_player_pos: [f64; 3],
     pub uav_tablet_carries_puma: bool,
     pub uav_all_launchers: Vec<UavLauncherStateMsg>,
     pub uav_all_strategic: Vec<ClientUavRecord>,
-    pub uav_launcher_open: bool,
     pub uav_launcher: Option<UavLauncherStateMsg>,
     pub uav_launcher_out_of_range: bool,
-    pub uav_launcher_anim: launcher_deck::LauncherDeckAnim,
     pub uav_launcher_crosshair_hint: Option<&'static str>,
+    pub aimed_launcher: Option<AimedLauncherCallout>,
+    pub aimed_landed_uav: Option<AimedLandedUavCallout>,
     pub uav_fiber_nodes: Vec<[f32; 3]>,
     // Artillery tactical map.
     pub arty_open: bool,
@@ -152,8 +151,6 @@ impl ExtractedTacticalHud {
         self.uav_live.is_some()
             || self.uav_impact_static
             || self.uav_tablet_open
-            || self.uav_launcher_open
-            || self.uav_launcher_anim.phase > 0.005
             || self.uav_launcher_crosshair_hint.is_some()
             || (!self.uav_all_launchers.is_empty() && live_launcher_crosshair_hint().is_some())
             || !self.uav_fiber_nodes.is_empty()
@@ -213,9 +210,6 @@ pub(crate) fn draw_tactical_hud_2d(
         draw_uav_live_hud(b, t, uav, w, h, clip_from_rel, cam_sec);
         return;
     }
-    if t.uav_launcher_open || t.uav_launcher_anim.phase > 0.005 {
-        draw_uav_launcher_panel(b, t, w, h);
-    }
     if t.uav_tablet_open {
         draw_uav_mission_tablet(b, t, w, h, clip_from_rel, cam_sec);
         return;
@@ -234,9 +228,7 @@ pub(crate) fn draw_tactical_hud_2d(
         GearPanelKind::MagPacking => draw_mag_packing_panel(b, t, w, h),
         GearPanelKind::None => {}
     }
-    if !t.uav_launcher_open
-        && t.uav_launcher_anim.phase <= 0.005
-        && !t.radio_panel_open
+    if !t.radio_panel_open
         && !t.ew_panel_open
         && t.gear_panel == GearPanelKind::None
         && t.bench.is_none()
@@ -720,29 +712,6 @@ fn draw_recon_blips_3d(
     }
 }
 
-fn draw_uav_launcher_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let Some(ref l) = t.uav_launcher else {
-        return;
-    };
-    let mut anim = t.uav_launcher_anim;
-    if t.uav_launcher_open && !anim.closing && anim.phase <= 0.005 {
-        anim.phase = 1.0;
-        anim.smooth_azm_deg = launcher_deck::launcher_compass_deg(l.yaw_rad);
-        anim.smooth_alt_m = t.uav_tablet_cruise_alt_m;
-    }
-    launcher_deck::draw(
-        b,
-        w,
-        h,
-        l,
-        t.uav_tablet_cruise_alt_m,
-        t.uav_tablet_terminal_mode,
-        t.uav_tablet_cursor_px,
-        t.uav_launcher_out_of_range,
-        anim,
-    );
-}
-
 /// Variant-3 UAV Mission Tablet (`P`): Top olive header, Left interactive waypoint/settings sidebar,
 /// Right free overhead 3D map with projected launchers, UAVs, numbered waypoints, orbit ring & blips.
 fn draw_uav_mission_tablet(
@@ -774,17 +743,19 @@ fn draw_uav_mission_tablet(
             Some(UavTabletSelection::Launcher(_) | UavTabletSelection::ActiveUav(_))
         );
     let launcher_empty = !is_in_flight && selected_launcher.is_some_and(|l| l.state == 3);
+    let can_pack_up =
+        !is_in_flight && launcher_can_pack_up(selected_launcher, t.uav_tablet_player_pos);
+    let has_launcher_action_row = launcher_empty || can_pack_up;
     let (vis_sel, vis_wps) = uav_tablet_visible_counts(
         h,
         t.uav_tablet_entries.len(),
         show_selector,
         is_in_flight,
-        t.uav_tablet_from_launcher,
         profile,
         t.uav_tablet_terminal_mode,
         t.uav_tablet_waypoints.len(),
         t.uav_tablet_target_pos.is_some(),
-        launcher_empty,
+        has_launcher_action_row,
     );
 
     let (sidebar, btns) = build_uav_tablet_layout(
@@ -799,7 +770,6 @@ fn draw_uav_mission_tablet(
         t.uav_tablet_orbit_radius_m,
         t.uav_tablet_terminal_mode,
         t.uav_tablet_place_target,
-        t.uav_tablet_from_launcher,
         selected_launcher,
         t.uav_tablet_player_pos,
         t.uav_tablet_carries_puma,
@@ -1046,18 +1016,20 @@ fn draw_uav_mission_tablet(
     } else if let Some(l) = selected_launcher {
         match l.state {
             0 => format!(
-                "ПУ {} ГОТОВА  WP {}/{}",
+                "ПУ {} ГОТОВА  РЕЗЕРВ {}  WP {}/{}",
                 l.launcher_id,
+                l.reserve_drones,
                 t.uav_tablet_waypoints.len(),
                 profile.max_waypoints
             ),
-            1 => format!("ПУ {} ПУСК...", l.launcher_id),
+            1 => format!("ПУ {} ПУСК...  РЕЗЕРВ {}", l.launcher_id, l.reserve_drones),
             2 => format!(
-                "ПУ {} ЗАРЯДКА {:.0}%",
+                "ПУ {} ЗАРЯДКА {:.0}%  РЕЗЕРВ {}",
                 l.launcher_id,
-                l.reload_progress * 100.0
+                l.reload_progress * 100.0,
+                l.reserve_drones
             ),
-            _ => format!("ПУ {} ПУСТА", l.launcher_id),
+            _ => format!("ПУ {} ПУСТА  РЕЗЕРВ {}", l.launcher_id, l.reserve_drones),
         }
     } else {
         format!(
@@ -1091,9 +1063,6 @@ fn draw_uav_mission_tablet(
     let inner_x = sidebar.x + m.pad;
     let inner_w = sidebar.w - m.pad * 2.0;
     let mut lbl_y = sidebar.y + m.pad;
-    if t.uav_tablet_from_launcher {
-        lbl_y += m.row_h + m.gap;
-    }
     if show_selector {
         let sec_s = fitted_font("АППАРАТ / ПУСКОВАЯ", m.font_section, inner_w);
         b.text(
@@ -1268,7 +1237,7 @@ fn draw_uav_mission_tablet(
             let bottom_stack_h = m.pad
                 + m.primary_h
                 + m.gap
-                + if launcher_empty {
+                + if has_launcher_action_row {
                     m.btn_h + m.gap
                 } else {
                     0.0
@@ -1299,6 +1268,38 @@ fn draw_uav_mission_tablet(
     for btn in &btns {
         let hovered = t.uav_tablet_cursor_px.is_some_and(|p| btn.rect.contains(p));
         draw_tactical_button(b, btn.rect, &btn.label, &btn.sub_label, btn.style, hovered);
+    }
+
+    // Backblast safety badge when a Shahed launcher is armed and ready to fire.
+    if let Some(l) = selected_launcher
+        && !is_in_flight
+        && l.spec_id.contains("shahed")
+        && l.state == 0
+    {
+        let badge_txt = "ВЫХЛОП 10М!";
+        let max_bw = (w - map_min_x - m.margin).max(60.0);
+        let badge_s = fitted_font(badge_txt, m.font_status, (max_bw - 20.0 * m.scale).max(40.0));
+        let bw = (badge_txt.chars().count() as f32 * 6.0 * badge_s + 22.0 * m.scale).min(max_bw);
+        let bh = m.warn_h;
+        let bx = map_min_x;
+        let by = m.sidebar_y;
+        b.chamfered_panel(
+            bx,
+            by,
+            bw,
+            bh,
+            (4.0 * m.scale).round(),
+            TAC_DANGER_BG,
+            TAC_AMBER_BORDER,
+            1.6,
+        );
+        b.text_centered(
+            bx + bw * 0.5,
+            by + (bh - 7.0 * badge_s) * 0.5,
+            badge_s,
+            badge_txt,
+            TAC_AMBER_BORDER,
+        );
     }
 
     // Responsive bottom-right map key hint strip.
@@ -2590,6 +2591,35 @@ mod tests {
         assert!(b3.verts.len() > 300);
         assert!(
             b3.verts
+                .iter()
+                .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite())
+        );
+
+        // 4. UAV mission tablet with armed nearby Shahed launcher (reserve count, backblast badge, pack-up button).
+        let shahed_launcher = UavLauncherStateMsg {
+            launcher_id: 3,
+            team_id: 1,
+            spec_id: "shahed_launcher_rail".to_owned(),
+            pos: [0.0, -60.0, 0.0],
+            yaw_rad: 0.0,
+            state: 0,
+            reload_progress: 0.0,
+            reserve_drones: 2,
+        };
+        let mut b4 = HudBatch::new();
+        let st_tablet = ExtractedTacticalHud {
+            uav_tablet_open: true,
+            uav_tablet_selection: Some(UavTabletSelection::Launcher(3)),
+            uav_tablet_spec: "shahed_136".to_owned(),
+            uav_tablet_cam_alt_m: 105.0,
+            uav_tablet_player_pos: [0.0, -60.0, 2.0],
+            uav_all_launchers: vec![shahed_launcher],
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b4, &st_tablet, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(b4.verts.len() > 200);
+        assert!(
+            b4.verts
                 .iter()
                 .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite())
         );

@@ -21,11 +21,17 @@ impl Lens {
             };
             return;
         }
-        if !dt.is_finite() || dt <= 0. {
+        if !dt.is_finite()
+            || dt <= 0.
+            || !fov.is_finite()
+            || fov <= 0.
+            || !self.fov.is_finite()
+            || self.fov <= 0.
+        {
             return;
         }
         let dt = dt.min(0.25);
-        self.fov *= ((fov / self.fov).ln() * (1. - (-11. * dt).exp())).exp();
+        self.fov = (self.fov.ln() + (fov.ln() - self.fov.ln()) * (1. - (-7.5 * dt).exp())).exp();
         self.tilt += (tilt - self.tilt) * (1. - (-14. * dt).exp());
     }
     pub fn current(self, id: u32) -> Option<Self> {

@@ -9,7 +9,7 @@ pub(crate) mod radio_ui;
 pub mod uav;
 
 pub use gear_ui::{CustomizeSlotOption, project_weapon_customize_slots};
-pub use uav::{UavTabletMetrics, uav_tablet_metrics};
+pub use uav::{AimedLandedUavCallout, AimedLauncherCallout, UavTabletMetrics, uav_tablet_metrics};
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -39,7 +39,7 @@ impl UiRect {
     }
 }
 
-/// Visual tone for clickable tactical buttons shared by M map, P UAV tablet, and Launcher Deck.
+/// Visual tone for clickable tactical buttons shared by M map and P UAV tablet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiBtnStyle {
     Normal,
@@ -86,8 +86,10 @@ pub fn world_to_screen_px(
 }
 use mcrs_minecraft_client_world::attack_input::AttackInput;
 use mcrs_minecraft_client_world::movement_input::MovementInput;
+use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::player_view::RequestedViewDistance;
 use mcrs_minecraft_client_world::screen::Screen;
+use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_gui_screen::ScreenStack;
 
 /// Matches Java `ArtilleryStrategicCamera.resolveStrategicPitchDeg`: smoothly steepens
@@ -148,7 +150,7 @@ use crate::tactical::artillery::{
     ArtilleryMapState, poll_artillery_controls, register_artillery_camera,
     suppress_foot_input_during_artillery_map,
 };
-use crate::tactical::gear_ui::{GearUiState, poll_gear_ui_controls};
+use crate::tactical::gear_ui::{GearPanelKind, GearUiState, poll_gear_ui_controls};
 use crate::tactical::physics::{
     BulletFlybyEvent, SecondaryPhysicsState, handle_secondary_physics_events,
     step_secondary_physics,
@@ -208,7 +210,7 @@ impl TacticalInputGuard<'_> {
     pub fn captures_input(&self) -> bool {
         self.uav
             .as_deref()
-            .is_some_and(|u| u.is_live_feed() || u.tablet_open || u.launcher_panel_open)
+            .is_some_and(|u| u.is_live_feed() || u.tablet_open)
             || self.arty.as_deref().is_some_and(|a| a.open)
             || self
                 .radio
@@ -231,7 +233,7 @@ fn sync_tactical_cursor_grab(
     mut cursor_q: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut was_modal: Local<bool>,
 ) {
-    let tactical_modal_open = uav.tablet_open || uav.launcher_panel_open || arty.open;
+    let tactical_modal_open = uav.tablet_open || arty.open;
     if *was_modal
         && tactical_modal_open
         && let Some(ref mut st) = screen_state
@@ -273,15 +275,13 @@ fn sync_tactical_cursor_grab(
 }
 
 fn suppress_foot_input_during_modals(
-    uav: Res<UavControlState>,
     radio: Res<RadioEwState>,
     gear_ui: Res<GearUiState>,
     inf: Option<Res<InfantryControlState>>,
     mut movement: Option<ResMut<MovementInput>>,
     mut attack: Option<ResMut<AttackInput>>,
 ) {
-    if uav.launcher_panel_open
-        || radio.radio_panel_open
+    if radio.radio_panel_open
         || radio.ew_panel_open
         || gear_ui.is_open()
         || inf.as_deref().is_some_and(|i| i.med_inspect_open)
@@ -293,6 +293,29 @@ fn suppress_foot_input_during_modals(
             a.down = false;
             a.presses = 0;
         }
+    }
+}
+
+/// Pins the player's hotbar `Selected` slot to `inf.customize_saved_slot` while `WeaponCustomize`
+/// (`C`) is open so scroll wheel or hotbar keys never switch away from the weapon being customized,
+/// and restores/clears the snapshot when the panel closes.
+fn lock_weapon_customize_hotbar(
+    gear_ui: Res<GearUiState>,
+    mut inf: Option<ResMut<InfantryControlState>>,
+    mut selected_q: Query<&mut Selected, With<Player>>,
+) {
+    let Some(ref mut inf) = inf else {
+        return;
+    };
+    if gear_ui.active_panel == GearPanelKind::WeaponCustomize {
+        if let Some(mut sel) = selected_q.iter_mut().next() {
+            let saved = *inf.customize_saved_slot.get_or_insert(sel.0);
+            sel.set_if_neq(Selected(saved));
+        }
+    } else if let Some(saved) = inf.customize_saved_slot.take()
+        && let Some(mut sel) = selected_q.iter_mut().next()
+    {
+        sel.set_if_neq(Selected(saved));
     }
 }
 
@@ -395,6 +418,7 @@ impl Plugin for Sector0TacticalPlugin {
                     poll_uav_controls,
                     poll_artillery_controls,
                     poll_gear_ui_controls,
+                    lock_weapon_customize_hotbar,
                     handle_secondary_physics_events,
                     step_secondary_physics,
                     uav::advance_lens,
@@ -409,17 +433,25 @@ impl Plugin for Sector0TacticalPlugin {
                     .before_ignore_deferred(mcrs_minecraft_gui_screen::close_top_screen),
             )
             // Schedule cursor unlock in PostUpdate so it runs strictly AFTER mcrs::input::grab_cursor_on_click.
-            .add_systems(PostUpdate, sync_tactical_cursor_grab)
+            .add_systems(
+                PostUpdate,
+                (sync_tactical_cursor_grab, lock_weapon_customize_hotbar).chain(),
+            )
             .init_resource::<uav::FootKeys>()
             .add_systems(FixedPreUpdate, uav::isolate_pilot_keys)
-            .add_systems(FixedPostUpdate, uav::restore_pilot_keys)
+            .add_systems(
+                FixedPostUpdate,
+                (uav::restore_pilot_keys, lock_weapon_customize_hotbar),
+            )
             .add_systems(
                 FixedPreUpdate,
                 (
                     suppress_foot_input_during_uav,
                     suppress_foot_input_during_artillery_map,
                     suppress_foot_input_during_modals,
-                ),
+                    lock_weapon_customize_hotbar,
+                )
+                    .chain(),
             );
 
         register_uav_camera(app);
@@ -515,5 +547,40 @@ mod tests {
         let r_high = compute_required_stream_radius_chunks(185.0, p_185, 16.0 / 9.0);
         assert!(r_low >= 12);
         assert!(r_high >= r_low && r_high <= 32);
+    }
+
+    #[test]
+    fn weapon_customize_locks_hotbar_selected_slot_and_restores_on_close() {
+        let mut app = App::new();
+        app.init_resource::<GearUiState>()
+            .init_resource::<InfantryControlState>()
+            .add_systems(Update, lock_weapon_customize_hotbar);
+        let player = app.world_mut().spawn((Player, Selected(2))).id();
+
+        app.world_mut().resource_mut::<GearUiState>().active_panel =
+            GearPanelKind::WeaponCustomize;
+        app.update();
+        assert_eq!(
+            app.world().resource::<InfantryControlState>().customize_saved_slot,
+            Some(2)
+        );
+
+        // Simulate scroll wheel or stray hotbar input mutating Selected while customize is open.
+        app.world_mut().entity_mut(player).insert(Selected(6));
+        app.update();
+        assert_eq!(app.world().entity(player).get::<Selected>(), Some(&Selected(2)));
+
+        // Closing restores the saved slot and clears the lock so normal switching resumes.
+        app.world_mut().resource_mut::<GearUiState>().active_panel = GearPanelKind::None;
+        app.update();
+        assert_eq!(
+            app.world().resource::<InfantryControlState>().customize_saved_slot,
+            None
+        );
+        assert_eq!(app.world().entity(player).get::<Selected>(), Some(&Selected(2)));
+
+        app.world_mut().entity_mut(player).insert(Selected(4));
+        app.update();
+        assert_eq!(app.world().entity(player).get::<Selected>(), Some(&Selected(4)));
     }
 }

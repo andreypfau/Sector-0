@@ -306,8 +306,20 @@ fn digits_str(b: &mut HudBatch, face: Face, label: &str, lit_color: Color, dim_c
 
 fn transform(batch: &mut HudBatch, base: usize, f: impl Fn(Vec2) -> Vec2) {
     if let Some(vertices) = batch.verts.get_mut(base..) {
+        let origin = f(Vec2::ZERO);
+        let sx = (f(Vec2::X) - origin).length();
+        let sy = (f(Vec2::Y) - origin).length();
+        let sr = sx.min(sy);
         for v in vertices {
             v.pos_px = f(Vec2::from(v.pos_px)).to_array();
+            if v.mode >= 11.0 {
+                v.uv[0] *= sx;
+                v.uv[1] *= sy;
+                v.params[0] *= sx;
+                v.params[1] *= sy;
+                v.params[2] *= sr;
+                v.params[3] *= sr;
+            }
         }
     }
 }

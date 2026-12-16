@@ -51,12 +51,25 @@ impl Plugin for Sector0InfantryPlugin {
             .add_systems(FixedPreUpdate, crawl::prepare.after(control::climb_step))
             .init_resource::<support::LastContact>()
             .add_systems(FixedPreUpdate, support::settle.after(crawl::prepare))
-            .add_systems(FixedPostUpdate, (crawl::finish, support::remember).chain())
+            .add_systems(
+                FixedPostUpdate,
+                (
+                    crawl::finish,
+                    support::remember,
+                    control::enforce_customize_hotbar_lock,
+                )
+                    .chain(),
+            )
             .add_observer(reset_sway_on_teleport)
             .add_observer(world_interact::observe_level_events)
             .add_systems(
                 PreUpdate,
-                (camera::scale_zoom_input, control::reserve_inspection_digits)
+                (
+                    camera::scale_zoom_input,
+                    control::reserve_inspection_digits,
+                    control::lock_customize_hotbar,
+                )
+                    .chain()
                     .after(bevy::input::InputSystems),
             )
             .add_systems(
@@ -88,6 +101,7 @@ impl Plugin for Sector0InfantryPlugin {
                     world_interact::latch_and_clear_mcrs_attack_input
                         .after(suppress_mcrs_attack_when_holding_firearm),
                     control::climb_step,
+                    control::enforce_customize_hotbar_lock,
                 ),
             )
             .add_systems(
