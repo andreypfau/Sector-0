@@ -48,7 +48,7 @@ use sector0_ballistics::{
     solve_indirect_ballistics, step_damage_timers, step_guided_projectile, trace_armor_layers,
     trigger_fpe,
 };
-use sector0_data::armor::ModuleKind;
+use sector0_data::armor::{ArmorMaterial, ModuleKind};
 use sector0_data::geo::{DestructibleDecoCube, GeoModel, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{
@@ -83,7 +83,10 @@ use crate::destruct_plugin::{
     apply_vehicle_ram, classify_block_strength, is_block_chunk_loaded, is_block_solid,
     is_pos_chunk_loaded, raycast_voxels,
 };
-use crate::equipment_items::{ITEM_ID_EW_JAMMER_DOME, player_held_equipment_by_data};
+use crate::equipment_items::{
+    ITEM_ID_EW_JAMMER_DOME, ITEM_ID_FPV_CONTROLLER, ITEM_ID_MAVIC_RC, ITEM_ID_UAV_TABLET,
+    player_has_item_anywhere, player_held_equipment_by_data,
+};
 use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::indirect_fire::{
     ActiveIndirectOrder, CachedIndirectPlan, HIMARS_PIN_INITIAL_BLOOM, MAX_AIM_BLOOM,
@@ -147,6 +150,20 @@ const CAB_HAZARD_VOICE_COOLDOWN_S: f32 = 2.0;
 const PASSIVE_POD_RELOAD_IDLE_S: f32 = 5.0;
 const PASSIVE_POD_RELOAD_MAX_SPEED_MPS: f32 = 1.0;
 const PASSIVE_POD_SUPPLY_RADIUS_M: f32 = 12.0;
+const SUPPLY_ZONE_RESUPPLY_RADIUS_M: f32 = PASSIVE_POD_SUPPLY_RADIUS_M;
+const SUPPLY_RESUPPLY_INTERVAL_S: f32 = 1.5;
+const DEFAULT_MAX_FPE_CHARGES: u8 = 2;
+const SPOT_EYE_MAX_CLIENT_OFFSET_M: f64 = 2.5;
+const STRATEGIC_VIEW_MAX_RANGE_M: f64 = 2_500.0;
+const STRATEGIC_VIEW_COOLDOWN_TICKS: u32 = 4;
+const STRATEGIC_VIEW_LAUNCHER_PROXIMITY_M: f64 = 30.0;
+const MAP_TILES_BUCKET_CAPACITY: f32 = 4.0;
+const MAP_TILES_REFILL_PER_TICK: f32 = 0.1;
+const LRF_PING_BUCKET_CAPACITY: f32 = 2.0;
+const LRF_PING_REFILL_PER_TICK: f32 = 0.2;
+const INDIRECT_AIM_BUCKET_CAPACITY: f32 = 3.0;
+const INDIRECT_AIM_REFILL_PER_TICK: f32 = 1.0 / 3.0;
+const VEHICLE_STATE_SYNC_RANGE_M: f64 = 320.0;
 
 type TurretEnvelopeLocal = (glam::Vec3, glam::Vec3, glam::Vec3);
 
@@ -408,6 +425,7 @@ pub struct Vehicle {
     pub rocket_tube_mask: u64,
     pub last_fire_s: f32,
     pub passive_reload_accum_s: f32,
+    pub supply_resupply_accum_s: f32,
     pub mrsi_cooldown_s: f32,
     pub cached_indirect_plan: Option<CachedIndirectPlan>,
     pub active_indirect_order: Option<ActiveIndirectOrder>,
@@ -532,6 +550,7 @@ impl Vehicle {
             rocket_tube_mask: initial_rocket_tube_mask(spec, total_ammo),
             last_fire_s: 0.0,
             passive_reload_accum_s: 0.0,
+            supply_resupply_accum_s: 0.0,
             mrsi_cooldown_s: 0.0,
             cached_indirect_plan: None,
             active_indirect_order: None,
@@ -618,6 +637,7 @@ impl Vehicle {
         self.rocket_tube_mask = initial_rocket_tube_mask(spec, total_ammo);
         self.last_fire_s = (self.tick_counter as f32) * FIXED_TICK_DT_S;
         self.passive_reload_accum_s = 0.0;
+        self.supply_resupply_accum_s = 0.0;
         self.mrsi_cooldown_s = 0.0;
         self.cached_indirect_plan = None;
         self.active_indirect_order = None;
@@ -1039,7 +1059,7 @@ pub struct VehicleOccupant {
     pub role: SeatRole,
 }
 
-pub const MAX_STRATEGIC_STREAM_RADIUS: u8 = 64;
+pub const MAX_STRATEGIC_STREAM_RADIUS: u8 = 24;
 
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StrategicCameraView {
@@ -1391,6 +1411,7 @@ type StepVehiclePlayerQuery<'w, 's> = Query<
         Option<&'static PlayerMedical>,
         Option<&'static PlayerPostureState>,
         Option<&'static crate::weapon_plugin::PlayerStanceServerState>,
+        Option<&'static StrategicCameraView>,
     ),
     With<Player>,
 >;
@@ -1731,17 +1752,13 @@ pub(crate) struct BarrelSweepSegment {
     pub turret_yaw_rate_rad_s: f32,
 }
 
-fn wrap_angle_pi(mut angle: f32) -> f32 {
+fn wrap_angle_pi(angle: f32) -> f32 {
     if !angle.is_finite() {
         return 0.0;
     }
-    while angle > std::f32::consts::PI {
-        angle -= std::f32::consts::TAU;
-    }
-    while angle < -std::f32::consts::PI {
-        angle += std::f32::consts::TAU;
-    }
-    angle
+    let wrapped = (f64::from(angle) + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+        - std::f64::consts::PI;
+    (wrapped as f32).clamp(-std::f32::consts::PI, std::f32::consts::PI)
 }
 
 pub(crate) fn closest_point_on_segment_xz(
@@ -2809,13 +2826,193 @@ pub(crate) struct VehiclePacketAux<'w, 's> {
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
     supply_zones: Option<Res<'w, SupplyZones>>,
     ragdoll_npcs: Query<'w, 's, &'static RagdollNpc>,
-    player_slots: Query<'w, 's, (Option<&'static Slots>, Option<&'static Selected>), With<Player>>,
+    player_slots: Query<
+        'w,
+        's,
+        (
+            Option<&'static Slots>,
+            Option<&'static Selected>,
+            Option<&'static crate::weapon_plugin::PlayerStanceServerState>,
+        ),
+        With<Player>,
+    >,
     stack_data: Query<'w, 's, &'static CustomData>,
     uavs: Option<Res<'w, UavRegistry>>,
     uav_catalog: Option<Res<'w, UavCatalog>>,
     ew_jammers: Option<Res<'w, EwJammerRegistry>>,
     env_clock: Option<Res<'w, crate::net_bridge::environment::EnvironmentClock>>,
     uav_streams: Query<'w, 's, &'static UavCameraStreamActive>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TokenBucketState {
+    tokens: f32,
+    last_tick: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct VehiclePacketRateLimits {
+    tick_seq: u32,
+    strategic_view_last: HashMap<Entity, u32>,
+    map_tiles: HashMap<Entity, TokenBucketState>,
+    lrf_ping: HashMap<Entity, TokenBucketState>,
+    indirect_aim: HashMap<Entity, TokenBucketState>,
+}
+
+impl VehiclePacketRateLimits {
+    fn advance_tick(&mut self) -> u32 {
+        self.tick_seq = self.tick_seq.wrapping_add(1).max(1);
+        let now = self.tick_seq;
+        if now.is_multiple_of(200) {
+            self.strategic_view_last
+                .retain(|_, &mut t| now.wrapping_sub(t) < 200);
+            self.map_tiles
+                .retain(|_, b| now.wrapping_sub(b.last_tick) < 200);
+            self.lrf_ping
+                .retain(|_, b| now.wrapping_sub(b.last_tick) < 200);
+            self.indirect_aim
+                .retain(|_, b| now.wrapping_sub(b.last_tick) < 200);
+        }
+        now
+    }
+
+    fn consume_bucket(
+        buckets: &mut HashMap<Entity, TokenBucketState>,
+        entity: Entity,
+        now: u32,
+        capacity: f32,
+        refill_per_tick: f32,
+    ) -> bool {
+        let entry = buckets.entry(entity).or_insert(TokenBucketState {
+            tokens: capacity,
+            last_tick: now,
+        });
+        let elapsed = now.wrapping_sub(entry.last_tick) as f32;
+        entry.tokens = (entry.tokens + elapsed * refill_per_tick).min(capacity);
+        entry.last_tick = now;
+        if entry.tokens + 1e-4 >= 1.0 {
+            entry.tokens = (entry.tokens - 1.0).max(0.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn allow_strategic_view(&mut self, entity: Entity, now: u32) -> bool {
+        if let Some(&last) = self.strategic_view_last.get(&entity)
+            && now.wrapping_sub(last) < STRATEGIC_VIEW_COOLDOWN_TICKS
+        {
+            return false;
+        }
+        self.strategic_view_last.insert(entity, now);
+        true
+    }
+
+    fn allow_map_tiles(&mut self, entity: Entity, now: u32) -> bool {
+        Self::consume_bucket(
+            &mut self.map_tiles,
+            entity,
+            now,
+            MAP_TILES_BUCKET_CAPACITY,
+            MAP_TILES_REFILL_PER_TICK,
+        )
+    }
+
+    fn allow_lrf_ping(&mut self, entity: Entity, now: u32) -> bool {
+        Self::consume_bucket(
+            &mut self.lrf_ping,
+            entity,
+            now,
+            LRF_PING_BUCKET_CAPACITY,
+            LRF_PING_REFILL_PER_TICK,
+        )
+    }
+
+    fn allow_indirect_aim(&mut self, entity: Entity, now: u32) -> bool {
+        Self::consume_bucket(
+            &mut self.indirect_aim,
+            entity,
+            now,
+            INDIRECT_AIM_BUCKET_CAPACITY,
+            INDIRECT_AIM_REFILL_PER_TICK,
+        )
+    }
+}
+
+fn vehicle_spot_eye_anchor(
+    catalog: &VehicleCatalog,
+    v: &Vehicle,
+    seat_id: &str,
+) -> glam::DVec3 {
+    if let (Some(spec), Some(geo)) = (catalog.get(&v.spec_id), catalog.geo(&v.spec_id)) {
+        let bones = compute_vehicle_bones(geo, spec, v);
+        if let Some(seat) = spec.seats.iter().find(|s| s.id == seat_id) {
+            if let Some(optic_pos) = seat
+                .optic_id
+                .as_deref()
+                .and_then(|oid| spec.optics.iter().find(|o| o.id == oid))
+                .and_then(|op| optic_sight_world_pos(spec, &bones, op))
+            {
+                return optic_pos;
+            }
+            if let Some(mat) = bones.get(&seat.parent_bone) {
+                let pt = mat.transform_point3(glam::Vec3::from_array(seat.eye_pos));
+                if pt.is_finite() {
+                    return glam::DVec3::new(f64::from(pt.x), f64::from(pt.y), f64::from(pt.z));
+                }
+            }
+        }
+    }
+    v.chassis.pos + glam::DVec3::Y * 2.0
+}
+
+fn resolve_authoritative_spot_eye(
+    anchor: glam::DVec3,
+    client_eye: glam::DVec3,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &HashSet<[i32; 3]>,
+) -> glam::DVec3 {
+    if client_eye.is_finite()
+        && (client_eye - anchor).length_squared()
+            <= SPOT_EYE_MAX_CLIENT_OFFSET_M * SPOT_EYE_MAX_CLIENT_OFFSET_M
+        && voxel_segment_hit(view, blocks, tick_broken, anchor, client_eye).is_none()
+    {
+        client_eye
+    } else {
+        anchor
+    }
+}
+
+fn clamp_strategic_chunk_to_range(
+    anchor: glam::DVec3,
+    chunk_x: i32,
+    chunk_z: i32,
+    max_range_m: f64,
+) -> (i32, i32) {
+    let req_cx = chunk_x.clamp(-1_875_000, 1_875_000);
+    let req_cz = chunk_z.clamp(-1_875_000, 1_875_000);
+    if !anchor.x.is_finite()
+        || !anchor.z.is_finite()
+        || !max_range_m.is_finite()
+        || max_range_m <= 0.0
+    {
+        return (req_cx, req_cz);
+    }
+    let req_x = f64::from(req_cx) * 16.0 + 8.0;
+    let req_z = f64::from(req_cz) * 16.0 + 8.0;
+    let dx = req_x - anchor.x;
+    let dz = req_z - anchor.z;
+    let dist = dx.hypot(dz);
+    let (clamped_x, clamped_z) = if dist > max_range_m && dist.is_finite() {
+        let scale = max_range_m / dist;
+        (anchor.x + dx * scale, anchor.z + dz * scale)
+    } else {
+        (req_x, req_z)
+    };
+    let cx = (clamped_x / 16.0).floor().clamp(-1_875_000.0, 1_875_000.0) as i32;
+    let cz = (clamped_z / 16.0).floor().clamp(-1_875_000.0, 1_875_000.0) as i32;
+    (cx, cz)
 }
 
 fn resolve_primary_shell<'a>(
@@ -3118,13 +3315,16 @@ pub(crate) fn process_vehicle_client_packets(
     mut players: VehiclePlayerQuery<'_, '_>,
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut rate_limits: Local<VehiclePacketRateLimits>,
 ) {
+    let now_tick = rate_limits.advance_tick();
     let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _, _)| o.0).collect();
     let net_ids: HashMap<Entity, u32> = players
         .iter()
         .map(|(e, o, _, _, _, _)| (e, player_network_id(o.0) as u32))
         .collect();
     let view = world.get(*dimension);
+    let mut seat_acted_players: HashSet<Entity> = HashSet::new();
 
     for pkt in reader.read() {
         match &pkt.message {
@@ -3132,11 +3332,15 @@ pub(crate) fn process_vehicle_client_packets(
                 apply_vehicle_input(msg, pkt.entity, &catalog, &index, &mut vehicles, &players);
             }
             sector0_protocol::ClientMessage::SeatAction(msg) => {
+                // At most 1 SeatAction per player per tick prevents deferred-Commands double-seating.
+                if !seat_acted_players.insert(pkt.entity) {
+                    continue;
+                }
                 let holding_ew_jammer =
                     aux.player_slots
                         .get(pkt.entity)
                         .ok()
-                        .is_some_and(|(slots, selected)| {
+                        .is_some_and(|(slots, selected, _)| {
                             slots.is_some_and(|s| {
                                 player_held_equipment_by_data(s, selected, &aux.stack_data)
                                     == Some(ITEM_ID_EW_JAMMER_DOME)
@@ -3163,10 +3367,15 @@ pub(crate) fn process_vehicle_client_packets(
                 if !msg.aim_world.iter().all(|v| v.is_finite()) {
                     continue;
                 }
-                let Ok((_, _, _, _, Some(occ), _)) = players.get(pkt.entity) else {
+                let Ok((_, _, _, _, Some(occ), med)) = players.get(pkt.entity) else {
                     continue;
                 };
-                if occ.vehicle_id != msg.vehicle_id {
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+                    || occ.vehicle_id != msg.vehicle_id
+                {
+                    continue;
+                }
+                if !rate_limits.allow_lrf_ping(pkt.entity, now_tick) {
                     continue;
                 }
                 let (Some(blocks), Some(dim_view)) = (blocks.as_deref(), view.as_ref()) else {
@@ -3291,9 +3500,12 @@ pub(crate) fn process_vehicle_client_packets(
                 }
             }
             sector0_protocol::ClientMessage::SmokeDeploy => {
-                let Ok((_, _, _, _, Some(occ), _)) = players.get(pkt.entity) else {
+                let Ok((_, _, _, _, Some(occ), med)) = players.get(pkt.entity) else {
                     continue;
                 };
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+                    continue;
+                }
                 if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity)
                     && !v.damage.knocked_out
                     && !v.damage.turret_detached
@@ -3344,11 +3556,25 @@ pub(crate) fn process_vehicle_client_packets(
                 }
             }
             sector0_protocol::ClientMessage::FireExtinguisher => {
-                let Ok((_, _, _, _, Some(occ), _)) = players.get(pkt.entity) else {
+                let Ok((_, _, _, _, Some(occ), med)) = players.get(pkt.entity) else {
                     continue;
                 };
-                if let Ok(mut v) = vehicles.get_mut(occ.vehicle_entity) {
-                    trigger_fpe(&mut v.damage);
+                if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+                    continue;
+                }
+                let veh_entity = occ.vehicle_entity;
+                if let Ok(mut v) = vehicles.get_mut(veh_entity)
+                    && trigger_fpe(&mut v.damage)
+                {
+                    v.last_broadcast_hash = 0;
+                    let crew = crew_sessions_of(&v, &players);
+                    send_crew_voice(
+                        &mut packets,
+                        &crew,
+                        v.id,
+                        v.chassis.pos,
+                        CrewVoiceKind::RepairDone,
+                    );
                 }
             }
             sector0_protocol::ClientMessage::DeployToggle(msg) => {
@@ -3395,6 +3621,9 @@ pub(crate) fn process_vehicle_client_packets(
                 if med.is_some_and(|m| m.0.life_state != LifeState::Alive)
                     || occ.vehicle_id != msg.vehicle_id
                 {
+                    continue;
+                }
+                if !rate_limits.allow_indirect_aim(pkt.entity, now_tick) {
                     continue;
                 }
                 let requester_session = owner.0;
@@ -3898,7 +4127,7 @@ pub(crate) fn process_vehicle_client_packets(
                 {
                     continue;
                 }
-                let Ok((_, owner, _, _, occ_opt, med)) = players.get(pkt.entity) else {
+                let Ok((_, owner, player_tf, _, occ_opt, med)) = players.get(pkt.entity) else {
                     continue;
                 };
                 if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -3950,7 +4179,37 @@ pub(crate) fn process_vehicle_client_packets(
                         );
                         continue;
                     }
-                    _ => (*msg, SPOT_MAX_RANGE_M, spotter_own_unit_id),
+                    _ => {
+                        let anchor = if let Some(occ) = occ_opt
+                            && let Ok(v) = vehicles.get(occ.vehicle_entity)
+                        {
+                            vehicle_spot_eye_anchor(&catalog, v, &occ.seat_id)
+                        } else {
+                            let eye_h = aux
+                                .player_slots
+                                .get(pkt.entity)
+                                .ok()
+                                .and_then(|(_, _, stance)| stance)
+                                .map_or(PLAYER_EYE_HEIGHT_M, |s| {
+                                    f64::from(s.controller.current_eye_height_m())
+                                });
+                            glam::DVec3::new(
+                                player_tf.translation.x,
+                                player_tf.translation.y + eye_h,
+                                player_tf.translation.z,
+                            )
+                        };
+                        let mut req = *msg;
+                        req.eye_pos = resolve_authoritative_spot_eye(
+                            anchor,
+                            glam::DVec3::from_array(msg.eye_pos),
+                            view.as_ref(),
+                            blocks.as_deref(),
+                            &tick_broken.0,
+                        )
+                        .to_array();
+                        (req, SPOT_MAX_RANGE_M, spotter_own_unit_id)
+                    }
                 };
 
                 if let Some(intel) = aux.intel.as_deref_mut() {
@@ -4011,6 +4270,9 @@ pub(crate) fn process_vehicle_client_packets(
                 let Ok((_, owner, _, _, _, _)) = players.get(pkt.entity) else {
                     continue;
                 };
+                if !rate_limits.allow_map_tiles(pkt.entity, now_tick) {
+                    continue;
+                }
                 let requester_session = owner.0;
                 if let Some(atlas) = aux.map_atlas.as_deref_mut() {
                     let chunks = atlas.handle_tiles_request(msg, |wx, wz| {
@@ -4065,7 +4327,7 @@ pub(crate) fn process_vehicle_client_packets(
             | sector0_protocol::ClientMessage::WeaponObstructionSync(_)
             | sector0_protocol::ClientMessage::PlayerMovementEvent(_) => {}
             sector0_protocol::ClientMessage::StrategicViewCenter(msg) => {
-                let Ok((_, _, _, _, _, med)) = players.get(pkt.entity) else {
+                let Ok((_, _, player_tf, _, occ_opt, med)) = players.get(pkt.entity) else {
                     continue;
                 };
                 if !msg.active || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -4076,11 +4338,66 @@ pub(crate) fn process_vehicle_client_packets(
                     }
                     continue;
                 }
+                let indirect_anchor = occ_opt.and_then(|occ| {
+                    let v = vehicles.get(occ.vehicle_entity).ok()?;
+                    if v.damage.knocked_out {
+                        return None;
+                    }
+                    let spec = catalog.get(&v.spec_id)?;
+                    spec.indirect_fire.is_some().then_some(v.chassis.pos)
+                });
+                let player_pos = glam::DVec3::new(
+                    player_tf.translation.x,
+                    player_tf.translation.y,
+                    player_tf.translation.z,
+                );
+                let has_uav_auth = aux.uav_streams.contains(pkt.entity)
+                    || aux
+                        .player_slots
+                        .get(pkt.entity)
+                        .ok()
+                        .and_then(|(slots, _, _)| slots)
+                        .is_some_and(|slots| {
+                            player_has_item_anywhere(slots, &aux.stack_data, ITEM_ID_UAV_TABLET)
+                                || player_has_item_anywhere(
+                                    slots,
+                                    &aux.stack_data,
+                                    ITEM_ID_FPV_CONTROLLER,
+                                )
+                                || player_has_item_anywhere(
+                                    slots,
+                                    &aux.stack_data,
+                                    ITEM_ID_MAVIC_RC,
+                                )
+                        })
+                    || aux.uavs.as_deref().is_some_and(|reg| {
+                        reg.active_uavs.iter().any(|u| {
+                            u.owner_entity == Some(pkt.entity)
+                                || u.operator_live == Some(pkt.entity)
+                        }) || reg.launchers.iter().any(|l| {
+                            !l.despawned
+                                && (l.owner_entity == Some(pkt.entity)
+                                    || (l.pos - player_pos).length_squared()
+                                        <= STRATEGIC_VIEW_LAUNCHER_PROXIMITY_M
+                                            * STRATEGIC_VIEW_LAUNCHER_PROXIMITY_M)
+                        })
+                    });
+                let Some(anchor) = indirect_anchor.or_else(|| has_uav_auth.then_some(player_pos))
+                else {
+                    continue;
+                };
+                if !rate_limits.allow_strategic_view(pkt.entity, now_tick) {
+                    continue;
+                }
                 commands
                     .entity(pkt.entity)
                     .remove::<UavCameraStreamActive>();
-                let cx = msg.chunk_x.clamp(-1_875_000, 1_875_000);
-                let cz = msg.chunk_z.clamp(-1_875_000, 1_875_000);
+                let (cx, cz) = clamp_strategic_chunk_to_range(
+                    anchor,
+                    msg.chunk_x,
+                    msg.chunk_z,
+                    STRATEGIC_VIEW_MAX_RANGE_M,
+                );
                 let radius = msg.radius.clamp(6, MAX_STRATEGIC_STREAM_RADIUS);
                 commands.entity(pkt.entity).insert(StrategicCameraView {
                     center: SectionPos::new(cx, 0, cz),
@@ -4344,13 +4661,20 @@ fn handle_seat_action(
         return;
     };
 
-    if let Some(occ) = existing_occ {
-        if occ.vehicle_entity == target_veh_entity && occ.seat_id == msg.seat_id {
-            return;
+    if msg.kind == SeatActionKind::SwitchSeat {
+        match existing_occ {
+            Some(occ) if occ.vehicle_entity == target_veh_entity => {
+                if occ.seat_id == msg.seat_id {
+                    return;
+                }
+            }
+            _ => return,
         }
-        if msg.kind == SeatActionKind::SwitchSeat && occ.vehicle_entity != target_veh_entity {
-            return;
-        }
+    } else if let Some(occ) = existing_occ
+        && occ.vehicle_entity == target_veh_entity
+        && occ.seat_id == msg.seat_id
+    {
+        return;
     }
 
     let seat_role;
@@ -5101,6 +5425,7 @@ pub struct VehicleStepAux<'w> {
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
     door_integrity: Option<ResMut<'w, crate::interact_plugin::DoorIntegrityMap>>,
     map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
+    uavs: Option<Res<'w, UavRegistry>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5450,6 +5775,229 @@ fn tick_pod_reload(
     }
 }
 
+fn max_smoke_charges(spec: &VehicleSpec) -> u8 {
+    spec.smoke_launchers
+        .iter()
+        .map(|s| s.charges)
+        .fold(0_u8, u8::saturating_add)
+}
+
+fn vehicle_needs_general_resupply(v: &Vehicle, spec: &VehicleSpec) -> bool {
+    let needs_cannon_ammo = v.damage.modules.iter().any(|m| {
+        m.kind == ModuleKind::AmmoRack
+            && !m.destroyed
+            && m.hp > 0.0
+            && m.current_ammo < m.ammo_capacity
+    });
+    let needs_mg_ammo = spec.weapons.iter().enumerate().any(|(i, w)| {
+        !w.role.is_primary()
+            && ((w.reserve_ammo > 0
+                && v.mg_reserve_ammo.get(i).copied().unwrap_or(0) < w.reserve_ammo)
+                || (w.mag_capacity > 0
+                    && v.mg_mag_ammo.get(i).copied().unwrap_or(0) < w.mag_capacity))
+    });
+    let needs_smoke = v.smoke_charges < max_smoke_charges(spec);
+    let needs_fpe = v.damage.fpe_charges < DEFAULT_MAX_FPE_CHARGES;
+    let needs_era = spec.armor_plates.iter().any(|plate| {
+        plate.material == ArmorMaterial::Era
+            && plate.era_charges > 0
+            && v.damage.era_charges(&plate.id) < plate.era_charges
+    });
+    needs_cannon_ammo || needs_mg_ammo || needs_smoke || needs_fpe || needs_era
+}
+
+fn refill_one_cannon_ammo_round(v: &mut Vehicle, spec: &VehicleSpec) -> bool {
+    let target_idx = v
+        .damage
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.kind == ModuleKind::AmmoRack
+                && !m.destroyed
+                && m.hp > 0.0
+                && m.current_ammo < m.ammo_capacity
+        })
+        .min_by_key(|(idx, m)| (u8::from(!m.is_ready_rack), u8::from(!m.blowout_panel), *idx))
+        .map(|(idx, _)| idx);
+    let Some(idx) = target_idx else {
+        return false;
+    };
+    let Some(rack) = v.damage.modules.get_mut(idx) else {
+        return false;
+    };
+    rack.current_ammo = rack.current_ammo.saturating_add(1);
+    if rack.blowout_panel {
+        v.damage.bustle_ammo_count = v.damage.bustle_ammo_count.saturating_add(1);
+    } else {
+        v.damage.hull_ammo_count = v.damage.hull_ammo_count.saturating_add(1);
+    }
+
+    if !v.per_slot_ammo.is_empty() {
+        let total_cap: u16 = v
+            .damage
+            .modules
+            .iter()
+            .filter(|m| m.kind == ModuleKind::AmmoRack)
+            .fold(0_u16, |acc, m| acc.saturating_add(m.ammo_capacity));
+        let target_slots = compute_initial_per_slot_ammo(spec, total_cap);
+        let slot_idx = target_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cap_i)| {
+                let cur = v.per_slot_ammo.get(i).copied().unwrap_or(0);
+                (cur < cap_i).then_some((i, cap_i - cur))
+            })
+            .max_by_key(|&(i, deficit)| {
+                (deficit, usize::from(i == usize::from(v.selected_ammo_slot)))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| {
+                let sel = usize::from(v.selected_ammo_slot);
+                if sel < v.per_slot_ammo.len() { sel } else { 0 }
+            });
+        if let Some(slot) = v.per_slot_ammo.get_mut(slot_idx) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    true
+}
+
+/// Gradually resupplies MBTs, SPGs, and IFVs parked inside a `SupplyZones` pad:
+/// main cannon ammo racks, coax/HMG belts, smoke dischargers, FPE charges, and depleted ERA plates.
+/// Returns `(replenished_any, reached_full)`.
+fn tick_supply_zone_resupply(
+    v: &mut Vehicle,
+    spec: &VehicleSpec,
+    horiz_speed: f32,
+    supply_zones: Option<&SupplyZones>,
+    dt: f32,
+) -> (bool, bool) {
+    let in_supply = supply_zones.is_some_and(|sz| {
+        is_near_supply_zone(v.chassis.pos, &sz.0, SUPPLY_ZONE_RESUPPLY_RADIUS_M)
+    });
+    if !in_supply
+        || v.damage.knocked_out
+        || v.damage.fuel_fire_active
+        || horiz_speed >= PASSIVE_POD_RELOAD_MAX_SPEED_MPS
+        || !vehicle_needs_general_resupply(v, spec)
+    {
+        v.supply_resupply_accum_s = 0.0;
+        return (false, false);
+    }
+
+    v.supply_resupply_accum_s += dt;
+    let mut replenished_any = false;
+    while v.supply_resupply_accum_s + 1e-5 >= SUPPLY_RESUPPLY_INTERVAL_S {
+        v.supply_resupply_accum_s = (v.supply_resupply_accum_s - SUPPLY_RESUPPLY_INTERVAL_S).max(0.0);
+        let mut step_changed = false;
+
+        if refill_one_cannon_ammo_round(v, spec) {
+            step_changed = true;
+        }
+
+        for (i, w) in spec.weapons.iter().enumerate() {
+            if w.role.is_primary() {
+                continue;
+            }
+            if let Some(res) = v.mg_reserve_ammo.get_mut(i)
+                && *res < w.reserve_ammo
+            {
+                let step_rounds = w.mag_capacity.max(50);
+                *res = res.saturating_add(step_rounds).min(w.reserve_ammo);
+                step_changed = true;
+            }
+            if let Some(mag) = v.mg_mag_ammo.get_mut(i)
+                && *mag < w.mag_capacity
+                && v.mg_reload_remaining_s.get(i).copied().unwrap_or(0.0) <= 0.0
+            {
+                let step_rounds = (w.mag_capacity / 2).max(25);
+                *mag = mag.saturating_add(step_rounds).min(w.mag_capacity);
+                step_changed = true;
+            }
+        }
+
+        let max_smoke = max_smoke_charges(spec);
+        if v.smoke_charges < max_smoke {
+            v.smoke_charges = v.smoke_charges.saturating_add(1).min(max_smoke);
+            step_changed = true;
+        }
+
+        if v.damage.fpe_charges < DEFAULT_MAX_FPE_CHARGES {
+            v.damage.fpe_charges = v
+                .damage
+                .fpe_charges
+                .saturating_add(1)
+                .min(DEFAULT_MAX_FPE_CHARGES);
+            step_changed = true;
+        }
+
+        for plate in &spec.armor_plates {
+            if plate.material == ArmorMaterial::Era
+                && plate.era_charges > 0
+                && v.damage.era_charges(&plate.id) < plate.era_charges
+            {
+                v.damage
+                    .plate_era_charges
+                    .insert(plate.id.clone(), plate.era_charges);
+                step_changed = true;
+                break;
+            }
+        }
+
+        if !step_changed {
+            break;
+        }
+        replenished_any = true;
+        if !vehicle_needs_general_resupply(v, spec) {
+            v.supply_resupply_accum_s = 0.0;
+            break;
+        }
+    }
+
+    let reached_full = replenished_any && !vehicle_needs_general_resupply(v, spec);
+    (replenished_any, reached_full)
+}
+
+struct VehicleStateRecipient {
+    session: PlayerSession,
+    pos: DVec3,
+    seated_vehicle: Option<Entity>,
+    strategic_center_xz: Option<(f64, f64, f64)>,
+    uav_pos_xz: Option<(f64, f64)>,
+}
+
+fn should_send_vehicle_state_to_recipient(
+    veh_entity: Entity,
+    veh_pos: glam::DVec3,
+    recipient: &VehicleStateRecipient,
+) -> bool {
+    if recipient.seated_vehicle == Some(veh_entity) {
+        return true;
+    }
+    let max_sq = VEHICLE_STATE_SYNC_RANGE_M * VEHICLE_STATE_SYNC_RANGE_M;
+    let dx = veh_pos.x - recipient.pos.x;
+    let dz = veh_pos.z - recipient.pos.z;
+    if dx * dx + dz * dz <= max_sq {
+        return true;
+    }
+    if let Some((cx, cz, cam_range)) = recipient.strategic_center_xz {
+        let cdx = veh_pos.x - cx;
+        let cdz = veh_pos.z - cz;
+        if cdx * cdx + cdz * cdz <= cam_range * cam_range {
+            return true;
+        }
+    }
+    if let Some((ux, uz)) = recipient.uav_pos_xz {
+        let udx = veh_pos.x - ux;
+        let udz = veh_pos.z - uz;
+        if udx * udx + udz * udz <= max_sq {
+            return true;
+        }
+    }
+    false
+}
+
 /// Solves exact drag-aware low-angle direct-fire pitch (`[-5 deg .. +45 deg]`) for a single
 /// muzzle velocity `v0`, accounting for barrel length offset and uphill/downhill `target_y`.
 #[allow(clippy::too_many_arguments)]
@@ -5681,6 +6229,13 @@ pub fn step_vehicles(
 ) {
     let dt = FIXED_TICK_DT_S;
     *tick_seq = tick_seq.wrapping_add(1);
+    if tick_seq.is_multiple_of(200) || impact_cooldowns.len() > 128 {
+        let now = *tick_seq;
+        impact_cooldowns.retain(|_, ready_tick| {
+            let remaining = ready_tick.wrapping_sub(now);
+            remaining > 0 && remaining <= PLAYER_IMPACT_COOLDOWN_TICKS
+        });
+    }
     voxel_caches.invalidate();
     let (Some(blocks), Some(view)) = (blocks.as_deref(), world.get(*dimension)) else {
         return;
@@ -5688,17 +6243,41 @@ pub fn step_vehicles(
 
     let mut sessions = Vec::new();
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
+    let mut state_recipients: Vec<VehicleStateRecipient> = Vec::new();
     let mut owner_sessions: HashMap<Entity, PlayerSession> = HashMap::new();
     let mut net_ids: HashMap<Entity, u32> = HashMap::new();
     let mut seated_entities: HashMap<Entity, Entity> = HashMap::new();
-    for (pe, owner, tf, _, occ, _, _, _) in &players {
+    for (pe, owner, tf, _, occ, _, _, _, cam_opt) in &players {
         sessions.push(owner.0);
         peer_positions.push((owner.0, tf.translation));
         owner_sessions.insert(pe, owner.0);
         net_ids.insert(pe, player_network_id(owner.0) as u32);
-        if let Some(o) = occ {
-            seated_entities.insert(pe, o.vehicle_entity);
+        let seated_vehicle = occ.map(|o| o.vehicle_entity);
+        if let Some(veh_ent) = seated_vehicle {
+            seated_entities.insert(pe, veh_ent);
         }
+        let strategic_center_xz = cam_opt.map(|cam| {
+            let cx = f64::from(cam.center.x) * 16.0 + 8.0;
+            let cz = f64::from(cam.center.z) * 16.0 + 8.0;
+            let cam_range = VEHICLE_STATE_SYNC_RANGE_M
+                .max(f64::from(cam.radius.clamp(6, MAX_STRATEGIC_STREAM_RADIUS)) * 16.0);
+            (cx, cz, cam_range)
+        });
+        let uav_pos_xz = step_aux
+            .uavs
+            .as_deref()
+            .and_then(|reg| reg.operator_live_uav(pe))
+            .map(|u| {
+                let p = u.pos();
+                (p.x, p.z)
+            });
+        state_recipients.push(VehicleStateRecipient {
+            session: owner.0,
+            pos: tf.translation,
+            seated_vehicle,
+            strategic_center_xz,
+            uav_pos_xz,
+        });
     }
 
     // 0) Pre-collect world OBBs for barrel-vs-tank/detached-turret and detached-turret-vs-hull collisions.
@@ -5989,6 +6568,26 @@ pub fn step_vehicles(
             step_aux.supply_zones.as_deref(),
             dt,
         ) {
+            send_crew_voice(
+                &mut packets,
+                &crew_sessions,
+                v.id,
+                v.chassis.pos,
+                CrewVoiceKind::Loaded,
+            );
+        }
+
+        let (resupplied_any, resupply_complete) = tick_supply_zone_resupply(
+            &mut v,
+            spec,
+            horiz_speed,
+            step_aux.supply_zones.as_deref(),
+            dt,
+        );
+        if resupplied_any {
+            v.last_broadcast_hash = 0;
+        }
+        if resupply_complete {
             send_crew_voice(
                 &mut packets,
                 &crew_sessions,
@@ -7608,10 +8207,10 @@ pub fn step_vehicles(
     // 3) Tank-vs-Walking-Player OBB collision (synced hull deck heights + strictly horizontal turret pushout).
     let walking_player_positions: Vec<glam::DVec3> = players
         .iter()
-        .filter(|(_, _, _, _, occ, med, _, _)| {
+        .filter(|(_, _, _, _, occ, med, _, _, _)| {
             occ.is_none() && !med.is_some_and(|m| m.0.life_state == LifeState::Dead)
         })
-        .map(|(_, _, tf, _, _, _, _, _)| {
+        .map(|(_, _, tf, _, _, _, _, _, _)| {
             glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)
         })
         .collect();
@@ -7657,7 +8256,7 @@ pub fn step_vehicles(
             })
             .collect();
 
-        for (p_entity, _, mut tf, _, occ, med, posture, stance) in &mut players {
+        for (p_entity, _, mut tf, _, occ, med, posture, stance, _) in &mut players {
             if occ.is_some() || med.is_some_and(|m| m.0.life_state == LifeState::Dead) {
                 continue;
             }
@@ -8000,8 +8599,9 @@ pub fn step_vehicles(
         }
     }
 
-    // 4) Broadcast post-collision VehicleState snapshots (20 Hz active/changed/crewed, 2 Hz idle keepalive).
-    for (_, mut v) in &mut vehicles {
+    // 4) Broadcast post-collision VehicleState snapshots (20 Hz active/changed/crewed, 2 Hz idle keepalive),
+    //    culled beyond 320 m XZ unless seated or within StrategicCameraView / live UAV range.
+    for (veh_entity, mut v) in &mut vehicles {
         let Some(spec) = catalog.get(&v.spec_id) else {
             continue;
         };
@@ -8013,11 +8613,18 @@ pub fn step_vehicles(
         if active_or_changed {
             v.last_broadcast_hash = state_hash;
             v.last_broadcast_tick = v.tick_counter;
-            broadcast_sector0(
-                &mut packets,
-                sessions.iter().copied(),
-                &ServerMessage::VehicleState(v.state_msg(spec)),
-            );
+            let targets: Vec<PlayerSession> = state_recipients
+                .iter()
+                .filter(|r| should_send_vehicle_state_to_recipient(veh_entity, v.chassis.pos, r))
+                .map(|r| r.session)
+                .collect();
+            if !targets.is_empty() {
+                broadcast_sector0(
+                    &mut packets,
+                    targets,
+                    &ServerMessage::VehicleState(v.state_msg(spec)),
+                );
+            }
         }
     }
 }
@@ -8928,5 +9535,837 @@ mod tests {
             "post-detach grace guard must prevent sinking to min_y during chunk reload, got {}",
             after_detach.y
         );
+    }
+
+    fn build_packet_test_app() -> App {
+        let mut app = App::new();
+        app.world_mut().spawn(Dimension);
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<VehicleIndex>();
+        app.init_resource::<NextIds>();
+        app.init_resource::<SmokeClouds>();
+        app.init_resource::<TickBrokenBlocks>();
+        app.init_resource::<TacticalIntelState>();
+        app.add_message::<Sector0ClientPacket>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_systems(FixedUpdate, process_vehicle_client_packets);
+        app
+    }
+
+    fn spawn_test_vehicle(
+        app: &mut App,
+        spec_id: &str,
+        pos: glam::DVec3,
+        team_id: u8,
+    ) -> (Entity, u32) {
+        let spec = app
+            .world()
+            .resource::<VehicleCatalog>()
+            .get(spec_id)
+            .expect("vehicle spec")
+            .clone();
+        let vid = app.world_mut().resource_mut::<NextIds>().alloc_vehicle();
+        let mut v = Vehicle::new(vid, &spec, pos, 0.0);
+        v.team_id = team_id;
+        let entity = app.world_mut().spawn(v).id();
+        app.world_mut()
+            .resource_mut::<VehicleIndex>()
+            .0
+            .insert(vid, entity);
+        (entity, vid)
+    }
+
+    fn drain_test_sector0_messages(app: &mut App) -> Vec<(PlayerSession, ServerMessage)> {
+        use mcrs_minecraft_protocol::{Decode, VarInt, packets::common};
+        use mcrs_minecraft_protocol_game::table::game_clientbound;
+        use mcrs_minecraft_resource::rl;
+
+        let custom_payload_id = row_of(game_clientbound::NAMES, "custom_payload")
+            .expect("custom_payload clientbound ID");
+        let packets: Vec<OutboundPlayerPacket> = app
+            .world_mut()
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .drain()
+            .collect();
+        let mut out = Vec::new();
+        for pkt in packets {
+            if let PacketPayload::OwnEntityState(bytes) = &pkt.data {
+                let mut slice = bytes.as_ref();
+                if let Ok(id) = VarInt::decode(&mut slice)
+                    && id.0 == custom_payload_id
+                    && let Ok(common::clientbound::Payload::Raw(raw)) =
+                        common::clientbound::Payload::decode(&mut slice)
+                    && raw.channel == rl!("sector0:v1")
+                    && let Ok(msg) = sector0_protocol::decode_server(raw.data.0.0)
+                {
+                    let sess = match &pkt.target {
+                        mcrs_minecraft_engine_shared::PacketTarget::SinglePlayer(s) => *s,
+                        _ => pkt.session,
+                    };
+                    out.push((sess, msg));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn switch_seat_rejects_unseated_and_cross_vehicle_and_caps_one_seat_action_per_tick() {
+        use sector0_protocol::ClientMessage;
+        use sector0_protocol::messages::SeatActionMsg;
+
+        let mut app = build_packet_test_app();
+        let (veh_a, vid_a) = spawn_test_vehicle(
+            &mut app,
+            "m1a2_sepv3_abrams",
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            TEAM_FRIENDLY,
+        );
+        let (veh_b, vid_b) = spawn_test_vehicle(
+            &mut app,
+            "m1a2_sepv3_abrams",
+            glam::DVec3::new(500.0, 0.0, 0.0),
+            TEAM_FRIENDLY,
+        );
+        let session = PlayerSession(11);
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                Transform::from_translation(DVec3::new(1000.0, 0.0, 0.0)),
+                TeleportState::default(),
+                PlayerMedical::default(),
+            ))
+            .id();
+
+        // 1) Unseated player attempting SwitchSeat across the map must be rejected.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::SeatAction(SeatActionMsg {
+                    kind: SeatActionKind::SwitchSeat,
+                    vehicle_id: vid_a,
+                    seat_id: "driver_main".into(),
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(
+            app.world().get::<VehicleOccupant>(player).is_none(),
+            "unseated player must never teleport into a seat via SwitchSeat"
+        );
+        assert!(
+            app.world()
+                .get::<Vehicle>(veh_a)
+                .expect("veh_a")
+                .seats
+                .is_empty()
+        );
+
+        // 2) Seat player legitimately in veh_a, then reject SwitchSeat targeting veh_b.
+        app.world_mut()
+            .get_mut::<Vehicle>(veh_a)
+            .expect("veh_a")
+            .seats
+            .insert("driver_main".into(), player);
+        app.world_mut().entity_mut(player).insert(VehicleOccupant {
+            vehicle_entity: veh_a,
+            vehicle_id: vid_a,
+            seat_id: "driver_main".into(),
+            role: SeatRole::DriverMain,
+        });
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::SeatAction(SeatActionMsg {
+                    kind: SeatActionKind::SwitchSeat,
+                    vehicle_id: vid_b,
+                    seat_id: "driver_main".into(),
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(
+            app.world()
+                .get::<Vehicle>(veh_b)
+                .expect("veh_b")
+                .seats
+                .is_empty(),
+            "SwitchSeat into a different vehicle must be rejected"
+        );
+        assert_eq!(
+            app.world()
+                .get::<VehicleOccupant>(player)
+                .expect("still seated in veh_a")
+                .vehicle_id,
+            vid_a
+        );
+
+        // 3) Sending 2 SeatActions for the same player in 1 tick only processes the first one.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write_batch([
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::SeatAction(SeatActionMsg {
+                        kind: SeatActionKind::SwitchSeat,
+                        vehicle_id: vid_a,
+                        seat_id: "gunner_override".into(),
+                    }),
+                },
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::SeatAction(SeatActionMsg {
+                        kind: SeatActionKind::SwitchSeat,
+                        vehicle_id: vid_a,
+                        seat_id: "commander_sight".into(),
+                    }),
+                },
+            ]);
+        app.world_mut().run_schedule(FixedUpdate);
+        let seats_after = &app.world().get::<Vehicle>(veh_a).expect("veh_a").seats;
+        assert_eq!(seats_after.len(), 1, "player must occupy at most 1 seat");
+        assert_eq!(seats_after.get("gunner_override").copied(), Some(player));
+        assert!(!seats_after.contains_key("commander_sight"));
+        assert_eq!(
+            app.world()
+                .get::<VehicleOccupant>(player)
+                .expect("occupant")
+                .seat_id,
+            "gunner_override"
+        );
+    }
+
+    #[test]
+    fn strategic_view_center_gates_auth_clamps_radius_and_range_and_rate_limits() {
+        use sector0_protocol::ClientMessage;
+        use sector0_protocol::messages::StrategicViewCenterMsg;
+
+        assert!(
+            MAX_STRATEGIC_STREAM_RADIUS <= 24,
+            "MAX_STRATEGIC_STREAM_RADIUS must be <= 24"
+        );
+
+        let mut app = build_packet_test_app();
+        let (spg_ent, spg_id) = spawn_test_vehicle(
+            &mut app,
+            "pzh_2000",
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            TEAM_FRIENDLY,
+        );
+        let session = PlayerSession(12);
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                Transform::from_translation(DVec3::new(0.0, 0.0, 0.0)),
+                TeleportState::default(),
+                PlayerMedical::default(),
+            ))
+            .id();
+
+        // 1) Unauthorized unseated player cannot activate StrategicCameraView.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                    active: true,
+                    chunk_x: 10,
+                    chunk_z: 10,
+                    radius: 64,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(
+            app.world().get::<StrategicCameraView>(player).is_none(),
+            "unauthorized unseated player must not gain StrategicCameraView"
+        );
+
+        // 2) Authorized indirect-fire occupant gets radius clamped <= 24 and center clamped <= 2500 m.
+        app.world_mut().entity_mut(player).insert(VehicleOccupant {
+            vehicle_entity: spg_ent,
+            vehicle_id: spg_id,
+            seat_id: "driver_main".into(),
+            role: SeatRole::DriverMain,
+        });
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                    active: true,
+                    chunk_x: 1000,
+                    chunk_z: 0,
+                    radius: 64,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        let cam1 = app
+            .world()
+            .get::<StrategicCameraView>(player)
+            .copied()
+            .expect("authorized indirect-fire player gets StrategicCameraView");
+        assert_eq!(cam1.radius, MAX_STRATEGIC_STREAM_RADIUS);
+        assert!(
+            cam1.center.x <= 157 && cam1.center.x >= 155,
+            "remote center must be clamped near 2500 m (~156 chunks), got {}",
+            cam1.center.x
+        );
+
+        // 3) Immediate rapid update within < 4 ticks is rate-limited (keeps previous center).
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                    active: true,
+                    chunk_x: 20,
+                    chunk_z: 20,
+                    radius: 12,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(
+            app.world().get::<StrategicCameraView>(player).copied(),
+            Some(cam1),
+            "StrategicViewCenter updates faster than 4 ticks must be rate-limited"
+        );
+
+        // 4) Closing (active = false) is always allowed immediately without rate-limit blocking.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                    active: false,
+                    chunk_x: 0,
+                    chunk_z: 0,
+                    radius: 0,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(
+            app.world().get::<StrategicCameraView>(player).is_none(),
+            "closing StrategicViewCenter must always take effect immediately"
+        );
+
+        // 5) After >= 4 ticks from the accepted update, a new active update succeeds.
+        for _ in 0..3 {
+            app.world_mut().run_schedule(FixedUpdate);
+        }
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+                    active: true,
+                    chunk_x: 20,
+                    chunk_z: -15,
+                    radius: 14,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        let cam2 = app
+            .world()
+            .get::<StrategicCameraView>(player)
+            .copied()
+            .expect("update after cooldown must succeed");
+        assert_eq!(cam2.center, SectionPos::new(20, 0, -15));
+        assert_eq!(cam2.radius, 14);
+    }
+
+    #[test]
+    fn wrap_angle_pi_handles_extreme_and_non_finite_values_in_o1() {
+        let pi = std::f32::consts::PI;
+        for &x in &[
+            1e9_f32,
+            -1e9_f32,
+            f32::MAX,
+            f32::MIN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            0.5,
+            -0.5,
+            3.0 * pi,
+            -3.0 * pi,
+        ] {
+            let w = wrap_angle_pi(x);
+            assert!(
+                w.is_finite() && (-pi..=pi).contains(&w),
+                "wrap_angle_pi({x}) = {w} must be finite and in [-PI, PI]"
+            );
+        }
+        assert_eq!(wrap_angle_pi(f32::NAN), 0.0);
+        assert_eq!(wrap_angle_pi(f32::INFINITY), 0.0);
+        assert!((wrap_angle_pi(0.75) - 0.75).abs() < 1e-6);
+        assert!((wrap_angle_pi(-0.75) + 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spot_target_request_ignores_spoofed_distant_eye_pos() {
+        use sector0_protocol::ClientMessage;
+        use sector0_protocol::messages::SpotTargetRequestMsg;
+
+        let mut app = build_packet_test_app();
+        let (_, enemy_id) = spawn_test_vehicle(
+            &mut app,
+            "m1a2_sepv3_abrams",
+            glam::DVec3::new(0.0, 0.0, -50.0),
+            crate::intel_plugin::TEAM_ENEMY,
+        );
+        let session = PlayerSession(13);
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                Transform::from_translation(DVec3::new(200.0, 0.0, 200.0)),
+                TeleportState::default(),
+                PlayerMedical::default(),
+            ))
+            .id();
+
+        let spoofed_eye = [0.0_f64, 1.62, -40.0];
+        let to_enemy = (glam::DVec3::new(0.0, 1.2, -50.0) - glam::DVec3::from_array(spoofed_eye))
+            .normalize()
+            .as_vec3();
+
+        // 1) Spoofed eye_pos 250 m away from server player position must be ignored (misses enemy).
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+                    eye_pos: spoofed_eye,
+                    look_dir: to_enemy.to_array(),
+                    flags: 0,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        let msgs = drain_test_sector0_messages(&mut app);
+        let fb = msgs
+            .iter()
+            .find_map(|(_, m)| match m {
+                ServerMessage::SpotFeedback(f) => Some(*f),
+                _ => None,
+            })
+            .expect("SpotFeedback emitted");
+        assert!(
+            !fb.hit,
+            "spoofed distant msg.eye_pos must NOT spot enemy vehicle across the map"
+        );
+
+        // 2) Move player genuinely to (0, 0, -40) and reset cooldown -> spotting succeeds.
+        app.world_mut()
+            .get_mut::<Transform>(player)
+            .expect("player tf")
+            .translation = DVec3::new(0.0, 0.0, -40.0);
+        *app.world_mut().resource_mut::<TacticalIntelState>() = TacticalIntelState::default();
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
+                    eye_pos: spoofed_eye,
+                    look_dir: to_enemy.to_array(),
+                    flags: 0,
+                }),
+            });
+        app.world_mut().run_schedule(FixedUpdate);
+        let msgs2 = drain_test_sector0_messages(&mut app);
+        let fb2 = msgs2
+            .iter()
+            .find_map(|(_, m)| match m {
+                ServerMessage::SpotFeedback(f) => Some(*f),
+                _ => None,
+            })
+            .expect("SpotFeedback emitted at genuine position");
+        assert!(fb2.hit && fb2.target_id == Some(enemy_id));
+    }
+
+    #[test]
+    fn smoke_and_fpe_require_alive_and_fpe_emits_crew_cue() {
+        use sector0_protocol::ClientMessage;
+
+        let mut app = build_packet_test_app();
+        let (veh_ent, vid) = spawn_test_vehicle(
+            &mut app,
+            "m1a2_sepv3_abrams",
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            TEAM_FRIENDLY,
+        );
+        let session = PlayerSession(14);
+        let mut downed_med = PlayerMedical::default();
+        downed_med.0.life_state = LifeState::Downed { bleedout_s: 30.0 };
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                Transform::from_translation(DVec3::ZERO),
+                TeleportState::default(),
+                downed_med,
+                VehicleOccupant {
+                    vehicle_entity: veh_ent,
+                    vehicle_id: vid,
+                    seat_id: "driver_main".into(),
+                    role: SeatRole::DriverMain,
+                },
+            ))
+            .id();
+        {
+            let mut v = app.world_mut().get_mut::<Vehicle>(veh_ent).expect("veh");
+            v.seats.insert("driver_main".into(), player);
+            v.damage.fuel_fire_active = true;
+            v.damage.fpe_charges = 2;
+        }
+        let initial_smoke = app
+            .world()
+            .get::<Vehicle>(veh_ent)
+            .expect("veh")
+            .smoke_charges;
+
+        // 1) Downed player: both SmokeDeploy and FireExtinguisher are blocked.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write_batch([
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::SmokeDeploy,
+                },
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::FireExtinguisher,
+                },
+            ]);
+        app.world_mut().run_schedule(FixedUpdate);
+        let v_downed = app.world().get::<Vehicle>(veh_ent).expect("veh");
+        assert_eq!(v_downed.smoke_charges, initial_smoke);
+        assert!(v_downed.damage.fuel_fire_active);
+        assert_eq!(v_downed.damage.fpe_charges, 2);
+        assert!(app.world().resource::<SmokeClouds>().0.is_empty());
+
+        // 2) Dead player: both SmokeDeploy and FireExtinguisher are blocked.
+        app.world_mut()
+            .get_mut::<PlayerMedical>(player)
+            .expect("med")
+            .0
+            .life_state = LifeState::Dead;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write_batch([
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::SmokeDeploy,
+                },
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::FireExtinguisher,
+                },
+            ]);
+        app.world_mut().run_schedule(FixedUpdate);
+        let v_dead = app.world().get::<Vehicle>(veh_ent).expect("veh");
+        assert_eq!(v_dead.smoke_charges, initial_smoke);
+        assert!(v_dead.damage.fuel_fire_active);
+        assert_eq!(v_dead.damage.fpe_charges, 2);
+        let _ = drain_test_sector0_messages(&mut app);
+
+        // 3) Alive player: both succeed and FireExtinguisher emits crew VehicleCue.
+        app.world_mut()
+            .get_mut::<PlayerMedical>(player)
+            .expect("med")
+            .0
+            .life_state = LifeState::Alive;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write_batch([
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::SmokeDeploy,
+                },
+                Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::FireExtinguisher,
+                },
+            ]);
+        app.world_mut().run_schedule(FixedUpdate);
+        let v_alive = app.world().get::<Vehicle>(veh_ent).expect("veh");
+        assert_eq!(v_alive.smoke_charges, initial_smoke - 1);
+        assert!(!v_alive.damage.fuel_fire_active);
+        assert_eq!(v_alive.damage.fpe_charges, 1);
+        assert!(!app.world().resource::<SmokeClouds>().0.is_empty());
+
+        let msgs = drain_test_sector0_messages(&mut app);
+        assert!(
+            msgs.iter().any(|(s, m)| {
+                *s == session
+                    && matches!(
+                        m,
+                        ServerMessage::VehicleCue(c)
+                            if c.vehicle_id == vid
+                                && c.kind == VehicleCueKind::CrewVoice(CrewVoiceKind::RepairDone)
+                    )
+            }),
+            "FireExtinguisher activation must emit a crew VehicleCue confirmation, got msgs={msgs:?}"
+        );
+    }
+
+    #[test]
+    fn supply_zones_replenish_mbt_and_spg_ammo_mg_smoke_fpe_and_era() {
+        let catalog = VehicleCatalog::load_default();
+        let abrams_spec = catalog.get("m1a2_sepv3_abrams").expect("abrams spec");
+        let pad = glam::DVec3::new(14.0, -60.0, 8.0);
+        let zones = SupplyZones(vec![pad]);
+
+        let mut abrams = Vehicle::new(1, abrams_spec, pad + glam::DVec3::new(3.0, 0.0, 0.0), 0.0);
+        let full_total = abrams
+            .damage
+            .bustle_ammo_count
+            .saturating_add(abrams.damage.hull_ammo_count);
+        let full_smoke = abrams.smoke_charges;
+
+        // Deplete 2 main shells, coax/HMG reserve, 2 smokes, 1 FPE, and 2 ERA plates.
+        assert!(abrams.damage.consume_main_ammo());
+        assert!(abrams.damage.consume_main_ammo());
+        if let Some(s0) = abrams.per_slot_ammo.first_mut() {
+            *s0 = s0.saturating_sub(2);
+        }
+        let mg_idx = abrams_spec
+            .weapons
+            .iter()
+            .position(|w| !w.role.is_primary() && w.reserve_ammo > 0)
+            .expect("abrams coax/HMG weapon");
+        abrams.mg_reserve_ammo[mg_idx] = 0;
+        abrams.smoke_charges = full_smoke.saturating_sub(2);
+        abrams.damage.fpe_charges = 0;
+        let era_plates: Vec<String> = abrams_spec
+            .armor_plates
+            .iter()
+            .filter(|p| p.material == ArmorMaterial::Era && p.era_charges > 0)
+            .take(2)
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(era_plates.len(), 2, "Abrams spec must define ERA plates");
+        for pid in &era_plates {
+            abrams.damage.plate_era_charges.insert(pid.clone(), 0);
+        }
+        assert_eq!(abrams.damage.era_depleted_mask(abrams_spec).count_ones(), 2);
+
+        // Moving too fast inside supply zone must NOT resupply.
+        let (moved_any, _) = tick_supply_zone_resupply(&mut abrams, abrams_spec, 3.0, Some(&zones), 2.0);
+        assert!(!moved_any);
+
+        // First 1.5 s pulse restores +1 shell, MG ammo, +1 smoke, +1 FPE, and 1 of 2 ERA plates.
+        let (p1_any, p1_done) =
+            tick_supply_zone_resupply(&mut abrams, abrams_spec, 0.0, Some(&zones), SUPPLY_RESUPPLY_INTERVAL_S);
+        assert!(p1_any);
+        assert!(!p1_done);
+        assert_eq!(
+            abrams
+                .damage
+                .bustle_ammo_count
+                .saturating_add(abrams.damage.hull_ammo_count),
+            full_total - 1
+        );
+        assert!(abrams.mg_reserve_ammo[mg_idx] > 0);
+        assert_eq!(abrams.smoke_charges, full_smoke - 1);
+        assert_eq!(abrams.damage.fpe_charges, 1);
+        assert_eq!(abrams.damage.era_depleted_mask(abrams_spec).count_ones(), 1);
+
+        // Additional pulses top everything back to full capacity and clear era_depleted_mask.
+        for _ in 0..20 {
+            let (_, done) = tick_supply_zone_resupply(
+                &mut abrams,
+                abrams_spec,
+                0.0,
+                Some(&zones),
+                SUPPLY_RESUPPLY_INTERVAL_S,
+            );
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            abrams
+                .damage
+                .bustle_ammo_count
+                .saturating_add(abrams.damage.hull_ammo_count),
+            full_total
+        );
+        assert_eq!(
+            abrams.per_slot_ammo.iter().copied().sum::<u16>(),
+            full_total
+        );
+        assert_eq!(
+            abrams.mg_reserve_ammo[mg_idx],
+            abrams_spec.weapons[mg_idx].reserve_ammo
+        );
+        assert_eq!(abrams.smoke_charges, full_smoke);
+        assert_eq!(abrams.damage.fpe_charges, DEFAULT_MAX_FPE_CHARGES);
+        assert_eq!(abrams.damage.era_depleted_mask(abrams_spec), 0);
+
+        // Verify SPG (PzH 2000) also replenishes its 155 mm AmmoRack in SupplyZones.
+        if let Some(pzh_spec) = catalog.get("pzh_2000") {
+            let mut pzh = Vehicle::new(2, pzh_spec, pad, 0.0);
+            let pzh_full = pzh
+                .damage
+                .bustle_ammo_count
+                .saturating_add(pzh.damage.hull_ammo_count);
+            assert!(pzh.damage.consume_main_ammo());
+            if let Some(s0) = pzh.per_slot_ammo.first_mut() {
+                *s0 = s0.saturating_sub(1);
+            }
+            pzh.damage.fpe_charges = 1;
+            let (spg_any, spg_done) = tick_supply_zone_resupply(
+                &mut pzh,
+                pzh_spec,
+                0.0,
+                Some(&zones),
+                SUPPLY_RESUPPLY_INTERVAL_S,
+            );
+            assert!(spg_any && spg_done);
+            assert_eq!(
+                pzh.damage
+                    .bustle_ammo_count
+                    .saturating_add(pzh.damage.hull_ammo_count),
+                pzh_full
+            );
+            assert_eq!(pzh.damage.fpe_charges, DEFAULT_MAX_FPE_CHARGES);
+        }
+    }
+
+    #[test]
+    fn vehicle_state_distance_culling_respects_320m_seated_and_strategic_camera() {
+        let mut world = bevy_ecs::world::World::new();
+        let veh_a = world.spawn_empty().id();
+        let veh_b = world.spawn_empty().id();
+        let veh_pos = glam::DVec3::new(0.0, -60.0, 0.0);
+
+        let near = VehicleStateRecipient {
+            session: PlayerSession(1),
+            pos: DVec3::new(319.0, -60.0, 0.0),
+            seated_vehicle: None,
+            strategic_center_xz: None,
+            uav_pos_xz: None,
+        };
+        assert!(should_send_vehicle_state_to_recipient(veh_a, veh_pos, &near));
+
+        let far = VehicleStateRecipient {
+            session: PlayerSession(2),
+            pos: DVec3::new(321.0, -60.0, 0.0),
+            seated_vehicle: None,
+            strategic_center_xz: None,
+            uav_pos_xz: None,
+        };
+        assert!(!should_send_vehicle_state_to_recipient(veh_a, veh_pos, &far));
+
+        let seated_far = VehicleStateRecipient {
+            session: PlayerSession(3),
+            pos: DVec3::new(1000.0, -60.0, 0.0),
+            seated_vehicle: Some(veh_a),
+            strategic_center_xz: None,
+            uav_pos_xz: None,
+        };
+        assert!(should_send_vehicle_state_to_recipient(
+            veh_a,
+            veh_pos,
+            &seated_far
+        ));
+        assert!(!should_send_vehicle_state_to_recipient(
+            veh_b,
+            veh_pos,
+            &seated_far
+        ));
+
+        let strategic_in_range = VehicleStateRecipient {
+            session: PlayerSession(4),
+            pos: DVec3::new(1200.0, -60.0, 0.0),
+            seated_vehicle: None,
+            strategic_center_xz: Some((200.0, 0.0, VEHICLE_STATE_SYNC_RANGE_M)),
+            uav_pos_xz: None,
+        };
+        assert!(should_send_vehicle_state_to_recipient(
+            veh_a,
+            veh_pos,
+            &strategic_in_range
+        ));
+
+        let strategic_out_of_range = VehicleStateRecipient {
+            session: PlayerSession(5),
+            pos: DVec3::new(1200.0, -60.0, 0.0),
+            seated_vehicle: None,
+            strategic_center_xz: Some((600.0, 0.0, VEHICLE_STATE_SYNC_RANGE_M)),
+            uav_pos_xz: None,
+        };
+        assert!(!should_send_vehicle_state_to_recipient(
+            veh_a,
+            veh_pos,
+            &strategic_out_of_range
+        ));
+
+        let uav_in_range = VehicleStateRecipient {
+            session: PlayerSession(6),
+            pos: DVec3::new(1500.0, -60.0, 0.0),
+            seated_vehicle: None,
+            strategic_center_xz: None,
+            uav_pos_xz: Some((100.0, 100.0)),
+        };
+        assert!(should_send_vehicle_state_to_recipient(
+            veh_a,
+            veh_pos,
+            &uav_in_range
+        ));
+    }
+
+    #[test]
+    fn rate_limits_cap_map_tiles_lrf_ping_and_indirect_aim_sustained_rates() {
+        let mut world = bevy_ecs::world::World::new();
+        let p = world.spawn_empty().id();
+        let mut rl = VehiclePacketRateLimits::default();
+
+        // MapTilesRequest: allows burst of 4, rejects 5th immediately, refills after 10 ticks (500 ms).
+        for _ in 0..4 {
+            assert!(rl.allow_map_tiles(p, 1));
+        }
+        assert!(!rl.allow_map_tiles(p, 1));
+        assert!(!rl.allow_map_tiles(p, 9));
+        assert!(rl.allow_map_tiles(p, 11));
+
+        // LrfPing: allows burst of 2, rejects 3rd immediately, refills after 5 ticks (250 ms).
+        assert!(rl.allow_lrf_ping(p, 1));
+        assert!(rl.allow_lrf_ping(p, 1));
+        assert!(!rl.allow_lrf_ping(p, 1));
+        assert!(!rl.allow_lrf_ping(p, 5));
+        assert!(rl.allow_lrf_ping(p, 6));
+
+        // IndirectAimRequest: allows burst of 3, rejects 4th immediately, refills after 3 ticks (150 ms).
+        for _ in 0..3 {
+            assert!(rl.allow_indirect_aim(p, 1));
+        }
+        assert!(!rl.allow_indirect_aim(p, 1));
+        assert!(!rl.allow_indirect_aim(p, 3));
+        assert!(rl.allow_indirect_aim(p, 4));
     }
 }

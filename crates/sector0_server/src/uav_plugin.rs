@@ -28,7 +28,9 @@ use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::{Count, CustomData};
 use mcrs_voxel::{ColumnPos, SectionPos};
-use sector0_ballistics::ew_signal::{UavLinkQuery, compute_uav_link_quality, smooth_link_quality};
+use sector0_ballistics::ew_signal::{
+    UavLinkQuery, compute_uav_link_quality, effective_ew_susceptibility, smooth_link_quality,
+};
 use sector0_ballistics::quad_flight::{
     QuadFlightMode, QuadPilotInput, QuadUavState, step_quad_uav,
 };
@@ -63,6 +65,7 @@ use sector0_protocol::messages::{
     UavPayloadDropMsg, UavSpawnMsg, UavStateBatchMsg, UavStateEntry, UavWaypointEntry,
     VehicleCueKind, VehicleCueMsg, VehicleHitDecalMsg,
 };
+pub use sector0_protocol::messages::UAV_FLAG_GIMBAL_DESTROYED;
 
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{
@@ -77,11 +80,11 @@ use crate::equipment_items::{
     ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_FIBER_SPOOL_MODULE, ITEM_ID_FPV_CONTROLLER,
     ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3,
     ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_PG7VL_WARHEAD,
-    ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_UAV_BATTERY,
-    ITEM_ID_VOG_17_DROP, OFFHAND_SLOT, SECTOR0_ITEM_TAG_KEY, canonical_equipment_id,
-    consume_equipment_item_with_overlay, equipment_max_stack_size,
-    place_equipment_in_slot_with_count, player_count_item_with_overlay, player_has_goggles_worn,
-    stack_equipment_id_from_custom_data,
+    ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO,
+    ITEM_ID_UAV_BATTERY, ITEM_ID_UAV_TABLET, ITEM_ID_VOG_17_DROP, OFFHAND_SLOT,
+    SECTOR0_ITEM_TAG_KEY, canonical_equipment_id, consume_equipment_item_with_overlay,
+    equipment_max_stack_size, place_equipment_in_slot_with_count, player_count_item_with_overlay,
+    player_has_goggles_worn, stack_equipment_id_from_custom_data,
 };
 use crate::ew_jammer_plugin::{EwJammerRegistry, ray_aabb_with_normal};
 use crate::grenade_plugin::{
@@ -104,10 +107,15 @@ const TELEMETRY_EPS_S: f32 = 1e-5;
 const EYE_SERVER_TOLERANCE_M: f64 = 2.5;
 
 pub const MAX_UAVS_PER_TEAM: usize = 4;
-pub const UAV_SPOT_ID_BASE: u32 = 2_000_000;
+pub const UAV_SPOT_ID_BASE: u32 = 0x4000_0000;
 pub const EW_JAMMER_SPOT_ID_BASE: u32 = 3_000_000;
-pub const UAV_FLAG_GIMBAL_DESTROYED: u16 = 1 << 15;
 pub const CONCUSSION_FORCE_DETACH_THRESHOLD: f32 = 0.45;
+const MAVIC_RTH_HOVER_CLEARANCE_M: f64 = 2.4;
+
+#[inline]
+pub fn uav_laser_spotter_id(uav_id: u32) -> u32 {
+    UAV_SPOT_ID_BASE.wrapping_add(uav_id)
+}
 
 const UAV_ACTION_PLACE_LAUNCHER: u8 = 1;
 const UAV_ACTION_HAND_LAUNCH_PUMA: u8 = 2;
@@ -753,6 +761,150 @@ impl ActiveUav {
             target_pos,
         }
     }
+
+    pub fn is_grounded_idle(&self) -> bool {
+        matches!(&self.dynamics, UavFlightDynamics::Quad(q) if q.grounded_idle)
+            || self.phase() == UavFlightPhase::GroundedIdle
+    }
+
+    pub fn is_fiber_snapped(&self) -> bool {
+        self.fiber_track.as_ref().is_some_and(|f| f.snapped)
+            || matches!(&self.dynamics, UavFlightDynamics::Quad(q) if q.fiber_snapped)
+    }
+
+    pub fn has_active_link(&self) -> bool {
+        self.link_q >= 0.05 && !self.is_fiber_snapped()
+    }
+
+    pub fn is_warhead_armed(&self) -> bool {
+        match &self.dynamics {
+            UavFlightDynamics::FixedWing(fw) => fw.warhead_armed,
+            UavFlightDynamics::Quad(q) => q.warhead_armed,
+        }
+    }
+
+    /// Only the owner, active live operator, or (for unowned command UAVs) friendly team may command.
+    pub fn can_player_command(&self, player: Entity) -> bool {
+        self.team_id == TEAM_FRIENDLY
+            && (self.owner_entity == Some(player)
+                || self.operator_live == Some(player)
+                || self.owner_entity.is_none())
+    }
+
+    /// Personal quads are strictly owner-bound; unpiloted friendly fixed-wing UAVs allow wingman feed.
+    pub fn can_player_switch_camera(&self, player: Entity) -> bool {
+        if self.team_id != TEAM_FRIENDLY
+            || self.gimbal_destroyed
+            || self.operator_live.is_some_and(|op| op != player)
+        {
+            return false;
+        }
+        match &self.dynamics {
+            UavFlightDynamics::Quad(_) => self.owner_entity.is_none_or(|o| o == player),
+            UavFlightDynamics::FixedWing(_) => true,
+        }
+    }
+}
+
+fn is_spectator(gm: Option<&PlayerGameMode>) -> bool {
+    matches!(gm, Some(PlayerGameMode(GameMode::Spectator)))
+}
+
+fn is_creative(gm: Option<&PlayerGameMode>) -> bool {
+    matches!(gm, Some(PlayerGameMode(GameMode::Creative)))
+}
+
+fn player_has_uav_controller(
+    spec_id: &str,
+    creative: bool,
+    player: Entity,
+    slots: Option<&Slots>,
+    aux: &UavPacketAux<'_, '_>,
+    tick_slots: &TickSlotState,
+) -> bool {
+    if creative {
+        return true;
+    }
+    let Some(slots) = slots else {
+        return false;
+    };
+    match spec_id {
+        ITEM_ID_FPV_QUAD_10 => {
+            tick_slots.has_item(player, slots, aux, ITEM_ID_FPV_CONTROLLER)
+                && tick_slots.has_item(player, slots, aux, ITEM_ID_FPV_GOGGLES)
+        }
+        ITEM_ID_MAVIC_3T => tick_slots.has_item(player, slots, aux, ITEM_ID_MAVIC_RC),
+        _ => {
+            tick_slots.has_item(player, slots, aux, ITEM_ID_UAV_TABLET)
+                || tick_slots.has_item(player, slots, aux, ITEM_ID_TACTICAL_RADIO)
+        }
+    }
+}
+
+fn fixed_wing_jammer_intensity_01(raw_jammer_int: f32, spec: &UavSpec) -> f32 {
+    sector0_radio::jamming::normalize_uav_jammer_intensity_01(
+        raw_jammer_int,
+        effective_ew_susceptibility(spec),
+    )
+}
+
+fn can_uav_auto_spot(uav: &ActiveUav) -> bool {
+    if uav.team_id == TEAM_NEUTRAL {
+        return false;
+    }
+    if uav.spec_id != ITEM_ID_RQ20_PUMA && uav.spec_id != ITEM_ID_MAVIC_3T {
+        return false;
+    }
+    if uav.is_grounded_idle() || uav.phase() == UavFlightPhase::BurningSpiral {
+        return false;
+    }
+    uav.has_active_link() && !uav.gimbal_destroyed
+}
+
+fn resolve_detached_quad_mode(
+    q: &mut QuadUavState,
+    rth_latched: &mut bool,
+    link_lost: &mut bool,
+) -> QuadFlightMode {
+    if q.grounded_idle {
+        if q.params.supports_hover_hold {
+            QuadFlightMode::HoverRecon
+        } else {
+            QuadFlightMode::Stabilized
+        }
+    } else if q.detached_hover && q.remaining_battery_s > 0.0 && !*link_lost {
+        // Intentional disconnect hold for both FPV & Mavic while RF/fiber link & battery hold.
+        QuadFlightMode::HoverRecon
+    } else if q.params.supports_hover_hold && q.remaining_battery_s > 0.0 && !*link_lost {
+        // Detached Mavic maintains safe GPS hover only while RF link holds (no EW link loss).
+        QuadFlightMode::HoverRecon
+    } else {
+        // Detached FPV drops ballistically; EW-jammed detached Mavic triggers FailsafeRthOrHover (RTH).
+        q.detached_hover = false;
+        if q.params.supports_rth && *link_lost && q.remaining_battery_s > 0.0 {
+            *rth_latched = true;
+        }
+        if !q.params.supports_rth {
+            *link_lost = true;
+        }
+        QuadFlightMode::FailsafeRthOrHover
+    }
+}
+
+fn mavic_rth_landing_target_y(home_surface_y: f64) -> f64 {
+    home_surface_y + MAVIC_RTH_HOVER_CLEARANCE_M
+}
+
+fn should_exclude_player_capsule_for_rth(uav: &ActiveUav, player_ent: Entity) -> bool {
+    if uav.owner_entity != Some(player_ent) && uav.operator_live != Some(player_ent) {
+        return false;
+    }
+    matches!(
+        &uav.dynamics,
+        UavFlightDynamics::Quad(q)
+            if q.params.supports_rth
+                && (uav.rth_latched || q.phase == UavFlightPhase::FailsafeRthOrHover)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -2610,7 +2762,12 @@ fn process_uav_packets(
     for pkt in reader.read() {
         match &pkt.message {
             ClientMessage::UavEquipmentAction(msg) if msg.action == BENCH_SUBSCRIBE => {
-                if aux.benches.profiles.contains_key(&pkt.entity) {
+                if aux.benches.profiles.contains_key(&pkt.entity)
+                    && players
+                        .get(pkt.entity)
+                        .ok()
+                        .is_some_and(|p| !is_spectator(p.7))
+                {
                     aux.benches.subscribers.insert(pkt.entity, None);
                 }
             }
@@ -2660,6 +2817,8 @@ fn process_uav_packets(
                 &catalog,
                 &mut registry,
                 &players,
+                &aux,
+                &tick_slots,
                 &mut explosions,
                 &mut frag_bursts,
                 &sessions,
@@ -2673,9 +2832,9 @@ fn process_uav_packets(
                 &catalog,
                 &mut registry,
                 &players,
+                &aux,
+                &tick_slots,
                 view.as_ref(),
-                aux.blocks.as_deref(),
-                &aux.tick_broken.0,
                 &mut commands,
                 &mut packets,
             ),
@@ -2686,6 +2845,7 @@ fn process_uav_packets(
                 &mut registry,
                 &players,
                 &mut aux,
+                &tick_slots,
                 view.as_ref(),
                 &mut packets,
             ),
@@ -2696,6 +2856,8 @@ fn process_uav_packets(
                 &mut registry,
                 &mut drops,
                 &players,
+                &aux,
+                &tick_slots,
                 &sessions,
                 &mut packets,
             ),
@@ -2706,13 +2868,21 @@ fn process_uav_packets(
                 {
                     continue;
                 }
-                if let Ok((_, _, _, occ, med, _, _, _, _, _)) = players.get(pkt.entity)
+                if let Ok((_, _, _, occ, med, slots, _, gm, _, _)) = players.get(pkt.entity)
                     && occ.is_none()
                     && med.is_none_or(|m| m.0.life_state == LifeState::Alive)
+                    && !is_spectator(gm)
                     && let Some(uav) = registry.operator_live_uav_mut(pkt.entity)
                     && uav.uav_id == msg.uav_id
-                    && uav.link_q >= 0.05
-                    && uav.fiber_track.as_ref().is_none_or(|f| !f.snapped)
+                    && uav.has_active_link()
+                    && player_has_uav_controller(
+                        &uav.spec_id,
+                        is_creative(gm),
+                        pkt.entity,
+                        slots,
+                        &aux,
+                        &tick_slots,
+                    )
                     && uav.phase() != UavFlightPhase::OpticalTerminalLock
                     && uav.phase() != UavFlightPhase::BurningSpiral
                 {
@@ -2855,14 +3025,14 @@ fn handle_equipment_action(
     let Ok((_, owner, tf, occ, med, slots, selected, gm, marker, strat_view)) = players.get(player) else {
         return;
     };
-    if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if occ.is_some()
+        || med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+        || is_spectator(gm)
+    {
         return;
     }
     let net_id = player_network_id(owner.0) as u32;
-    let invuln = matches!(
-        gm,
-        Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
-    );
+    let invuln = is_creative(gm);
 
     if msg.action == UAV_ACTION_CONFIGURE_DRONE_LOADOUT {
         let Some(slots) = slots else {
@@ -3004,6 +3174,7 @@ fn handle_equipment_action(
         let Some(u_idx) = registry.active_uavs.iter().position(|u| {
             u.uav_id == msg.target_uav_id
                 && u.team_id == TEAM_FRIENDLY
+                && u.owner_entity.is_none_or(|o| o == player)
                 && matches!(&u.dynamics, UavFlightDynamics::Quad(q) if !q.engine_damaged)
         }) else {
             return;
@@ -3040,7 +3211,7 @@ fn handle_equipment_action(
         };
         let surface_y =
             raycast_ground_surface_y(pos, view, aux.blocks.as_deref(), &aux.tick_broken.0);
-        if player_body_pos(tf).distance(pos) > 5.0 || pos.y - surface_y > 2.5 || vel.length() > 3.5
+        if player_body_pos(tf).distance(pos) > 5.0 || pos.y - surface_y > 2.8 || vel.length() > 3.5
         {
             return;
         }
@@ -3736,7 +3907,10 @@ fn handle_launcher_interact(
     let Ok((_, owner, tf, occ, med, slots, selected, gm, _, _)) = players.get(player) else {
         return;
     };
-    if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if occ.is_some()
+        || med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+        || is_spectator(gm)
+    {
         return;
     }
     let Some(launcher) = registry.find_launcher_mut(msg.launcher_id) else {
@@ -3748,10 +3922,7 @@ fn handle_launcher_interact(
     if launcher.team_id != TEAM_FRIENDLY {
         return;
     }
-    let invuln = matches!(
-        gm,
-        Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
-    );
+    let invuln = is_creative(gm);
     let dist = player_body_pos(tf).distance(launcher.pos);
     let tablet_range = f64::from(
         spec.operation
@@ -3910,7 +4081,10 @@ fn handle_launch_order(
     let Ok((_, owner, tf, occ, med, slots, selected, gm, _, _)) = players.get(player) else {
         return;
     };
-    if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if occ.is_some()
+        || med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+        || is_spectator(gm)
+    {
         return;
     }
     if !DVec3::from_array(msg.target_pos).is_finite() {
@@ -3935,10 +4109,7 @@ fn handle_launch_order(
         let Some(puma_spec) = catalog.get_uav(ITEM_ID_RQ20_PUMA) else {
             return;
         };
-        let invuln = matches!(
-            gm,
-            Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
-        );
+        let invuln = is_creative(gm);
         let held = tick_slots.held_item(player, Some(slots), selected, aux);
         if !invuln {
             let pref = held
@@ -4302,22 +4473,24 @@ fn handle_uav_command(
     catalog: &UavCatalog,
     registry: &mut UavRegistry,
     players: &UavPlayerQuery<'_, '_>,
+    aux: &UavPacketAux<'_, '_>,
+    tick_slots: &TickSlotState,
     explosions: &mut MessageWriter<ExplosionRequest>,
     frag_bursts: &mut PendingFragmentBursts,
     sessions: &[PlayerSession],
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, _, tf, _, med, _, _, _, _, _)) = players.get(player) else {
+    let Ok((_, _, tf, _, med, slots, _, gm, _, _)) = players.get(player) else {
         return;
     };
-    if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if med.is_some_and(|m| m.0.life_state != LifeState::Alive) || is_spectator(gm) {
         return;
     }
     let Some(idx) = registry
         .active_uavs
         .iter()
-        .position(|u| u.uav_id == msg.uav_id && u.team_id == TEAM_FRIENDLY)
+        .position(|u| u.uav_id == msg.uav_id && u.can_player_command(player))
     else {
         return;
     };
@@ -4325,9 +4498,18 @@ fn handle_uav_command(
     let Some(spec) = catalog.get_uav(&spec_id) else {
         return;
     };
+    if !player_has_uav_controller(&spec_id, is_creative(gm), player, slots, aux, tick_slots) {
+        return;
+    }
+    if !registry.active_uavs[idx].has_active_link() {
+        return;
+    }
 
     match msg.action {
         UAV_CMD_DIVE_NOW => {
+            if registry.active_uavs[idx].is_grounded_idle() {
+                return;
+            }
             if let UavFlightDynamics::FixedWing(fw) = &mut registry.active_uavs[idx].dynamics {
                 if let Some(tgt) = msg
                     .new_target_pos
@@ -4350,6 +4532,16 @@ fn handle_uav_command(
             }
         }
         UAV_CMD_ABORT_SELF_DESTRUCT => {
+            let uav_ref = &registry.active_uavs[idx];
+            if uav_ref.is_grounded_idle() {
+                return;
+            }
+            let has_explosive = spec.warhead.is_some()
+                || (!uav_ref.payload_id.is_empty()
+                    && catalog.get_ordnance(&uav_ref.payload_id).is_some());
+            if has_explosive && !uav_ref.is_warhead_armed() {
+                return;
+            }
             let uav = registry.active_uavs.remove(idx);
             let pos = uav.pos();
             let detonated = if spec.warhead.is_some() {
@@ -4466,13 +4658,18 @@ fn handle_payload_drop(
     registry: &mut UavRegistry,
     drops: &mut ActiveDroppedMunitions,
     players: &UavPlayerQuery<'_, '_>,
+    aux: &UavPacketAux<'_, '_>,
+    tick_slots: &TickSlotState,
     sessions: &[PlayerSession],
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, _, _, occ, med, _, _, _, _, _)) = players.get(player) else {
+    let Ok((_, _, _, occ, med, slots, _, gm, _, _)) = players.get(player) else {
         return;
     };
-    if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if occ.is_some()
+        || med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+        || is_spectator(gm)
+    {
         return;
     }
     if drops.0.len() >= MAX_DROP_PROJECTILES {
@@ -4482,8 +4679,11 @@ fn handle_payload_drop(
         return;
     };
     if uav.uav_id != msg.uav_id
+        || !uav.can_player_command(player)
+        || uav.is_grounded_idle()
         || uav.link_q < 0.25
-        || uav.fiber_track.as_ref().is_some_and(|f| f.snapped)
+        || uav.is_fiber_snapped()
+        || !player_has_uav_controller(&uav.spec_id, is_creative(gm), player, slots, aux, tick_slots)
         || uav.remaining_drops == 0
         || uav.payload_id.is_empty()
     {
@@ -4543,13 +4743,13 @@ fn handle_camera_switch(
     catalog: &UavCatalog,
     registry: &mut UavRegistry,
     players: &UavPlayerQuery<'_, '_>,
+    aux: &UavPacketAux<'_, '_>,
+    tick_slots: &TickSlotState,
     view: Option<&DimensionView<'_>>,
-    blocks: Option<&Blocks>,
-    tick_broken: &HashSet<[i32; 3]>,
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, _, occ, med, _, _, _, marker, strat_view)) = players.get(player) else {
+    let Ok((_, owner, _, occ, med, slots, _, gm, marker, strat_view)) = players.get(player) else {
         return;
     };
     if msg.action == CAM_ACTION_EXIT_FEED {
@@ -4565,20 +4765,23 @@ fn handle_camera_switch(
         );
         return;
     }
-    if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if occ.is_some()
+        || med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+        || is_spectator(gm)
+    {
         return;
     }
+    let creative = is_creative(gm);
 
     let candidate_ids: Vec<u32> = registry
         .active_uavs
         .iter()
         .filter(|u| {
-            u.team_id == TEAM_FRIENDLY
-                && !u.gimbal_destroyed
-                && u.operator_live.is_none_or(|op| op == player)
+            u.can_player_switch_camera(player)
                 && catalog
                     .get_uav(&u.spec_id)
                     .is_some_and(|s| s.optics.is_some())
+                && player_has_uav_controller(&u.spec_id, creative, player, slots, aux, tick_slots)
         })
         .map(|u| u.uav_id)
         .collect();
@@ -4613,12 +4816,11 @@ fn handle_camera_switch(
     };
 
     let target_valid = registry.find_uav(target_id).is_some_and(|u| {
-        u.team_id == TEAM_FRIENDLY
-            && !u.gimbal_destroyed
-            && u.operator_live.is_none_or(|op| op == player)
+        u.can_player_switch_camera(player)
             && catalog
                 .get_uav(&u.spec_id)
                 .is_some_and(|s| s.optics.is_some())
+            && player_has_uav_controller(&u.spec_id, creative, player, slots, aux, tick_slots)
     });
     if !target_valid {
         return;
@@ -4632,8 +4834,8 @@ fn handle_camera_switch(
         catalog,
         registry,
         view,
-        blocks,
-        tick_broken,
+        aux.blocks.as_deref(),
+        &aux.tick_broken.0,
         commands,
         packets,
     );
@@ -4647,13 +4849,17 @@ fn handle_gimbal_control(
     registry: &mut UavRegistry,
     players: &UavPlayerQuery<'_, '_>,
     aux: &mut UavPacketAux<'_, '_>,
+    tick_slots: &TickSlotState,
     view: Option<&DimensionView<'_>>,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, owner, _, occ, med, _, _, _, _, _)) = players.get(player) else {
+    let Ok((_, owner, _, occ, med, slots, _, gm, _, _)) = players.get(player) else {
         return;
     };
-    if occ.is_some() || med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
+    if occ.is_some()
+        || med.is_some_and(|m| m.0.life_state != LifeState::Alive)
+        || is_spectator(gm)
+    {
         return;
     }
     let Some(uav_idx) = registry
@@ -4670,7 +4876,11 @@ fn handle_gimbal_control(
     let Some(optics) = spec.optics.as_ref() else {
         return;
     };
-    if registry.active_uavs[uav_idx].gimbal_destroyed || registry.active_uavs[uav_idx].link_q < 0.05
+    if !player_has_uav_controller(&spec_id, is_creative(gm), player, slots, aux, tick_slots) {
+        return;
+    }
+    if registry.active_uavs[uav_idx].gimbal_destroyed
+        || !registry.active_uavs[uav_idx].has_active_link()
     {
         return;
     }
@@ -4759,7 +4969,7 @@ fn handle_gimbal_control(
                 &aux.smoke_clouds.0,
             ) && let Some(intel) = aux.intel.as_deref_mut()
             {
-                intel.record_laser_spot(uav.uav_id, uav.team_id, hit_pos);
+                intel.record_laser_spot(uav_laser_spotter_id(uav.uav_id), uav.team_id, hit_pos);
             }
         }
         GIMBAL_ACTION_REQUEST_OPTICAL_LOCK => {
@@ -5646,15 +5856,16 @@ fn step_launchers_and_uavs(
                 occ_fn,
             )
         };
+        let norm_jammer_01 = fixed_wing_jammer_intensity_01(jammer_int, spec);
         if let UavFlightDynamics::FixedWing(fw) = &mut uav.dynamics {
-            fw.jammer_intensity_01 = jammer_int;
+            fw.jammer_intensity_01 = norm_jammer_01;
         }
         let quad_engine_dead =
             matches!(&uav.dynamics, UavFlightDynamics::Quad(q) if q.engine_damaged);
         let op_entity = uav.operator_live.or(uav.owner_entity);
         if quad_engine_dead {
             uav.link_q = 0.0;
-            uav.jammer_intensity = jammer_int;
+            uav.jammer_intensity = norm_jammer_01;
         } else if let Some((op_pos, op_enclosed)) =
             op_entity.and_then(|e| operator_poses.get(&e).copied())
         {
@@ -5717,8 +5928,30 @@ fn step_launchers_and_uavs(
             } else {
                 smooth_link_quality(uav.link_q, raw.link_q, dt)
             };
+        } else if jammer_int > 0.0 {
+            let (fiber_optic, fiber_snapped) = match &uav.fiber_track {
+                Some(f) => (true, f.snapped),
+                None => (false, false),
+            };
+            let origin_dist_m = uav.pos().distance(uav.launch_origin) as f32;
+            let query = UavLinkQuery::from_spec(
+                spec,
+                origin_dist_m,
+                0,
+                false,
+                fiber_optic,
+                fiber_snapped,
+                jammer_int,
+            );
+            let raw = compute_uav_link_quality(&query);
+            uav.jammer_intensity = raw.jammer_intensity_01;
+            uav.link_q = if raw.signal_tier >= 5 {
+                0.0
+            } else {
+                smooth_link_quality(uav.link_q, raw.link_q, dt)
+            };
         } else {
-            uav.jammer_intensity = jammer_int;
+            uav.jammer_intensity = norm_jammer_01;
         }
 
         // OpticalTerminalLock tracking + immediate smoke/voxel counterplay break.
@@ -5821,7 +6054,10 @@ fn step_launchers_and_uavs(
                                 };
                                 (m, 0.0, 0.0, 0.0, 0.0, None)
                             } else {
-                                manual_det = (fpv_in.flags & FPV_INPUT_FLAG_DETONATE_MANUAL) != 0;
+                                manual_det = (fpv_in.flags & FPV_INPUT_FLAG_DETONATE_MANUAL) != 0
+                                    && q.warhead_armed
+                                    && !q.grounded_idle
+                                    && !link_lost;
                                 motors_armed = (fpv_in.flags & FPV_INPUT_FLAG_MOTORS_ARMED) != 0;
                                 fpv_in.flags &= !FPV_INPUT_FLAG_DETONATE_MANUAL;
                                 let req_mode = match QuadFlightMode::from(fpv_in.flight_mode) {
@@ -5851,25 +6087,10 @@ fn step_launchers_and_uavs(
                             };
                             (m, 0.0, 0.0, 0.0, 0.0, None)
                         }
-                    } else if q.grounded_idle {
-                        let m = if q.params.supports_hover_hold {
-                            QuadFlightMode::HoverRecon
-                        } else {
-                            QuadFlightMode::Stabilized
-                        };
-                        (m, 0.0, 0.0, 0.0, 0.0, None)
-                    } else if q.detached_hover && q.remaining_battery_s > 0.0 && !link_lost {
-                        // Intentional disconnect hold for both FPV & Mavic while RF/fiber link & battery hold.
-                        (QuadFlightMode::HoverRecon, 0.0, 0.0, 0.0, 0.0, None)
-                    } else if q.params.supports_hover_hold && q.remaining_battery_s > 0.0 {
-                        // Detached Mavic maintains safe GPS hover rather than falling out of the sky.
-                        link_lost = false;
-                        (QuadFlightMode::HoverRecon, 0.0, 0.0, 0.0, 0.0, None)
                     } else {
-                        // Detached FPV quad loses operator feed and drops ballistically.
-                        q.detached_hover = false;
-                        link_lost = true;
-                        (QuadFlightMode::FailsafeRthOrHover, 0.0, 0.0, 0.0, 0.0, None)
+                        let detached_mode =
+                            resolve_detached_quad_mode(q, &mut uav.rth_latched, &mut link_lost);
+                        (detached_mode, 0.0, 0.0, 0.0, 0.0, None)
                     };
 
                 // Tier 2-4 deterministic analog EW link jitter (fiber stays 100% crisp).
@@ -5901,7 +6122,7 @@ fn step_launchers_and_uavs(
                             ctx.blocks.as_deref(),
                             &ctx.tick_broken.0,
                         );
-                        q.rth_altitude_target_y = Some(home_surface_y + 1.2);
+                        q.rth_altitude_target_y = Some(mavic_rth_landing_target_y(home_surface_y));
                     }
                 }
 
@@ -6162,6 +6383,7 @@ fn step_launchers_and_uavs(
                 if occ.is_some()
                     || (uav.owner_entity == Some(p_ent) && total_t < 1.0)
                     || (uav.operator_live == Some(p_ent) && total_t < 1.0)
+                    || should_exclude_player_capsule_for_rth(uav, p_ent)
                 {
                     continue;
                 }
@@ -6689,22 +6911,10 @@ fn step_launchers_and_uavs(
         && intel.server_tick().is_multiple_of(5)
     {
         for uav in &registry.active_uavs {
-            if uav.team_id == TEAM_NEUTRAL {
+            if !can_uav_auto_spot(uav) {
                 continue;
             }
             let is_puma = uav.spec_id == ITEM_ID_RQ20_PUMA;
-            let is_mavic = uav.spec_id == ITEM_ID_MAVIC_3T;
-            if !is_puma && !is_mavic {
-                continue;
-            }
-            let is_grounded = matches!(&uav.dynamics, UavFlightDynamics::Quad(q) if q.grounded_idle)
-                || matches!(
-                    uav.phase(),
-                    UavFlightPhase::GroundedIdle | UavFlightPhase::BurningSpiral
-                );
-            if is_grounded {
-                continue;
-            }
             let uav_pos = uav.pos();
             if !uav_pos.is_finite() {
                 continue;
@@ -7280,7 +7490,7 @@ fn uav_post_tick_sync(
     let mut online_map: HashMap<Entity, (PlayerSession, DVec3, bool, bool, bool, bool)> =
         HashMap::new();
     let mut alive_entities: HashSet<Entity> = HashSet::new();
-    for (pe, owner, tf, occ, med, _, _, _, has_marker, has_strat) in &players {
+    for (pe, owner, tf, occ, med, _, _, gm, has_marker, has_strat) in &players {
         alive_entities.insert(pe);
         let cur_hp: f32 = med.map_or(0.0, |m| m.0.zones.iter().map(|z| z.hp).sum());
         // Acute non-event trauma (fall >= 16 HP, blacked-leg sprint >= 2.5 HP) detaches camera;
@@ -7290,7 +7500,8 @@ fn uav_post_tick_sync(
         {
             damaged_players.insert(pe);
         }
-        let not_alive = med.is_some_and(|m| m.0.life_state != LifeState::Alive);
+        let not_alive =
+            med.is_some_and(|m| m.0.life_state != LifeState::Alive) || is_spectator(gm);
         let enclosed_seat = occ.is_some_and(|o| {
             vehicles
                 .get(o.vehicle_entity)
@@ -9090,5 +9301,750 @@ mod tests {
             .expect("count remaining drones");
         assert_eq!(shahed_rem, 0, "Survival Shahed reload must consume shahed_136");
         assert_eq!(lancet_rem, 0, "Survival Lancet reload must consume lancet_3");
+    }
+
+    fn build_uav_handler_test_app() -> App {
+        use crate::equipment_items::EquipmentRequestSource;
+        use bevy_app::Update;
+        use mcrs_minecraft_engine_item::{ItemAppExt, ItemPlugin};
+        use mcrs_minecraft_engine_registries::test_item_table;
+
+        let mut app = App::new();
+        app.add_plugins(ItemPlugin::default().in_schedule(Update));
+        let source = app
+            .allocate_request_source()
+            .expect("allocate request source");
+        app.insert_resource(EquipmentRequestSource(source));
+        app.insert_resource(test_item_table());
+        app.insert_resource(UavCatalog::load_default());
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<UavRegistry>();
+        app.init_resource::<PreppedDroneLoadouts>();
+        app.init_resource::<ActiveDroppedMunitions>();
+        app.init_resource::<PendingFragmentBursts>();
+        app.init_resource::<BenchSessions>();
+        app.init_resource::<TickBrokenBlocks>();
+        app.init_resource::<SmokeClouds>();
+        app.init_resource::<TacticalIntelState>();
+        app.add_message::<ExplosionRequest>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    fn make_test_quad_uav(
+        cat: &UavCatalog,
+        uav_id: u32,
+        spec_id: &str,
+        owner_entity: Option<Entity>,
+        pos: DVec3,
+        payload_id: &str,
+        remaining_drops: u8,
+        fiber_optic: bool,
+    ) -> ActiveUav {
+        let spec = cat.get_uav(spec_id).unwrap();
+        let q = QuadUavState::from_spec(spec, pos, 0.0, fiber_optic);
+        let fiber_track = fiber_optic.then(|| FiberFilamentTrack {
+            snapped: false,
+            total_length_m: 10.0,
+            tension_01: 0.0,
+            nodes: vec![pos.as_vec3().to_array()],
+            grounded: vec![true],
+            drape_cursor: 0,
+        });
+        ActiveUav {
+            uav_id,
+            owner_launcher_id: 0,
+            owner_entity,
+            owner_entity_id: 1,
+            team_id: TEAM_FRIENDLY,
+            spec_id: spec.id.clone(),
+            payload_id: payload_id.to_owned(),
+            dynamics: UavFlightDynamics::Quad(q),
+            launch_origin: pos,
+            gimbal_yaw_rad: 0.0,
+            gimbal_pitch_rad: -0.3,
+            zoom_index: 0,
+            sensor_mode: 0,
+            ground_lock_pos: None,
+            nadir_mode: false,
+            optical_lock_vehicle_id: 0,
+            optical_lock_point: None,
+            gimbal_destroyed: false,
+            fire_timer_s: None,
+            remaining_drops,
+            operator_live: None,
+            link_q: 1.0,
+            jammer_intensity: 0.0,
+            last_sent_link_q: 1.0,
+            last_fpv_input: None,
+            hit_zones: runtime_hit_zones(spec),
+            fiber_track,
+            rth_latched: false,
+            fiber_sync_dirty: false,
+            flight_tick: 20,
+            cached_occ_op: 0,
+            cached_occ_tick: u32::MAX,
+        }
+    }
+
+    fn spawn_test_player(
+        app: &mut App,
+        sess: PlayerSession,
+        gm: GameMode,
+        pos: bevy_math::DVec3,
+    ) -> Entity {
+        use mcrs_minecraft_engine_world::entity::physics::Rotation;
+        app.world_mut()
+            .spawn((
+                Player,
+                Owner(sess),
+                Transform {
+                    translation: pos,
+                    rotation: Rotation::new(180.0, 0.0),
+                },
+                Slots::new(41),
+                Selected(0),
+                PlayerGameMode(gm),
+            ))
+            .id()
+    }
+
+    fn grant_test_item(app: &mut App, player: Entity, item_id: &'static str, slot: u16) {
+        use crate::equipment_items::EquipmentRequestSource;
+        use bevy_ecs::system::RunSystemOnce;
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<mcrs_minecraft_item_table::ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    assert!(place_equipment_in_slot_with_count(
+                        player,
+                        item_id,
+                        1,
+                        slot,
+                        gm,
+                        Some(&table),
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .expect("grant test item");
+        app.update();
+    }
+
+    #[test]
+    fn spectator_rejected_from_uav_equipment_launcher_launch_and_commands() {
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_world::session::PlayerSessionCounter;
+
+        let mut app = build_uav_handler_test_app();
+        let cat = UavCatalog::load_default();
+        let mut sess_counter = PlayerSessionCounter::default();
+        let spec_sess = sess_counter.next();
+        let spec_player = spawn_test_player(
+            &mut app,
+            spec_sess,
+            GameMode::Spectator,
+            bevy_math::DVec3::new(0.0, -60.0, 0.0),
+        );
+
+        // Seed an armed launcher and an active airborne armed FPV owned by spec_player.
+        {
+            let mut reg = app.world_mut().resource_mut::<UavRegistry>();
+            reg.launchers.push(DeployedLauncher {
+                launcher_id: 10,
+                owner_entity: Some(spec_player),
+                owner_entity_id: 1,
+                team_id: TEAM_FRIENDLY,
+                spec_id: ITEM_ID_SHAHED_LAUNCHER_RAIL.to_owned(),
+                pos: DVec3::new(0.0, -60.0, -3.0),
+                yaw_rad: 0.0,
+                target_yaw_rad: None,
+                yaw_rotate_remaining_s: 0.0,
+                deploy_remaining_s: 0.0,
+                reload_remaining_s: 0.0,
+                firing_remaining_s: 0.0,
+                loaded_drone: true,
+                reserve_drones: 2,
+                hp: 100.0,
+                max_hp: 100.0,
+                despawned: false,
+                pending_launch: None,
+                dirty: false,
+            });
+            let mut fpv = make_test_quad_uav(
+                &cat,
+                20,
+                ITEM_ID_FPV_QUAD_10,
+                Some(spec_player),
+                DVec3::new(0.0, -55.0, -5.0),
+                ITEM_ID_PG7VL_WARHEAD,
+                1,
+                false,
+            );
+            if let UavFlightDynamics::Quad(q) = &mut fpv.dynamics {
+                q.warhead_armed = true;
+            }
+            reg.active_uavs.push(fpv);
+        }
+
+        app.world_mut()
+            .run_system_once(
+                move |catalog: Res<UavCatalog>,
+                      mut registry: ResMut<UavRegistry>,
+                      mut prepped: ResMut<PreppedDroneLoadouts>,
+                      mut drops: ResMut<ActiveDroppedMunitions>,
+                      players: UavPlayerQuery<'_, '_>,
+                      mut aux: UavPacketAux<'_, '_>,
+                      mut explosions: MessageWriter<ExplosionRequest>,
+                      mut frag_bursts: ResMut<PendingFragmentBursts>,
+                      mut pending_backblasts: Option<ResMut<PendingBackblasts>>,
+                      mut commands: Commands,
+                      mut packets: MessageWriter<OutboundPlayerPacket>| {
+                    let mut tick_slots = TickSlotState::default();
+                    let sessions = [spec_sess];
+
+                    // 1) Equipment actions: workbench, place launcher, hand-launch Puma, place quad ground.
+                    for (action, drone_id) in [
+                        (UAV_ACTION_CONFIGURE_DRONE_LOADOUT, ITEM_ID_MAVIC_3T),
+                        (UAV_ACTION_PLACE_LAUNCHER, ITEM_ID_SHAHED_LAUNCHER_RAIL),
+                        (UAV_ACTION_HAND_LAUNCH_PUMA, ITEM_ID_RQ20_PUMA),
+                        (UAV_ACTION_PLACE_QUAD_GROUND, ITEM_ID_FPV_QUAD_10),
+                    ] {
+                        let msg = UavEquipmentActionMsg {
+                            action,
+                            target_uav_id: 0,
+                            eye_pos: [0.0, -58.38, 0.0],
+                            look_dir: [0.0, -0.5, -0.866],
+                            drone_id: drone_id.to_owned(),
+                            battery_installed: true,
+                            payload_id: String::new(),
+                            fiber_spool: false,
+                        };
+                        handle_equipment_action(
+                            spec_player,
+                            &msg,
+                            &catalog,
+                            &mut registry,
+                            &mut prepped,
+                            &players,
+                            &mut aux,
+                            None,
+                            &mut tick_slots,
+                            &sessions,
+                            &mut commands,
+                            &mut packets,
+                        );
+                    }
+
+                    // 2) Launcher interact (rotate/pack up) & launch order (launcher + hand-launch Puma).
+                    handle_launcher_interact(
+                        spec_player,
+                        &UavLauncherInteractMsg {
+                            launcher_id: 10,
+                            action: LAUNCHER_INTERACT_ROTATE_YAW,
+                            target_yaw_rad: 1.0,
+                        },
+                        &catalog,
+                        &mut registry,
+                        &players,
+                        &mut aux,
+                        &mut tick_slots,
+                        &sessions,
+                        &mut commands,
+                        &mut packets,
+                    );
+                    handle_launch_order(
+                        spec_player,
+                        &UavLaunchOrderMsg {
+                            launcher_id: 10,
+                            uav_spec_id: ITEM_ID_SHAHED_136.to_owned(),
+                            terminal_mode: 1,
+                            default_cruise_alt_m: 100.0,
+                            dive_angle_deg: 45.0,
+                            orbit_radius_m: 120.0,
+                            waypoints: Vec::new(),
+                            target_pos: [0.0, -60.0, -200.0],
+                        },
+                        &catalog,
+                        &mut registry,
+                        &mut prepped,
+                        &players,
+                        &mut aux,
+                        &mut tick_slots,
+                        &mut pending_backblasts,
+                        &sessions,
+                        &mut commands,
+                        &mut packets,
+                    );
+
+                    // 3) Camera switch, UAV command (AbortSelfDestruct), payload drop.
+                    handle_camera_switch(
+                        spec_player,
+                        &UavCameraSwitchMsg {
+                            action: CAM_ACTION_ENTER_FEED,
+                            uav_id: 20,
+                        },
+                        16,
+                        &catalog,
+                        &mut registry,
+                        &players,
+                        &aux,
+                        &tick_slots,
+                        None,
+                        &mut commands,
+                        &mut packets,
+                    );
+                    handle_uav_command(
+                        spec_player,
+                        &UavCommandMsg {
+                            uav_id: 20,
+                            action: UAV_CMD_ABORT_SELF_DESTRUCT,
+                            new_target_pos: None,
+                        },
+                        &catalog,
+                        &mut registry,
+                        &players,
+                        &aux,
+                        &tick_slots,
+                        &mut explosions,
+                        &mut frag_bursts,
+                        &sessions,
+                        &mut commands,
+                        &mut packets,
+                    );
+                    handle_payload_drop(
+                        spec_player,
+                        &UavPayloadDropMsg {
+                            uav_id: 20,
+                            slot_index: 0,
+                        },
+                        &catalog,
+                        &mut registry,
+                        &mut drops,
+                        &players,
+                        &aux,
+                        &tick_slots,
+                        &sessions,
+                        &mut packets,
+                    );
+                },
+            )
+            .expect("spectator rejection system runs");
+
+        let reg = app.world().resource::<UavRegistry>();
+        assert!(
+            app.world().resource::<PreppedDroneLoadouts>().0.is_empty(),
+            "Spectator must not configure workbench loadouts"
+        );
+        assert_eq!(
+            reg.launchers.len(),
+            1,
+            "Spectator must not spawn extra launchers"
+        );
+        assert!(
+            reg.find_launcher(10).unwrap().loaded_drone
+                && reg.find_launcher(10).unwrap().target_yaw_rad.is_none(),
+            "Spectator must not rotate or fire launchers"
+        );
+        assert_eq!(
+            reg.active_uavs.len(),
+            1,
+            "Spectator must not spawn new UAVs or self-destruct existing UAVs"
+        );
+        assert!(
+            reg.live_cameras.is_empty(),
+            "Spectator must not attach to live UAV cameras"
+        );
+    }
+
+    #[test]
+    fn uav_command_and_camera_hardening_ownership_controller_link_armed_grounded() {
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_world::session::PlayerSessionCounter;
+
+        let mut app = build_uav_handler_test_app();
+        let cat = UavCatalog::load_default();
+        let mut sess_counter = PlayerSessionCounter::default();
+        let owner_sess = sess_counter.next();
+        let other_sess = sess_counter.next();
+        let owner = spawn_test_player(
+            &mut app,
+            owner_sess,
+            GameMode::Survival,
+            bevy_math::DVec3::new(0.0, -60.0, 0.0),
+        );
+        let teammate = spawn_test_player(
+            &mut app,
+            other_sess,
+            GameMode::Survival,
+            bevy_math::DVec3::new(2.0, -60.0, 0.0),
+        );
+        // Teammate even holds FPV controller + goggles + Mavic RC: must STILL be blocked from hijacking!
+        grant_test_item(&mut app, teammate, ITEM_ID_FPV_CONTROLLER, 0);
+        grant_test_item(&mut app, teammate, ITEM_ID_FPV_GOGGLES, 1);
+        grant_test_item(&mut app, teammate, ITEM_ID_MAVIC_RC, 2);
+
+        let seed_fpv = |app: &mut App,
+                        uav_id: u32,
+                        link_q: f32,
+                        fiber_snapped: bool,
+                        warhead_armed: bool,
+                        grounded_idle: bool| {
+            let mut uav = make_test_quad_uav(
+                &cat,
+                uav_id,
+                ITEM_ID_FPV_QUAD_10,
+                Some(owner),
+                DVec3::new(0.0, -50.0, -10.0),
+                ITEM_ID_PG7VL_WARHEAD,
+                1,
+                fiber_snapped,
+            );
+            uav.link_q = link_q;
+            if let Some(f) = uav.fiber_track.as_mut() {
+                f.snapped = fiber_snapped;
+            }
+            if let UavFlightDynamics::Quad(q) = &mut uav.dynamics {
+                q.warhead_armed = warhead_armed;
+                q.grounded_idle = grounded_idle;
+                q.fiber_snapped = fiber_snapped;
+                if grounded_idle {
+                    q.phase = UavFlightPhase::GroundedIdle;
+                }
+            }
+            app.world_mut().resource_mut::<UavRegistry>().active_uavs.push(uav);
+        };
+
+        // Seed 5 FPVs testing each rejection guard + valid detonation.
+        seed_fpv(&mut app, 101, 1.0, false, true, false); // valid armed airborne
+        seed_fpv(&mut app, 102, 0.02, false, true, false); // EW jammed (link_q < 0.05)
+        seed_fpv(&mut app, 103, 1.0, true, true, false); // fiber snapped
+        seed_fpv(&mut app, 104, 1.0, false, false, false); // warhead unarmed
+        seed_fpv(&mut app, 105, 1.0, false, true, true); // GroundedIdle
+
+        // Also seed a grounded Mavic with drop payload to verify GroundedIdle drop rejection.
+        {
+            let mut mavic = make_test_quad_uav(
+                &cat,
+                106,
+                ITEM_ID_MAVIC_3T,
+                Some(owner),
+                DVec3::new(0.0, -59.9, -2.0),
+                ITEM_ID_VOG_17_DROP,
+                2,
+                false,
+            );
+            mavic.operator_live = Some(owner);
+            if let UavFlightDynamics::Quad(q) = &mut mavic.dynamics {
+                q.grounded_idle = true;
+                q.phase = UavFlightPhase::GroundedIdle;
+            }
+            let mut reg = app.world_mut().resource_mut::<UavRegistry>();
+            reg.live_cameras.insert(owner, 106);
+            reg.active_uavs.push(mavic);
+        }
+
+        let run_cmd = |app: &mut App, actor: Entity, uav_id: u32, action: u8| {
+            app.world_mut()
+                .run_system_once(
+                    move |catalog: Res<UavCatalog>,
+                          mut registry: ResMut<UavRegistry>,
+                          players: UavPlayerQuery<'_, '_>,
+                          aux: UavPacketAux<'_, '_>,
+                          mut explosions: MessageWriter<ExplosionRequest>,
+                          mut frag_bursts: ResMut<PendingFragmentBursts>,
+                          mut commands: Commands,
+                          mut packets: MessageWriter<OutboundPlayerPacket>| {
+                        let tick_slots = TickSlotState::default();
+                        handle_uav_command(
+                            actor,
+                            &UavCommandMsg {
+                                uav_id,
+                                action,
+                                new_target_pos: None,
+                            },
+                            &catalog,
+                            &mut registry,
+                            &players,
+                            &aux,
+                            &tick_slots,
+                            &mut explosions,
+                            &mut frag_bursts,
+                            &[owner_sess, other_sess],
+                            &mut commands,
+                            &mut packets,
+                        );
+                    },
+                )
+                .expect("run handle_uav_command");
+        };
+
+        let run_cam = |app: &mut App, actor: Entity, uav_id: u32| {
+            app.world_mut()
+                .run_system_once(
+                    move |catalog: Res<UavCatalog>,
+                          mut registry: ResMut<UavRegistry>,
+                          players: UavPlayerQuery<'_, '_>,
+                          aux: UavPacketAux<'_, '_>,
+                          mut commands: Commands,
+                          mut packets: MessageWriter<OutboundPlayerPacket>| {
+                        let tick_slots = TickSlotState::default();
+                        handle_camera_switch(
+                            actor,
+                            &UavCameraSwitchMsg {
+                                action: CAM_ACTION_ENTER_FEED,
+                                uav_id,
+                            },
+                            16,
+                            &catalog,
+                            &mut registry,
+                            &players,
+                            &aux,
+                            &tick_slots,
+                            None,
+                            &mut commands,
+                            &mut packets,
+                        );
+                    },
+                )
+                .expect("run handle_camera_switch");
+        };
+
+        // 1) Non-owner teammate cannot hijack camera or detonate owner's FPV!
+        run_cam(&mut app, teammate, 101);
+        assert_eq!(
+            app.world().resource::<UavRegistry>().live_cameras.get(&teammate),
+            None,
+            "non-owner teammate must be rejected from entering another player's FPV camera"
+        );
+        run_cmd(&mut app, teammate, 101, UAV_CMD_ABORT_SELF_DESTRUCT);
+        assert!(
+            app.world().resource::<UavRegistry>().find_uav(101).is_some(),
+            "non-owner teammate must be rejected from detonating another player's FPV"
+        );
+
+        // 2) Owner WITHOUT controller/goggles is rejected from camera switch and live command!
+        run_cam(&mut app, owner, 101);
+        assert_ne!(
+            app.world().resource::<UavRegistry>().live_cameras.get(&owner),
+            Some(&101),
+            "Survival owner without FPV controller/goggles must not attach to FPV camera"
+        );
+        run_cmd(&mut app, owner, 101, UAV_CMD_ABORT_SELF_DESTRUCT);
+        assert!(
+            app.world().resource::<UavRegistry>().find_uav(101).is_some(),
+            "Survival owner without FPV controller/goggles must not remote-detonate FPV"
+        );
+
+        // Grant owner FPV controller + goggles + Mavic RC.
+        grant_test_item(&mut app, owner, ITEM_ID_FPV_CONTROLLER, 0);
+        grant_test_item(&mut app, owner, ITEM_ID_FPV_GOGGLES, 1);
+        grant_test_item(&mut app, owner, ITEM_ID_MAVIC_RC, 2);
+
+        // 3) Jammed (102), fiber-snapped (103), unarmed (104), and GroundedIdle (105) all reject remote detonate!
+        for rejected_id in [102, 103, 104, 105] {
+            run_cmd(&mut app, owner, rejected_id, UAV_CMD_ABORT_SELF_DESTRUCT);
+            assert!(
+                app.world().resource::<UavRegistry>().find_uav(rejected_id).is_some(),
+                "UAV #{rejected_id} must reject remote self-destruct under link/armed/grounded guard"
+            );
+        }
+
+        // 4) GroundedIdle Mavic (106) must reject payload drop!
+        app.world_mut()
+            .run_system_once(
+                move |catalog: Res<UavCatalog>,
+                      mut registry: ResMut<UavRegistry>,
+                      mut drops: ResMut<ActiveDroppedMunitions>,
+                      players: UavPlayerQuery<'_, '_>,
+                      aux: UavPacketAux<'_, '_>,
+                      mut packets: MessageWriter<OutboundPlayerPacket>| {
+                    let tick_slots = TickSlotState::default();
+                    handle_payload_drop(
+                        owner,
+                        &UavPayloadDropMsg {
+                            uav_id: 106,
+                            slot_index: 0,
+                        },
+                        &catalog,
+                        &mut registry,
+                        &mut drops,
+                        &players,
+                        &aux,
+                        &tick_slots,
+                        &[owner_sess],
+                        &mut packets,
+                    );
+                },
+            )
+            .expect("run handle_payload_drop");
+        assert!(
+            app.world().resource::<ActiveDroppedMunitions>().0.is_empty(),
+            "GroundedIdle Mavic must reject payload drop"
+        );
+
+        // 5) Armed airborne unjammed FPV (101) owned by player WITH controller succeeds!
+        run_cmd(&mut app, owner, 101, UAV_CMD_ABORT_SELF_DESTRUCT);
+        assert!(
+            app.world().resource::<UavRegistry>().find_uav(101).is_none(),
+            "authorized owner with controller and active link must detonate armed airborne FPV"
+        );
+    }
+
+    #[test]
+    fn fixed_wing_ew_normalization_uses_shared_curve_and_preserves_base_cep() {
+        use sector0_ballistics::uav_flight::compute_gps_cep_radius_m;
+
+        let cat = UavCatalog::load_default();
+        for id in [ITEM_ID_SHAHED_136, ITEM_ID_LANCET_3, ITEM_ID_RQ20_PUMA] {
+            let spec = cat.get_uav(id).unwrap();
+            let zero_norm = fixed_wing_jammer_intensity_01(0.0, spec);
+            assert_eq!(
+                zero_norm, 0.0,
+                "{id} with raw_jammer_int==0 must normalize to 0.0"
+            );
+            assert!(
+                (compute_gps_cep_radius_m(zero_norm) - 3.0).abs() < 1e-4,
+                "{id} with 0 jamming must keep 3.0 m base CEP (not 18 m)"
+            );
+
+            let mild_raw = 1.5_f32;
+            let eff_susc = effective_ew_susceptibility(spec);
+            let expected =
+                sector0_radio::jamming::normalize_uav_jammer_intensity_01(mild_raw, eff_susc);
+            let actual = fixed_wing_jammer_intensity_01(mild_raw, spec);
+            assert!((actual - expected).abs() < 1e-6);
+            assert!(
+                actual > 0.0 && actual < 0.75,
+                "{id} mild raw jammer {mild_raw} must saturate smoothly below 1.0, got {actual}"
+            );
+            assert!(
+                compute_gps_cep_radius_m(actual) < 15.0,
+                "{id} mild jamming must not clamp straight to 18.0 m max CEP"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_spot_ew_gimbal_detached_mavic_rth_clearance_and_laser_spot_id() {
+        let cat = UavCatalog::load_default();
+        let mut world = bevy_ecs::world::World::new();
+        let owner = world.spawn_empty().id();
+        let stranger = world.spawn_empty().id();
+
+        // 1) Cross-wave UAV_FLAG_GIMBAL_DESTROYED reuse & auto-spot gating.
+        assert_eq!(
+            UAV_FLAG_GIMBAL_DESTROYED,
+            sector0_protocol::messages::UAV_FLAG_GIMBAL_DESTROYED
+        );
+        let mut mavic = make_test_quad_uav(
+            &cat,
+            5,
+            ITEM_ID_MAVIC_3T,
+            Some(owner),
+            DVec3::new(0.0, -30.0, -40.0),
+            "",
+            0,
+            false,
+        );
+        assert!(can_uav_auto_spot(&mavic));
+
+        mavic.link_q = 0.02;
+        assert!(
+            !can_uav_auto_spot(&mavic),
+            "auto-spot must be skipped when link_q < 0.05"
+        );
+        mavic.link_q = 1.0;
+
+        mavic.gimbal_destroyed = true;
+        assert_ne!(mavic.compute_flags(false, false) & UAV_FLAG_GIMBAL_DESTROYED, 0);
+        assert!(
+            !can_uav_auto_spot(&mavic),
+            "auto-spot must be skipped when UAV_FLAG_GIMBAL_DESTROYED is set"
+        );
+        mavic.gimbal_destroyed = false;
+
+        // 2) Detached Mavic under EW loses link and triggers FailsafeRthOrHover (RTH) instead of forcing link_lost=false!
+        let UavFlightDynamics::Quad(q) = &mut mavic.dynamics else {
+            panic!("expected quad");
+        };
+        q.detached_hover = true;
+        let mut link_lost = false;
+        let mode_clear = resolve_detached_quad_mode(q, &mut mavic.rth_latched, &mut link_lost);
+        assert_eq!(mode_clear, QuadFlightMode::HoverRecon);
+        assert!(!mavic.rth_latched);
+
+        let mut link_lost_ew = true;
+        let mode_ew = resolve_detached_quad_mode(q, &mut mavic.rth_latched, &mut link_lost_ew);
+        assert_eq!(
+            mode_ew,
+            QuadFlightMode::FailsafeRthOrHover,
+            "EW-jammed detached Mavic must enter FailsafeRthOrHover"
+        );
+        assert!(
+            link_lost_ew,
+            "detached Mavic under EW must NOT force link_lost = false"
+        );
+        assert!(
+            mavic.rth_latched,
+            "EW-jammed detached Mavic must latch RTH"
+        );
+        let _ = step_quad_uav(
+            q,
+            QuadPilotInput {
+                mode: mode_ew,
+                throttle: 0.0,
+                pitch: 0.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: None,
+                link_lost: link_lost_ew,
+                rth_requested: mavic.rth_latched,
+                manual_detonate: false,
+                motors_armed: false,
+                fiber_snag_bend_deg: None,
+            },
+            0.05,
+        );
+        assert_eq!(q.phase, UavFlightPhase::FailsafeRthOrHover);
+
+        // 3) Mavic RTH landing target clears standing owner (>= +2.4 m) & excludes owner capsule during RTH!
+        let ground_y = -60.0_f64;
+        let target_y = mavic_rth_landing_target_y(ground_y);
+        assert!(
+            target_y >= ground_y + 2.4,
+            "Mavic RTH target altitude must clear standing owner (>= +2.4 m), got {}",
+            target_y - ground_y
+        );
+        assert!(
+            should_exclude_player_capsule_for_rth(&mavic, owner),
+            "Mavic during RTH must exclude owner's player capsule"
+        );
+        assert!(
+            !should_exclude_player_capsule_for_rth(&mavic, stranger),
+            "Mavic RTH exclusion must only apply to owner/operator"
+        );
+
+        // 4) UAV laser spotter ID uses UAV_SPOT_ID_BASE (0x4000_0000) so UAV #1 never collides with Vehicle #1.
+        assert_eq!(UAV_SPOT_ID_BASE, 0x4000_0000);
+        let uav_spot_id = uav_laser_spotter_id(1);
+        assert_eq!(uav_spot_id, 0x4000_0001);
+        let mut intel = TacticalIntelState::default();
+        intel.record_laser_spot(1, TEAM_FRIENDLY, DVec3::new(10.0, -60.0, -50.0));
+        intel.record_laser_spot(uav_spot_id, TEAM_FRIENDLY, DVec3::new(30.0, -60.0, -80.0));
+        assert_eq!(
+            intel.laser_spots().len(),
+            2,
+            "UAV #1 laser spot must coexist with Vehicle #1 laser spot without collision"
+        );
+        assert!(intel.laser_spots().iter().any(|s| s.spotter_id == 1));
+        assert!(intel.laser_spots().iter().any(|s| s.spotter_id == uav_spot_id));
     }
 }

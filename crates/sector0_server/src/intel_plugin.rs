@@ -173,7 +173,7 @@ impl TacticalIntelState {
             return;
         }
         self.laser_spots
-            .retain(|spot| spot.spotter_id != spotter_id);
+            .retain(|spot| !(spot.spotter_id == spotter_id && spot.team_id == team_id));
 
         let entry = ActiveLaserSpot {
             spotter_id,
@@ -1145,5 +1145,60 @@ mod tests {
             (intel.active_spots()[0].remaining_s - 9.0).abs() < 1e-4,
             "refresh must keep existing.max(ttl_s)"
         );
+    }
+
+    #[test]
+    fn record_laser_spot_preserves_other_team_with_same_spotter_id() {
+        let mut intel = TacticalIntelState::default();
+        let friendly_pos_1 = DVec3::new(100.0, 2.0, -200.0);
+        let enemy_pos_1 = DVec3::new(110.0, 2.0, -200.0);
+        let friendly_pos_2 = DVec3::new(125.0, 2.0, -210.0);
+
+        // Two teams designating with the same spotter_id (e.g. vehicle #1 vs UAV #1) must coexist.
+        intel.record_laser_spot(1, TEAM_FRIENDLY, friendly_pos_1);
+        intel.record_laser_spot(1, TEAM_ENEMY, enemy_pos_1);
+
+        assert_eq!(intel.laser_spots().len(), 2);
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_FRIENDLY, friendly_pos_1, 50.0),
+            Some(friendly_pos_1)
+        );
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_ENEMY, enemy_pos_1, 50.0),
+            Some(enemy_pos_1)
+        );
+
+        // Advance 3.0 s, then replace TEAM_FRIENDLY's spotter_id=1 Krasnopol designation.
+        for _ in 0..60 {
+            intel.tick(0.05);
+        }
+        intel.record_laser_spot(1, TEAM_FRIENDLY, friendly_pos_2);
+
+        // Same (spotter_id, team_id) replaces & refreshes cleanly; other team's spot stays intact.
+        assert_eq!(intel.laser_spots().len(), 2);
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_FRIENDLY, friendly_pos_1, 5.0),
+            None
+        );
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_FRIENDLY, friendly_pos_2, 5.0),
+            Some(friendly_pos_2)
+        );
+        assert_eq!(
+            intel.nearest_laser_spot(TEAM_ENEMY, enemy_pos_1, 5.0),
+            Some(enemy_pos_1)
+        );
+
+        let friendly_snap = intel.build_tactical_snapshot(TEAM_FRIENDLY, None, &[]);
+        assert_eq!(friendly_snap.laser_spots.len(), 1);
+        assert_eq!(friendly_snap.laser_spots[0].spotter_id, 1);
+        assert_eq!(friendly_snap.laser_spots[0].pos, friendly_pos_2.to_array());
+        assert!((friendly_snap.laser_spots[0].remaining_s - LASER_SPOT_DURATION_S).abs() < 1e-4);
+
+        let enemy_snap = intel.build_tactical_snapshot(TEAM_ENEMY, None, &[]);
+        assert_eq!(enemy_snap.laser_spots.len(), 1);
+        assert_eq!(enemy_snap.laser_spots[0].spotter_id, 1);
+        assert_eq!(enemy_snap.laser_spots[0].pos, enemy_pos_1.to_array());
+        assert!((enemy_snap.laser_spots[0].remaining_s - 5.0).abs() < 0.02);
     }
 }

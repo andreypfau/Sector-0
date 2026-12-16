@@ -5516,7 +5516,7 @@ fn e2e_deco_breakage_barrel_vs_tank_crater_under_tank_no_dead_xray_and_ramming()
             seed: 9102,
         });
     }
-    let dead_pkts = server.ticks_all(3);
+    let dead_pkts = server.ticks_all(4);
     let dead_msgs = decode_sector0_packets(&dead_pkts);
     assert!(
         !dead_msgs

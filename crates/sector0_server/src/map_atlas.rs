@@ -36,6 +36,9 @@ const MAX_STEP_BLOCKS: u8 = 16;
 /// Upper bound on cached tiles to prevent unbounded memory growth from arbitrary tile requests.
 const MAX_CACHED_TILES: usize = 4_096;
 
+/// Safe world coordinate bound (`±500_000` blocks) rejecting out-of-bounds satellite tile requests.
+pub const MAX_WORLD_BLOCK_COORD: i32 = 500_000;
+
 /// Surface flag bitmask — exact wire parity with Java `SatelliteTileCache` and spec §8.1.1.
 pub const SURFACE_FLAG_NONE: u8 = 0;
 pub const SURFACE_FLAG_WATER: u8 = 1 << 0;
@@ -56,6 +59,7 @@ pub struct SurfaceCell {
 struct CachedTile {
     revision: u32,
     dirty: bool,
+    last_used_seq: u64,
     compressed_zlib: Vec<u8>,
 }
 
@@ -64,6 +68,8 @@ struct CachedTile {
 pub struct MapSurfaceAtlas {
     step_blocks: u8,
     default_ground_y: i16,
+    max_cached_tiles: usize,
+    access_seq: u64,
     tiles: HashMap<(i32, i32), CachedTile>,
 }
 
@@ -78,7 +84,40 @@ impl MapSurfaceAtlas {
         Self {
             step_blocks: step_blocks.clamp(1, MAX_STEP_BLOCKS),
             default_ground_y,
+            max_cached_tiles: MAX_CACHED_TILES,
+            access_seq: 0,
             tiles: HashMap::new(),
+        }
+    }
+
+    pub fn tile_in_bounds(&self, tile_x: i32, tile_z: i32) -> bool {
+        let span = i64::from(self.tile_span_blocks());
+        let step = i64::from(self.step_blocks);
+        let last_off = i64::from(TILE_SIDE_CELLS.saturating_sub(1)) * step;
+        let limit = i64::from(MAX_WORLD_BLOCK_COORD);
+        let ox = i64::from(tile_x) * span;
+        let oz = i64::from(tile_z) * span;
+        let ex = ox + last_off;
+        let ez = oz + last_off;
+        ox.abs() <= limit && ex.abs() <= limit && oz.abs() <= limit && ez.abs() <= limit
+    }
+
+    fn next_access_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1).max(1);
+        self.access_seq
+    }
+
+    fn evict_lru_to_fit(&mut self) {
+        while self.tiles.len() >= self.max_cached_tiles {
+            let Some(oldest_key) = self
+                .tiles
+                .iter()
+                .min_by_key(|(_, tile)| tile.last_used_seq)
+                .map(|(&k, _)| k)
+            else {
+                break;
+            };
+            self.tiles.remove(&oldest_key);
         }
     }
 
@@ -145,7 +184,8 @@ impl MapSurfaceAtlas {
     }
 
     /// Returns a cached compressed tile or builds/rebuilds it via `sample_column(world_x, world_z)`.
-    /// Returns `None` if coordinates overflow `i32` or the compressed payload exceeds `MAX_MAP_TILE_BYTES`.
+    /// Returns `None` if coordinates are outside `±MAX_WORLD_BLOCK_COORD`, overflow `i32`, or
+    /// the compressed payload exceeds `MAX_MAP_TILE_BYTES`.
     pub fn get_or_build_tile<F>(
         &mut self,
         tile_x: i32,
@@ -155,18 +195,23 @@ impl MapSurfaceAtlas {
     where
         F: FnMut(i32, i32) -> SurfaceCell,
     {
+        if !self.tile_in_bounds(tile_x, tile_z) {
+            return None;
+        }
         let key = (tile_x, tile_z);
-        if let Some(cached) = self.tiles.get(&key)
-            && !cached.dirty
-        {
-            return Some(MapTileChunkMsg {
-                tile_x,
-                tile_z,
-                revision: cached.revision,
-                step_blocks: self.step_blocks,
-                side_cells: TILE_SIDE_CELLS,
-                zlib_payload: cached.compressed_zlib.clone(),
-            });
+        if self.tiles.get(&key).is_some_and(|cached| !cached.dirty) {
+            let seq = self.next_access_seq();
+            if let Some(cached) = self.tiles.get_mut(&key) {
+                cached.last_used_seq = seq;
+                return Some(MapTileChunkMsg {
+                    tile_x,
+                    tile_z,
+                    revision: cached.revision,
+                    step_blocks: self.step_blocks,
+                    side_cells: TILE_SIDE_CELLS,
+                    zlib_payload: cached.compressed_zlib.clone(),
+                });
+            }
         }
 
         let span = self.tile_span_blocks();
@@ -199,18 +244,22 @@ impl MapSurfaceAtlas {
         }
 
         let compressed = compress_tile_payload(&raw)?;
+        let seq = self.next_access_seq();
         let revision = if let Some(entry) = self.tiles.get_mut(&key) {
             entry.dirty = false;
+            entry.last_used_seq = seq;
             entry.compressed_zlib = compressed.clone();
             entry.revision
         } else {
             let rev = 1;
-            if self.tiles.len() < MAX_CACHED_TILES {
+            if self.max_cached_tiles > 0 {
+                self.evict_lru_to_fit();
                 self.tiles.insert(
                     key,
                     CachedTile {
                         revision: rev,
                         dirty: false,
+                        last_used_seq: seq,
                         compressed_zlib: compressed.clone(),
                     },
                 );
@@ -229,7 +278,8 @@ impl MapSurfaceAtlas {
     }
 
     /// Processes a client `MapTilesRequestMsg` (`0x0B`), capping at `MAX_MAP_TILE_REQUESTS`,
-    /// deduplicating entries within the batch, and skipping clean tiles whose revision matches.
+    /// deduplicating entries within the batch, rejecting out-of-bounds tiles, and skipping clean
+    /// tiles whose revision matches.
     pub fn handle_tiles_request<F>(
         &mut self,
         req: &MapTilesRequestMsg,
@@ -243,17 +293,22 @@ impl MapSurfaceAtlas {
         let mut seen = Vec::with_capacity(cap);
 
         for entry in req.tiles.iter().take(MAX_MAP_TILE_REQUESTS) {
+            if !self.tile_in_bounds(entry.tile_x, entry.tile_z) {
+                continue;
+            }
             let key = (entry.tile_x, entry.tile_z);
             if seen.contains(&key) {
                 continue;
             }
             seen.push(key);
 
-            if let Some(cached) = self.tiles.get(&key)
-                && !cached.dirty
-                && entry.known_revision != 0
-                && cached.revision == entry.known_revision
-            {
+            if self.tiles.get(&key).is_some_and(|cached| {
+                !cached.dirty && entry.known_revision != 0 && cached.revision == entry.known_revision
+            }) {
+                let seq = self.next_access_seq();
+                if let Some(cached) = self.tiles.get_mut(&key) {
+                    cached.last_used_seq = seq;
+                }
                 continue;
             }
 
@@ -847,5 +902,123 @@ mod tests {
             }
         });
         assert!(incompressible.is_none());
+    }
+
+    #[test]
+    fn out_of_bounds_tile_coords_are_rejected_without_sampling() {
+        let mut atlas_1 = MapSurfaceAtlas::new(1, DEFAULT_GROUND_Y); // span = 64
+        let mut atlas_2 = MapSurfaceAtlas::new(2, DEFAULT_GROUND_Y); // span = 128
+
+        // Boundary tile (7811 * 64 = 499_904 ..= 499_967 <= 500_000) succeeds.
+        assert!(atlas_1.tile_in_bounds(7811, -7812));
+        assert!(
+            atlas_1
+                .get_or_build_tile(7811, -7812, |_, _| flat_ground_cell(DEFAULT_GROUND_Y))
+                .is_some()
+        );
+
+        // Beyond ±500_000 blocks must be rejected before invoking sample_column.
+        let mut sampled = 0_usize;
+        for &(tx, tz) in &[(7813, 0), (-7813, 0), (0, 7813), (0, -7813), (i32::MIN, 0)] {
+            assert!(
+                atlas_1
+                    .get_or_build_tile(tx, tz, |_, _| {
+                        sampled += 1;
+                        flat_ground_cell(DEFAULT_GROUND_Y)
+                    })
+                    .is_none(),
+                "step=1 tile ({tx}, {tz}) outside ±500_000 blocks must return None"
+            );
+        }
+        assert_eq!(sampled, 0, "out-of-bounds tiles must never sample columns");
+
+        // step_blocks = 2 (span = 128): tile 3906 starts at 499_968 and ends at 500_094 > 500_000.
+        assert!(atlas_2.tile_in_bounds(3905, -3906));
+        assert!(!atlas_2.tile_in_bounds(3906, 0));
+        assert!(!atlas_2.tile_in_bounds(-3907, 0));
+
+        let req = MapTilesRequestMsg {
+            tiles: vec![
+                MapTileRequestEntry {
+                    tile_x: 5000,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 0,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 0,
+                    tile_z: -5000,
+                    known_revision: 0,
+                },
+            ],
+        };
+        let res = atlas_2.handle_tiles_request(&req, |_, _| flat_ground_cell(DEFAULT_GROUND_Y));
+        assert_eq!(res.len(), 1);
+        assert_eq!((res[0].tile_x, res[0].tile_z), (0, 0));
+    }
+
+    #[test]
+    fn lru_eviction_keeps_hot_tiles_cached_when_cap_exceeded() {
+        let mut atlas = MapSurfaceAtlas::new(2, DEFAULT_GROUND_Y);
+        atlas.max_cached_tiles = 3;
+
+        // Populate 3 tiles: (0,0), (1,0), (2,0).
+        for tx in 0..3 {
+            assert!(
+                atlas
+                    .get_or_build_tile(tx, 0, |_, _| flat_ground_cell(DEFAULT_GROUND_Y))
+                    .is_some()
+            );
+        }
+        assert_eq!(atlas.tiles.len(), 3);
+
+        // Touch (0,0) via cache hit (no sampling) so (1,0) becomes the LRU entry.
+        assert!(
+            atlas
+                .get_or_build_tile(0, 0, |_, _| panic!("hot tile must hit cache"))
+                .is_some()
+        );
+
+        // Also touch (2,0) via known_revision match in handle_tiles_request.
+        let keep_warm = MapTilesRequestMsg {
+            tiles: vec![MapTileRequestEntry {
+                tile_x: 2,
+                tile_z: 0,
+                known_revision: 1,
+            }],
+        };
+        assert!(
+            atlas
+                .handle_tiles_request(&keep_warm, |_, _| panic!("up-to-date tile must not sample"))
+                .is_empty()
+        );
+
+        // Insert (3,0) -> must evict (1,0) and keep (0,0), (2,0), (3,0) cached.
+        assert!(
+            atlas
+                .get_or_build_tile(3, 0, |_, _| flat_ground_cell(DEFAULT_GROUND_Y))
+                .is_some()
+        );
+        assert_eq!(atlas.tiles.len(), 3);
+        assert!(atlas.tile_revision(1, 0).is_none(), "LRU tile (1,0) must be evicted");
+        assert!(atlas.tile_revision(0, 0).is_some(), "hot tile (0,0) must stay cached");
+        assert!(atlas.tile_revision(2, 0).is_some(), "warm tile (2,0) must stay cached");
+        assert!(atlas.tile_revision(3, 0).is_some(), "new tile (3,0) must be cached");
+
+        // Accessing (0,0) and (3,0) must still hit cache without rebuilding.
+        assert!(
+            atlas
+                .get_or_build_tile(0, 0, |_, _| panic!("(0,0) must still be cached"))
+                .is_some()
+        );
+        assert!(
+            atlas
+                .get_or_build_tile(3, 0, |_, _| panic!("(3,0) must still be cached"))
+                .is_some()
+        );
     }
 }
