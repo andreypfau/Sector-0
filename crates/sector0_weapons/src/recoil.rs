@@ -2,7 +2,7 @@ use std::f32::consts::TAU;
 
 use sector0_medical::zones::WeaponHandlingModifiers;
 
-use crate::spec::{VisualRecoilProfile, WeaponDef};
+use crate::spec::{VisualRecoilProfile, WeaponClass, WeaponDef};
 use crate::stance::PlayerStance;
 
 /// Fraction of vertical camera kick that auto-recovers after firing pauses (`55%`).
@@ -36,6 +36,10 @@ pub const HOLD_BREATH_DAMPING_MULT: f32 = 0.18;
 
 const BURST_RESET_IDLE_S: f32 = 0.35;
 const MAX_SPRING_SUBSTEP_S: f32 = 0.008;
+const EYE_SHOCK_OMEGA: f32 = 72.0;
+const EYE_SHOCK_ZETA: f32 = 0.85;
+// For x(0)=0, v(0)=V on omega=72 rad/s, zeta=0.85, peak displacement equals V / 176.24 at ~14.6 ms.
+const EYE_SHOCK_VEL_PER_DEG: f32 = 176.24;
 
 /// Instantaneous camera and physical weapon kick produced by a single fired shot.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +74,9 @@ pub struct RecoilSolverState {
     pub spring_x_vel: f32,
     pub camera_shock_roll_deg: f32,
     pub camera_shock_roll_vel: f32,
+    /// Visual-only 40 ms buttstock-to-eye vertical shock spring (never shifts `camera_pitch_deg`).
+    pub camera_shock_pitch_deg: f32,
+    pub camera_shock_pitch_vel: f32,
     pub bolt_vibe_amp: f32,
     pub bolt_vibe_phase_s: f32,
     pub spring_omega_n: f32,
@@ -89,6 +96,10 @@ pub struct RecoilSolverState {
     /// Low-pass lagged hand displacement `(z_m, pitch_deg)` decoupled from weapon body kick.
     pub hand_lag_z_m: f32,
     pub hand_lag_pitch_deg: f32,
+    recovery_total_deg: f32,
+    recovery_total_s: f32,
+    recovery_elapsed_s: f32,
+    shaped_vel_carry: [f32; 5],
 }
 
 impl Default for RecoilSolverState {
@@ -118,6 +129,8 @@ impl RecoilSolverState {
             spring_x_vel: 0.0,
             camera_shock_roll_deg: 0.0,
             camera_shock_roll_vel: 0.0,
+            camera_shock_pitch_deg: 0.0,
+            camera_shock_pitch_vel: 0.0,
             bolt_vibe_amp: 0.0,
             bolt_vibe_phase_s: 0.0,
             spring_omega_n: 39.0,
@@ -133,6 +146,10 @@ impl RecoilSolverState {
             shaped_base: [0.0; 5],
             hand_lag_z_m: 0.0,
             hand_lag_pitch_deg: 0.0,
+            recovery_total_deg: 0.0,
+            recovery_total_s: 0.0,
+            recovery_elapsed_s: 0.0,
+            shaped_vel_carry: [0.0; 5],
         }
     }
 
@@ -190,10 +207,24 @@ impl RecoilSolverState {
         };
         let yaw_kick_deg = (yaw_bias + h_sign * base_h * 1.45) * posture_mult * ah * med_recoil;
 
+        // Visual-only 40 ms buttstock-to-eye vertical shock pulse (never shifts true aim point).
+        let eye_shock_peak = compute_eye_shock_peak_deg(weapon, pitch_kick_deg);
+        let max_shock_vel = 1.65 * EYE_SHOCK_VEL_PER_DEG;
+        self.camera_shock_pitch_vel = (self.camera_shock_pitch_vel
+            + eye_shock_peak * EYE_SHOCK_VEL_PER_DEG)
+            .clamp(-max_shock_vel, max_shock_vel);
+
         if let Some(vr) = weapon.visual_recoil {
             let cam_pitch = pitch_kick_deg * sanitize_clamped(vr.camera_pitch_mult, 0.1, 4.0, 1.0);
-            let asym = (sanitize_clamped(vr.asymmetry_bias, -1.0, 1.0, 0.35) + r * 0.45)
-                .clamp(-1.0, 1.0);
+            let bias = sanitize_clamped(vr.asymmetry_bias, -1.0, 1.0, 0.35);
+            let base_sign = if bias < 0.0 { -1.0 } else { 1.0 };
+            let asym = if self.burst_count == 0 {
+                (bias + r * 0.45).clamp(-1.0, 1.0)
+            } else {
+                // Consecutive shots alternate lateral yaw/roll torque (`(-1)^burst_count` mixed with RNG)
+                // so full-auto `s0_*` rifles kick with crisp shoulder weight instead of one-sided rattle.
+                (0.25 * bias + 0.55 * (base_sign * alt) + 0.40 * r).clamp(-1.0, 1.0)
+            };
             let cam_yaw = yaw_kick_deg + asym * 0.35 * posture_mult * ah * med_recoil;
             let rec_frac = sanitize_clamped(vr.camera_recovery_fraction, 0.0, 1.0, 0.62);
             let rec_s = sanitize_clamped(vr.camera_recovery_s, 0.05, 1.50, 0.34);
@@ -202,7 +233,10 @@ impl RecoilSolverState {
             self.camera_pitch_deg += cam_pitch;
             self.camera_yaw_deg += cam_yaw;
             self.pending_recovery_deg += cam_pitch * rec_frac;
+            self.recovery_total_deg = self.pending_recovery_deg;
+            self.recovery_total_s = rec_s;
             self.recovery_remaining_s = rec_s;
+            self.recovery_elapsed_s = 0.0;
             self.burst_count = self.burst_count.saturating_add(1);
             self.time_since_shot_s = 0.0;
 
@@ -220,7 +254,15 @@ impl RecoilSolverState {
                     .clamp(-14.0, 14.0);
             let peak_x = (asym * 0.012 * impulse_scale).clamp(-0.025, 0.025);
 
-            // Preserve current displacement as smooth base if fired mid-recovery (no 1-frame snap).
+            // Preserve current displacement AND spring momentum across rapid consecutive shots.
+            let tp = sanitize_clamped(vr.peak_time_s, 0.015, 0.30, 0.075);
+            let carry_vel = [
+                (self.spring_z_vel * 0.55).clamp(-1.2, 1.8),
+                (self.spring_pitch_vel * 0.55).clamp(-90.0, 140.0),
+                (self.spring_yaw_vel * 0.50).clamp(-60.0, 60.0),
+                (self.spring_roll_vel * 0.50).clamp(-90.0, 90.0),
+                (self.spring_x_vel * 0.50).clamp(-0.35, 0.35),
+            ];
             self.shaped_base = [
                 self.spring_z_m,
                 self.spring_pitch_deg,
@@ -229,20 +271,27 @@ impl RecoilSolverState {
                 self.spring_x_m,
             ];
             self.shaped_peak = [
-                (self.spring_z_m * 0.35 + peak_z).min(0.155),
-                (self.spring_pitch_deg * 0.35 + peak_pitch).min(24.0),
-                (self.spring_yaw_deg * 0.30 + peak_yaw).clamp(-12.0, 12.0),
-                (self.spring_roll_deg * 0.30 + peak_roll).clamp(-16.0, 16.0),
-                (self.spring_x_m * 0.30 + peak_x).clamp(-0.028, 0.028),
+                (self.spring_z_m * 0.35 + peak_z + carry_vel[0] * tp * 0.30).clamp(0.015, 0.155),
+                (self.spring_pitch_deg * 0.35 + peak_pitch + carry_vel[1] * tp * 0.25)
+                    .clamp(1.5, 24.0),
+                (self.spring_yaw_deg * 0.25 + peak_yaw + carry_vel[2] * tp * 0.25)
+                    .clamp(-12.0, 12.0),
+                (self.spring_roll_deg * 0.25 + peak_roll + carry_vel[3] * tp * 0.25)
+                    .clamp(-16.0, 16.0),
+                (self.spring_x_m * 0.25 + peak_x + carry_vel[4] * tp * 0.25).clamp(-0.028, 0.028),
             ];
+            self.shaped_vel_carry = carry_vel;
             self.shaped_profile = Some(vr);
             self.shaped_elapsed_s = 0.0;
-            // Zero legacy spring velocities so shaped envelope owns model motion exclusively.
-            self.spring_z_vel = 0.0;
-            self.spring_pitch_vel = 0.0;
-            self.spring_roll_vel = 0.0;
-            self.spring_yaw_vel = 0.0;
-            self.spring_x_vel = 0.0;
+            let inv_tp = 3.0 / tp;
+            self.spring_z_vel = carry_vel[0] + (self.shaped_peak[0] - self.shaped_base[0]) * inv_tp;
+            self.spring_pitch_vel =
+                carry_vel[1] + (self.shaped_peak[1] - self.shaped_base[1]) * inv_tp;
+            self.spring_yaw_vel =
+                carry_vel[2] + (self.shaped_peak[2] - self.shaped_base[2]) * inv_tp;
+            self.spring_roll_vel =
+                carry_vel[3] + (self.shaped_peak[3] - self.shaped_base[3]) * inv_tp;
+            self.spring_x_vel = carry_vel[4] + (self.shaped_peak[4] - self.shaped_base[4]) * inv_tp;
 
             let fov_punch_deg = (1.15 + 0.55 * (impulse_scale - 0.5).clamp(0.0, 1.0)).clamp(0.85, 1.80);
             let camera_shock_roll_deg =
@@ -268,10 +317,14 @@ impl RecoilSolverState {
 
         // Standard 2nd-order spring path for rifles, snipers, and pistols (unchanged).
         self.shaped_profile = None;
+        self.shaped_vel_carry = [0.0; 5];
         self.camera_pitch_deg += pitch_kick_deg;
         self.camera_yaw_deg += yaw_kick_deg;
         self.pending_recovery_deg += pitch_kick_deg * CAMERA_RECOVERY_FRACTION;
+        self.recovery_total_deg = self.pending_recovery_deg;
+        self.recovery_total_s = CAMERA_RECOVERY_DURATION_S;
         self.recovery_remaining_s = CAMERA_RECOVERY_DURATION_S;
+        self.recovery_elapsed_s = 0.0;
         self.burst_count = self.burst_count.saturating_add(1);
         self.time_since_shot_s = 0.0;
 
@@ -328,18 +381,47 @@ impl RecoilSolverState {
             self.burst_count = 0;
         }
 
-        // Layer 1: smooth 55% vertical camera kick recovery over 0.22 s.
+        // Layer 1: smooth cubic ease-out vertical camera kick recovery (zero sudden stop).
         if self.pending_recovery_deg > 0.0 && self.recovery_remaining_s > 0.0 {
+            if self.recovery_total_s <= 0.0 {
+                self.recovery_total_s = self.recovery_remaining_s;
+                self.recovery_total_deg = self.pending_recovery_deg;
+                self.recovery_elapsed_s = 0.0;
+            }
+            let total_s = self.recovery_total_s.max(1e-5);
             let step_dt = dt.min(self.recovery_remaining_s);
-            let frac = (step_dt / self.recovery_remaining_s).clamp(0.0, 1.0);
-            let recovered = self.pending_recovery_deg * frac;
-            self.pending_recovery_deg = (self.pending_recovery_deg - recovered).max(0.0);
+            let u0 = (self.recovery_elapsed_s / total_s).clamp(0.0, 1.0);
+            let next_elapsed = (self.recovery_elapsed_s + step_dt).min(total_s);
+            let u1 = (next_elapsed / total_s).clamp(0.0, 1.0);
+            let ease = |u: f32| 1.0 - (1.0 - u).powi(3);
+            let recovered = if self.recovery_remaining_s - step_dt <= 1e-6 {
+                self.pending_recovery_deg
+            } else {
+                (self.recovery_total_deg * (ease(u1) - ease(u0)))
+                    .clamp(0.0, self.pending_recovery_deg)
+            };
+            self.recovery_elapsed_s = next_elapsed;
             self.recovery_remaining_s = (self.recovery_remaining_s - step_dt).max(0.0);
+            self.pending_recovery_deg = (self.pending_recovery_deg - recovered).max(0.0);
+            if self.recovery_remaining_s <= 1e-6 || self.pending_recovery_deg <= 1e-6 {
+                self.pending_recovery_deg = 0.0;
+                self.recovery_remaining_s = 0.0;
+                self.recovery_total_deg = 0.0;
+                self.recovery_total_s = 0.0;
+                self.recovery_elapsed_s = 0.0;
+            }
             self.camera_pitch_deg -= recovered;
         }
 
-        // Layer 2: shaped 3-phase heavy impulse (shotguns) OR substepped 2nd-order rifle spring-damper.
+        // Layer 2: shaped 3-phase heavy impulse (shotguns / s0_* profiles) OR substepped 2nd-order rifle spring-damper.
         if let Some(vr) = self.shaped_profile {
+            let prev = [
+                self.spring_z_m,
+                self.spring_pitch_deg,
+                self.spring_yaw_deg,
+                self.spring_roll_deg,
+                self.spring_x_m,
+            ];
             self.shaped_elapsed_s += dt;
             let tp = sanitize_clamped(vr.peak_time_s, 0.015, 0.30, 0.075);
             let tr = sanitize_clamped(vr.main_return_s, 0.08, 1.50, 0.42);
@@ -347,11 +429,33 @@ impl RecoilSolverState {
             let total = tp + tr + td;
             let t = self.shaped_elapsed_s;
             let (base_w, peak_w) = shaped_impulse_weights(t, tp, tr, td);
-            self.spring_z_m = self.shaped_base[0] * base_w + self.shaped_peak[0] * peak_w;
-            self.spring_pitch_deg = self.shaped_base[1] * base_w + self.shaped_peak[1] * peak_w;
-            self.spring_yaw_deg = self.shaped_base[2] * base_w + self.shaped_peak[2] * peak_w;
-            self.spring_roll_deg = self.shaped_base[3] * base_w + self.shaped_peak[3] * peak_w;
-            self.spring_x_m = self.shaped_base[4] * base_w + self.shaped_peak[4] * peak_w;
+            let vel_w = if t < tp {
+                let u = (t / tp).clamp(0.0, 1.0);
+                tp * u * (1.0 - u).powi(2)
+            } else {
+                0.0
+            };
+            self.spring_z_m = self.shaped_base[0] * base_w
+                + self.shaped_peak[0] * peak_w
+                + self.shaped_vel_carry[0] * vel_w;
+            self.spring_pitch_deg = self.shaped_base[1] * base_w
+                + self.shaped_peak[1] * peak_w
+                + self.shaped_vel_carry[1] * vel_w;
+            self.spring_yaw_deg = self.shaped_base[2] * base_w
+                + self.shaped_peak[2] * peak_w
+                + self.shaped_vel_carry[2] * vel_w;
+            self.spring_roll_deg = self.shaped_base[3] * base_w
+                + self.shaped_peak[3] * peak_w
+                + self.shaped_vel_carry[3] * vel_w;
+            self.spring_x_m = self.shaped_base[4] * base_w
+                + self.shaped_peak[4] * peak_w
+                + self.shaped_vel_carry[4] * vel_w;
+            let inv_dt = 1.0 / dt.max(1e-5);
+            self.spring_z_vel = (self.spring_z_m - prev[0]) * inv_dt;
+            self.spring_pitch_vel = (self.spring_pitch_deg - prev[1]) * inv_dt;
+            self.spring_yaw_vel = (self.spring_yaw_deg - prev[2]) * inv_dt;
+            self.spring_roll_vel = (self.spring_roll_deg - prev[3]) * inv_dt;
+            self.spring_x_vel = (self.spring_x_m - prev[4]) * inv_dt;
 
             // Decoupled hand lag behind heavy weapon body recoil.
             let lag_tau = sanitize_clamped(vr.hand_lag_s, 0.0, 0.20, 0.042);
@@ -365,10 +469,16 @@ impl RecoilSolverState {
             }
             if t >= total {
                 self.spring_z_m = 0.0;
+                self.spring_z_vel = 0.0;
                 self.spring_pitch_deg = 0.0;
+                self.spring_pitch_vel = 0.0;
                 self.spring_yaw_deg = 0.0;
+                self.spring_yaw_vel = 0.0;
                 self.spring_roll_deg = 0.0;
+                self.spring_roll_vel = 0.0;
                 self.spring_x_m = 0.0;
+                self.spring_x_vel = 0.0;
+                self.shaped_vel_carry = [0.0; 5];
                 if self.hand_lag_z_m.abs() < 1e-4 && self.hand_lag_pitch_deg.abs() < 1e-3 {
                     self.hand_lag_z_m = 0.0;
                     self.hand_lag_pitch_deg = 0.0;
@@ -443,6 +553,21 @@ impl RecoilSolverState {
             let a = 1.0 - (-dt * 24.0).exp();
             self.hand_lag_z_m += (self.spring_z_m - self.hand_lag_z_m) * a;
             self.hand_lag_pitch_deg += (self.spring_pitch_deg - self.hand_lag_pitch_deg) * a;
+        }
+        // Visual-only 40 ms buttstock-to-eye shock spring (exact underdamped integration for frame-rate invariance).
+        if self.camera_shock_pitch_deg != 0.0 || self.camera_shock_pitch_vel != 0.0 {
+            step_spring_exact(
+                &mut self.camera_shock_pitch_deg,
+                &mut self.camera_shock_pitch_vel,
+                EYE_SHOCK_OMEGA,
+                EYE_SHOCK_ZETA,
+                dt,
+            );
+            if self.camera_shock_pitch_deg.abs() < 1e-4 && self.camera_shock_pitch_vel.abs() < 1e-3
+            {
+                self.camera_shock_pitch_deg = 0.0;
+                self.camera_shock_pitch_vel = 0.0;
+            }
         }
         self.bolt_vibe_phase_s = (self.bolt_vibe_phase_s + dt) % 10.0;
         self.bolt_vibe_amp *= (-dt * 18.0).exp();
@@ -565,6 +690,46 @@ fn shaped_impulse_weights(t: f32, tp: f32, tr: f32, td: f32) -> (f32, f32) {
     }
 }
 
+fn compute_eye_shock_peak_deg(weapon: &WeaponDef, pitch_kick_deg: f32) -> f32 {
+    let cal = weapon.caliber.as_str();
+    let heavy_cal = cal.starts_with("7.62")
+        || cal.starts_with("8.6")
+        || cal.starts_with("12.7")
+        || cal.starts_with("18.5")
+        || cal.contains("338")
+        || cal.contains("12g")
+        || cal.contains("50");
+    let class_mult = match weapon.weapon_class {
+        WeaponClass::Sniper => 1.25,
+        WeaponClass::Shotgun => 1.20,
+        WeaponClass::Rifle if heavy_cal => 1.30,
+        WeaponClass::Rifle => 0.55,
+        WeaponClass::Pistol if heavy_cal => 0.95,
+        WeaponClass::Pistol => 0.40,
+    };
+    let mass_factor =
+        (sanitize_clamped(weapon.empty_mass_kg, 0.5, 12.0, 3.2) / 3.5).clamp(0.75, 1.35);
+    (pitch_kick_deg.max(0.0) * 0.22 * class_mult * mass_factor).clamp(0.0, 1.60)
+}
+
+fn step_spring_exact(x: &mut f32, v: &mut f32, omega_n: f32, zeta: f32, dt: f32) {
+    let gamma = zeta * omega_n;
+    let omega_d = omega_n * (1.0 - zeta * zeta).max(1e-6).sqrt();
+    let decay = (-gamma * dt).exp();
+    let (sin_t, cos_t) = (omega_d * dt).sin_cos();
+    let a = *x;
+    let b = (*v + gamma * a) / omega_d;
+    let next_x = decay * (a * cos_t + b * sin_t);
+    let next_v = decay * ((b * omega_d - a * gamma) * cos_t - (a * omega_d + b * gamma) * sin_t);
+    if next_x.is_finite() && next_v.is_finite() {
+        *x = next_x;
+        *v = next_v;
+    } else {
+        *x = 0.0;
+        *v = 0.0;
+    }
+}
+
 fn step_spring(x: &mut f32, v: &mut f32, omega_n: f32, zeta: f32, dt: f32) {
     let acc = -(omega_n * omega_n) * *x - 2.0 * zeta * omega_n * *v;
     *v += acc * dt;
@@ -580,5 +745,254 @@ fn sanitize_clamped(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
         v.clamp(min, max)
     } else {
         fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::{
+        DefaultAttachments, FireMode, HandlingFeelProfile, ReloadProfile, SlotInterfaces,
+        WeaponWearState,
+    };
+
+    fn test_weapon(
+        id: &str,
+        weapon_class: WeaponClass,
+        caliber: &str,
+        empty_mass_kg: f32,
+        base_recoil_v: f32,
+        first_shot_mult: f32,
+        visual_recoil: Option<VisualRecoilProfile>,
+    ) -> WeaponDef {
+        WeaponDef {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            weapon_class,
+            bolt_action: false,
+            head_pop_unhelmeted: false,
+            nation: "usa".to_owned(),
+            caliber: caliber.to_owned(),
+            proxy_item: "minecraft:iron_hoe".to_owned(),
+            length_m: 0.9,
+            base_barrel_len_m: 0.8,
+            empty_mass_kg,
+            rpm: 650.0,
+            fire_modes: vec![FireMode::Semi, FireMode::Auto],
+            has_bolt_hold_open: true,
+            chamber_plus_one: true,
+            base_ergo: 58.0,
+            base_moa: 2.0,
+            eject_vel_local_mps: [2.0, 1.3, -0.5],
+            base_recoil_v,
+            base_recoil_h: 0.45,
+            recoil_yaw_bias_deg: 0.15,
+            recoil_profile_scale: 1.0,
+            first_shot_mult,
+            sustained_mult: 0.80,
+            reload_tactical_s: 2.3,
+            reload_dry_s: 2.8,
+            reload_profile: ReloadProfile::default(),
+            visual_recoil,
+            handling_feel: HandlingFeelProfile::default(),
+            heat_per_shot: 0.008,
+            slot_interfaces: SlotInterfaces {
+                optic: "picatinny_top".to_owned(),
+                muzzle: "thread".to_owned(),
+                underbarrel: "picatinny_bottom".to_owned(),
+                tactical_side: "picatinny_side".to_owned(),
+                mag: "mag".to_owned(),
+            },
+            default_attachments: DefaultAttachments::default(),
+            wear_defaults: WeaponWearState::default(),
+        }
+    }
+
+    #[test]
+    fn ease_out_recovery_decelerates_toward_end_and_recovers_55_percent() {
+        let rifle = test_weapon("ak12", WeaponClass::Rifle, "5.45x39", 3.5, 1.35, 1.45, None);
+        let med = WeaponHandlingModifiers::new();
+        let mut solver = RecoilSolverState::new();
+        solver.on_shot(&rifle, 1.0, 1.0, PlayerStance::Standing, false, &med, 0.0);
+
+        let peak = solver.camera_pitch_deg;
+        let mut deltas = Vec::with_capacity(22);
+        for _ in 0..22 {
+            let before = solver.camera_pitch_deg;
+            solver.step(0.01, true, false, false, false);
+            deltas.push(before - solver.camera_pitch_deg);
+        }
+
+        // Cubic ease-out: first step recovers far faster than final step (strictly decelerating).
+        assert!(
+            deltas[0] > deltas[10] && deltas[10] > deltas[21],
+            "expected monotonic ease-out deceleration, got {:?}",
+            &[deltas[0], deltas[10], deltas[21]]
+        );
+        let first_half: f32 = deltas[..11].iter().sum();
+        let second_half: f32 = deltas[11..].iter().sum();
+        assert!(
+            first_half > second_half * 5.0,
+            "cubic ease-out should complete ~87.5% in first half: first={first_half:.4}, second={second_half:.4}"
+        );
+        // Exact 55% recovered (45% remains) with zero leftover recovery queue.
+        let expected_remaining = peak * (1.0 - CAMERA_RECOVERY_FRACTION);
+        assert!(
+            (solver.camera_pitch_deg - expected_remaining).abs() < 1e-4,
+            "expected {expected_remaining}, got {}",
+            solver.camera_pitch_deg
+        );
+        assert_eq!(solver.pending_recovery_deg, 0.0);
+        assert_eq!(solver.recovery_remaining_s, 0.0);
+    }
+
+    #[test]
+    fn eye_shock_pulses_within_40ms_and_settles_without_shifting_camera_aim() {
+        let med = WeaponHandlingModifiers::new();
+        let awm = test_weapon("awm_338", WeaponClass::Sniper, "8.6x70", 6.5, 4.40, 1.20, None);
+        let shotgun = test_weapon(
+            "s0_nocturne",
+            WeaponClass::Shotgun,
+            "18.5x70",
+            3.82,
+            4.50,
+            1.06,
+            Some(VisualRecoilProfile::default()),
+        );
+        let carbine = test_weapon("m4a1", WeaponClass::Rifle, "5.56x45", 3.15, 1.18, 1.35, None);
+
+        let measure_shock = |weapon: &WeaponDef, dt: f32| -> (f32, f32, f32, f32) {
+            let mut solver = RecoilSolverState::new();
+            solver.on_shot(weapon, 1.0, 1.0, PlayerStance::Standing, false, &med, 0.0);
+            let peak_aim = solver.camera_pitch_deg;
+            let expected_after_rec = peak_aim - solver.pending_recovery_deg;
+
+            let mut max_shock = 0.0_f32;
+            let mut max_shock_t = 0.0_f32;
+            let steps = (0.45 / dt).round() as usize;
+            for i in 1..=steps {
+                solver.step(dt, true, false, false, false);
+                let t = i as f32 * dt;
+                if solver.camera_shock_pitch_deg > max_shock {
+                    max_shock = solver.camera_shock_pitch_deg;
+                    max_shock_t = t;
+                }
+            }
+            (
+                max_shock,
+                max_shock_t,
+                solver.camera_shock_pitch_deg,
+                (solver.camera_pitch_deg - expected_after_rec).abs(),
+            )
+        };
+
+        let (awm_peak, awm_t, awm_end, awm_aim_err) = measure_shock(&awm, 0.002);
+        let (awm_peak_60hz, _, _, _) = measure_shock(&awm, 1.0 / 60.0);
+        let (sg_peak, sg_t, sg_end, sg_aim_err) = measure_shock(&shotgun, 0.002);
+        let (m4_peak, _, m4_end, _) = measure_shock(&carbine, 0.002);
+
+        assert!(
+            (0.45..=1.65).contains(&awm_peak) && awm_t <= 0.040,
+            "AWM eye shock out of range: peak={awm_peak:.3} deg at t={awm_t:.4}s"
+        );
+        assert!(
+            (0.45..=1.65).contains(&sg_peak) && sg_t <= 0.040,
+            "12g eye shock out of range: peak={sg_peak:.3} deg at t={sg_t:.4}s"
+        );
+        assert!(
+            m4_peak > 0.05 && m4_peak < 0.35,
+            "5.56 eye shock should remain subtle: peak={m4_peak:.3} deg"
+        );
+        assert!(
+            (awm_peak_60hz - awm_peak).abs() / awm_peak < 0.05,
+            "eye shock must be frame-rate invariant: 500Hz={awm_peak:.3}, 60Hz={awm_peak_60hz:.3}"
+        );
+        assert_eq!(awm_end, 0.0, "AWM eye shock must settle cleanly to 0");
+        assert_eq!(sg_end, 0.0, "12g eye shock must settle cleanly to 0");
+        assert_eq!(m4_end, 0.0, "5.56 eye shock must settle cleanly to 0");
+        assert!(
+            awm_aim_err < 1e-3 && sg_aim_err < 1e-3,
+            "eye shock must never permanently shift camera_pitch_deg: awm={awm_aim_err}, sg={sg_aim_err}"
+        );
+    }
+
+    #[test]
+    fn shaped_auto_fire_preserves_momentum_and_alternates_lateral_torque() {
+        let med = WeaponHandlingModifiers::new();
+        for bias in [0.325_f32, -0.275_f32] {
+            let vr = VisualRecoilProfile {
+                peak_time_s: 0.044,
+                main_return_s: 0.175,
+                residual_settle_s: 0.055,
+                model_kick_z_m: 0.036,
+                model_kick_pitch_deg: 2.3,
+                model_kick_yaw_deg: 0.75,
+                model_kick_roll_deg: 1.25,
+                asymmetry_bias: bias,
+                camera_pitch_mult: 0.75,
+                camera_recovery_fraction: 0.70,
+                camera_recovery_s: 0.19,
+                camera_vibration_mult: 0.25,
+                hand_lag_s: 0.0,
+                suppress_clip_recoil: true,
+            };
+            let rifle = test_weapon(
+                "s0_auto",
+                WeaponClass::Rifle,
+                "5.45x39",
+                3.4,
+                1.02,
+                1.18,
+                Some(vr),
+            );
+            let mut solver = RecoilSolverState::new();
+            let mut roll_kicks = Vec::new();
+            let mut yaw_peaks = Vec::new();
+
+            for shot in 0..5 {
+                let imp =
+                    solver.on_shot(&rifle, 1.0, 1.0, PlayerStance::Standing, false, &med, 0.0);
+                // Momentum / spring velocity is live immediately after on_shot (never zeroed).
+                assert!(
+                    solver.spring_z_vel.abs() > 0.1 && solver.spring_pitch_vel.abs() > 1.0,
+                    "shot {shot} must preserve live spring velocity: vz={}, vp={}",
+                    solver.spring_z_vel,
+                    solver.spring_pitch_vel
+                );
+                roll_kicks.push(imp.spring_roll_kick_deg);
+                yaw_peaks.push(solver.shaped_peak[2]);
+                // Step one 650 RPM shot interval (~92 ms) in 16 ms frames.
+                for _ in 0..6 {
+                    solver.step(0.0153, false, false, false, false);
+                }
+                assert!(
+                    solver.spring_z_vel.abs() > 1e-3,
+                    "shot {shot} must track active return velocity during shaped step"
+                );
+            }
+
+            // Consecutive shots alternate lateral roll and yaw torque signs.
+            for pair in roll_kicks.windows(2) {
+                assert!(
+                    pair[0] * pair[1] < 0.0,
+                    "expected alternating roll torque for bias={bias}, got {roll_kicks:?}"
+                );
+            }
+            for pair in yaw_peaks.windows(2) {
+                assert!(
+                    pair[0] * pair[1] < 0.0,
+                    "expected alternating yaw torque for bias={bias}, got {yaw_peaks:?}"
+                );
+            }
+
+            // Clean return to rest after firing pauses.
+            for _ in 0..30 {
+                solver.step(0.016, false, false, false, false);
+            }
+            assert_eq!(solver.spring_z_m, 0.0);
+            assert_eq!(solver.spring_z_vel, 0.0);
+            assert_eq!(solver.spring_roll_deg, 0.0);
+            assert_eq!(solver.spring_yaw_deg, 0.0);
+        }
     }
 }

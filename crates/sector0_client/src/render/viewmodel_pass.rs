@@ -243,7 +243,7 @@ const FLASH_MAX_INDICES: usize = 36;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ViewmodelUniforms {
     clip_from_model: [[f32; 4]; 4],
-    normal_from_model: [[f32; 4]; 4],
+    view_from_model: [[f32; 4]; 4],
     sun_dir_light: [f32; 4],
     tint_emissive: [f32; 4],
     flags: [f32; 4],
@@ -451,6 +451,125 @@ pub(crate) fn compute_viewmodel_tint(
         1.0 - 0.15 * warm,
         1.0 - 0.53 * warm,
     ]
+}
+
+/// Transforms the world sky light direction into camera view-space and computes the direct
+/// sunlight specular weight (`[0.0, 1.0]`) gated by daylight and local voxel sky openness.
+///
+/// Indoors (`sky_light_01 -> 0`), direct sunlight specular drops to zero and the key vector
+/// eases toward a soft overhead fill so roofed rooms never show blazing outdoor sun highlights.
+#[must_use]
+pub(crate) fn compute_viewmodel_sun_view(
+    world_sun_dir: Option<Vec3>,
+    cam_rot: Quat,
+    has_camera: bool,
+    daylight: f32,
+    sky_light_01: f32,
+    ui_focus: bool,
+) -> (Vec3, f32) {
+    let studio_dir = Vec3::new(0.35, 0.85, 0.40).normalize();
+    if ui_focus {
+        return (studio_dir, 0.48);
+    }
+    let day = if daylight.is_finite() {
+        daylight.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let sky_open = if sky_light_01.is_finite() {
+        sky_light_01.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let world_dir = world_sun_dir
+        .filter(|v| v.is_finite() && v.length_squared() > 1e-6)
+        .map(Vec3::normalize)
+        .unwrap_or_else(|| super::shadow_pass::compute_sky_light_dir(None));
+    let raw_view = if has_camera && cam_rot.is_finite() && cam_rot.length_squared() > 1e-6 {
+        let inv_cam = cam_rot.normalize().inverse();
+        (inv_cam * world_dir).normalize_or(studio_dir)
+    } else if world_sun_dir.is_some() {
+        world_dir
+    } else {
+        studio_dir
+    };
+    let sky_exposure = sky_open * sky_open;
+    let outdoor_t = (sky_open / 0.35).clamp(0.0, 1.0);
+    let outdoor_s = outdoor_t * outdoor_t * (3.0 - 2.0 * outdoor_t);
+    let indoor_fill = Vec3::new(0.22, 0.88, 0.42).normalize();
+    let sun_dir_view = indoor_fill.lerp(raw_view, outdoor_s).normalize_or(studio_dir);
+    let sun_spec_weight = (sky_exposure * (0.08 + 0.92 * day)).clamp(0.0, 1.0);
+    (sun_dir_view, sun_spec_weight)
+}
+
+/// Resolves the live view-space muzzle position and flash intensity `[x, y, z, intensity]`
+/// from the posed weapon bone palette (`slot_muzzle` / `muzzle_point` / `muzzle` / `weapon_body`),
+/// `visual_tip`, and active `muzzle_flash_01`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn compute_viewmodel_muzzle_light(
+    weapon_model: Mat4,
+    weapon_baked: Option<&BakedGeoMesh>,
+    bone_mats: &[Mat4; MAX_WEAPON_BONES],
+    frame: Mat4,
+    visual_tip: [f32; 3],
+    units_per_meter: f32,
+    muzzle_flash_01: f32,
+    vm_gun_light: f32,
+) -> [f32; 4] {
+    let upm = if units_per_meter.is_finite() {
+        units_per_meter.max(1.0)
+    } else {
+        32.0
+    };
+    let tip_m = if visual_tip.iter().all(|v| v.is_finite()) {
+        Vec3::new(-visual_tip[0], visual_tip[1], visual_tip[2]) / upm
+    } else {
+        Vec3::ZERO
+    };
+    let has_tip = tip_m.length_squared() > 1e-4;
+    let bone_order = if has_tip {
+        ["slot_muzzle", "muzzle", "muzzle_point", "muzzle_tip"]
+    } else {
+        ["muzzle", "muzzle_point", "slot_muzzle", "muzzle_tip"]
+    };
+    let muzzle_bone = weapon_baked.and_then(|b| {
+        bone_order.into_iter().find_map(|name| {
+            let idx = *b.bone_by_name.get(name)?;
+            let bone = b.bones.get(idx)?;
+            Some((bone_mats[idx.min(MAX_WEAPON_BONES - 1)], bone.pivot_m))
+        })
+    });
+    let muzzle_local = match muzzle_bone {
+        Some((bm, pivot_m)) => bm.transform_point3(if has_tip { tip_m } else { pivot_m }),
+        None => frame.transform_point3(if has_tip {
+            tip_m
+        } else {
+            Vec3::new(0.0, 0.02, -0.55)
+        }),
+    };
+    let raw_view = weapon_model.transform_point3(muzzle_local);
+    let muzzle_view = if raw_view.is_finite() {
+        raw_view
+    } else {
+        Vec3::new(0.08, -0.06, -0.55)
+    };
+    let flash_01 = if muzzle_flash_01.is_finite() {
+        muzzle_flash_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let gun_light = if vm_gun_light.is_finite() {
+        vm_gun_light.max(0.0)
+    } else {
+        0.0
+    };
+    let intensity = if flash_01 > 0.02 {
+        flash_01.powf(0.75) * gun_light
+    } else {
+        0.0
+    };
+    [muzzle_view.x, muzzle_view.y, muzzle_view.z, intensity]
 }
 
 #[derive(Resource, Default)]
@@ -2655,7 +2774,7 @@ fn draw_viewmodel_1p(
     let mut arms_index_count = 0u32;
     let mut flash_index_count = 0u32;
     let mut flash_slot: Option<usize> = None;
-    let mut vm_muzzle_light = [0.0_f32, 0.0, -1.0, 0.0];
+    let mut vm_muzzle_light = [0.08_f32, -0.06, -0.55, 0.0];
     let mut live_scope = LiveScopeProjection::default();
 
     if let Some(ref rs) = extracted.0.render_spec {
@@ -2824,21 +2943,32 @@ fn draw_viewmodel_1p(
                 "__arms".to_owned(),
                 Mat4::IDENTITY,
                 [1.0, 1.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
             ));
         }
 
+        // Resolve live view-space muzzle position & flash intensity for metallic barrel/receiver glint.
+        let w_kind = extracted.0.weapon_kind;
+        let m_kind =
+            super::vfx_pass::gunfire::muzzle_kind_from_attachment(&extracted.0.attachments[1]);
+        let suppressed = m_kind == 3;
+        let spec = super::vfx_pass::gunfire::muzzle_fx_spec(w_kind, m_kind, suppressed);
+        vm_muzzle_light = compute_viewmodel_muzzle_light(
+            weapon_model,
+            weapon_baked,
+            &bone_mats,
+            frame,
+            extracted.0.visual_tip,
+            upm,
+            pose.muzzle_flash_01,
+            spec.vm_gun_light,
+        );
+
         // Authentic pixel-art muzzle flash / DTK side wings / suppressor gas puff at live muzzle tip!
         if pose.muzzle_flash_01 > 0.02 {
-            let [x, y, z] = extracted.0.visual_tip;
-            let muzzle_local = frame.transform_point3(Vec3::new(-x, y, z) / upm);
-            let muzzle_view = weapon_model.transform_point3(muzzle_local);
+            let muzzle_view =
+                Vec3::new(vm_muzzle_light[0], vm_muzzle_light[1], vm_muzzle_light[2]);
             let expand = 1.0 - pose.muzzle_flash_01;
-            let w_kind = extracted.0.weapon_kind;
-            let m_kind =
-                super::vfx_pass::gunfire::muzzle_kind_from_attachment(&extracted.0.attachments[1]);
-            let suppressed = m_kind == 3;
-            let spec = super::vfx_pass::gunfire::muzzle_fx_spec(w_kind, m_kind, suppressed);
             let outer_half = if spec.suppressed {
                 0.052 + 0.055 * expand
             } else {
@@ -2876,13 +3006,6 @@ fn draw_viewmodel_1p(
                     [0.0, 1.0, alpha, 0.0],
                 ));
             }
-            let light_dir = muzzle_view.normalize_or(Vec3::NEG_Z);
-            vm_muzzle_light = [
-                light_dir.x,
-                light_dir.y,
-                light_dir.z,
-                pose.muzzle_flash_01.powf(0.75) * spec.vm_gun_light,
-            ];
         }
     }
     extracted.1 = live_scope;
@@ -2952,7 +3075,7 @@ fn draw_viewmodel_1p(
                 "__arms".to_owned(),
                 Mat4::IDENTITY,
                 [1., 1., 1., 0.],
-                [0.; 4],
+                [-1., 0., 0., 0.],
             ));
         }
     }
@@ -2974,9 +3097,20 @@ fn draw_viewmodel_1p(
         extracted.0.local_block_light,
         ui_focus,
     );
+    let world_sun_dir = sky
+        .as_deref()
+        .map(|s| super::shadow_pass::compute_sky_light_dir(Some(s)));
+    let (sun_dir_view, sun_spec_weight) = compute_viewmodel_sun_view(
+        world_sun_dir,
+        extracted.0.cam_rot,
+        extracted.0.has_camera,
+        daylight,
+        extracted.0.local_sky_light,
+        ui_focus || bench.is_some(),
+    );
+    let sun_encoded = sun_dir_view * (1.0 + sun_spec_weight);
     for (slot, (key, model_mat, tint, flags)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
-        let normal_mat = Mat4::from_mat3(glam::Mat3::from_mat4(*model_mat).inverse().transpose());
         let tint_emissive = if field && flags[1] >= 0.0 && flags[1] <= 0.5 {
             [
                 tint[0] * vm_tint[0],
@@ -2989,8 +3123,13 @@ fn draw_viewmodel_1p(
         };
         let u = ViewmodelUniforms {
             clip_from_model: clip_from_model.to_cols_array_2d(),
-            normal_from_model: normal_mat.to_cols_array_2d(),
-            sun_dir_light: [0.35, 0.85, 0.40, if field { vm_light } else { 0.92 }],
+            view_from_model: model_mat.to_cols_array_2d(),
+            sun_dir_light: [
+                sun_encoded.x,
+                sun_encoded.y,
+                sun_encoded.z,
+                if field { vm_light } else { 0.92 },
+            ],
             tint_emissive,
             flags: [
                 flags[0],
@@ -3043,8 +3182,13 @@ fn draw_viewmodel_1p(
             } else {
                 [0.; 4]
             },
-            muzzle_light: if ui_focus || flags[1] > 0.5 || flags[1] < -0.5 {
-                [0.0, 0.0, -1.0, 0.0]
+            muzzle_light: if ui_focus || bench.is_some() || flags[1] > 0.5 || flags[1] < -0.5 {
+                [
+                    vm_muzzle_light[0],
+                    vm_muzzle_light[1],
+                    vm_muzzle_light[2],
+                    0.0,
+                ]
             } else {
                 vm_muzzle_light
             },
@@ -3829,5 +3973,162 @@ mod tests {
         assert!((r_hip - body[0]).length() < 0.02 && (l_hip - body[1]).length() < 0.02);
         assert!((r_up - def_r).length() < 1e-4 && (l_up - def_l).length() < 1e-4);
         assert!((r_ads - def_r).length() < 1e-4 && (l_ads - def_l).length() < 1e-4);
+    }
+
+    #[test]
+    fn world_sun_dir_transforms_into_view_space_under_yaw_pitch_and_gates_indoors() {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
+
+        assert_eq!(std::mem::size_of::<ViewmodelUniforms>(), 208);
+        assert_eq!(std::mem::size_of::<ViewmodelUniforms>() % 16, 0);
+
+        // World sun to East (+X): identity camera keeps sun at +X, yawing 90 deg right puts sun ahead (-Z).
+        let east = Vec3::X;
+        let (dir_id, spec_day) =
+            compute_viewmodel_sun_view(Some(east), Quat::IDENTITY, true, 1.0, 1.0, false);
+        assert!(dir_id.abs_diff_eq(Vec3::X, 1e-5));
+        assert!((spec_day - 1.0).abs() < 1e-5);
+
+        let yaw_right = Quat::from_rotation_y(-FRAC_PI_2);
+        let (dir_yaw, _) =
+            compute_viewmodel_sun_view(Some(east), yaw_right, true, 1.0, 1.0, false);
+        assert!(
+            dir_yaw.abs_diff_eq(Vec3::NEG_Z, 1e-5),
+            "looking East toward East sun must place view-space sun straight ahead (-Z): {dir_yaw:?}"
+        );
+
+        // Pitching 45 deg upward toward an overhead (+Y) sun tilts view-space sun forward (-Z, +Y).
+        let pitch_up = Quat::from_rotation_x(FRAC_PI_4);
+        let (dir_pitch, _) =
+            compute_viewmodel_sun_view(Some(Vec3::Y), pitch_up, true, 1.0, 1.0, false);
+        let expected_pitch = Vec3::new(0.0, FRAC_PI_4.cos(), -FRAC_PI_4.sin());
+        assert!(dir_pitch.abs_diff_eq(expected_pitch, 1e-5), "dir_pitch={dir_pitch:?}");
+
+        // Combined yaw + pitch matches exact cam_rot.inverse() * world_sun.
+        let oblique_sun = Vec3::new(-0.55, 0.72, 0.42).normalize();
+        let cam_rot = Quat::from_euler(EulerRot::YXZ, 0.78, -0.34, 0.0);
+        let (dir_combo, _) =
+            compute_viewmodel_sun_view(Some(oblique_sun), cam_rot, true, 1.0, 1.0, false);
+        let expected_combo = (cam_rot.inverse() * oblique_sun).normalize();
+        assert!(dir_combo.abs_diff_eq(expected_combo, 1e-5));
+
+        // Roofed indoor room suppresses direct sun specular even at midday.
+        let (dir_indoor, spec_indoor) =
+            compute_viewmodel_sun_view(Some(oblique_sun), cam_rot, true, 1.0, 0.0, false);
+        assert!(dir_indoor.is_finite() && (dir_indoor.length() - 1.0).abs() < 1e-4);
+        assert_eq!(spec_indoor, 0.0, "indoor room must not get direct sunlight specular");
+
+        // Nighttime outdoors drastically attenuates specular compared to sunlit midday.
+        let (_, spec_night) =
+            compute_viewmodel_sun_view(Some(oblique_sun), cam_rot, true, 0.0, 1.0, false);
+        assert!(spec_night < 0.15 && spec_day > spec_night * 8.0);
+
+        // Absent ExtractedSky + NaN inputs stay clean, finite, and normalized.
+        let (dir_fallback, spec_fallback) =
+            compute_viewmodel_sun_view(None, Quat::from_xyzw(f32::NAN, 0.0, 0.0, 1.0), true, f32::NAN, f32::NAN, false);
+        assert!(dir_fallback.is_finite() && (dir_fallback.length() - 1.0).abs() < 1e-4);
+        assert!(spec_fallback.is_finite() && (0.0..=1.0).contains(&spec_fallback));
+
+        // UI/workbench focus stays invariant to camera rotation.
+        let (dir_ui_a, spec_ui_a) =
+            compute_viewmodel_sun_view(Some(oblique_sun), cam_rot, true, 0.0, 0.0, true);
+        let (dir_ui_b, spec_ui_b) =
+            compute_viewmodel_sun_view(Some(Vec3::NEG_X), Quat::IDENTITY, true, 1.0, 1.0, true);
+        assert!(dir_ui_a.abs_diff_eq(dir_ui_b, 1e-6));
+        assert_eq!(spec_ui_a, spec_ui_b);
+    }
+
+    #[test]
+    fn muzzle_light_carries_posed_view_space_position_and_flash_intensity() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = ClientWeaponCatalog::load_from_assets(&root);
+        let raw = std::fs::read_to_string(root.join("weapons/ak12_2023/ak12_2023.geo.json")).unwrap();
+        let baked = bake_geo_model(&parse_geo_json(&raw).unwrap(), 32.0);
+        let spec = catalog.render_spec("ak12_2023").unwrap();
+        let tip = catalog.visual_tip(spec, "");
+        let upm = spec.units_per_meter.max(1.0);
+        let weapon_model = Mat4::from_scale_rotation_translation(
+            Vec3::splat(weapon_1p_scale("ak12_2023", &catalog)),
+            Quat::IDENTITY,
+            Vec3::new(0.14, -0.18, -0.32),
+        );
+        let mut bone_mats = [Mat4::IDENTITY; MAX_WEAPON_BONES];
+        let slot_idx = baked.bone_by_name["slot_muzzle"];
+        let kick_shift = Vec3::new(0.0, 0.015, 0.04);
+        bone_mats[slot_idx] = Mat4::from_translation(kick_shift);
+
+        // Idle (not firing): finite view-space muzzle position in front of eye, zero flash intensity.
+        let idle = compute_viewmodel_muzzle_light(
+            weapon_model,
+            Some(&baked),
+            &bone_mats,
+            Mat4::IDENTITY,
+            tip,
+            upm,
+            0.0,
+            1.0,
+        );
+        assert!(idle.iter().all(|v| v.is_finite()));
+        assert!(idle[2] < -0.4, "rifle muzzle must lie well in front of camera: {idle:?}");
+        assert_eq!(idle[3], 0.0);
+
+        let expected_tip_local = Vec3::new(-tip[0], tip[1], tip[2]) / upm;
+        let expected_view =
+            weapon_model.transform_point3(bone_mats[slot_idx].transform_point3(expected_tip_local));
+        assert!(Vec3::new(idle[0], idle[1], idle[2]).abs_diff_eq(expected_view, 1e-5));
+
+        // Active muzzle flash: same live view-space position and positive flash intensity.
+        let firing = compute_viewmodel_muzzle_light(
+            weapon_model,
+            Some(&baked),
+            &bone_mats,
+            Mat4::IDENTITY,
+            tip,
+            upm,
+            0.90,
+            0.95,
+        );
+        assert!(Vec3::new(firing[0], firing[1], firing[2]).abs_diff_eq(expected_view, 1e-5));
+        assert!(firing[3] > 0.75 && firing[3] <= 1.0, "firing flash intensity={}", firing[3]);
+
+        // Zero visual_tip falls back cleanly to baked muzzle bone pivot; NaN inputs stay finite & silent.
+        let from_bone = compute_viewmodel_muzzle_light(
+            weapon_model,
+            Some(&baked),
+            &bone_mats,
+            Mat4::IDENTITY,
+            [0.0; 3],
+            upm,
+            0.5,
+            0.8,
+        );
+        assert!(from_bone.iter().all(|v| v.is_finite()) && from_bone[2] < -0.3 && from_bone[3] > 0.3);
+
+        let nan_safe = compute_viewmodel_muzzle_light(
+            Mat4::from_translation(Vec3::NAN),
+            None,
+            &bone_mats,
+            Mat4::IDENTITY,
+            [f32::NAN; 3],
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+        );
+        assert!(nan_safe.iter().all(|v| v.is_finite()));
+        assert_eq!(nan_safe[3], 0.0);
+    }
+
+    #[test]
+    fn viewmodel_wgsl_validates_with_naga() {
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let src = include_str!("../shaders/viewmodel.wgsl");
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("viewmodel.wgsl parse failed:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| {
+                panic!("viewmodel.wgsl validation failed:\n{}", e.emit_to_string(src))
+            });
     }
 }

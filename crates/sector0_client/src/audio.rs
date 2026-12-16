@@ -1189,6 +1189,7 @@ struct KiraAudioInner {
     /// Keeps transient `persist_until_sounds_finish` sub-tracks alive for a few frames so
     /// Kira's mixer processes queued `.play()` before checking `is_marked_for_removal()`.
     transient_tracks: Vec<(kira::track::TrackHandle, u8)>,
+    foley_pitch_seq: u64,
 }
 
 const LOCAL_VOCAL_LOW_COOLDOWN_S: f32 = 0.65;
@@ -1580,13 +1581,30 @@ pub(crate) fn weapon_kind_for_client(weapon_id: &str, is_shotgun: bool) -> u8 {
         return 6;
     }
     match weapon_id {
-        "ak12_2023" => 0,
-        "m4a1_block2" => 1,
+        "ak12_2023" | "s0_slate" | "s0_ember" => 0,
+        "m4a1_block2" | "s0_cinder" | "s0_dune" => 1,
         "awm_338" => 2,
-        "svds" => 3,
+        "svds" | "s0_ochre" => 3,
         "glock17" => 4,
         "deagle_50" => 5,
-        _ => 0,
+        "s0_nocturne" | "s0_taiga" | "s0_rift" | "s0_storm" => 6,
+        _ => {
+            if weapon_id.contains("m4") || weapon_id.contains("mk18") || weapon_id.contains("xm7") {
+                1
+            } else if weapon_id.contains("awm") {
+                2
+            } else if weapon_id.contains("svd") || weapon_id.contains("scar") {
+                3
+            } else if weapon_id.contains("glock") {
+                4
+            } else if weapon_id.contains("deagle") {
+                5
+            } else if weapon_id.contains("shotgun") {
+                6
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -1643,6 +1661,105 @@ pub(crate) fn infantry_shot_clip(
         (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
         (_, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
     }
+}
+
+/// Peak headroom ceiling for shaped 1P gunshots, strictly below `output::Output`'s `0.80` limiter knee.
+pub(crate) const GUNSHOT_PUNCH_LIMITER_CEILING: f32 = 0.795;
+const GUNSHOT_PUNCH_SOFT_KNEE: f32 = 0.68;
+
+#[must_use]
+pub(crate) fn is_1p_gunshot_clip(path: &str) -> bool {
+    let p = path.trim_start_matches(['/', '\\']);
+    p.starts_with("weapon/") && p.contains("_shot_1p")
+}
+
+/// Shapes unsuppressed 1P gunshot PCM with a musical low-mid chest-punch peaking EQ
+/// followed by a C1-continuous stereo-linked soft ceiling strictly below the `0.80` limiter knee.
+pub(crate) fn shape_gunshot_low_mid_punch_frames(
+    frames: &mut [kira::Frame],
+    sample_rate: u32,
+    center_hz: f64,
+    boost_db: f64,
+    q: f64,
+) {
+    let fs = f64::from(sample_rate.clamp(8_000, 384_000));
+    let w0 = std::f64::consts::TAU * (center_hz / fs).clamp(0.0005, 0.45);
+    let (sin_w0, cos_w0) = w0.sin_cos();
+    let a = 10.0_f64.powf(boost_db / 40.0);
+    let alpha = sin_w0 / (2.0 * q.max(0.1));
+
+    let a0 = 1.0 + alpha / a;
+    let b0 = (1.0 + alpha * a) / a0;
+    let b1 = (-2.0 * cos_w0) / a0;
+    let b2 = (1.0 - alpha * a) / a0;
+    let a1 = (-2.0 * cos_w0) / a0;
+    let a2 = (1.0 - alpha / a) / a0;
+
+    let mut z1_l = 0.0_f64;
+    let mut z2_l = 0.0_f64;
+    let mut z1_r = 0.0_f64;
+    let mut z2_r = 0.0_f64;
+
+    const KNEE: f32 = GUNSHOT_PUNCH_SOFT_KNEE;
+    const HEADROOM: f32 = GUNSHOT_PUNCH_LIMITER_CEILING - GUNSHOT_PUNCH_SOFT_KNEE;
+
+    for frame in frames {
+        let xl = if frame.left.is_finite() {
+            f64::from(frame.left)
+        } else {
+            0.0
+        };
+        let xr = if frame.right.is_finite() {
+            f64::from(frame.right)
+        } else {
+            0.0
+        };
+
+        let yl = b0 * xl + z1_l;
+        z1_l = b1 * xl - a1 * yl + z2_l;
+        z2_l = b2 * xl - a2 * yl;
+
+        let yr = b0 * xr + z1_r;
+        z1_r = b1 * xr - a1 * yr + z2_r;
+        z2_r = b2 * xr - a2 * yr;
+
+        let mut l = if yl.is_finite() { yl as f32 } else { 0.0 };
+        let mut r = if yr.is_finite() { yr as f32 } else { 0.0 };
+
+        let peak = l.abs().max(r.abs());
+        if peak > KNEE {
+            let excess = peak - KNEE;
+            let target = KNEE + HEADROOM * (excess / (HEADROOM + excess));
+            let gain = target / peak;
+            l *= gain;
+            r *= gain;
+        }
+        frame.left = l;
+        frame.right = r;
+    }
+}
+
+fn shape_gunshot_punch_if_applicable(
+    relative_path: &str,
+    mut data: StaticSoundData,
+) -> StaticSoundData {
+    if !is_1p_gunshot_clip(relative_path) || data.frames.is_empty() {
+        return data;
+    }
+    // Heavy calibers (.338, 7.62x54, .50 AE, 12g) get deeper chest punch; 5.45/5.56/9mm stay crisp.
+    let heavy = relative_path.contains("shotgun_")
+        || relative_path.contains("svds_")
+        || relative_path.contains("awm_")
+        || relative_path.contains("deagle_");
+    let (center_hz, boost_db, q) = if heavy {
+        (140.0, 3.0, 0.85)
+    } else {
+        (165.0, 2.2, 0.95)
+    };
+    let mut frames = data.frames.to_vec();
+    shape_gunshot_low_mid_punch_frames(&mut frames, data.sample_rate, center_hz, boost_db, q);
+    data.frames = Arc::from(frames);
+    data
 }
 
 pub struct Sector0AudioPlugin {
@@ -1706,7 +1823,10 @@ impl Plugin for Sector0AudioPlugin {
             if p.is_file()
                 && let Ok(data) = StaticSoundData::from_file(&p)
             {
-                initial_cache.insert(prewarm.to_owned(), data);
+                initial_cache.insert(
+                    prewarm.to_owned(),
+                    shape_gunshot_punch_if_applicable(prewarm, data),
+                );
             }
         }
         metrics.cached_clips = initial_cache.len();
@@ -1741,6 +1861,7 @@ impl Plugin for Sector0AudioPlugin {
                 active_local_vocal: None,
                 last_local_vocal_finished_at: None,
                 transient_tracks: Vec::new(),
+                foley_pitch_seq: 0,
             })))
             .add_systems(
                 Update,
@@ -1796,6 +1917,46 @@ fn safe_playback_rate(pitch: f32) -> PlaybackRate {
         1.0
     };
     PlaybackRate(f64::from(clamped))
+}
+
+/// Returns `true` for non-looping `weapon/` and `player/` foley clips eligible for `±3%`
+/// micro-pitch randomization when triggered through `PlaySoundRequest`.
+#[must_use]
+pub(crate) fn is_foley_micro_pitch_eligible(path: &str) -> bool {
+    let p = path.trim_start_matches(['/', '\\']);
+    if p.contains("_loop") || p.ends_with("loop.ogg") {
+        return false;
+    }
+    if p.starts_with("weapon/") {
+        return !p.starts_with("weapon/nvg_") && !p.starts_with("weapon/shot_tail_");
+    }
+    if let Some(rest) = p.strip_prefix("player/") {
+        return !rest.starts_with("voice/")
+            && rest != "feedback/helmet_ring.ogg"
+            && rest != "feedback/winded.ogg";
+    }
+    false
+}
+
+/// Deterministic-hash `±3%` (`0.97..=1.03`) playback rate multiplier for non-looping `weapon/`
+/// and `player/` foley so consecutive reloads, footsteps, dry-fire clicks, and mag hits never
+/// sound robotic. Returns `1.0` unchanged for ineligible clips.
+#[must_use]
+pub(crate) fn foley_micro_pitch_rate(path: &str, seq: &mut u64) -> f32 {
+    if !is_foley_micro_pitch_eligible(path) {
+        return 1.0;
+    }
+    *seq = seq.wrapping_add(1);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325_u64 ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in path.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    let u = ((h >> 40) as f32) / ((1_u32 << 24) - 1) as f32;
+    (0.97 + u * 0.06).clamp(0.97, 1.03)
 }
 
 fn protection_feedback(local: bool, zone: u8, outcome: u8) -> Option<&'static str> {
@@ -2702,7 +2863,8 @@ fn load_or_cache_clip(
     }
     let path = resolve_sound_path(&inner.sounds_root, relative_path);
     match StaticSoundData::from_file(&path) {
-        Ok(data) => {
+        Ok(raw_data) => {
+            let data = shape_gunshot_punch_if_applicable(relative_path, raw_data);
             // Cap decoded PCM audio cache (~96 MB stereo f32 frames) so multi-hour sessions never bloat RAM.
             const MAX_CACHED_FRAMES: usize = 12_000_000;
             let total_frames: usize = inner.cache.values().map(|d| d.frames.len()).sum();
@@ -3759,10 +3921,18 @@ fn drain_sound_requests(
             let clip = if let Some(cue) = cue {
                 clip.volume(Decibels(linear_gain_to_db(gain)))
                     .playback_rate(safe_playback_rate(cue.rate))
-            } else if (cat_vol - 1.0).abs() > 0.002 {
-                clip.volume(Decibels(linear_gain_to_db(gain)))
             } else {
-                clip
+                let rate = foley_micro_pitch_rate(path, &mut audio.foley_pitch_seq);
+                let clip = if (cat_vol - 1.0).abs() > 0.002 {
+                    clip.volume(Decibels(linear_gain_to_db(gain)))
+                } else {
+                    clip
+                };
+                if (rate - 1.0).abs() > 1e-4 {
+                    clip.playback_rate(safe_playback_rate(rate))
+                } else {
+                    clip
+                }
             };
             let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
@@ -4749,5 +4919,210 @@ mod tests {
         npcs.clear();
         assert!(step(&mut tracker, &npcs).is_empty());
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn weapon_kind_for_client_maps_all_s0_and_legacy_weapons_by_caliber() {
+        let root = test_sounds_root();
+        let cases: &[(&str, bool, u8)] = &[
+            ("ak12_2023", false, 0),
+            ("s0_slate", false, 0),
+            ("s0_ember", false, 0),
+            ("m4a1_block2", false, 1),
+            ("s0_cinder", false, 1),
+            ("s0_dune", false, 1),
+            ("awm_338", false, 2),
+            ("svds", false, 3),
+            ("s0_ochre", false, 3),
+            ("glock17", false, 4),
+            ("deagle_50", false, 5),
+            ("s0_nocturne", false, 6),
+            ("s0_nocturne", true, 6),
+            ("s0_taiga", false, 6),
+            ("s0_taiga", true, 6),
+            ("s0_rift", false, 6),
+            ("s0_rift", true, 6),
+            ("s0_storm", false, 6),
+            ("s0_storm", true, 6),
+        ];
+        for &(id, is_shotgun, expected) in cases {
+            let kind = weapon_kind_for_client(id, is_shotgun);
+            assert_eq!(kind, expected, "weapon_id={id} is_shotgun={is_shotgun}");
+            for suppressed in [false, true] {
+                for is_local in [true, false] {
+                    let clip = infantry_shot_clip(kind, suppressed, is_local, 0);
+                    assert!(
+                        resolve_sound_path(&root, clip).is_file(),
+                        "missing shot clip {clip} for {id} (kind={kind})"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            infantry_shot_clip(weapon_kind_for_client("s0_ochre", false), false, true, 0),
+            "weapon/svds_shot_1p.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip(weapon_kind_for_client("s0_cinder", false), false, true, 0),
+            "weapon/tarkov_m4_shot_1p_1.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip(weapon_kind_for_client("s0_dune", false), false, true, 0),
+            "weapon/tarkov_m4_shot_1p_1.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip(weapon_kind_for_client("s0_slate", false), false, true, 0),
+            "weapon/tarkov_ak_shot_1p_1.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip(weapon_kind_for_client("s0_ember", false), false, true, 0),
+            "weapon/tarkov_ak_shot_1p_1.ogg"
+        );
+    }
+
+    #[test]
+    fn foley_micro_pitch_varies_within_three_percent_and_skips_loops_and_ui() {
+        let mut seq = 0_u64;
+        for path in [
+            "weapon/tarkov_dry_fire.ogg",
+            "weapon/tarkov_mag_in_1.ogg",
+            "weapon/tarkov_art09/ak74_mag_hit.ogg",
+            "player/steps/stone_1.ogg",
+            "player/prone_drop.ogg",
+        ] {
+            let mut rates = Vec::with_capacity(32);
+            for _ in 0..32 {
+                let r = foley_micro_pitch_rate(path, &mut seq);
+                assert!(
+                    r.is_finite() && (0.97..=1.03).contains(&r),
+                    "{path}: rate {r} out of [0.97, 1.03]"
+                );
+                rates.push(r);
+            }
+            for w in rates.windows(2) {
+                assert!(
+                    (w[0] - w[1]).abs() > 1e-6,
+                    "{path}: consecutive micro-pitch repeated ({})",
+                    w[0]
+                );
+            }
+            let min = rates.iter().copied().fold(f32::INFINITY, f32::min);
+            let max = rates.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                min < 0.995 && max > 1.005,
+                "{path}: expected spread across [0.97, 1.03], got [{min}, {max}]"
+            );
+        }
+
+        let before = seq;
+        for skip in [
+            "ui/spot_hit.ogg",
+            "radio/button_press.ogg",
+            "med/voice/heartbeat_loop.ogg",
+            "weapon/nvg_toggle_on.ogg",
+            "weapon/shot_tail_indoor_1.ogg",
+            "weapon/custom_loop.ogg",
+            "player/voice/exertion_breath_1.ogg",
+            "player/feedback/helmet_ring.ogg",
+            "player/breath_loop.ogg",
+        ] {
+            assert_eq!(
+                foley_micro_pitch_rate(skip, &mut seq),
+                1.0,
+                "ineligible clip must stay at 1.0: {skip}"
+            );
+        }
+        assert_eq!(seq, before, "ineligible clips must not advance foley_pitch_seq");
+    }
+
+    #[test]
+    fn gunshot_low_mid_punch_boosts_chest_band_and_stays_below_limiter_ceiling() {
+        let sr = 44_100_u32;
+        let measure_ratio = |freq_hz: f32| -> f32 {
+            let n = 4_410_usize;
+            let orig: Vec<kira::Frame> = (0..n)
+                .map(|i| {
+                    let s = (std::f32::consts::TAU * freq_hz * (i as f32 / sr as f32)).sin() * 0.25;
+                    kira::Frame::from_mono(s)
+                })
+                .collect();
+            let mut shaped = orig.clone();
+            shape_gunshot_low_mid_punch_frames(&mut shaped, sr, 150.0, 2.5, 0.9);
+            let rms = |buf: &[kira::Frame]| {
+                (buf[n / 2..].iter().map(|f| f.left * f.left).sum::<f32>() / (n / 2) as f32).sqrt()
+            };
+            rms(&shaped) / rms(&orig)
+        };
+        let low_mid_ratio = measure_ratio(150.0);
+        let treble_ratio = measure_ratio(6_000.0);
+        assert!(
+            low_mid_ratio > 1.28 && low_mid_ratio < 1.39,
+            "expected ~+2.5 dB (1.33x) low-mid chest boost at 150 Hz, got {low_mid_ratio}"
+        );
+        assert!(
+            (treble_ratio - 1.0).abs() < 0.03,
+            "expected 6 kHz crack near unity, got {treble_ratio}"
+        );
+
+        // Hot stereo + corrupt samples stay finite, stereo-balanced, and strictly below 0.80 limiter knee.
+        let mut hot = vec![
+            kira::Frame { left: f32::NAN, right: f32::INFINITY },
+            kira::Frame { left: 1.4, right: -0.7 },
+            kira::Frame { left: -1.6, right: 0.8 },
+        ];
+        shape_gunshot_low_mid_punch_frames(&mut hot, sr, 140.0, 3.0, 0.85);
+        for f in &hot {
+            assert!(f.left.is_finite() && f.right.is_finite());
+            let pk = f.left.abs().max(f.right.abs());
+            assert!(
+                pk <= GUNSHOT_PUNCH_LIMITER_CEILING && pk < 0.80,
+                "shaped peak must stay strictly below 0.80 limiter knee, got {pk}"
+            );
+        }
+
+        // Verify real on-disk 1P gunshot clips keep crisp onset and peak strictly < 0.80.
+        let root = test_sounds_root();
+        let onset_ms_of = |clip: &StaticSoundData| -> f64 {
+            let pk = clip
+                .frames
+                .iter()
+                .map(|f| f.left.abs().max(f.right.abs()))
+                .fold(0.0_f32, f32::max);
+            let thr = (pk * 0.10).max(0.02);
+            let idx = clip
+                .frames
+                .iter()
+                .position(|f| f.left.abs().max(f.right.abs()) >= thr)
+                .unwrap_or(clip.frames.len());
+            (idx as f64 / f64::from(clip.sample_rate)) * 1000.0
+        };
+        for rel in [
+            "weapon/tarkov_ak_shot_1p_1.ogg",
+            "weapon/tarkov_m4_shot_1p_1.ogg",
+            "weapon/svds_shot_1p.ogg",
+            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+        ] {
+            let raw = StaticSoundData::from_file(resolve_sound_path(&root, rel))
+                .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
+            let raw_onset_ms = onset_ms_of(&raw);
+            let shaped = shape_gunshot_punch_if_applicable(rel, raw);
+            let peak = shaped
+                .frames
+                .iter()
+                .map(|f| f.left.abs().max(f.right.abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                peak > 0.35 && peak <= GUNSHOT_PUNCH_LIMITER_CEILING && peak < 0.80,
+                "{rel}: shaped peak={peak}"
+            );
+            let shaped_onset_ms = onset_ms_of(&shaped);
+            assert!(
+                shaped_onset_ms <= raw_onset_ms + 1.0,
+                "{rel}: onset regressed from {raw_onset_ms:.1} ms to {shaped_onset_ms:.1} ms"
+            );
+            if rel.contains("shotgun_shot") {
+                assert!(shaped_onset_ms < 20.0, "{rel}: onset={shaped_onset_ms:.1} ms");
+            }
+        }
     }
 }

@@ -129,7 +129,13 @@ fn projected_lag_matches_across_render_rates() {
                 };
                 peak[slot] = peak[slot].max(x);
                 if frame >= hz * 5 / 2 && version == "B" {
-                    assert!(x <= last + 0.02, "post-stop bounce {hz} {frame} {x} {last}");
+                    // Underdamped settle (zeta ~ 0.80) allows a small elastic return overshoot
+                    // (~1.4% of peak) before settling cleanly to zero.
+                    assert!(
+                        x <= last + peak[2] * 0.04,
+                        "post-stop bounce {hz} {frame} {x} {last} (peak={})",
+                        peak[2]
+                    );
                     last = x;
                 }
                 writeln!(

@@ -807,7 +807,7 @@ impl Sector0VfxPool {
 
             let plane_off = (t1 * phi.cos() + t2 * phi.sin()) * plane_r;
             let shade = 0.88 + next_u01() * 0.24;
-            let shard_seed = (i as f32) * 1.6180339 + next_u01() * 64.0;
+            let shard_seed = (i as f32) * 1.637 + next_u01() * 64.0;
             let part = Particle {
                 pos_world: [
                     origin[0] + f64::from(plane_off.x),

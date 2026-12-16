@@ -8,7 +8,10 @@ use sector0_protocol::messages::{
     RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, WeaponStateSyncMsg,
     ZoneHealthEntry, reload_state_cycle, reload_state_phase,
 };
-use sector0_weapons::{PlayerStance, RecoilSolverState, TacticalMode, WeaponClass};
+use sector0_weapons::{
+    EffectiveWeaponStats, MOUNTED_SWAY_MULT, ObstructionPose, PlayerStance, RecoilSolverState,
+    TacticalMode, WeaponClass, classify_obstruction, sprint_out_duration_s,
+};
 
 use crate::infantry::anim::{ActiveWeaponClip, WeaponAnimPlayback};
 use crate::infantry::catalog::ClientWeaponCatalog;
@@ -18,13 +21,6 @@ pub const LOCAL_PLAYER_CASTER_ID: u32 = 0xFFFF_FFFE;
 
 #[cfg(test)]
 pub(crate) use sector0_medical::body_pose::gait::{CRAWL_PHASE, RUN_PHASE};
-
-// A presentation-only follow-through. The simulation spring is very short,
-// so the first-person model otherwise looks idle between two captured frames.
-fn shot_follow_through(age: f32) -> f32 {
-    let t = ((age - 0.036) / 0.206).clamp(0., 1.);
-    1. - t * t * (3. - 2. * t)
-}
 
 pub use sector0_protocol::parkour::Move as ParkourActionKind;
 
@@ -277,6 +273,61 @@ pub struct InfantryControlState {
     pub med_limp_mode: u8,
     pub med_pk_suppressed: bool,
     pub med_pain_wince_deg: f32,
+    /// Signed tactical lean spring state (`-1.0` = left `Q`, `+1.0` = right `E`).
+    pub lean_01: f32,
+    pub lean_vel: f32,
+    /// Wall-clamped world-space lateral camera offset from tactical `Q`/`E` lean.
+    pub lean_offset_world: [f32; 3],
+    /// Camera roll in degrees from tactical `Q`/`E` lean (`±9°`).
+    pub lean_roll_deg: f32,
+    /// Visual-only vertical eye-shock in degrees from heavy recoil (never alters aim pitch).
+    pub camera_shock_pitch_deg: f32,
+    /// Smooth FOV zoom delta in degrees while holding breath in ADS (`0.0` -> `-2.5°`).
+    pub hold_breath_fov_delta_deg: f32,
+    /// Aggregated sway multiplier from active weapon attachments.
+    pub attach_sway_mult: f32,
+    /// Authoritative/optimistic bolt hold-open state after last round on BHO weapons.
+    pub bolt_locked_open: bool,
+    pub bolt_lock_optimistic_s: f32,
+    /// Linear XY viewmodel turn-drag from `LookLag::linear_offset()` (meters).
+    pub sway_lag_linear_m: [f32; 2],
+    /// Longitudinal movement start/stop/strafe-reversal viewmodel inertia spring.
+    pub move_inertia_z_m: f32,
+    pub move_inertia_z_vel: f32,
+    pub move_inertia_pitch_deg: f32,
+    pub move_inertia_pitch_vel: f32,
+    pub prev_horiz_speed_mps: f32,
+    pub prev_strafe_input: f32,
+    pub was_sprinting: bool,
+    /// Springy stock-to-shoulder ADS settle pulse when `ads_progress_01` finishes seating.
+    pub ads_settle_01: f32,
+    pub ads_settle_vel: f32,
+    pub ads_rustle_cd_s: f32,
+    /// Two-stage physical wall-obstruction pose & smooth damped blend weights.
+    pub obstruction_pose: ObstructionPose,
+    pub obstruction_stage2_01: f32,
+    pub obstruction_side_tuck_01: f32,
+    pub barrel_bump_cd_s: f32,
+    /// Remaining class-based sprint-out transition timer (`s`).
+    pub sprint_out_remaining_s: f32,
+    /// 60 ms crisp micro-jerk timer on empty trigger pull.
+    pub dry_fire_anim_s: Option<f32>,
+    /// Smoothly damped fire-selector lever blend (`0.0` = semi, `1.0` = auto).
+    pub fire_selector_t: f32,
+    pub fire_selector_target: f32,
+    pub fire_selector_optimistic_s: f32,
+    pub fire_selector_roll_deg: f32,
+    pub fire_selector_roll_vel: f32,
+    /// Procedural receiver tilt timer for mag-check (`J`, ~`0.90 s`).
+    pub mag_check_elapsed_s: Option<f32>,
+    /// Cooldown preventing spam of `weapon/rest_touch.ogg` on cover edge jitter.
+    pub mount_sound_cd_s: f32,
+    /// Cooldown between hot-barrel cooling ticks / rain sizzle during firing pauses.
+    pub hot_barrel_tick_cd_s: f32,
+    /// Local delayed dry 1P cues (e.g. `25–40 ms` delayed bolt clack & bolt lock).
+    pub delayed_cues: Vec<(f32, crate::audio::InterfaceCue)>,
+    /// Local delayed `PlaySoundRequest` clips (e.g. post-stow draw foley).
+    pub delayed_sound_requests: Vec<(f32, String)>,
     pub qa: QaInfantryPreview,
 }
 
@@ -393,6 +444,42 @@ impl Default for InfantryControlState {
             med_limp_mode: 0,
             med_pk_suppressed: false,
             med_pain_wince_deg: 0.0,
+            lean_01: 0.0,
+            lean_vel: 0.0,
+            lean_offset_world: [0.0; 3],
+            lean_roll_deg: 0.0,
+            camera_shock_pitch_deg: 0.0,
+            hold_breath_fov_delta_deg: 0.0,
+            attach_sway_mult: 1.0,
+            bolt_locked_open: false,
+            bolt_lock_optimistic_s: 0.0,
+            sway_lag_linear_m: [0.0, 0.0],
+            move_inertia_z_m: 0.0,
+            move_inertia_z_vel: 0.0,
+            move_inertia_pitch_deg: 0.0,
+            move_inertia_pitch_vel: 0.0,
+            prev_horiz_speed_mps: 0.0,
+            prev_strafe_input: 0.0,
+            was_sprinting: false,
+            ads_settle_01: 0.0,
+            ads_settle_vel: 0.0,
+            ads_rustle_cd_s: 0.0,
+            obstruction_pose: ObstructionPose::Clear,
+            obstruction_stage2_01: 0.0,
+            obstruction_side_tuck_01: 0.0,
+            barrel_bump_cd_s: 0.0,
+            sprint_out_remaining_s: 0.0,
+            dry_fire_anim_s: None,
+            fire_selector_t: 1.0,
+            fire_selector_target: 1.0,
+            fire_selector_optimistic_s: 0.0,
+            fire_selector_roll_deg: 0.0,
+            fire_selector_roll_vel: 0.0,
+            mag_check_elapsed_s: None,
+            mount_sound_cd_s: 0.0,
+            hot_barrel_tick_cd_s: 0.0,
+            delayed_cues: Vec::new(),
+            delayed_sound_requests: Vec::new(),
             qa: QaInfantryPreview::default(),
         }
     }
@@ -413,20 +500,153 @@ impl InfantryControlState {
         }
     }
 
-    pub(super) fn blend_carry_scaled(&mut self, action: bool, dt: f32, transition_mult: f32) {
-        let carry = if action { 0. } else { self.sprint_blend_01 };
+    /// Class-based sprint-out carry blend driven by `sprint_out_duration_s(class)` so pistols
+    /// snap out faster and heavy rifles/snipers settle out with tangible weight instead of a 20 ms snap.
+    pub(super) fn blend_carry_for_class(
+        &mut self,
+        action: bool,
+        dt: f32,
+        transition_mult: f32,
+        class: WeaponClass,
+    ) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let carry = if action { 0.0 } else { self.sprint_blend_01 };
         let scale = if transition_mult.is_finite() {
             transition_mult.clamp(0.4, 2.5)
         } else {
             1.0
         };
-        let rate = if action { 46. * scale } else { 10. * scale };
-        self.carry_sprint += (carry - self.carry_sprint) * (1. - (-rate * dt).exp());
+        let dur = (sprint_out_duration_s(class) / scale).clamp(0.10, 0.75);
+        // Reaching ~95% settle (`e^-3`) over `dur` on exit; slightly brisker on active fire/ADS interrupt.
+        let rate = if carry < self.carry_sprint {
+            if action { 3.8 / dur } else { 3.0 / dur }
+        } else {
+            2.6 / dur
+        };
+        self.carry_sprint = (self.carry_sprint
+            + (carry - self.carry_sprint) * (1.0 - (-rate * dt).exp()))
+        .clamp(0.0, 1.0);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Steps two-stage physical wall obstruction (`Retracted -> HighReady / SideTuck`) with
+    /// `dt`-independent damping. Returns `true` when first bumping into a wall threshold.
+    pub fn step_obstruction(
+        &mut self,
+        target_obstruction_01: f32,
+        up_clearance_m: f32,
+        is_compact: bool,
+        dt: f32,
+    ) -> bool {
+        if !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        let target = if target_obstruction_01.is_finite() {
+            target_obstruction_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.barrel_bump_cd_s = (self.barrel_bump_cd_s - dt).max(0.0);
+        self.obstruction_01 = (self.obstruction_01
+            + (target - self.obstruction_01) * (1.0 - (-16.0 * dt).exp()))
+        .clamp(0.0, 1.0);
+        let eff_up = if is_compact {
+            0.0
+        } else if up_clearance_m.is_finite() {
+            up_clearance_m.max(0.0)
+        } else {
+            1.0
+        };
+        let prev_pose = self.obstruction_pose;
+        let next_pose = classify_obstruction(self.obstruction_01, eff_up);
+        self.obstruction_pose = next_pose;
+        let bumped = prev_pose == ObstructionPose::Clear
+            && next_pose != ObstructionPose::Clear
+            && self.barrel_bump_cd_s <= 0.0;
+        if bumped {
+            self.barrel_bump_cd_s = 0.45;
+        }
+        let stage2_target = if matches!(
+            next_pose,
+            ObstructionPose::HighReady | ObstructionPose::SideTuck
+        ) {
+            1.0
+        } else {
+            0.0
+        };
+        let side_tuck_target = if next_pose == ObstructionPose::SideTuck {
+            1.0
+        } else {
+            0.0
+        };
+        self.obstruction_stage2_01 = (self.obstruction_stage2_01
+            + (stage2_target - self.obstruction_stage2_01) * (1.0 - (-13.0 * dt).exp()))
+        .clamp(0.0, 1.0);
+        self.obstruction_side_tuck_01 = (self.obstruction_side_tuck_01
+            + (side_tuck_target - self.obstruction_side_tuck_01) * (1.0 - (-14.0 * dt).exp()))
+        .clamp(0.0, 1.0);
+        bumped
+    }
+
+    /// Substepped damped spring for smooth tactical `Q`/`E` lean (`-1.0` left .. `+1.0` right).
+    pub fn step_lean_spring(&mut self, target_lean: f32, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let target = if target_lean.is_finite() {
+            target_lean.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut rem = dt.min(0.1);
+        let omega = 15.5_f32;
+        let zeta = 0.78_f32;
+        while rem > 0.0 {
+            let sub = rem.min(0.01);
+            let acc = -(omega * omega) * (self.lean_01 - target) - 2.0 * zeta * omega * self.lean_vel;
+            self.lean_vel += acc * sub;
+            self.lean_01 = (self.lean_01 + self.lean_vel * sub).clamp(-1.05, 1.05);
+            if !self.lean_01.is_finite() || !self.lean_vel.is_finite() {
+                self.lean_01 = 0.0;
+                self.lean_vel = 0.0;
+                break;
+            }
+            rem -= sub;
+        }
+        self.lean_01 = self.lean_01.clamp(-1.0, 1.0);
+        if target == 0.0 && self.lean_01.abs() < 1e-4 && self.lean_vel.abs() < 1e-3 {
+            self.lean_01 = 0.0;
+            self.lean_vel = 0.0;
+        }
+    }
+
+    pub fn queue_delayed_cue(&mut self, delay_s: f32, cue: crate::audio::InterfaceCue) {
+        if !delay_s.is_finite() {
+            return;
+        }
+        if self.delayed_cues.len() >= 32 {
+            self.delayed_cues.remove(0);
+        }
+        self.delayed_cues.push((delay_s.max(0.0), cue));
+    }
+
+    pub fn queue_delayed_sound(&mut self, delay_s: f32, relative_path: impl Into<String>) {
+        if !delay_s.is_finite() {
+            return;
+        }
+        if self.delayed_sound_requests.len() >= 32 {
+            self.delayed_sound_requests.remove(0);
+        }
+        self.delayed_sound_requests
+            .push((delay_s.max(0.0), relative_path.into()));
+    }
+
+    #[cfg(test)]
     pub(super) fn blend_carry(&mut self, action: bool, dt: f32) {
-        self.blend_carry_scaled(action, dt, 1.0);
+        let carry = if action { 0. } else { self.sprint_blend_01 };
+        let rate = if action { 46. } else { 10. };
+        self.carry_sprint += (carry - self.carry_sprint) * (1. - (-rate * dt).exp());
     }
 
     /// Schedules all `sound_effects` cues for `clip_name`, computing exact start offsets from
@@ -595,26 +815,199 @@ impl InfantryControlState {
         med_recoil_mult: f32,
         suppressed: bool,
     ) {
+        let stats = EffectiveWeaponStats {
+            barrel_len_m: catalog
+                .weapon_def(weapon_id)
+                .map_or(0.80, |w| w.base_barrel_len_m),
+            ergo: catalog.weapon_def(weapon_id).map_or(50.0, |w| w.base_ergo),
+            recoil_v_mult: 1.0,
+            recoil_h_mult: 1.0,
+            vel_mult: 1.0,
+            ads_time_mult: 1.0,
+            sway_mult: 1.0,
+            hipfire_spread_mult: 1.0,
+            heat_mult: 1.0,
+            reload_time_mult: 1.0,
+            flash_mult: if suppressed { 0.1 } else { 1.0 },
+            suppressed,
+        };
+        self.trigger_recoil_kick_with_stats(weapon_id, catalog, med_recoil_mult, &stats);
+    }
+
+    /// Triggers a shot recoil kick using real aggregated attachment stats from `ClientWeaponCatalog`.
+    pub fn trigger_recoil_kick_with_stats(
+        &mut self,
+        weapon_id: &str,
+        catalog: &ClientWeaponCatalog,
+        med_recoil_mult: f32,
+        stats: &EffectiveWeaponStats,
+    ) {
         let med = WeaponHandlingModifiers {
             recoil_mult: med_recoil_mult.clamp(0.5, 4.0),
             ..WeaponHandlingModifiers::default()
         };
         let rng = ((self.shot_seq.wrapping_mul(2654435761) >> 24) as f32 / 127.5) - 1.0;
+        let av = if stats.recoil_v_mult.is_finite() {
+            stats.recoil_v_mult.clamp(0.25, 2.5)
+        } else {
+            1.0
+        };
+        let ah = if stats.recoil_h_mult.is_finite() {
+            stats.recoil_h_mult.clamp(0.25, 2.5)
+        } else {
+            1.0
+        };
         if let Some(def) = catalog.weapon_def(weapon_id) {
             let imp = self
                 .recoil
-                .on_shot(def, 1.0, 1.0, self.stance, self.mounted, &med, rng);
+                .on_shot(def, av, ah, self.stance, self.mounted, &med, rng);
             self.fov_punch_deg = (self.fov_punch_deg + imp.fov_punch_deg.clamp(0.4, 2.2)).min(3.0);
         } else {
-            self.recoil.spring_z_m = (self.recoil.spring_z_m + 0.048).min(0.11);
-            self.recoil.spring_pitch_deg += 2.2;
+            self.recoil.spring_z_m = (self.recoil.spring_z_m + 0.048 * av).min(0.11);
+            self.recoil.spring_pitch_deg += 2.2 * av;
             self.fov_punch_deg = (self.fov_punch_deg + 1.2).min(3.0);
         }
-        let flash_dur = if suppressed { 0.052 } else { 0.112 };
+        self.camera_shock_pitch_deg = if self.recoil.camera_shock_pitch_deg.is_finite() {
+            self.recoil.camera_shock_pitch_deg.clamp(-6.0, 6.0)
+        } else {
+            0.0
+        };
+        let flash_dur = if stats.suppressed { 0.052 } else { 0.112 };
         self.muzzle_flash_dur_s = flash_dur;
         self.muzzle_flash_s = flash_dur;
         self.fire_anim_s = 0.0;
     }
+}
+
+/// Computes aggregated `EffectiveWeaponStats` across the base weapon and all 5 equipped attachment slots.
+#[must_use]
+pub fn compute_effective_weapon_stats(
+    weapon_id: &str,
+    equipped_attachments: &[String; 5],
+    tactical_mode: TacticalMode,
+    catalog: &ClientWeaponCatalog,
+) -> EffectiveWeaponStats {
+    let base_ergo = catalog.weapon_def(weapon_id).map_or(50.0, |w| w.base_ergo);
+    let base_barrel = catalog
+        .weapon_def(weapon_id)
+        .map_or(0.80, |w| w.base_barrel_len_m);
+
+    let mut ergo = base_ergo;
+    let mut muzzle_delta_len = 0.0_f32;
+    let mut recoil_v_mult = 1.0_f32;
+    let mut recoil_h_mult = 1.0_f32;
+    let mut vel_mult = 1.0_f32;
+    let mut ads_time_mult = 1.0_f32;
+    let mut sway_mult = 1.0_f32;
+    let mut hipfire_spread_mult = 1.0_f32;
+    let mut heat_mult = 1.0_f32;
+    let mut reload_time_mult = 1.0_f32;
+    let mut flash_mult = 1.0_f32;
+
+    for (slot_idx, att_id) in equipped_attachments.iter().enumerate() {
+        if let Some(att) = catalog.attachment_def(att_id) {
+            if att.ergo_delta.is_finite() {
+                ergo += att.ergo_delta;
+            }
+            if att.recoil_v_mult.is_finite() {
+                recoil_v_mult *= att.recoil_v_mult;
+            }
+            if att.recoil_h_mult.is_finite() {
+                recoil_h_mult *= att.recoil_h_mult;
+            }
+            if att.vel_mult.is_finite() {
+                vel_mult *= att.vel_mult;
+            }
+            if att.ads_time_mult.is_finite() {
+                ads_time_mult *= att.ads_time_mult;
+            }
+            if att.sway_mult.is_finite() {
+                sway_mult *= att.sway_mult;
+            }
+            if (slot_idx != 3 || tactical_mode.has_laser()) && att.hipfire_spread_mult.is_finite() {
+                hipfire_spread_mult *= att.hipfire_spread_mult;
+            }
+            if att.heat_mult.is_finite() {
+                heat_mult *= att.heat_mult;
+            }
+            if att.reload_time_mult.is_finite() {
+                reload_time_mult *= att.reload_time_mult;
+            }
+            if slot_idx == 1 {
+                if att.flash_mult.is_finite() {
+                    flash_mult = att.flash_mult;
+                }
+                if att.delta_length_m.is_finite() {
+                    muzzle_delta_len = att.delta_length_m;
+                }
+            }
+        }
+    }
+
+    let sanitize = |v: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { 1.0 };
+    let barrel_raw = base_barrel + muzzle_delta_len;
+    let flash_clamped = if flash_mult.is_finite() {
+        flash_mult.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    EffectiveWeaponStats {
+        barrel_len_m: if barrel_raw.is_finite() {
+            barrel_raw.max(0.20)
+        } else {
+            0.80
+        },
+        ergo: if ergo.is_finite() {
+            ergo.clamp(0.0, 100.0)
+        } else {
+            50.0
+        },
+        recoil_v_mult: sanitize(recoil_v_mult, 0.25, 2.5),
+        recoil_h_mult: sanitize(recoil_h_mult, 0.25, 2.5),
+        vel_mult: sanitize(vel_mult, 0.5, 1.5),
+        ads_time_mult: sanitize(ads_time_mult, 0.4, 2.5),
+        sway_mult: sanitize(sway_mult, 0.3, 2.5),
+        hipfire_spread_mult: sanitize(hipfire_spread_mult, 0.3, 2.5),
+        heat_mult: sanitize(heat_mult, 0.5, 3.0),
+        reload_time_mult: sanitize(reload_time_mult, 0.5, 2.5),
+        flash_mult: flash_clamped,
+        suppressed: flash_clamped < 0.30,
+    }
+}
+
+/// Computes effective ADS transition duration (seconds) incorporating optic/grip `ads_time_mult`,
+/// attachment `ergo_delta`, limb-injury speed multiplier, and weapon handling feel.
+#[must_use]
+pub fn compute_ads_duration_s(
+    weapon_id: &str,
+    stats: &EffectiveWeaponStats,
+    catalog: &ClientWeaponCatalog,
+    arm_ads_mult: f32,
+    pose_transition_mult: f32,
+) -> f32 {
+    let base_ergo = catalog.weapon_def(weapon_id).map_or(50.0, |w| w.base_ergo);
+    let ergo_delta = if stats.ergo.is_finite() {
+        stats.ergo - base_ergo
+    } else {
+        0.0
+    };
+    let ergo_ads_mult = (1.0 - ergo_delta * 0.008).clamp(0.70, 1.45);
+    let ads_mult = if stats.ads_time_mult.is_finite() {
+        stats.ads_time_mult.clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    let arm = if arm_ads_mult.is_finite() {
+        arm_ads_mult.clamp(0.35, 1.0)
+    } else {
+        1.0
+    };
+    let feel = if pose_transition_mult.is_finite() {
+        pose_transition_mult.clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    ((0.22 * ads_mult * ergo_ads_mult).clamp(0.10, 0.75) / (arm * feel)).clamp(0.08, 1.25)
 }
 
 /// Verbal Tarkov-style mag-check description (no exact round count).
@@ -816,13 +1209,39 @@ pub fn compute_viewmodel_pose(
     // Match Java WeaponWorldRenderer: ADS damps locomotion smoothly without freezing the weapon dead
     // while moving, because LiveScopeProjection pixel-locks the 3D scope eyepiece & reticle every frame.
     let sway_inj = ctrl.med_aim_sway_mult.clamp(1.0, 4.0);
+    let attach_sway = if ctrl.attach_sway_mult.is_finite() {
+        ctrl.attach_sway_mult.clamp(0.3, 2.5)
+    } else {
+        1.0
+    };
+    let mount_sway = if ctrl.mounted { MOUNTED_SWAY_MULT } else { 1.0 };
     let breath_mult = if ctrl.hold_breath_active { 0.18 } else { 1.0 }
         * (1.0 - ads_t * if magnified_optic { 0.86 } else { 0.72 })
-        * sway_inj;
+        * sway_inj
+        * attach_sway
+        * mount_sway;
     let bx = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.22).sin() * 0.0032 * breath_mult;
     let by = (ctrl.breath_phase_s * std::f32::consts::TAU * 0.11).cos() * 0.0042 * breath_mult;
     pos.x += bx;
     pos.y += by;
+    // Wire RecoilSolverState's Lissajous breath_sway_deg into ADS sight sway (automatically
+    // damped to 0.18x while holding breath and amplified to 1.65x when exhausted).
+    let breath_x = if ctrl.recoil.breath_sway_deg[0].is_finite() {
+        ctrl.recoil.breath_sway_deg[0].clamp(-1.5, 1.5)
+    } else {
+        0.0
+    };
+    let breath_y = if ctrl.recoil.breath_sway_deg[1].is_finite() {
+        ctrl.recoil.breath_sway_deg[1].clamp(-1.5, 1.5)
+    } else {
+        0.0
+    };
+    if ads_t > 0.01 && (breath_x.abs() > 1e-5 || breath_y.abs() > 1e-5) {
+        let ads_breath_scale =
+            ads_t * sway_inj * attach_sway * mount_sway * if magnified_optic { 0.85 } else { 1.0 };
+        rot.y += breath_x * ads_breath_scale;
+        rot.x += breath_y * ads_breath_scale;
+    }
 
     // Broken/blacked-out arm sag, cant, and pain tremor (matching Java WeaponProceduralPhysics.stepPhysioAim).
     let arm_count = ctrl.med_impaired_arm_flags.count_ones() as f32;
@@ -851,12 +1270,46 @@ pub fn compute_viewmodel_pose(
     }
 
     let sway_ads_keep = if magnified_optic { 0.45 } else { 0.68 };
-    let sway_scale = (1.0 - ads_t * (1.0 - sway_ads_keep)) * (1.0 + (sway_inj - 1.0) * 0.35);
+    let sway_scale = (1.0 - ads_t * (1.0 - sway_ads_keep))
+        * (1.0 + (sway_inj - 1.0) * 0.35)
+        * attach_sway
+        * mount_sway;
     // Minecraft yaw/pitch are right/down positive. The camera-space
     // mesh faces -Z, so convert both axes before applying the lag.
     rot.y -= ctrl.sway_lag_yaw_deg * sway_scale;
     rot.x -= ctrl.sway_lag_pitch_deg * sway_scale;
     rot.z += ctrl.sway_lag_roll_deg * sway_scale * (1.0 - ads_t * 0.35);
+    // Linear XY turn-drag from `LookLag::linear_offset()`, attenuated gently in ADS.
+    let lin_ads_keep = if magnified_optic { 0.22 } else { 0.42 };
+    let lin_scale = (1.0 - ads_t * (1.0 - lin_ads_keep)) * attach_sway * mount_sway;
+    let lin_x = if ctrl.sway_lag_linear_m[0].is_finite() {
+        ctrl.sway_lag_linear_m[0].clamp(-0.04, 0.04)
+    } else {
+        0.0
+    };
+    let lin_y = if ctrl.sway_lag_linear_m[1].is_finite() {
+        ctrl.sway_lag_linear_m[1].clamp(-0.04, 0.04)
+    } else {
+        0.0
+    };
+    pos.x += lin_x * lin_scale;
+    pos.y += lin_y * lin_scale;
+    // Longitudinal Z/pitch start/stop sprint & strafe-reversal movement inertia.
+    let move_inertia_keep = 1.0 - ads_t * if magnified_optic { 0.72 } else { 0.48 };
+    if ctrl.move_inertia_z_m.is_finite() && ctrl.move_inertia_z_m.abs() > 1e-5 {
+        pos.z += ctrl.move_inertia_z_m.clamp(-0.028, 0.028) * move_inertia_keep;
+    }
+    if ctrl.move_inertia_pitch_deg.is_finite() && ctrl.move_inertia_pitch_deg.abs() > 1e-4 {
+        rot.x += ctrl.move_inertia_pitch_deg.clamp(-2.8, 2.8) * move_inertia_keep;
+    }
+    // Springy ADS shoulder-seating settle pulse when stock seats into the shoulder pocket.
+    if ctrl.ads_settle_01.is_finite() && ctrl.ads_settle_01.abs() > 1e-4 {
+        let settle = ctrl.ads_settle_01.clamp(-0.6, 1.0);
+        pos.z += settle * 0.0085;
+        pos.y -= settle * 0.0025;
+        rot.x -= settle * 0.55;
+        rot.z += settle * 0.75;
+    }
     // Strafe roll lean + weighty jump/fall/landing lag (retained cleanly in ADS!).
     let strafe_keep = 1.0 - ads_t * if magnified_optic { 0.58 } else { 0.35 };
     let vert_keep = 1.0 - ads_t * if magnified_optic { 0.62 } else { 0.52 };
@@ -974,43 +1427,64 @@ pub fn compute_viewmodel_pose(
         rot += Vec3::new(-35., -14., 14.) * amount;
     }
 
-    // Wall obstruction smooth Z-retraction matching Java WeaponWorldRenderer.
-    if ctrl.obstruction_01 > 0.005 {
+    // Two-stage physical wall obstruction (`Retracted -> HighReady / SideTuck`) with smooth damping.
+    if ctrl.obstruction_01 > 0.005 || ctrl.obstruction_stage2_01 > 0.005 {
         let raw = ctrl.obstruction_01.clamp(0.0, 1.0);
         let ob = raw * raw * (3.0 - 2.0 * raw);
-        pos.z += ob * 0.16;
-        rot.x += ob * 4.0;
-        rot.z -= ob * 3.5;
+        pos.z += ob * 0.13;
+        rot.x += ob * 3.5;
+        rot.z -= ob * 3.0;
+
+        let s2_raw = ctrl.obstruction_stage2_01.clamp(0.0, 1.0);
+        if s2_raw > 0.001 {
+            let s2 = s2_raw * s2_raw * (3.0 - 2.0 * s2_raw);
+            let tuck = ctrl.obstruction_side_tuck_01.clamp(0.0, 1.0);
+            let high_pos = Vec3::new(-0.045, 0.038, 0.065);
+            let high_rot = Vec3::new(38.0, 14.0, -16.0);
+            let side_pos = Vec3::new(-0.075, -0.048, 0.055);
+            let side_rot = Vec3::new(-12.0, 44.0, 24.0);
+            pos += high_pos.lerp(side_pos, tuck) * s2;
+            rot += high_rot.lerp(side_rot, tuck) * s2;
+        }
+    }
+
+    // Tactical `Q`/`E` lean counter-cant (keeps weapon level & tucked into corner peeks).
+    if ctrl.lean_01.is_finite() && ctrl.lean_01.abs() > 1e-4 {
+        let lean = ctrl.lean_01.clamp(-1.0, 1.0);
+        let ads_cant = if magnified_optic { 1.2 } else { 2.5 };
+        let cant_deg = 5.5 * (1.0 - ads_t) + ads_cant * ads_t;
+        rot.z += lean * cant_deg;
+        pos.x += lean * 0.015 * (1.0 - ads_t * 0.72);
+        pos.y -= lean.abs() * 0.008 * (1.0 - ads_t * 0.75);
+    }
+
+    // Tactile micro-animations: dry-fire 60 ms jerk & fire-selector counter-roll impulse.
+    if let Some(df) = ctrl.dry_fire_anim_s
+        && df.is_finite()
+        && (0.0..0.060).contains(&df)
+    {
+        let env = ((df / 0.060).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+        let keep = 1.0 - ads_t * 0.45;
+        pos.z += 0.0045 * env * keep;
+        rot.x -= 0.75 * env * keep;
+        rot.z += 1.15 * env * (1.0 - ads_t * 0.40);
+    }
+    if ctrl.fire_selector_roll_deg.is_finite() && ctrl.fire_selector_roll_deg.abs() > 1e-4 {
+        rot.z += ctrl.fire_selector_roll_deg.clamp(-4.5, 4.5) * (1.0 - ads_t * 0.50);
     }
 
     // Layer 3: Live 3D recoil spring kickback into shoulder + lively horizontal yaw/roll/chatter.
-    // Applied AFTER locomotion damping so firing in ADS stays visceral and never climbs a flat vertical rail.
-    // Weapons with an explicit `VisualRecoilProfile` (shotguns) use the shaped single-impulse envelope
-    // directly without the rifle `shot_follow_through` floor override.
+    // Driven directly by `RecoilSolverState` (no muting `shot_follow_through` floor clamp) so recoil
+    // kick and underdamped shoulder return breathe naturally.
     let shaped_recoil = ctrl.recoil.suppresses_clip_recoil() || catalog.suppresses_clip_recoil(weapon_id);
-    let follow = if shaped_recoil {
-        0.0
-    } else {
-        shot_follow_through(ctrl.fire_anim_s * feel.post_action_return_mult.clamp(0.5, 2.0))
-    };
-    let spring_z = if shaped_recoil {
-        (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m()).clamp(-0.02, 0.145)
-    } else {
-        (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m())
-            .clamp(0.0, 0.105)
-            .max(0.036 * follow)
-    };
+    let spring_z = (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m()).clamp(-0.025, 0.145);
     let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
     let pitch_ads_keep = if magnified_optic { 0.30 } else { 0.42 };
     let lat_ads_keep = if magnified_optic { 0.30 } else { 0.62 };
     pos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
     pos.x += ctrl.recoil.spring_x_m * (1.0 - ads_t * (1.0 - lat_ads_keep));
     pos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
-    let pitch_lift = if shaped_recoil {
-        ctrl.recoil.spring_pitch_deg
-    } else {
-        ctrl.recoil.spring_pitch_deg.max(2.3 * follow)
-    };
+    let pitch_lift = ctrl.recoil.spring_pitch_deg;
     rot.x += pitch_lift * (1.0 - ads_t * (1.0 - pitch_ads_keep));
     rot.y += (ctrl.recoil.spring_yaw_deg + ctrl.recoil.bolt_vibe_yaw_deg())
         * (1.0 - ads_t * (1.0 - lat_ads_keep));
@@ -1085,6 +1559,19 @@ pub fn compute_viewmodel_pose(
         let s = ((melee / 0.38).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
         pos += Vec3::new(-0.08, 0.02, -0.18) * s;
         rot += Vec3::new(-10.0, 26.0, -28.0) * s;
+    }
+    // Mag-check (`J`): procedural receiver tilt left-up over ~0.90 s so player peeks at mag well.
+    if let Some(mc) = ctrl.mag_check_elapsed_s
+        && !reloading_active
+        && mc.is_finite()
+        && (0.0..0.90).contains(&mc)
+    {
+        let up = (mc / 0.22).clamp(0.0, 1.0);
+        let dn = ((0.90 - mc) / 0.26).clamp(0.0, 1.0);
+        let smooth = |v: f32| v * v * (3.0 - 2.0 * v);
+        let env = smooth(up) * smooth(dn) * (1.0 - ads_t * 0.75);
+        pos += Vec3::new(-0.042, 0.048, 0.036) * env;
+        rot += Vec3::new(14.0, 18.0, -32.0) * env;
     }
 
     // Near-plane safety clamp so receiver and rear optic eyepiece never clip near plane (-0.03 m)
@@ -1163,6 +1650,10 @@ pub fn compute_viewmodel_pose(
 
     // Crisp bolt & charging handle blowback (+2.9 u = 0.0906 m peak, snappy return over 0.09 s).
     // Manual bolt-action rifles (AWM-338) NEVER auto-reciprocate on trigger pull — bolt_cycle drives their bolt!
+    // Weapons with bolt hold-open keep the bolt carrier / slide locked rearward (0.088 m) while empty.
+    let has_bolt_hold_open = catalog
+        .weapon_def(weapon_id)
+        .is_some_and(|w| w.has_bolt_hold_open);
     let bolt_kick_m = if is_bolt_action {
         0.0
     } else {
@@ -1176,7 +1667,12 @@ pub fn compute_viewmodel_pose(
         } else {
             0.0
         };
-        ((2.9 / 32.0) * bolt_pulse).max((spring_z * 0.72).clamp(0.0, 0.085))
+        let cycle_kick = ((2.9 / 32.0) * bolt_pulse).max((spring_z * 0.72).clamp(0.0, 0.085));
+        if ctrl.bolt_locked_open && has_bolt_hold_open && !reloading_active {
+            cycle_kick.max(0.088)
+        } else {
+            cycle_kick
+        }
     };
 
     if let Some(roll) = ctrl.roll {
@@ -1215,6 +1711,7 @@ pub fn compute_viewmodel_pose(
             time_s: anim_time_s,
             bolt_kick_m,
             fire_mode_auto: true,
+            fire_selector_t: Some(ctrl.fire_selector_t.clamp(0.0, 1.0)),
             has_optic: !optic_id.is_empty(),
             reload_cycle_index: reload_cycle,
             loop_variation_amp: catalog.loop_variation_amp(weapon_id),
@@ -1558,13 +2055,29 @@ mod tests {
         let mut ctrl = InfantryControlState::default();
         let pose = |c: &InfantryControlState| compute_viewmodel_pose("ak12_2023", "", 0, c, &cat);
         let idle = pose(&ctrl);
-        ctrl.fire_anim_s = 0.11;
+        ctrl.trigger_recoil_kick("ak12_2023", &cat, 1.0);
+        ctrl.recoil.step(0.016, false, false, false, false);
+        ctrl.fire_anim_s = 0.016;
         let lift = pose(&ctrl);
         assert!(lift.rot_deg.x - idle.rot_deg.x > 1.5);
         assert!(lift.pos_m.z - idle.pos_m.z > 0.015);
-        ctrl.fire_anim_s = 0.28;
-        assert_eq!(pose(&ctrl).rot_deg, idle.rot_deg);
-        assert_eq!(pose(&ctrl).pos_m, idle.pos_m);
+        for _ in 0..45 {
+            ctrl.recoil.step(0.016, false, false, false, false);
+        }
+        ctrl.fire_anim_s = 0.75;
+        let settled = pose(&ctrl);
+        assert!(
+            settled.rot_deg.distance(idle.rot_deg) < 0.05,
+            "spring should settle back to rest: settled={:?} idle={:?}",
+            settled.rot_deg,
+            idle.rot_deg
+        );
+        assert!(
+            settled.pos_m.distance(idle.pos_m) < 0.002,
+            "position should settle back to rest: settled={:?} idle={:?}",
+            settled.pos_m,
+            idle.pos_m
+        );
     }
 
     #[test]
@@ -2239,5 +2752,211 @@ mod tests {
                 assert_ne!(slot_poses[i], slot_poses[j], "slots {i} and {j} must frame distinctly");
             }
         }
+    }
+
+    #[test]
+    fn attachment_stats_propagate_into_recoil_and_ads_duration() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let bare = [String::new(), String::new(), String::new(), String::new(), String::new()];
+        let modded = [
+            "optic_acog_ta31".to_owned(),
+            "muzzle_ak12_suppressor".to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        let bare_stats = compute_effective_weapon_stats("ak12_2023", &bare, TacticalMode::Off, &cat);
+        let mod_stats =
+            compute_effective_weapon_stats("ak12_2023", &modded, TacticalMode::Off, &cat);
+        assert!(mod_stats.recoil_v_mult < bare_stats.recoil_v_mult);
+        assert!(mod_stats.ergo < bare_stats.ergo);
+        assert!(mod_stats.suppressed && !bare_stats.suppressed);
+
+        let ads_bare = compute_ads_duration_s("ak12_2023", &bare_stats, &cat, 1.0, 1.0);
+        let ads_mod = compute_ads_duration_s("ak12_2023", &mod_stats, &cat, 1.0, 1.0);
+        assert!(
+            ads_mod > ads_bare + 0.04,
+            "ACOG + suppressor ergo penalty must slow ADS duration: bare={ads_bare:.3} mod={ads_mod:.3}"
+        );
+
+        let mut c_bare = InfantryControlState::default();
+        let mut c_mod = InfantryControlState::default();
+        c_bare.trigger_recoil_kick_with_stats("ak12_2023", &cat, 1.0, &bare_stats);
+        c_mod.trigger_recoil_kick_with_stats("ak12_2023", &cat, 1.0, &mod_stats);
+        assert!(
+            c_mod.recoil.camera_pitch_deg < c_bare.recoil.camera_pitch_deg * 0.95,
+            "suppressor recoil_v_mult must reduce shot kick: bare={} mod={}",
+            c_bare.recoil.camera_pitch_deg,
+            c_mod.recoil.camera_pitch_deg
+        );
+    }
+
+    #[test]
+    fn bolt_kick_holds_open_when_bolt_locked_open_on_bho_rifles() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut m4 = InfantryControlState {
+            bolt_locked_open: true,
+            fire_anim_s: 1.0,
+            ..Default::default()
+        };
+        let locked_pose = compute_viewmodel_pose("m4a1_block2", "", 0, &m4, &cat);
+        assert!(
+            locked_pose.bolt_kick_m >= 0.088 && locked_pose.anim.bolt_kick_m >= 0.088,
+            "M4A1 with has_bolt_hold_open must hold bolt rearward at 0.088 m: {}",
+            locked_pose.bolt_kick_m
+        );
+        // During dry reload, reload clip owns bolt motion.
+        let reload_pose = compute_viewmodel_pose("m4a1_block2", "", RELOAD_PHASE_DRY, &m4, &cat);
+        assert!(reload_pose.bolt_kick_m < 0.01);
+
+        // AK-12 (`has_bolt_hold_open == false`) does not hold bolt open when empty.
+        let ak_pose = compute_viewmodel_pose("ak12_2023", "", 0, &m4, &cat);
+        assert_eq!(ak_pose.bolt_kick_m, 0.0);
+
+        m4.bolt_locked_open = false;
+        let closed_pose = compute_viewmodel_pose("m4a1_block2", "", 0, &m4, &cat);
+        assert_eq!(closed_pose.bolt_kick_m, 0.0);
+    }
+
+    #[test]
+    fn two_stage_obstruction_transitions_high_ready_and_side_tuck_smoothly() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let idle_rifle =
+            compute_viewmodel_pose("ak12_2023", "", 0, &InfantryControlState::default(), &cat);
+
+        // Stage 1: Retracted (obstruction <= 0.40) bumps once and retracts without entering Stage 2.
+        let mut rifle = InfantryControlState::default();
+        let mut bumps = 0u32;
+        for _ in 0..20 {
+            if rifle.step_obstruction(0.32, 1.2, false, 0.016) {
+                bumps += 1;
+            }
+        }
+        assert_eq!(bumps, 1, "barrel bump must trigger once on initial wall touch");
+        assert_eq!(rifle.obstruction_pose, ObstructionPose::Retracted);
+        assert!(rifle.obstruction_stage2_01 < 0.05);
+
+        // Stage 2 (HighReady): obstruction > 0.40 with >= 0.45 m overhead clearance raises barrel sharply.
+        for _ in 0..35 {
+            rifle.step_obstruction(0.85, 1.2, false, 0.016);
+        }
+        assert_eq!(rifle.obstruction_pose, ObstructionPose::HighReady);
+        assert!(rifle.obstruction_stage2_01 > 0.85);
+        assert!(rifle.obstruction_side_tuck_01 < 0.15);
+        let high_ready = compute_viewmodel_pose("ak12_2023", "", 0, &rifle, &cat);
+        assert!(
+            high_ready.rot_deg.x > idle_rifle.rot_deg.x + 25.0,
+            "HighReady must raise muzzle pitch: {:?}",
+            high_ready.rot_deg
+        );
+
+        // Stage 2 (SideTuck): compact/pistol or low ceiling tucks weapon sideways.
+        let mut pistol = InfantryControlState::default();
+        let idle_pistol = compute_viewmodel_pose("glock17", "", 0, &pistol, &cat);
+        for _ in 0..35 {
+            pistol.step_obstruction(0.85, 1.2, true, 0.016);
+        }
+        assert_eq!(pistol.obstruction_pose, ObstructionPose::SideTuck);
+        assert!(pistol.obstruction_stage2_01 > 0.85);
+        assert!(pistol.obstruction_side_tuck_01 > 0.85);
+        let side_tuck = compute_viewmodel_pose("glock17", "", 0, &pistol, &cat);
+        assert!(
+            side_tuck.rot_deg.y > idle_pistol.rot_deg.y + 25.0,
+            "SideTuck must yaw weapon sideways: {:?}",
+            side_tuck.rot_deg
+        );
+    }
+
+    #[test]
+    fn lean_spring_and_viewmodel_counter_cant_are_symmetric_and_smooth() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut left = InfantryControlState::default();
+        let mut right = InfantryControlState::default();
+        for _ in 0..30 {
+            left.step_lean_spring(-1.0, 0.016);
+            right.step_lean_spring(1.0, 0.016);
+        }
+        assert!(left.lean_01 < -0.85 && right.lean_01 > 0.85);
+        assert!((left.lean_01 + right.lean_01).abs() < 1e-4);
+
+        let idle = compute_viewmodel_pose("ak12_2023", "", 0, &InfantryControlState::default(), &cat);
+        let p_left = compute_viewmodel_pose("ak12_2023", "", 0, &left, &cat);
+        let p_right = compute_viewmodel_pose("ak12_2023", "", 0, &right, &cat);
+        assert!(p_right.rot_deg.z > idle.rot_deg.z + 3.0);
+        assert!(p_left.rot_deg.z < idle.rot_deg.z - 3.0);
+        assert!(((p_right.rot_deg.z - idle.rot_deg.z) + (p_left.rot_deg.z - idle.rot_deg.z)).abs() < 0.05);
+    }
+
+    #[test]
+    fn breath_sway_deg_drives_ads_sway_and_damps_on_hold_breath() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut free = InfantryControlState {
+            ads_progress_01: 1.0,
+            ..Default::default()
+        };
+        let mut held = InfantryControlState {
+            ads_progress_01: 1.0,
+            hold_breath_active: true,
+            ..Default::default()
+        };
+        let rest = compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &free, &cat);
+        for _ in 0..60 {
+            free.recoil.step(0.02, true, false, false, false);
+            held.recoil.step(0.02, true, true, false, false);
+        }
+        assert!(free.recoil.breath_sway_deg[0].abs() > 0.05);
+        let p_free = compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &free, &cat);
+        let p_held = compute_viewmodel_pose("awm_338", "optic_pm2_8x", 0, &held, &cat);
+        let delta_free = (p_free.rot_deg - rest.rot_deg).length();
+        let delta_held = (p_held.rot_deg - rest.rot_deg).length();
+        assert!(
+            delta_free > 0.05 && delta_held < delta_free * 0.35,
+            "hold-breath must strongly damp breath_sway_deg in ADS: free={delta_free:.4} held={delta_held:.4}"
+        );
+    }
+
+    #[test]
+    fn tactile_micro_animations_and_class_sprint_out_behave_distinctly() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let idle = compute_viewmodel_pose("ak12_2023", "", 0, &InfantryControlState::default(), &cat);
+
+        // Dry-fire micro-jerk + selector lever blend + mag-check receiver tilt.
+        let dry = InfantryControlState {
+            dry_fire_anim_s: Some(0.03),
+            fire_selector_t: 0.42,
+            ..Default::default()
+        };
+        let p_dry = compute_viewmodel_pose("ak12_2023", "", 0, &dry, &cat);
+        assert!(p_dry.rot_deg.distance(idle.rot_deg) > 0.5);
+        assert_eq!(p_dry.anim.fire_selector_t, Some(0.42));
+
+        let mc = InfantryControlState {
+            mag_check_elapsed_s: Some(0.40),
+            ..Default::default()
+        };
+        let p_mc = compute_viewmodel_pose("ak12_2023", "", 0, &mc, &cat);
+        assert!(p_mc.rot_deg.z < idle.rot_deg.z - 20.0);
+
+        // Class-based sprint-out: pistol exits sprint carry noticeably faster than sniper.
+        let mut pistol = InfantryControlState {
+            sprint_blend_01: 0.0,
+            carry_sprint: 1.0,
+            ..Default::default()
+        };
+        let mut sniper = InfantryControlState {
+            sprint_blend_01: 0.0,
+            carry_sprint: 1.0,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            pistol.blend_carry_for_class(false, 0.016, 1.0, WeaponClass::Pistol);
+            sniper.blend_carry_for_class(false, 0.016, 1.0, WeaponClass::Sniper);
+        }
+        assert!(
+            pistol.carry_sprint < sniper.carry_sprint - 0.05,
+            "pistol must exit sprint carry faster than sniper: pistol={} sniper={}",
+            pistol.carry_sprint,
+            sniper.carry_sprint
+        );
     }
 }

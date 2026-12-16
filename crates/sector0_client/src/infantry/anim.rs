@@ -73,6 +73,8 @@ pub struct WeaponAnimPlayback {
     pub time_s: f32,
     pub bolt_kick_m: f32,
     pub fire_mode_auto: bool,
+    /// Optional smooth fire-selector lever blend (`0.0` = semi, `1.0` = auto); falls back to `fire_mode_auto` when `None`.
+    pub fire_selector_t: Option<f32>,
     pub has_optic: bool,
     /// Repeat counter for `ReloadLoop` (drives subtle per-shell variation).
     pub reload_cycle_index: u8,
@@ -575,7 +577,7 @@ fn eval_bone_rec(
         let u = (sample_t / duration).clamp(0.0, 1.0);
         let env = (u * std::f32::consts::PI).sin().powi(2);
         let amp = playback.loop_variation_amp.clamp(0.0, 0.25) * env;
-        let seed = (f32::from(playback.reload_cycle_index) + 1.0) * 1.618_034;
+        let seed = (f32::from(playback.reload_cycle_index) + 1.0) * (0.5 * (1.0 + 5.0_f32.sqrt()));
         let a = (seed * 2.3).sin();
         let b = (seed * 3.7).cos();
         match bone.name.as_str() {
@@ -596,16 +598,26 @@ fn eval_bone_rec(
         }
     }
 
-    // Procedural bolt carrier & charging handle blowback (+Z rearward) overlaid on top of clip.
+    // Procedural bolt carrier, charging handle & pistol slide blowback (+Z rearward) overlaid on top
+    // of clip (also holds bolt/slide locked rearward on empty magazines during Idle/ADS).
     if matches!(
         bone.name.as_str(),
         "bolt_carrier" | "charging_handle" | "slide"
-    ) {
+    ) && playback.bolt_kick_m.is_finite()
+        && playback.bolt_kick_m > 0.0
+    {
         pos_m.z += playback.bolt_kick_m;
     }
-    // Live fire-selector lever angle (auto vs semi).
-    if bone.name == "fire_selector" && playback.fire_mode_auto {
-        anim_rot *= Quat::from_rotation_x(18.0_f32.to_radians());
+    // Live fire-selector lever angle (smooth 0..1 interpolation between semi and auto).
+    if bone.name == "fire_selector" {
+        let sel_t = playback
+            .fire_selector_t
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(if playback.fire_mode_auto { 1.0 } else { 0.0 });
+        if sel_t > 1e-4 {
+            anim_rot *= Quat::from_rotation_x((18.0 * sel_t).to_radians());
+        }
     }
 
     let pivot = bone.pivot_m;
@@ -715,5 +727,111 @@ mod tests {
             },
         );
         assert_eq!(settled[mag_idx], settled[baked.bone_by_name["weapon_body"]]);
+    }
+
+    #[test]
+    fn fire_selector_t_smoothly_interpolates_angle_and_falls_back_to_fire_mode_auto() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets");
+        let geo_raw = std::fs::read_to_string(
+            root.join("weapons")
+                .join("ak12_2023")
+                .join("ak12_2023.geo.json"),
+        )
+        .expect("read ak12 geo");
+        let model = sector0_data::geo::parse_geo_json(&geo_raw).expect("parse ak12 geo");
+        let baked = crate::geo_mesh::bake_geo_model(&model, 32.0);
+        let anims = WeaponAnimSet::default();
+        let sel_idx = baked.bone_by_name["fire_selector"];
+
+        let eval = |fire_mode_auto: bool, fire_selector_t: Option<f32>| {
+            evaluate_weapon_bones(
+                &baked,
+                &anims,
+                WeaponAnimPlayback {
+                    clip: ActiveWeaponClip::Idle,
+                    fire_mode_auto,
+                    fire_selector_t,
+                    ..Default::default()
+                },
+            )[sel_idx]
+        };
+
+        let semi_fallback = eval(false, None);
+        let auto_fallback = eval(true, None);
+        let t0 = eval(true, Some(0.0));
+        let t_mid = eval(false, Some(0.5));
+        let t1 = eval(false, Some(1.0));
+        let t_neg = eval(true, Some(-0.5));
+        let t_over = eval(false, Some(1.8));
+        let t_nan = eval(true, Some(f32::NAN));
+
+        assert!(semi_fallback.abs_diff_eq(t0, 1e-5));
+        assert!(auto_fallback.abs_diff_eq(t1, 1e-5));
+        assert!(t_neg.abs_diff_eq(t0, 1e-5));
+        assert!(t_over.abs_diff_eq(t1, 1e-5));
+        assert!(t_nan.abs_diff_eq(auto_fallback, 1e-5));
+
+        let q0 = Quat::from_mat4(&t0);
+        let q_mid = Quat::from_mat4(&t_mid);
+        let q1 = Quat::from_mat4(&t1);
+        assert!(
+            (q0.angle_between(q_mid) - 9.0_f32.to_radians()).abs() < 1e-4,
+            "t=0.5 must rotate fire_selector by 9 deg, got {} deg",
+            q0.angle_between(q_mid).to_degrees()
+        );
+        assert!(
+            (q0.angle_between(q1) - 18.0_f32.to_radians()).abs() < 1e-4,
+            "t=1.0 must rotate fire_selector by 18 deg, got {} deg",
+            q0.angle_between(q1).to_degrees()
+        );
+    }
+
+    #[test]
+    fn bolt_and_charging_handle_hold_rearward_when_locked_open_in_idle() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets");
+        let geo_raw = std::fs::read_to_string(
+            root.join("weapons")
+                .join("ak12_2023")
+                .join("ak12_2023.geo.json"),
+        )
+        .expect("read ak12 geo");
+        let model = sector0_data::geo::parse_geo_json(&geo_raw).expect("parse ak12 geo");
+        let baked = crate::geo_mesh::bake_geo_model(&model, 32.0);
+        let anims = load_weapon_animation_set(&root, "ak12_2023");
+
+        let closed = evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::Idle,
+                time_s: 0.25,
+                bolt_kick_m: 0.0,
+                ..Default::default()
+            },
+        );
+        let locked = evaluate_weapon_bones(
+            &baked,
+            &anims,
+            WeaponAnimPlayback {
+                clip: ActiveWeaponClip::Idle,
+                time_s: 0.25,
+                bolt_kick_m: 0.068,
+                ..Default::default()
+            },
+        );
+        for bone in ["bolt_carrier", "charging_handle"] {
+            let idx = baked.bone_by_name[bone];
+            let delta = locked[idx].w_axis.truncate() - closed[idx].w_axis.truncate();
+            assert!(
+                (delta.length() - 0.068).abs() < 1e-4 && delta.z > 0.06,
+                "{bone} must hold rearward +Z when locked open during Idle: delta={delta:?}"
+            );
+        }
     }
 }

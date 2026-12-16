@@ -19,6 +19,54 @@ use std::time::{Duration, Instant};
 
 const TAP_LIMIT: usize = 3;
 const RADIUS: f64 = 24.;
+/// Base room reflection/reverb send level for 1P weapon handling foley (`-9 dB` ≈ `0.355` linear).
+pub(super) const WEAPON_FOLEY_SEND_DB: f32 = -9.0;
+const WEAPON_FOLEY_SEND_GAIN: f32 = 0.354_813_4; // 10^(-9 / 20)
+
+/// Computes the linear send gain into the room reflections bus for 1P weapon handling foley:
+/// `-9 dB` (`~0.355`) at full enclosure (`1.0`), smoothly scaled by enclosure, and strictly `0.0` outdoors.
+#[must_use]
+pub(super) fn weapon_foley_reverb_send_gain(enclosure_01: f32) -> f32 {
+    if !enclosure_01.is_finite() || enclosure_01 <= 0.0 {
+        return 0.0;
+    }
+    WEAPON_FOLEY_SEND_GAIN * enclosure_01.clamp(0.0, 1.0)
+}
+
+#[must_use]
+fn weapon_foley_reverb_send_db(enclosure_01: f32) -> Decibels {
+    let gain = weapon_foley_reverb_send_gain(enclosure_01);
+    if gain <= 0.0005 {
+        Decibels::SILENCE
+    } else {
+        Decibels(super::linear_gain_to_db(gain).min(WEAPON_FOLEY_SEND_DB))
+    }
+}
+
+/// Returns `true` for 1P weapon handling foley under `weapon/` (reloads, bolt/slide clacks,
+/// dry fire, draw/put-away, mag checks, barrel bumps, mount touches, selector/tactical switches)
+/// while keeping UI/inventory clicks, head-mounted electronics, gunshots, tails, and impacts dry.
+#[must_use]
+pub(super) fn is_weapon_handling_foley(path: &str) -> bool {
+    let p = path.trim_start_matches(['/', '\\']);
+    let Some(rest) = p.strip_prefix("weapon/") else {
+        return false;
+    };
+    !(rest.starts_with("attach_")
+        || rest.starts_with("nvg_")
+        || rest.starts_with("impact_")
+        || rest.starts_with("ricochet_")
+        || rest.starts_with("bullet_")
+        || rest.starts_with("shot_tail_")
+        || rest.starts_with("casing_")
+        || rest == "ammo_box_open.ogg"
+        || rest == "head_pop.ogg"
+        || rest.contains("_shot_")
+        || rest.contains("_silence_")
+        || rest.contains("_sil_")
+        || rest.contains("ui_")
+        || rest.ends_with("_ui.ogg"))
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Reflection {
@@ -198,6 +246,7 @@ impl Cache {
 pub(super) struct Bus {
     track: SendTrackHandle,
     movement: TrackHandle,
+    weapon_foley: TrackHandle,
     writer: CommandWriter<Room>,
     time: CommandReader<f32>,
     last_us: f32,
@@ -235,9 +284,13 @@ impl Bus {
         let movement = manager
             .add_sub_track(TrackBuilder::new().with_send(&track, Decibels(-5.)))
             .map_err(|e| e.to_string())?;
+        let weapon_foley = manager
+            .add_sub_track(TrackBuilder::new().with_send(&track, Decibels::SILENCE))
+            .map_err(|e| e.to_string())?;
         Ok(Self {
             track,
             movement,
+            weapon_foley,
             writer,
             time,
             last_us: 0.,
@@ -257,6 +310,20 @@ impl Bus {
                 f64::from(room.feedback),
                 Tween {
                     duration: Duration::from_millis(150),
+                    ..Default::default()
+                },
+            );
+        }
+        if self
+            .current
+            .is_none_or(|old| (old.openness - room.openness).abs() > 1e-4)
+        {
+            let enclosure = (1.0 - room.openness).clamp(0.0, 1.0);
+            let _ = self.weapon_foley.set_send(
+                self.track.id(),
+                weapon_foley_reverb_send_db(enclosure),
+                Tween {
+                    duration: Duration::from_millis(75),
                     ..Default::default()
                 },
             );
@@ -300,11 +367,17 @@ impl Bus {
 
     pub fn local_contact(&mut self, path: &str) -> Option<&mut TrackHandle> {
         // Explicit allowlist: status feedback, UI and headset audio stay dry.
-        (path == "player/prone_drop.ogg"
+        if path == "player/prone_drop.ogg"
             || path.starts_with("player/crawl_")
             || path.starts_with("player/mantle_grab_")
-            || path.starts_with("player/land_heavy_"))
-        .then_some(&mut self.movement)
+            || path.starts_with("player/land_heavy_")
+        {
+            Some(&mut self.movement)
+        } else if is_weapon_handling_foley(path) {
+            Some(&mut self.weapon_foley)
+        } else {
+            None
+        }
     }
 
     fn dsp_us(&mut self) -> f32 {
@@ -875,5 +948,94 @@ mod tests {
             .map(|s| s.relative_path)
             .collect();
         assert_eq!(dry, ["player/voice/jump_effort_1.ogg"]);
+    }
+
+    #[test]
+    fn weapon_foley_reverb_send_scales_from_zero_outdoors_to_minus_9db_indoors() {
+        use super::{
+            WEAPON_FOLEY_SEND_DB, weapon_foley_reverb_send_db, weapon_foley_reverb_send_gain,
+        };
+
+        assert_eq!(weapon_foley_reverb_send_gain(0.0), 0.0);
+        assert_eq!(weapon_foley_reverb_send_gain(-0.25), 0.0);
+        assert_eq!(weapon_foley_reverb_send_gain(f32::NAN), 0.0);
+        assert_eq!(weapon_foley_reverb_send_db(0.0), Decibels::SILENCE);
+
+        let full = weapon_foley_reverb_send_gain(1.0);
+        assert!((full - 0.3548).abs() < 0.001, "expected ~0.355 (-9 dB), got {full}");
+        assert!(
+            (weapon_foley_reverb_send_db(1.0).0 - WEAPON_FOLEY_SEND_DB).abs() < 0.05,
+            "expected -9 dB at full enclosure"
+        );
+        assert_eq!(weapon_foley_reverb_send_gain(1.5), full);
+
+        let half = weapon_foley_reverb_send_gain(0.5);
+        assert!((half - full * 0.5).abs() < 1e-5);
+        assert!(half > 0.0 && half < full);
+    }
+
+    #[test]
+    fn weapon_handling_foley_routes_to_room_bus_indoors_and_stays_dry_outdoors_and_for_ui() {
+        let mut manager = AudioManager::<Capture>::new(AudioManagerSettings::default()).unwrap();
+        let mut bus = Bus::install(&mut manager).unwrap();
+        for path in [
+            "weapon/tarkov_mag_in_1.ogg",
+            "weapon/tarkov_mag_out_1.ogg",
+            "weapon/tarkov_ak_bolt_rack_1.ogg",
+            "weapon/bolt_clack_1.ogg",
+            "weapon/tarkov_dry_fire.ogg",
+            "weapon/tarkov_mag_check.ogg",
+            "weapon/tarkov_put_away_1.ogg",
+            "weapon/barrel_bump.ogg",
+            "weapon/rest_touch.ogg",
+            "weapon/selector_click.ogg",
+            "weapon/tarkov_art09/scar_mag_in.ogg",
+            "weapon/tarkov_art09/ak74_mag_hit.ogg",
+        ] {
+            assert!(bus.local_contact(path).is_some(), "expected room send for {path}");
+        }
+        for path in [
+            "weapon/attach_click.ogg",
+            "weapon/attach_detach.ogg",
+            "weapon/nvg_toggle_on.ogg",
+            "weapon/ammo_box_open.ogg",
+            "weapon/impact_flesh.ogg",
+            "weapon/tarkov_ak_shot_1p_1.ogg",
+            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+            "weapon/tarkov_art09/m3_sil_1p.ogg",
+            "weapon/shot_tail_indoor_1.ogg",
+            "ui/spot_hit.ogg",
+            "radio/button_press.ogg",
+        ] {
+            assert!(bus.local_contact(path).is_none(), "expected dry path for {path}");
+        }
+
+        // Verify real rendered PCM: dry outdoors, bounded room reflections + tail in concrete room/hall.
+        let clip = "weapon/tarkov_ak_bolt_rack_1.ogg";
+        let (dry, _) = render_at_level(clip, None, false, &[], -6.0);
+        let (field, _) = render_at_level(clip, Some(probe(EAR, 0., |_| None)), false, &[], -6.0);
+        assert_eq!(dry, field, "weapon foley outdoors must remain bit-exact dry");
+
+        let (room, _) = render_at_level(clip, Some(enclosed(3, "stone")), false, &[], -6.0);
+        let (hall, _) = render_at_level(clip, Some(enclosed(12, "stone")), false, &[], -6.0);
+        let wet_energy = |mix: &[f32]| {
+            mix.iter()
+                .zip(&dry)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+        };
+        let late_energy = |mix: &[f32]| {
+            mix.iter()
+                .zip(&dry)
+                .rev()
+                .take(76_800)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>()
+        };
+        assert!(wet_energy(&room) > 0.0, "concrete room must add audible reflections");
+        assert!(
+            late_energy(&room) > 0.0 && late_energy(&hall) > 2.0 * late_energy(&room),
+            "larger concrete hall must decay longer than small room"
+        );
     }
 }
