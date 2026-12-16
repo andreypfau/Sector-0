@@ -636,13 +636,20 @@ pub fn step_quad_uav(state: &mut QuadUavState, input: QuadPilotInput, dt_s: f32)
                     let v_des_y = ((target_y - state.pos.y) as f32 * 0.8).clamp(-4.0, 5.0);
                     let v_des = Vec3::new(v_des_xz.x, v_des_y, v_des_xz.z);
                     if dist_xz > 3.0 {
-                        state.yaw_rad = (-to_home_xz.x).atan2(-to_home_xz.z) as f32;
+                        state.yaw_rad =
+                            wrap_angle_rad((-to_home_xz.x).atan2(-to_home_xz.z) as f32);
                     }
+                    state.smooth_yaw_rate = 0.0;
+                    state.smooth_pitch_rate = 0.0;
+                    state.smooth_roll_rate = 0.0;
                     let drag_cancel = prev_vel * (k_d * speed);
                     let a_req = ((v_des - prev_vel) * 2.5
                         + drag_cancel
                         + Vec3::new(0.0, GRAVITY_MPS2, 0.0))
                     .clamp_length_max(a_max);
+                    let rth_max_tilt_rad =
+                        state.params.stabilized_max_tilt_deg.min(25.0).to_radians();
+                    slew_orientation_to_thrust(state, a_req, rth_max_tilt_rad, 0.14, dt_s);
                     let a_net = a_req - drag_cancel - Vec3::new(0.0, GRAVITY_MPS2, 0.0);
                     state.rotor_rpm = state.params.rpm_cruise;
                     prev_vel + a_net * dt_s
@@ -804,28 +811,46 @@ fn step_stabilized_or_hover(
     };
 
     // Smoothly slew body orientation toward thrust direction without instantaneous tilt snaps.
-    let thrust_dir = a_req.normalize_or_zero();
-    if thrust_dir.length_squared() > 1e-6 {
-        let fwd = Vec3::new(-state.yaw_rad.sin(), 0.0, -state.yaw_rad.cos());
-        let right = Vec3::new(state.yaw_rad.cos(), 0.0, -state.yaw_rad.sin());
-        let forward_proj = thrust_dir.dot(fwd);
-        let right_proj = thrust_dir.dot(right);
-        let target_pitch = (-forward_proj).asin().clamp(-max_tilt_rad, max_tilt_rad);
-        let target_roll = (-right_proj).asin().clamp(-max_tilt_rad, max_tilt_rad);
-        let alpha_tilt = dt_s / (dt_s + tau_tilt.max(0.01));
-        state.pitch_rad += alpha_tilt * (target_pitch - state.pitch_rad);
-        state.roll_rad += alpha_tilt * (target_roll - state.roll_rad);
-        state.rot = Quat::from_euler(
-            EulerRot::YXZ,
-            state.yaw_rad,
-            state.pitch_rad,
-            state.roll_rad,
-        );
-    }
+    slew_orientation_to_thrust(state, a_req, max_tilt_rad, tau_tilt, dt_s);
     let thr_frac = (a_req.length() / a_max).clamp(0.0, 1.0);
     state.rotor_rpm =
         state.params.rpm_cruise + (state.params.rpm_dive - state.params.rpm_cruise) * thr_frac;
     clamped_v
+}
+
+fn slew_orientation_to_thrust(
+    state: &mut QuadUavState,
+    a_req: Vec3,
+    max_tilt_rad: f32,
+    tau_tilt: f32,
+    dt_s: f32,
+) {
+    let thrust_dir = a_req.normalize_or_zero();
+    let (target_pitch, target_roll) = if thrust_dir.length_squared() > 1e-6 {
+        let fwd = Vec3::new(-state.yaw_rad.sin(), 0.0, -state.yaw_rad.cos());
+        let right = Vec3::new(state.yaw_rad.cos(), 0.0, -state.yaw_rad.sin());
+        (
+            (-thrust_dir.dot(fwd))
+                .clamp(-1.0, 1.0)
+                .asin()
+                .clamp(-max_tilt_rad, max_tilt_rad),
+            (-thrust_dir.dot(right))
+                .clamp(-1.0, 1.0)
+                .asin()
+                .clamp(-max_tilt_rad, max_tilt_rad),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let alpha_tilt = dt_s / (dt_s + tau_tilt.max(0.01));
+    state.pitch_rad += alpha_tilt * (target_pitch - state.pitch_rad);
+    state.roll_rad += alpha_tilt * (target_roll - state.roll_rad);
+    state.rot = Quat::from_euler(
+        EulerRot::YXZ,
+        state.yaw_rad,
+        state.pitch_rad,
+        state.roll_rad,
+    );
 }
 
 fn sanitize_unit_stick(v: f32) -> f32 {
@@ -1169,5 +1194,74 @@ mod tests {
         );
         assert!(ev.failsafe_entered);
         assert_eq!(fpv_state.phase, UavFlightPhase::FailsafeRthOrHover);
+    }
+
+    #[test]
+    fn rth_smoothly_levels_pitch_roll_and_rebuilds_rot() {
+        let mavic = parse_uav_spec(MAVIC_UAV_JSON).expect("mavic spec");
+
+        // Near home: tilted Mavic entering RTH must smoothly level pitch & roll and rebuild rot.
+        let mut state = QuadUavState::from_spec(&mavic, DVec3::new(0.0, 40.0, 0.0), 0.3, false);
+        state.pitch_rad = 0.45;
+        state.roll_rad = -0.40;
+        let initial_rot =
+            Quat::from_euler(EulerRot::YXZ, state.yaw_rad, state.pitch_rad, state.roll_rad);
+        state.rot = initial_rot;
+
+        let rth_input = QuadPilotInput {
+            mode: QuadFlightMode::HoverRecon,
+            rth_requested: true,
+            ..QuadPilotInput::default()
+        };
+        let ev = step_quad_uav(&mut state, rth_input, 0.05);
+        assert!(ev.failsafe_entered);
+        assert_eq!(state.phase, UavFlightPhase::FailsafeRthOrHover);
+        assert!(
+            state.pitch_rad.abs() < 0.45 && state.roll_rad.abs() < 0.40,
+            "RTH tick 1 must decay tilt toward level, got pitch={}, roll={}",
+            state.pitch_rad,
+            state.roll_rad
+        );
+        assert_ne!(state.rot, initial_rot, "RTH must rebuild state.rot");
+        let expected_rot =
+            Quat::from_euler(EulerRot::YXZ, state.yaw_rad, state.pitch_rad, state.roll_rad);
+        assert!(state.rot.dot(expected_rot).abs() > 0.9999);
+
+        for _ in 0..39 {
+            let _ = step_quad_uav(&mut state, rth_input, 0.05);
+        }
+        assert!(
+            state.pitch_rad.abs() < 0.01 && state.roll_rad.abs() < 0.01,
+            "RTH over home must settle level, got pitch={}, roll={}",
+            state.pitch_rad,
+            state.roll_rad
+        );
+        let settled_rot =
+            Quat::from_euler(EulerRot::YXZ, state.yaw_rad, state.pitch_rad, state.roll_rad);
+        assert!(state.rot.dot(settled_rot).abs() > 0.9999);
+
+        // Distant transit: Mavic entering RTH must align yaw/pitch with return flight, level roll,
+        // and keep state.rot synchronized with (yaw, pitch, roll).
+        let mut far = QuadUavState::from_spec(&mavic, DVec3::new(0.0, 40.0, 0.0), 0.0, false);
+        far.pos = DVec3::new(80.0, 40.0, 0.0);
+        far.pitch_rad = 0.45;
+        far.roll_rad = -0.45;
+        far.rot = Quat::from_euler(EulerRot::YXZ, far.yaw_rad, far.pitch_rad, far.roll_rad);
+        for _ in 0..30 {
+            let _ = step_quad_uav(&mut far, rth_input, 0.05);
+        }
+        assert!(
+            far.roll_rad.abs() < 0.01,
+            "RTH transit must level roll, got roll={}",
+            far.roll_rad
+        );
+        assert!(
+            far.pitch_rad < 0.0 && far.pitch_rad.abs() <= 25.0_f32.to_radians() + 1e-4,
+            "RTH transit pitch must align into bounded forward tilt, got pitch={}",
+            far.pitch_rad
+        );
+        let far_expected =
+            Quat::from_euler(EulerRot::YXZ, far.yaw_rad, far.pitch_rad, far.roll_rad);
+        assert!(far.rot.dot(far_expected).abs() > 0.9999);
     }
 }

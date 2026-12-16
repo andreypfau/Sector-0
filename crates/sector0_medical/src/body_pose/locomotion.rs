@@ -15,6 +15,32 @@ pub fn roll_speed(elapsed: f32, prone: bool) -> Option<f32> {
     Some(peak * (0.35 + 0.65 * (std::f32::consts::PI * t).sin()))
 }
 
+fn roll_turn_phase(progress: f32, prone: bool) -> f32 {
+    // On foot the shoulder drops before the body turns and a foot finds
+    // the ground before the final rise. Keep prone lateral rolls broad.
+    let u = if prone {
+        progress
+    } else {
+        (progress - 0.05) / 0.90
+    };
+    if prone {
+        ease(u)
+    } else {
+        // Let the shoulder enter the turn before the hips, then spread
+        // the rotation over the full interval instead of snapping at 50%.
+        let ramp = 0.17;
+        let x = if u.is_finite() { u.clamp(0., 1.) } else { 0. };
+        let v = x.min(1. - x);
+        let d = if v < ramp {
+            v * v / (2. * ramp)
+        } else {
+            v - ramp * 0.5
+        };
+        let turn = d / (1. - ramp);
+        if x < 0.5 { turn } else { 1. - turn }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Turn {
     pub progress: f32,
@@ -23,30 +49,7 @@ pub struct Turn {
 }
 impl Turn {
     pub fn from_local(progress: f32, prone: bool, side: f32, forward: f32) -> Self {
-        // On foot the shoulder drops before the body turns and a foot finds
-        // the ground before the final rise. Keep prone lateral rolls broad.
-        let u = if prone {
-            progress
-        } else {
-            (progress - 0.05) / 0.90
-        };
-        let q = ease(u);
-        let phase = if prone {
-            q
-        } else {
-            // Let the shoulder enter the turn before the hips, then spread
-            // the rotation over the full interval instead of snapping at 50%.
-            let ramp = 0.17;
-            let x = u.clamp(0., 1.);
-            let v = x.min(1. - x);
-            let d = if v < ramp {
-                v * v / (2. * ramp)
-            } else {
-                v - ramp * 0.5
-            };
-            let turn = d / (1. - ramp);
-            if x < 0.5 { turn } else { 1. - turn }
-        };
+        let phase = roll_turn_phase(progress, prone);
         let angle = std::f32::consts::TAU * phase;
         let rotation = if prone || side.abs() > forward.abs() * 1.25 {
             Quat::from_rotation_z(-side.signum() * angle)
@@ -222,8 +225,44 @@ pub fn articulate(base: BaseMotion, turn: Option<Turn>, palm_side: Option<Vec3>)
     body
 }
 
-/// Head stabilization for the eye pass. The full turn remains on the world
-/// avatar. Follow the leading shoulder, counter-tilt on release and settle.
+/// True 360-degree first-person roll view locked to `Turn::from_local`'s phase curve.
+/// Returns `(pitch, bank, eye_dip)` in radians and avatar-space meters, applied as
+/// `Quat::from_rotation_x(pitch) * Quat::from_rotation_z(bank)` in `+Y up, -Z forward, +X right`.
+pub fn roll_view_directed(
+    t: f32,
+    prone: bool,
+    crouching: bool,
+    lateral: bool,
+    forward_sign: f32,
+    side_sign: f32,
+) -> (f32, f32, f32) {
+    use std::f32::consts::{PI, TAU};
+    let t = if t.is_finite() { t.clamp(0., 1.) } else { 0. };
+    let phase = roll_turn_phase(t, prone);
+    let dive = ease(t / 0.38) * ease((1. - t) / 0.54);
+    let forward_dir = if forward_sign.is_finite() && forward_sign < -0.01 {
+        -1.0
+    } else {
+        1.0
+    };
+    let side_dir = if side_sign.is_finite() && side_sign < -0.01 {
+        -1.0
+    } else {
+        1.0
+    };
+    if prone || lateral {
+        let pitch_tuck = if prone { -0.08 * dive } else { -0.14 * dive };
+        let bank = -side_dir * TAU * phase;
+        let dip = if prone { 0.09 } else { -0.45 } * dive;
+        return (pitch_tuck, bank, dip);
+    }
+    let pitch = -forward_dir * TAU * phase;
+    let bank = side_dir * 0.28 * (PI * phase).sin();
+    let dip = if crouching { -0.58 } else { -0.95 } * dive;
+    (pitch, bank, dip)
+}
+
+/// First-person roll view wrapper preserving the legacy 5-argument signature.
 /// Returns pitch, roll (radians) and eye-height offset in avatar coordinates.
 pub fn roll_view(
     t: f32,
@@ -232,19 +271,13 @@ pub fn roll_view(
     lateral: bool,
     left: bool,
 ) -> (f32, f32, f32) {
-    let dive = ease(t / 0.38) * ease((1. - t) / 0.54);
-    let rise = ease((t - 0.51) / 0.25) * ease((1. - t) / 0.24);
-    let side = if left { 1. } else { -1. };
-    let bank = ease(t / 0.34) * ease((0.79 - t) / 0.46) - 0.25 * rise;
-    if prone {
-        return (-0.075 * dive, side * 0.24 * bank, 0.09 * dive);
-    }
-    let pitch = if lateral { -0.19 } else { -0.32 };
-    let roll = if lateral { 0.48 } else { 0.215 };
-    (
-        pitch * dive + 0.04 * rise,
-        side * roll * bank,
-        if crouching { -0.52 } else { -0.79 } * dive,
+    roll_view_directed(
+        t,
+        prone,
+        crouching,
+        lateral,
+        1.0,
+        if left { -1.0 } else { 1.0 },
     )
 }
 
@@ -263,7 +296,8 @@ pub fn eye_motion(
     }
     let (t, support, eye, tuck) = if let Some(r) = turn {
         let tuck = ease(r.progress / 0.28) * ease((1. - r.progress) / 0.32);
-        let (_, _, dip) = roll_view(r.progress, r.prone, base.crouch > 0.5, false, false);
+        let lateral = r.prone || r.rotation.z.abs() > r.rotation.x.abs();
+        let (_, _, dip) = roll_view(r.progress, r.prone, base.crouch > 0.5, lateral, false);
         (
             r.progress,
             0.,
@@ -351,6 +385,7 @@ pub fn eye_motion(
             *c = frame(leg.tip, foot);
         }
     }
+    let collar_pos = body[2].w_axis.truncate();
     let flat = Quat::from_rotation_arc(Vec3::X, span);
     for (side, start) in [(1., 5), (-1., 8)] {
         let Some([a, b, c]) = body.get_mut(start..start + 3) else {
@@ -360,11 +395,15 @@ pub fn eye_motion(
         let recovery = ease((t - 0.38) / 0.31);
         let phase = ease((t - 0.1) / 0.37) * ease((0.98 - t) / 0.41);
         let free = if turn.is_some() {
-            Vec3::new(
-                side * (0.26 - 0.11 * phase),
-                eye - 0.34 + (0.048 + 0.04 * side) * phase,
-                -0.41 - 0.065 * side * phase - 0.062 * recovery,
-            )
+            // Tuck both hands tight against the chest so arms rotate cleanly with `r.rotation`
+            // instead of thrusting straight out in front of the 1P camera during a 360 roll.
+            let chest_drop = -0.20 * (1.0 - base.prone) - 0.04 * base.prone;
+            collar_pos
+                + Vec3::new(
+                    side * (0.18 - 0.03 * phase),
+                    chest_drop + 0.02 * side * phase,
+                    -0.12 + 0.03 * side * phase,
+                )
         } else {
             let lateral = if base.parkour_kind == 2 { 0.07 } else { -0.035 };
             Vec3::new(
@@ -377,7 +416,7 @@ pub fn eye_motion(
             .w_axis
             .truncate()
             .lerp(free, prepare)
-            .lerp(edge + span * side * 0.28, support);
+            .lerp(edge + Vec3::Y * 0.115 + span * side * 0.28, support);
         let w = brace.max(support);
         let pole = b
             .w_axis
@@ -386,6 +425,13 @@ pub fn eye_motion(
         let arm = supported_limb(root, target, pole, 0.14);
         [*a, *b, *c] = limb(root, arm.mid, arm.tip);
         *c = frame(arm.tip, Quat::from_mat4(c).slerp(flat, support));
+    }
+    if let Some(r) = turn {
+        let pivot = Vec3::new(0., eye, 0.);
+        let rot = frame(pivot - r.rotation * pivot, r.rotation);
+        for m in &mut body {
+            *m = rot * *m;
+        }
     }
     body
 }
@@ -569,9 +615,16 @@ pub(super) fn over_lip(
     let eye_y = 1.62 - ledge_view(kind, t, edge.y).1;
     if let Some(vest) = eye {
         rear = Vec3::Z * (0.39 + 0.07 * p.sprint + if vest { 0.065 } else { 0. });
-        // Keep the headless first-person collar behind the near plane.
+        // Keep the headless first-person collar behind the near plane while staying
+        // within attached-shoulder reach of the raised palm line (zero shoulder detachment).
         let up = eye_y - 0.31;
-        let collar = Vec3::new(0.035 * transfer, up, 0.105);
+        let palm_mid = edge + Vec3::Y * 0.115;
+        let grip_any = support_phase(kind, t, 1.).max(support_phase(kind, t, -1.));
+        let raw_collar = Vec3::new(0.035 * transfer, up, 0.105);
+        let collar = raw_collar.lerp(
+            palm_mid + (raw_collar - palm_mid).clamp_length_max(0.62),
+            grip_any,
+        );
         neck = collar;
     }
     if w <= 0. {
@@ -615,17 +668,45 @@ pub(super) fn over_lip(
         };
         let target = place(x, foot_y, foot_d) + rear * lag;
         let raw = (base(l + 2) + rear).lerp(target, w);
-        let goal = hip + (raw - hip).clamp_length_max(0.75 - 0.004 * w);
-        let wall =
-            ease((top + 0.18 - foot_y) / 0.46) * ease((t - 0.09) / 0.15) * ease((0.62 - t) / 0.19);
-        let pole = hip
-            + axis
-                * Vec3::new(
-                    side * (0.13 + 0.54 * w + 1.6 * wall) + 0.48 * vault,
-                    0.42 * w,
-                    -1.,
-                );
-        let leg = supported_limb(hip, goal, pole, -4.);
+        let clamped_raw = hip + (raw - hip).clamp_length_max(0.75 - 0.004 * w);
+        let mut local_goal = axis.inverse() * (clamped_raw - edge);
+        let approaching_front = if kind == 2 {
+            local_goal.z > -0.35
+        } else {
+            local_goal.y < 0.0 || local_goal.z > 0.12
+        };
+        // Keep climbing feet in front of the solid wall face (`+Z` is clear side, `-Z` is wall)
+        // while below the lip + clearance; boots standing on top (`y >= 0, z <= 0.12`) stay planted.
+        if local_goal.y < 0.08 && approaching_front && local_goal.z < 0.22 {
+            local_goal.z = 0.22;
+        }
+        let goal = hip + (edge + axis * local_goal - hip).clamp_length_max(0.75 - 0.004 * w);
+        let front_of_wall = ease((local_goal.z - 0.05) / 0.20);
+        let wall = ease((0.28 - local_goal.y) / 0.28) * front_of_wall * w;
+        let clear_pole = Vec3::new(
+            side * (0.28 + 0.40 * w) + 0.48 * vault,
+            0.42 * w + 0.48 * vault,
+            -0.75 * (1. - 0.85 * vault),
+        );
+        // Splay the knee laterally (`±X`) instead of `-Z` into the wall while climbing up the face.
+        let lateral_pole = Vec3::new(side * 1.15 + 0.48 * vault, 0.45, 0.24);
+        let pole = hip + axis * clear_pole.lerp(lateral_pole, wall);
+        // Keep the knee above the block top while swinging over the lip (capped to reachable IK).
+        let over_lip_leg = ease((0.30 - local_goal.z) / 0.20)
+            * if kind == 2 {
+                ease((local_goal.z + 0.85) / 0.20)
+            } else {
+                1.
+            }
+            * ease((hip.y - edge.y + 0.15) / 0.25)
+            * w;
+        let leg_line = (goal - hip).clamp_length_max(0.75);
+        let leg_half = leg_line.length() * 0.5;
+        let leg_rad = (0.375 * 0.375 - leg_half * leg_half).max(0.).sqrt();
+        let leg_lift = leg_line.normalize_or(Vec3::NEG_Z).with_y(0.).length();
+        let leg_ceil = hip.y + leg_line.y * 0.5 + leg_rad * leg_lift - 0.001;
+        let leg_floor = (-4.0_f32 + (edge.y + 0.11 - (-4.0)) * over_lip_leg).min(leg_ceil);
+        let leg = supported_limb(hip, goal, pole, leg_floor);
         [body[l], body[l + 1], body[l + 2]] = limb(hip, leg.mid, leg.tip);
         let flat = 1. - ease((foot_y - 0.016).abs() / 0.29);
         let ankle = (foot_y - 0.016)
@@ -634,19 +715,52 @@ pub(super) fn over_lip(
             .min(0.38);
         body[l + 2] = frame(leg.tip, axis * Quat::from_rotation_x(ankle * (1. - flat)));
         let grip = support_phase(kind, t, side);
-        let palm = edge + span * side * 0.28;
+        let palm = edge + Vec3::Y * 0.115 + span * side * 0.28;
         let shoulder = neck + span * side * if p.slim { 0.344 } else { 0.375 };
+        // Keep the shoulder anchored on the torso socket (zero shoulder detachment).
         let root = (base(a) + rear).lerp(shoulder, w);
-        let root = root.lerp(palm + (root - palm).clamp_length_max(0.735), grip);
         let follow = if eye.is_some() {
             Vec3::new(side * 0.285, eye_y - 0.36 + side * 0.06, -0.45)
         } else {
             root + axis * Vec3::new(side * 0.12, -0.48 + 0.08 * side, -0.29)
         };
         let free = (base(a + 2) + rear).lerp(follow, w);
-        let target = free.lerp(palm, grip);
-        let pole = (base(a + 1) + rear).lerp(root + axis * Vec3::new(side * 0.85, 0.04, 0.41), w);
-        let arm = supported_limb(root, target, pole, -4.);
+        let free_local = axis.inverse() * (free - edge);
+        let palm_local = axis.inverse() * (palm - edge);
+        // Lift palms ahead of advancing into `-Z` so approach/release clears the block corner.
+        let grip_y = 1. - (1. - grip) * (1. - grip);
+        let grip_z = grip * grip;
+        let mut hand_local = Vec3::new(
+            free_local.x + (palm_local.x - free_local.x) * grip,
+            free_local.y + (palm_local.y - free_local.y) * grip_y,
+            free_local.z + (palm_local.z - free_local.z) * grip_z,
+        );
+        let over_block = kind != 2 || hand_local.z > -0.85;
+        if over_block && hand_local.y < 0.115 && hand_local.z < 0.18 {
+            let dy = 0.115 - hand_local.y;
+            let dz = 0.18 - hand_local.z;
+            if dy <= dz {
+                hand_local.y = 0.115;
+            } else {
+                hand_local.z = 0.18;
+            }
+        }
+        let target = edge + axis * hand_local;
+        let pole = (base(a + 1) + rear).lerp(
+            root + axis * Vec3::new(side * 0.85, 0.18 + 0.22 * grip, 0.48),
+            w,
+        );
+        // Lift elbows over the block lip (`edge.y + 0.145`) without pulling reachable palms off.
+        const ARM_SEGMENT: f32 = 0.375;
+        const ARM_EXTENSION: f32 = 2.0 * ARM_SEGMENT;
+        let line = (target - root).clamp_length_max(ARM_EXTENSION);
+        let half = line.length() * 0.5;
+        let radius = (ARM_SEGMENT * ARM_SEGMENT - half * half).max(0.).sqrt();
+        let lift = line.normalize_or(Vec3::NEG_Z).with_y(0.).length();
+        let ceiling = root.y + line.y * 0.5 + radius * lift - 0.001;
+        let low_floor = root.y - ARM_SEGMENT;
+        let arm_floor = (low_floor + (edge.y + 0.145 - low_floor) * grip).min(ceiling);
+        let arm = supported_limb(root, target, pole, arm_floor);
         [body[a], body[a + 1], body[a + 2]] = limb(root, arm.mid, arm.tip);
         body[a + 2] = frame(arm.tip, Quat::from_mat4(&steady[a + 2]).slerp(axis, grip));
     }
@@ -735,7 +849,7 @@ mod tests {
                             eye[id]
                                 .w_axis
                                 .truncate()
-                                .distance(edge + Vec3::X * side * 0.28)
+                                .distance(edge + Vec3::Y * 0.115 + Vec3::X * side * 0.28)
                                 < 0.0001
                         );
                         assert!(eye[id].y_axis.y > 0.999);
@@ -746,12 +860,15 @@ mod tests {
     }
 
     #[test]
-    fn roll_keeps_a_visible_guard_and_a_level_horizon_at_both_ends() {
+    fn roll_completes_full_360_with_chest_tucked_arms_and_level_ends() {
+        use std::f32::consts::{PI, TAU};
         for slim in [false, true] {
+            let shoulder_half = if slim { 0.344 } else { 0.375 };
             let p = BaseMotion {
                 slim,
                 ..Default::default()
             };
+            let mut min_up_y = 1.0_f32;
             for step in 0..=120 {
                 let t = step as f32 / 120.;
                 let turn = Some(Turn::from_local(t, false, 0., 1.));
@@ -762,19 +879,222 @@ mod tests {
                 assert!((roll_floor(&world, slim) - 0.003).abs() < 0.0001);
                 let (pitch, bank, dip) = roll_view(t, false, false, false, false);
                 let q = Quat::from_rotation_x(pitch) * Quat::from_rotation_z(bank);
-                assert!((q * Vec3::Y).y > 0.85);
+                min_up_y = min_up_y.min((q * Vec3::Y).y);
+
+                // Shoulders remain solidly attached to the collar throughout the 360 roll.
+                for idx in [5, 8] {
+                    let dist = eye[idx]
+                        .w_axis
+                        .truncate()
+                        .distance(eye[2].w_axis.truncate());
+                    assert!(
+                        (dist - shoulder_half).abs() < 0.002,
+                        "shoulder {idx} detached at t={t}: {dist}"
+                    );
+                }
+
                 if step == 0 || step == 120 {
-                    assert!(pitch.abs() + bank.abs() + dip.abs() < 0.0001);
+                    assert!(dip.abs() < 0.0001 && bank.abs() < 0.0001);
+                    assert!((q * Vec3::Y).distance(Vec3::Y) < 0.0001);
+                    assert!((q * Vec3::NEG_Z).distance(Vec3::NEG_Z) < 0.0001);
+                    assert!(pitch.sin().abs() < 0.0001 && (pitch.cos() - 1.0).abs() < 0.0001);
+                }
+                if step == 60 {
+                    assert!((pitch + PI).abs() < 0.001, "expected -PI at t=0.5, got {pitch}");
+                    assert!((q * Vec3::Y).y < -0.9, "camera must invert mid-roll");
+                }
+                if step == 120 {
+                    assert!((pitch + TAU).abs() < 0.001, "expected -TAU at t=1.0, got {pitch}");
                 }
                 if (36..=75).contains(&step) {
+                    // Hands stay tucked close to the chest instead of blocking the center camera cone.
                     for idx in [7, 10] {
                         let at =
                             q.inverse() * (eye[idx].w_axis.truncate() - Vec3::Y * (1.62 + dip));
-                        let half = -at.z * 35_f32.to_radians().tan();
                         assert!(
-                            at.y.abs() < half && at.x.abs() < half * 1.77,
-                            "{idx} t={t} {at:?}"
+                            at.z > -0.18 && at.y < -0.25,
+                            "hand {idx} blocked 1P camera at t={t}: {at:?}"
                         );
+                    }
+                }
+            }
+            assert!(min_up_y < -0.9, "forward roll must pass through full inversion");
+        }
+    }
+
+    #[test]
+    fn roll_view_directed_covers_all_directions_smoothly_mod_tau() {
+        use std::f32::consts::{PI, TAU};
+
+        // Forward vs backward standing rolls flip pitch sign and pass through -PI / +PI to -TAU / +TAU.
+        let (fwd_q1, _, _) = roll_view_directed(0.25, false, false, false, 1.0, 1.0);
+        let (bwd_q1, _, _) = roll_view_directed(0.25, false, false, false, -1.0, 1.0);
+        assert!(fwd_q1 < -0.2 && bwd_q1 > 0.2, "fwd={fwd_q1} bwd={bwd_q1}");
+        assert!((fwd_q1 + bwd_q1).abs() < 1e-5);
+
+        let (fwd_mid, fwd_bank_mid, fwd_dip_stand) =
+            roll_view_directed(0.5, false, false, false, 1.0, 1.0);
+        let (bwd_mid, _, fwd_dip_crouch) =
+            roll_view_directed(0.5, false, true, false, -1.0, 1.0);
+        assert!((fwd_mid + PI).abs() < 1e-4);
+        assert!((bwd_mid - PI).abs() < 1e-4);
+        assert!(fwd_bank_mid.abs() > 0.20 && fwd_bank_mid.abs() < 0.32);
+        assert!(fwd_dip_stand < fwd_dip_crouch && fwd_dip_crouch < -0.45);
+
+        let (fwd_end, fwd_bank_end, fwd_dip_end) =
+            roll_view_directed(1.0, false, false, false, 1.0, 1.0);
+        let (bwd_end, bwd_bank_end, bwd_dip_end) =
+            roll_view_directed(1.0, false, false, false, -1.0, -1.0);
+        assert!((fwd_end + TAU).abs() < 1e-4 && fwd_bank_end.abs() < 1e-4 && fwd_dip_end.abs() < 1e-4);
+        assert!((bwd_end - TAU).abs() < 1e-4 && bwd_bank_end.abs() < 1e-4 && bwd_dip_end.abs() < 1e-4);
+
+        // Lateral & prone rolls flip bank sign between right (-TAU) and left (+TAU), reaching ±PI at t=0.5.
+        for prone in [false, true] {
+            let (_, right_q1, _) = roll_view_directed(0.25, prone, false, true, 0.0, 1.0);
+            let (_, left_q1, _) = roll_view_directed(0.25, prone, false, true, 0.0, -1.0);
+            assert!(right_q1 < -0.2 && left_q1 > 0.2, "prone={prone} r={right_q1} l={left_q1}");
+            assert!((right_q1 + left_q1).abs() < 1e-5);
+
+            let (p_mid, right_mid, dip_mid) =
+                roll_view_directed(0.5, prone, false, true, 0.0, 1.0);
+            let (_, left_mid, _) = roll_view_directed(0.5, prone, false, true, 0.0, -1.0);
+            assert!((right_mid + PI).abs() < 1e-4);
+            assert!((left_mid - PI).abs() < 1e-4);
+            assert!(p_mid < 0.0);
+            if prone {
+                assert!(dip_mid > 0.05);
+            } else {
+                assert!(dip_mid < -0.35);
+            }
+
+            // Seamless start (t=0) and end (t=1) mod TAU for every roll configuration.
+            for t in [0.0_f32, 1.0] {
+                for (fwd, side) in [(1.0, 1.0), (-1.0, -1.0), (0.0, 1.0), (0.0, -1.0)] {
+                    for lat in [false, true] {
+                        let (pitch, bank, dip) =
+                            roll_view_directed(t, prone, false, lat, fwd, side);
+                        let q = Quat::from_rotation_x(pitch) * Quat::from_rotation_z(bank);
+                        assert!(dip.abs() < 1e-4);
+                        assert!((q * Vec3::Y).distance(Vec3::Y) < 1e-4);
+                        assert!((q * Vec3::NEG_Z).distance(Vec3::NEG_Z) < 1e-4);
+                        assert!((q * Vec3::X).distance(Vec3::X) < 1e-4);
+                    }
+                }
+            }
+
+            // Monotone smooth progression without sudden jumps.
+            let mut prev = 0.0_f32;
+            for i in 1..=100 {
+                let t = i as f32 / 100.;
+                let (_, bank, _) = roll_view_directed(t, prone, false, true, 0.0, 1.0);
+                assert!(bank <= prev + 1e-5);
+                assert!((bank - prev).abs() < 0.18, "jump at t={t}: {prev} -> {bank}");
+                prev = bank;
+            }
+            assert!((prev + TAU).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn over_lip_prevents_shoulder_detachment_buried_palms_low_elbows_and_wall_leg_clipping() {
+        for kind in [1_u8, 2, 3] {
+            let top = if kind == 3 { 2.0_f32 } else { 1.0 };
+            for slim in [false, true] {
+                let shoulder_half = if slim { 0.344 } else { 0.375 };
+                for step in 0..=100 {
+                    let t = step as f32 / 100.;
+                    // Track the block lip in avatar coordinates as the player advances over it.
+                    let [_, h, advance, ..] = ledge_key(kind, t);
+                    let player_y = (h - 0.757).max(0.);
+                    let edge = Vec3::new(0., top - player_y, -0.57 + advance);
+                    let motion = BaseMotion {
+                        slim,
+                        ledge: Some(edge),
+                        ..approach(kind, t)
+                    };
+                    let world = articulate(motion, None, Some(Vec3::X));
+                    let eye = eye_motion(motion, None, Some(Vec3::X), true);
+                    check_segments(&world);
+                    check_segments(&eye);
+
+                    // 1. Shoulders stay anchored to the torso socket (zero detachment) in both 3P and 1P.
+                    // Steady-state `BaseMotion::solve` includes anatomical clavicle/drop offset (~8 mm).
+                    for body in [&world, &eye] {
+                        for idx in [5, 8] {
+                            let dist = body[idx]
+                                .w_axis
+                                .truncate()
+                                .distance(body[2].w_axis.truncate());
+                            assert!(
+                                (dist - shoulder_half).abs() < 0.02,
+                                "kind={kind} slim={slim} t={t} shoulder {idx} detached: {dist}"
+                            );
+                        }
+                    }
+
+                    // 2 & 3. Planted palms stay above `edge.y + 0.08` and elbows clear the lip (`edge.y + 0.10`).
+                    for (side, elbow_idx, palm_idx) in [(1.0_f32, 6, 7), (-1.0, 9, 10)] {
+                        let grip = support_phase(kind, t, side);
+                        let palm = world[palm_idx].w_axis.truncate();
+                        let elbow = world[elbow_idx].w_axis.truncate();
+                        if grip > 0.95 {
+                            assert!(
+                                palm.y > edge.y + 0.08,
+                                "kind={kind} t={t} palm {palm_idx} buried at y={} (edge.y={})",
+                                palm.y,
+                                edge.y
+                            );
+                            assert!(
+                                eye[palm_idx].w_axis.y > edge.y + 0.08,
+                                "kind={kind} t={t} 1P palm {palm_idx} buried at y={} (edge.y={})",
+                                eye[palm_idx].w_axis.y,
+                                edge.y
+                            );
+                            if kind != 3 || t >= 0.25 || elbow.z < edge.z + 0.22 {
+                                assert!(
+                                    elbow.y > edge.y + 0.10,
+                                    "kind={kind} t={t} elbow {elbow_idx} clipped lip: {elbow:?} edge={edge:?}"
+                                );
+                            }
+                        }
+                        // Even during approach/release, palms never slice into the solid block volume.
+                        let in_wall_z = if kind == 2 {
+                            palm.z < edge.z + 0.15 && palm.z > edge.z - 0.85
+                        } else {
+                            palm.z < edge.z + 0.15
+                        };
+                        if in_wall_z {
+                            assert!(
+                                palm.y > edge.y + 0.08,
+                                "kind={kind} t={t} palm {palm_idx} clipped block: {palm:?} edge={edge:?}"
+                            );
+                        }
+                    }
+
+                    // 4. Feet and knees do not penetrate the solid wall face below `edge.y + 0.08`.
+                    for (knee_idx, foot_idx) in [(12, 13), (15, 16)] {
+                        let knee = world[knee_idx].w_axis.truncate();
+                        let foot = world[foot_idx].w_axis.truncate();
+                        let on_far_side = kind == 2 && foot.z <= edge.z - 0.85;
+                        let planted_on_top = kind != 2 && foot.y >= edge.y && foot.z <= edge.z + 0.15;
+                        if foot.y < edge.y + 0.08 && !on_far_side && !planted_on_top {
+                            let min_z = if foot.y < edge.y {
+                                edge.z + 0.20
+                            } else {
+                                edge.z + 0.155
+                            };
+                            assert!(
+                                foot.z >= min_z,
+                                "kind={kind} t={t} foot {foot_idx} penetrated wall: {foot:?} edge={edge:?}"
+                            );
+                        }
+                        let knee_far_side = kind == 2 && knee.z <= edge.z - 0.85;
+                        if knee.y < edge.y + 0.08 && !knee_far_side {
+                            assert!(
+                                knee.z >= edge.z + 0.16,
+                                "kind={kind} t={t} knee {knee_idx} penetrated wall: {knee:?} edge={edge:?}"
+                            );
+                        }
                     }
                 }
             }

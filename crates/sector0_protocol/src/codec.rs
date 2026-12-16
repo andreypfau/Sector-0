@@ -9,6 +9,10 @@ use crate::messages::*;
 
 const MAX_EW_BW_KHZ: u16 = 24_000;
 const MAX_EW_BONE_LEN: usize = 64;
+const MAX_WORLD_COORD_F64: f64 = 32_000_000.0;
+const MAX_ZONE_RADIUS_M: f32 = 2_000.0;
+const MAX_STRATEGIC_VIEW_RADIUS: usize = 64;
+const MAX_QUADRANT_DELTA_RAD: f32 = std::f32::consts::TAU;
 
 fn validate_corpse_binding(binding: CorpseBinding) -> Result<CorpseBinding, ProtocolError> {
     if binding.corpse_id == 0
@@ -73,8 +77,11 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(0x01);
             w.write_u32(m.vehicle_id);
             w.write_u32(m.seq);
-            w.write_f32("throttle", m.throttle)?;
-            w.write_f32("steer", m.steer)?;
+            w.write_f32(
+                "throttle",
+                validate_range_f32("throttle", m.throttle, -1.0, 1.0)?,
+            )?;
+            w.write_f32("steer", validate_range_f32("steer", m.steer, -1.0, 1.0)?)?;
             w.write_bool(m.brake);
             w.write_vec3_f32("aim_world", m.aim_world)?;
             w.write_bool(m.fire_primary);
@@ -127,15 +134,22 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(m.salvo_count);
             w.write_f32(
                 "zone_radius_m",
-                validate_non_negative("zone_radius_m", m.zone_radius_m)?,
+                validate_range_f32("zone_radius_m", m.zone_radius_m, 0.0, MAX_ZONE_RADIUS_M)?,
             )?;
-            w.write_vec3_f64("target_a", m.target_a)?;
-            w.write_opt(m.target_b, |w, pt| w.write_vec3_f64("target_b", pt))?;
+            w.write_vec3_f64("target_a", validate_world_pos_f64("target_a", m.target_a)?)?;
+            w.write_opt(m.target_b, |w, pt| {
+                w.write_vec3_f64("target_b", validate_world_pos_f64("target_b", pt)?)
+            })?;
             w.write_slice_u8(
                 "extra_targets",
                 &m.extra_targets,
                 MAX_EXTRA_TARGETS,
-                |w, &pt| w.write_vec3_f64("extra_target", pt),
+                |w, &pt| {
+                    w.write_vec3_f64(
+                        "extra_target",
+                        validate_world_pos_f64("extra_target", pt)?,
+                    )
+                },
             )?;
         }
         ClientMessage::IndirectFireOrder(m) => {
@@ -149,12 +163,28 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(validate_charge_index(m.charge_index)?);
             w.write_u8(validate_tag_max("arc", m.arc, 1)?);
             w.write_u8(m.salvo_count);
-            w.write_f32("azimuth_delta_rad", m.azimuth_delta_rad)?;
-            w.write_f32("elevation_delta_rad", m.elevation_delta_rad)?;
+            w.write_f32(
+                "azimuth_delta_rad",
+                validate_range_f32(
+                    "azimuth_delta_rad",
+                    m.azimuth_delta_rad,
+                    -MAX_QUADRANT_DELTA_RAD,
+                    MAX_QUADRANT_DELTA_RAD,
+                )?,
+            )?;
+            w.write_f32(
+                "elevation_delta_rad",
+                validate_range_f32(
+                    "elevation_delta_rad",
+                    m.elevation_delta_rad,
+                    -MAX_QUADRANT_DELTA_RAD,
+                    MAX_QUADRANT_DELTA_RAD,
+                )?,
+            )?;
         }
         ClientMessage::SpotTargetRequest(m) => {
             w.write_u8(0x0A);
-            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f64("eye_pos", validate_world_pos_f64("eye_pos", m.eye_pos)?)?;
             w.write_vec3_f32("look_dir", m.look_dir)?;
             w.write_u8(m.flags);
         }
@@ -182,21 +212,24 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u32(m.uav_id);
             w.write_u8(validate_tag_max("action", m.action, 3)?);
             w.write_opt(m.new_target_pos, |w, pos| {
-                w.write_vec3_f64("new_target_pos", pos)
+                w.write_vec3_f64(
+                    "new_target_pos",
+                    validate_world_pos_f64("new_target_pos", pos)?,
+                )
             })?;
         }
         ClientMessage::ThrowGrenade(m) => {
             w.write_u8(0x0F);
             w.write_str_max("grenade_id", &m.grenade_id, MAX_ORDNANCE_ID_LEN)?;
             w.write_u8(validate_tag_max("action", m.action, 4)?);
-            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f64("eye_pos", validate_world_pos_f64("eye_pos", m.eye_pos)?)?;
             w.write_vec3_f32("throw_dir", m.throw_dir)?;
         }
         ClientMessage::UavEquipmentAction(m) => {
             w.write_u8(0x10);
             w.write_u8(validate_tag_max("action", m.action, PLACE_CAMERA_ONLY)?);
             w.write_u32(m.target_uav_id);
-            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f64("eye_pos", validate_world_pos_f64("eye_pos", m.eye_pos)?)?;
             w.write_vec3_f32("look_dir", m.look_dir)?;
             w.write_str_max("drone_id", &m.drone_id, MAX_ORDNANCE_ID_LEN)?;
             w.write_bool(m.battery_installed);
@@ -274,7 +307,7 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u8(validate_tag_max("action", m.action, 3)?);
             w.write_u32(m.target_jammer_id);
             w.write_u32(m.vehicle_id);
-            w.write_vec3_f64("eye_pos", m.eye_pos)?;
+            w.write_vec3_f64("eye_pos", validate_world_pos_f64("eye_pos", m.eye_pos)?)?;
             w.write_vec3_f32("look_dir", m.look_dir)?;
         }
         ClientMessage::RadioUdpAuthRequest(m) => {
@@ -286,7 +319,11 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_bool(m.active);
             w.write_i32(m.chunk_x);
             w.write_i32(m.chunk_z);
-            w.write_u8(m.radius);
+            w.write_u8(validate_u8_limit(
+                "radius",
+                m.radius,
+                MAX_STRATEGIC_VIEW_RADIUS,
+            )?);
         }
         ClientMessage::MedicalSessionRequest(m) => {
             w.write_u8(0x28);
@@ -335,7 +372,10 @@ pub fn encode_client(msg: &ClientMessage) -> Result<Vec<u8>, ProtocolError> {
         ClientMessage::WeaponFireRequest(m) => {
             w.write_u8(0x30);
             w.write_u32(m.shot_seq);
-            w.write_vec3_f64("muzzle_world", m.muzzle_world)?;
+            w.write_vec3_f64(
+                "muzzle_world",
+                validate_world_pos_f64("muzzle_world", m.muzzle_world)?,
+            )?;
             w.write_vec3_f32("aim_dir", m.aim_dir)?;
             w.write_bool(m.ads_active);
             w.write_bool(m.mounted);
@@ -410,8 +450,8 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
         0x01 => ClientMessage::VehicleInput(VehicleInputMsg {
             vehicle_id: r.read_u32()?,
             seq: r.read_u32()?,
-            throttle: r.read_f32("throttle")?,
-            steer: r.read_f32("steer")?,
+            throttle: validate_range_f32("throttle", r.read_f32("throttle")?, -1.0, 1.0)?,
+            steer: validate_range_f32("steer", r.read_f32("steer")?, -1.0, 1.0)?,
             brake: r.read_bool("brake")?,
             aim_world: r.read_vec3_f32("aim_world")?,
             fire_primary: r.read_bool("fire_primary")?,
@@ -458,12 +498,18 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
                 });
             }
             let salvo_count = r.read_u8()?;
-            let zone_radius_m =
-                validate_non_negative("zone_radius_m", r.read_f32("zone_radius_m")?)?;
-            let target_a = r.read_vec3_f64("target_a")?;
-            let target_b = r.read_opt("target_b", |r| r.read_vec3_f64("target_b"))?;
+            let zone_radius_m = validate_range_f32(
+                "zone_radius_m",
+                r.read_f32("zone_radius_m")?,
+                0.0,
+                MAX_ZONE_RADIUS_M,
+            )?;
+            let target_a = validate_world_pos_f64("target_a", r.read_vec3_f64("target_a")?)?;
+            let target_b = r.read_opt("target_b", |r| {
+                validate_world_pos_f64("target_b", r.read_vec3_f64("target_b")?)
+            })?;
             let extra_targets = r.read_vec_u8("extra_targets", MAX_EXTRA_TARGETS, |r| {
-                r.read_vec3_f64("extra_target")
+                validate_world_pos_f64("extra_target", r.read_vec3_f64("extra_target")?)
             })?;
             ClientMessage::IndirectAimRequest(IndirectAimRequestMsg {
                 vehicle_id,
@@ -487,11 +533,21 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             charge_index: validate_charge_index(r.read_u8()?)?,
             arc: validate_tag_max("arc", r.read_u8()?, 1)?,
             salvo_count: r.read_u8()?,
-            azimuth_delta_rad: r.read_f32("azimuth_delta_rad")?,
-            elevation_delta_rad: r.read_f32("elevation_delta_rad")?,
+            azimuth_delta_rad: validate_range_f32(
+                "azimuth_delta_rad",
+                r.read_f32("azimuth_delta_rad")?,
+                -MAX_QUADRANT_DELTA_RAD,
+                MAX_QUADRANT_DELTA_RAD,
+            )?,
+            elevation_delta_rad: validate_range_f32(
+                "elevation_delta_rad",
+                r.read_f32("elevation_delta_rad")?,
+                -MAX_QUADRANT_DELTA_RAD,
+                MAX_QUADRANT_DELTA_RAD,
+            )?,
         }),
         0x0A => ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
-            eye_pos: r.read_vec3_f64("eye_pos")?,
+            eye_pos: validate_world_pos_f64("eye_pos", r.read_vec3_f64("eye_pos")?)?,
             look_dir: r.read_vec3_f32("look_dir")?,
             flags: r.read_u8()?,
         }),
@@ -513,18 +569,20 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
         0x0E => ClientMessage::UavCommand(UavCommandMsg {
             uav_id: r.read_u32()?,
             action: validate_tag_max("action", r.read_u8()?, 3)?,
-            new_target_pos: r.read_opt("new_target_pos", |r| r.read_vec3_f64("new_target_pos"))?,
+            new_target_pos: r.read_opt("new_target_pos", |r| {
+                validate_world_pos_f64("new_target_pos", r.read_vec3_f64("new_target_pos")?)
+            })?,
         }),
         0x0F => ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
             grenade_id: r.read_str_max("grenade_id", MAX_ORDNANCE_ID_LEN)?,
             action: validate_tag_max("action", r.read_u8()?, 4)?,
-            eye_pos: r.read_vec3_f64("eye_pos")?,
+            eye_pos: validate_world_pos_f64("eye_pos", r.read_vec3_f64("eye_pos")?)?,
             throw_dir: r.read_vec3_f32("throw_dir")?,
         }),
         0x10 => ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
             action: validate_tag_max("action", r.read_u8()?, PLACE_CAMERA_ONLY)?,
             target_uav_id: r.read_u32()?,
-            eye_pos: r.read_vec3_f64("eye_pos")?,
+            eye_pos: validate_world_pos_f64("eye_pos", r.read_vec3_f64("eye_pos")?)?,
             look_dir: r.read_vec3_f32("look_dir")?,
             drone_id: r.read_str_max("drone_id", MAX_ORDNANCE_ID_LEN)?,
             battery_installed: r.read_bool("battery_installed")?,
@@ -586,7 +644,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
             action: validate_tag_max("action", r.read_u8()?, 3)?,
             target_jammer_id: r.read_u32()?,
             vehicle_id: r.read_u32()?,
-            eye_pos: r.read_vec3_f64("eye_pos")?,
+            eye_pos: validate_world_pos_f64("eye_pos", r.read_vec3_f64("eye_pos")?)?,
             look_dir: r.read_vec3_f32("look_dir")?,
         }),
         0x19 => ClientMessage::RadioUdpAuthRequest(RadioUdpAuthRequestMsg {
@@ -597,7 +655,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
                 active: r.read_bool("active")?,
                 chunk_x: r.read_i32()?,
                 chunk_z: r.read_i32()?,
-                radius: r.read_u8()?,
+                radius: validate_u8_limit("radius", r.read_u8()?, MAX_STRATEGIC_VIEW_RADIUS)?,
             })
         }
         0x28 => ClientMessage::MedicalSessionRequest(MedicalSessionRequestMsg {
@@ -642,7 +700,7 @@ pub fn decode_client(bytes: &[u8]) -> Result<ClientMessage, ProtocolError> {
         0x2C => ClientMessage::MedicalRespawnRequest,
         0x30 => ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
             shot_seq: r.read_u32()?,
-            muzzle_world: r.read_vec3_f64("muzzle_world")?,
+            muzzle_world: validate_world_pos_f64("muzzle_world", r.read_vec3_f64("muzzle_world")?)?,
             aim_dir: r.read_vec3_f32("aim_dir")?,
             ads_active: r.read_bool("ads_active")?,
             mounted: r.read_bool("mounted")?,
@@ -2272,6 +2330,23 @@ fn decode_zone(r: &mut Reader<'_>) -> Result<ZoneHealthEntry, ProtocolError> {
     })
 }
 
+fn validate_world_coord_f64(field: &'static str, v: f64) -> Result<f64, ProtocolError> {
+    if !v.is_finite() {
+        return Err(ProtocolError::NonFiniteFloat { field });
+    }
+    if v.abs() > MAX_WORLD_COORD_F64 {
+        return Err(ProtocolError::OutOfRange { field });
+    }
+    Ok(v)
+}
+
+fn validate_world_pos_f64(field: &'static str, pos: [f64; 3]) -> Result<[f64; 3], ProtocolError> {
+    for v in pos {
+        validate_world_coord_f64(field, v)?;
+    }
+    Ok(pos)
+}
+
 fn validate_range_f32(
     field: &'static str,
     v: f32,
@@ -2605,8 +2680,8 @@ fn encode_uav_waypoints(
     waypoints: &[UavWaypointEntry],
 ) -> Result<(), ProtocolError> {
     w.write_slice_u8("waypoints", waypoints, MAX_UAV_WAYPOINTS, |w, wp| {
-        w.write_f64("x", wp.x)?;
-        w.write_f64("z", wp.z)?;
+        w.write_f64("x", validate_world_coord_f64("x", wp.x)?)?;
+        w.write_f64("z", validate_world_coord_f64("z", wp.z)?)?;
         w.write_f32(
             "cruise_alt_m",
             validate_range_f32("cruise_alt_m", wp.cruise_alt_m, 20.0, 300.0)?,
@@ -2618,8 +2693,8 @@ fn encode_uav_waypoints(
 fn decode_uav_waypoints(r: &mut Reader<'_>) -> Result<Vec<UavWaypointEntry>, ProtocolError> {
     r.read_vec_u8("waypoints", MAX_UAV_WAYPOINTS, |r| {
         Ok(UavWaypointEntry {
-            x: r.read_f64("x")?,
-            z: r.read_f64("z")?,
+            x: validate_world_coord_f64("x", r.read_f64("x")?)?,
+            z: validate_world_coord_f64("z", r.read_f64("z")?)?,
             cruise_alt_m: validate_range_f32(
                 "cruise_alt_m",
                 r.read_f32("cruise_alt_m")?,
@@ -2647,7 +2722,10 @@ fn encode_uav_launch_order(w: &mut Writer, m: &UavLaunchOrderMsg) -> Result<(), 
         validate_range_f32("orbit_radius_m", m.orbit_radius_m, 50.0, 300.0)?,
     )?;
     encode_uav_waypoints(w, &m.waypoints)?;
-    w.write_vec3_f64("target_pos", m.target_pos)?;
+    w.write_vec3_f64(
+        "target_pos",
+        validate_world_pos_f64("target_pos", m.target_pos)?,
+    )?;
     Ok(())
 }
 
@@ -2675,7 +2753,7 @@ fn decode_uav_launch_order(r: &mut Reader<'_>) -> Result<UavLaunchOrderMsg, Prot
             300.0,
         )?,
         waypoints: decode_uav_waypoints(r)?,
-        target_pos: r.read_vec3_f64("target_pos")?,
+        target_pos: validate_world_pos_f64("target_pos", r.read_vec3_f64("target_pos")?)?,
     })
 }
 

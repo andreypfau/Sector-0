@@ -84,7 +84,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 bytes = "1"
-tokio = { version = "1.48", features = ["full"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "rt", "net", "sync", "time", "signal", "macros"] }
 tracing-subscriber = "0.3"
 bevy_app = "0.20.1"
 bevy_asset = "0.20.1"
@@ -117,7 +117,6 @@ mcrs_minecraft_network = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84
 mcrs_minecraft_protocol = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_protocol_game = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_command = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
-mcrs_minecraft_command_argument = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_command_engine = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_command_vanilla = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_vanilla_light = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
@@ -142,18 +141,15 @@ mcrs_minecraft_datapack = { git = "https://github.com/PfauLabs/mcrs", rev = "0a8
 mcrs_minecraft_dimension = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_dimension_environment = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_entity = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
-mcrs_minecraft_entity_key = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_game_mode = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
 mcrs_minecraft_heightmap = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }
 mcrs_minecraft_chunk = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
-mcrs_minecraft_keys = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }
 mcrs_minecraft_pose = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
 mcrs_minecraft_registries = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", features = ["bevy"] }
 mcrs_minecraft_resource = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_simulation = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_text = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_volume = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
-mcrs_minecraft_wire = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_voxel = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 # Native Rust client spike dependencies (pinned to same mcrs rev, no fork).
 mcrs_minecraft_client = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808", default-features = false }

@@ -477,19 +477,24 @@ fn classify_session_mode(
             if zone.is_vital() {
                 return Err(SessionRejectReason::InvalidItemOrTarget);
             }
-            let has_shrapnel = z.has_wound(WoundKind::LodgedShrapnel);
-            if z.hp > 0.0 {
-                if !has_shrapnel {
-                    return Err(SessionRejectReason::InvalidItemOrTarget);
-                }
+            let shrapnel_count = z
+                .iter_wounds()
+                .filter(|w| w.kind == WoundKind::LodgedShrapnel)
+                .count();
+            // Extract extra shrapnel one shard at a time until at most one remains, so
+            // CmsSurgeryWithExtract can remove the final shard before stapling the limb.
+            if shrapnel_count > 1 || (z.hp > 0.0 && shrapnel_count >= 1) {
                 return Ok((SessionMode::CmsShrapnelOnly, 1));
+            }
+            if z.hp > 0.0 {
+                return Err(SessionRejectReason::InvalidItemOrTarget);
             }
             let sev = z
                 .iter_wounds()
                 .map(|w| w.severity_01)
                 .fold(0.5_f32, f32::max);
             let staples = scale_steps(3, 5, sev, arm_speed_mult).min(5);
-            if has_shrapnel {
+            if shrapnel_count == 1 {
                 Ok((SessionMode::CmsSurgeryWithExtract, staples + 1))
             } else {
                 Ok((SessionMode::CmsSurgeryStapleOnly, staples))
@@ -1211,4 +1216,254 @@ fn apply_step(
     target_state.recompute_modifiers();
 
     Ok((consume_charges, mark_shrapnel_extracted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zones::{DRESS_STAPLES, WoundInstance};
+
+    fn add_shrapnel(state: &mut PlayerMedicalState, zone: BodyZone, sev: f32) -> u8 {
+        let id = state.alloc_wound_id();
+        state.zone_mut(zone).add_wound(WoundInstance {
+            wound_id: id,
+            kind: WoundKind::LodgedShrapnel,
+            severity_01: sev,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        });
+        id
+    }
+
+    #[test]
+    fn cms_on_blacked_limb_with_two_shrapnel_extracts_then_repairs_without_reject() {
+        let medic = PlayerMedicalState::default();
+        let mut target = PlayerMedicalState::default();
+        let zone = BodyZone::RightArm;
+        target.zone_mut(zone).hp = 0.0;
+        let shard1 = add_shrapnel(&mut target, zone, 0.55);
+        let shard2 = add_shrapnel(&mut target, zone, 0.80);
+
+        // With 2 lodged shrapnel on a 0 HP limb, classify_session_mode extracts 1 shard first.
+        assert_eq!(
+            classify_session_mode(
+                TargetRef::SelfPlayer(1),
+                &target,
+                zone,
+                shard1,
+                MedItemKind::CmsKit,
+                1.0,
+            ),
+            Ok((SessionMode::CmsShrapnelOnly, 1))
+        );
+
+        let mut ledger = TreatmentLedger::new();
+        let first = ledger
+            .start_session(
+                1,
+                &medic,
+                TargetRef::SelfPlayer(1),
+                &target,
+                zone,
+                shard1,
+                MedItemKind::CmsKit,
+                0,
+                CabContext::OnFoot,
+                0.0,
+            )
+            .expect("first CMS pass must extract extra shrapnel");
+        assert_eq!(first.mode, SessionMode::CmsShrapnelOnly);
+        assert_eq!(first.required_steps, 1);
+
+        let first_done = ledger
+            .commit_step(
+                first.session_id,
+                1,
+                &mut target,
+                StepCommitKind::CmsExtract,
+                1,
+                0,
+                0.5,
+            )
+            .expect("extracting first shard must succeed");
+        assert_eq!(
+            first_done,
+            SessionCommitOutcome::Completed { consume_charges: 1 }
+        );
+        assert!(target.zone(zone).find_wound(shard1).is_none());
+        assert!(target.zone(zone).find_wound(shard2).is_some());
+        assert_eq!(target.zone(zone).hp, 0.0);
+
+        // With 1 shard remaining on the 0 HP limb, CMS runs extract + staple surgery cleanly.
+        let (mode2, steps2) = classify_session_mode(
+            TargetRef::SelfPlayer(1),
+            &target,
+            zone,
+            shard2,
+            MedItemKind::CmsKit,
+            1.0,
+        )
+        .expect("second CMS classification must succeed");
+        assert_eq!(mode2, SessionMode::CmsSurgeryWithExtract);
+        assert!(steps2 >= 4);
+
+        let second = ledger
+            .start_session(
+                1,
+                &medic,
+                TargetRef::SelfPlayer(1),
+                &target,
+                zone,
+                shard2,
+                MedItemKind::CmsKit,
+                0,
+                CabContext::OnFoot,
+                1.0,
+            )
+            .expect("second CMS pass must start surgery with extract");
+        assert_eq!(second.mode, SessionMode::CmsSurgeryWithExtract);
+
+        let mut now = 1.5_f32;
+        let extract_step = ledger
+            .commit_step(
+                second.session_id,
+                1,
+                &mut target,
+                StepCommitKind::CmsExtract,
+                1,
+                0,
+                now,
+            )
+            .expect("final shard extraction must succeed");
+        assert!(matches!(
+            extract_step,
+            SessionCommitOutcome::StepProgress {
+                consume_charges: 1,
+                ..
+            }
+        ));
+
+        let mut completed = false;
+        for step in 2..=second.required_steps {
+            now += 0.5;
+            let out = ledger
+                .commit_step(
+                    second.session_id,
+                    1,
+                    &mut target,
+                    StepCommitKind::CmsStaple,
+                    step,
+                    0,
+                    now,
+                )
+                .expect("stapling blacked limb after final extract must succeed");
+            if matches!(out, SessionCommitOutcome::Completed { .. }) {
+                completed = true;
+            }
+        }
+        assert!(completed);
+        assert!(!target.zone(zone).has_wound(WoundKind::LodgedShrapnel));
+        assert!((target.zone(zone).hp - 1.0).abs() < 1e-3);
+        assert_ne!(target.zone(zone).dressings_mask & DRESS_STAPLES, 0);
+    }
+
+    #[test]
+    fn cms_hold_on_blacked_limb_with_two_shrapnel_completes_across_two_holds() {
+        let medic = PlayerMedicalState::default();
+        let mut target = PlayerMedicalState::default();
+        let zone = BodyZone::LeftLeg;
+        target.zone_mut(zone).hp = 0.0;
+        let _s1 = add_shrapnel(&mut target, zone, 0.45);
+        let _s2 = add_shrapnel(&mut target, zone, 0.85);
+
+        let mut ledger = TreatmentLedger::new();
+        let cms = HeldMedicalItem {
+            kind: MedItemKind::CmsKit,
+            slot: 0,
+            stack: 7,
+            count: 1,
+            charges: 5,
+            cells: None,
+        };
+
+        // Hold 1: extracts highest-severity shard without InvalidItemOrTarget.
+        let h1 = ledger
+            .start_hold(
+                1,
+                &medic,
+                TargetRef::SelfPlayer(1),
+                &target,
+                Some(zone),
+                cms,
+                CabContext::OnFoot,
+                10,
+            )
+            .expect("hold 1 must start");
+        assert_eq!(h1.mode, SessionMode::CmsShrapnelOnly);
+        let dur1 = h1.duration_ticks();
+        for t in 1..=dur1 {
+            let res = ledger
+                .advance_hold(
+                    h1.session_id,
+                    1,
+                    &medic,
+                    &mut target,
+                    cms,
+                    CabContext::OnFoot,
+                    10 + u32::from(t),
+                    Some(t),
+                )
+                .expect("hold 1 tick must succeed");
+            if t == dur1 {
+                assert_eq!(res, Some(1));
+            }
+        }
+        assert_eq!(
+            target
+                .zone(zone)
+                .iter_wounds()
+                .filter(|w| w.kind == WoundKind::LodgedShrapnel)
+                .count(),
+            1
+        );
+        assert_eq!(target.zone(zone).hp, 0.0);
+
+        // Hold 2: extracts remaining shard and completes CMS surgery cleanly.
+        let cms2 = HeldMedicalItem { charges: 4, ..cms };
+        let h2 = ledger
+            .start_hold(
+                1,
+                &medic,
+                TargetRef::SelfPlayer(1),
+                &target,
+                Some(zone),
+                cms2,
+                CabContext::OnFoot,
+                100,
+            )
+            .expect("hold 2 must start");
+        assert_eq!(h2.mode, SessionMode::CmsSurgeryWithExtract);
+        let dur2 = h2.duration_ticks();
+        for t in 1..=dur2 {
+            let res = ledger
+                .advance_hold(
+                    h2.session_id,
+                    1,
+                    &medic,
+                    &mut target,
+                    cms2,
+                    CabContext::OnFoot,
+                    100 + u32::from(t),
+                    Some(t),
+                )
+                .expect("hold 2 tick must succeed");
+            if t == dur2 {
+                assert_eq!(res, Some(1));
+            }
+        }
+        assert!(!target.zone(zone).has_wound(WoundKind::LodgedShrapnel));
+        assert!((target.zone(zone).hp - 1.0).abs() < 1e-3);
+        assert_ne!(target.zone(zone).dressings_mask & DRESS_STAPLES, 0);
+    }
 }

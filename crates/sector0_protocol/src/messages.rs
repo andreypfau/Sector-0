@@ -55,6 +55,7 @@ pub const UAV_FLAG_EW_DEGRADED: u16 = 1 << 11;
 pub const UAV_FLAG_EW_LOST_LINK: u16 = 1 << 12;
 pub const UAV_FLAG_OPERATOR_LIVE: u16 = 1 << 13;
 pub const UAV_FLAG_ACRO_MODE: u16 = 1 << 14;
+pub const UAV_FLAG_GIMBAL_DESTROYED: u16 = 1 << 15;
 
 /// Pilot input flags carried in `FpvControlInputMsg::flags`.
 pub const FPV_INPUT_FLAG_DETONATE_MANUAL: u8 = 1 << 0;
@@ -2186,7 +2187,13 @@ pub const VOCAL_COMBAT_FLANKING: u8 = 11;
 pub const VOCAL_COMBAT_SUPPRESSING: u8 = 12;
 pub const VOCAL_COMBAT_MAN_DOWN: u8 = 13;
 pub const VOCAL_COMBAT_HEALING: u8 = 14;
-pub const MAX_VOCAL_KIND: u8 = VOCAL_COMBAT_HEALING;
+pub const VOCAL_COMBAT_HEARD_SQUAD: u8 = 15;
+pub const VOCAL_COMBAT_HEARD_SOLO: u8 = 16;
+pub const VOCAL_COMBAT_GRENADE_INCOMING: u8 = 17;
+pub const VOCAL_COMBAT_SEARCHING: u8 = 18;
+pub const VOCAL_COMBAT_HURT: u8 = 19;
+pub const VOCAL_COMBAT_DEATH: u8 = 20;
+pub const MAX_VOCAL_KIND: u8 = VOCAL_COMBAT_DEATH;
 
 /// 3D spatialized Russian pain/exertion vocal event broadcast within 18 m (`0x3A`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2228,6 +2235,11 @@ pub const GEAR_FLAG_NVG_ACTIVE: u8 = 1 << 0;
 pub const GEAR_FLAG_BACKPACK_OPEN: u8 = 1 << 1;
 pub const GEAR_FLAG_FRONT_FLAP_OPEN: u8 = 1 << 2;
 pub const GEAR_FLAG_BACK_FLAP_OPEN: u8 = 1 << 3;
+
+/// Sentinel `GearActionRequestMsg::param_a` referencing the inventory cursor slot.
+pub const GEAR_PARAM_CURSOR_SLOT: u8 = 255;
+/// `GearActionRequestMsg::flags` value indicating `param_b` carries a creative-cursor gear index.
+pub const GEAR_FLAG_CREATIVE_CURSOR_ITEM: u8 = 1;
 
 pub const ARMOR_IMPACT_STOPPED: u8 = 0;
 pub const ARMOR_IMPACT_PENETRATED: u8 = 1;

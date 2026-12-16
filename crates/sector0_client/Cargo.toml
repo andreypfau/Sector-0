@@ -18,10 +18,8 @@ sector0_vehicle_physics.workspace = true
 sector0_weapons.workspace = true
 flate2 = "1"
 glam.workspace = true
-bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 bytemuck.workspace = true
 image.workspace = true
 kira.workspace = true
@@ -79,7 +77,6 @@ mcrs_minecraft_gui_primitives = { git = "https://github.com/PfauLabs/mcrs", rev 
 mcrs_minecraft_item_icon = { git = "https://github.com/PfauLabs/mcrs", rev = "0a84dab7ddbb3b2763d9673f8f84b671002da808" }
 mcrs_minecraft_gui_screen.workspace = true
 mcrs_minecraft_item_component.workspace = true
-mcrs_minecraft_item_table.workspace = true
 mcrs_minecraft_mesh.workspace = true
 mcrs_minecraft_nbt.workspace = true
 mcrs_minecraft_network.workspace = true

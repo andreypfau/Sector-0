@@ -46,7 +46,6 @@ mcrs_minecraft_network.workspace = true
 mcrs_minecraft_protocol.workspace = true
 mcrs_minecraft_protocol_game.workspace = true
 mcrs_minecraft_command.workspace = true
-mcrs_minecraft_command_argument.workspace = true
 mcrs_minecraft_command_engine.workspace = true
 mcrs_minecraft_command_vanilla.workspace = true
 mcrs_minecraft_vanilla_light.workspace = true
@@ -61,13 +60,11 @@ mcrs_minecraft_dimension.workspace = true
 mcrs_minecraft_entity.workspace = true
 mcrs_minecraft_environment.workspace = true
 mcrs_minecraft_game_mode.workspace = true
-mcrs_minecraft_keys.workspace = true
 mcrs_minecraft_pose.workspace = true
 mcrs_minecraft_resource.workspace = true
 mcrs_minecraft_simulation.workspace = true
 mcrs_minecraft_text.workspace = true
 mcrs_minecraft_volume.workspace = true
-mcrs_minecraft_wire.workspace = true
 mcrs_voxel.workspace = true
 
 [dev-dependencies]
@@ -82,7 +79,6 @@ mcrs_minecraft_engine_host = { workspace = true, features = ["world-access"] }
 mcrs_minecraft_engine_registries = { workspace = true, features = ["test-support"] }
 mcrs_minecraft_game_registries = { workspace = true, features = ["test-support"] }
 mcrs_minecraft_inventory_server.workspace = true
-mcrs_minecraft_entity_key.workspace = true
 mcrs_minecraft_heightmap.workspace = true
 mcrs_minecraft_item.workspace = true
 mcrs_minecraft_registries.workspace = true

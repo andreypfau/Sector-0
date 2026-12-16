@@ -174,3 +174,71 @@ pub fn compute_uav_jamming(
         0.0
     }
 }
+
+/// Normalizes raw UAV-band jamming power from [`compute_uav_jamming`] into `[0.0, 1.0]`,
+/// matching the `j_eff / (j_eff + 1.25)` saturation curve used by UAV link quality.
+pub fn normalize_uav_jammer_intensity_01(raw_jammer_int: f32, ew_susceptibility: f32) -> f32 {
+    if !raw_jammer_int.is_finite()
+        || !ew_susceptibility.is_finite()
+        || raw_jammer_int <= 0.0
+        || ew_susceptibility <= 0.0
+    {
+        return 0.0;
+    }
+    let j_eff = raw_jammer_int * ew_susceptibility.clamp(0.0, 1.0);
+    if !j_eff.is_finite() || j_eff <= 0.0 {
+        return 0.0;
+    }
+    (j_eff / (j_eff + 1.25)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_uav_jammer_intensity_rejects_zero_negative_and_non_finite() {
+        assert_eq!(normalize_uav_jammer_intensity_01(0.0, 1.0), 0.0);
+        assert_eq!(normalize_uav_jammer_intensity_01(5.0, 0.0), 0.0);
+        assert_eq!(normalize_uav_jammer_intensity_01(-3.0, 0.8), 0.0);
+        assert_eq!(normalize_uav_jammer_intensity_01(3.0, -0.5), 0.0);
+        assert_eq!(normalize_uav_jammer_intensity_01(f32::NAN, 1.0), 0.0);
+        assert_eq!(normalize_uav_jammer_intensity_01(1.0, f32::NAN), 0.0);
+        assert_eq!(normalize_uav_jammer_intensity_01(f32::INFINITY, 1.0), 0.0);
+        assert_eq!(
+            normalize_uav_jammer_intensity_01(f32::NEG_INFINITY, 1.0),
+            0.0
+        );
+        assert_eq!(normalize_uav_jammer_intensity_01(1.0, f32::INFINITY), 0.0);
+        assert_eq!(
+            normalize_uav_jammer_intensity_01(1.0, f32::NEG_INFINITY),
+            0.0
+        );
+    }
+
+    #[test]
+    fn normalize_uav_jammer_intensity_scales_with_susceptibility_and_clamps_01() {
+        let half = normalize_uav_jammer_intensity_01(1.25, 1.0);
+        assert!((half - 0.5).abs() < 1e-6, "expected 0.5, got {half}");
+
+        let low = normalize_uav_jammer_intensity_01(2.5, 0.45);
+        let high = normalize_uav_jammer_intensity_01(2.5, 0.85);
+        assert!(
+            low > 0.0 && low < high && high < 1.0,
+            "expected 0 < low ({low}) < high ({high}) < 1"
+        );
+
+        let clamped_susc = normalize_uav_jammer_intensity_01(2.5, 1.5);
+        let unit_susc = normalize_uav_jammer_intensity_01(2.5, 1.0);
+        assert!((clamped_susc - unit_susc).abs() < 1e-6);
+
+        let huge = normalize_uav_jammer_intensity_01(10_000.0, 1.0);
+        assert!(huge > 0.99 && huge <= 1.0, "expected (0.99, 1.0], got {huge}");
+
+        let max_val = normalize_uav_jammer_intensity_01(f32::MAX, 1.0);
+        assert!(
+            max_val.is_finite() && (0.0..=1.0).contains(&max_val),
+            "f32::MAX must remain finite in [0, 1], got {max_val}"
+        );
+    }
+}

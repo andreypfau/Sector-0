@@ -4393,6 +4393,7 @@ fn uav_ecosystem_constants_flags_and_roundtrips() {
     assert_eq!(UAV_FLAG_EW_LOST_LINK, 1 << 12);
     assert_eq!(UAV_FLAG_OPERATOR_LIVE, 1 << 13);
     assert_eq!(UAV_FLAG_ACRO_MODE, 1 << 14);
+    assert_eq!(UAV_FLAG_GIMBAL_DESTROYED, 1 << 15);
 
     assert_eq!(BLAST_SOURCE_RATO_LAUNCH, 3);
     assert_eq!(BLAST_SOURCE_SHAHED_DETONATION, 4);
@@ -5318,4 +5319,448 @@ fn cyclic_reload_phase_and_cycle_index_roundtrip_in_0x30_and_0x39() {
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(hex, "0002390000006354041d8c0000000003");
+}
+
+#[test]
+fn validates_c2s_world_bounds_input_ranges_and_npc_vocals() {
+    assert_eq!(UAV_FLAG_GIMBAL_DESTROYED, 1 << 15);
+    assert_eq!(GEAR_PARAM_CURSOR_SLOT, 255);
+    assert_eq!(GEAR_FLAG_CREATIVE_CURSOR_ITEM, 1);
+    assert_eq!(VOCAL_COMBAT_HEARD_SQUAD, 15);
+    assert_eq!(VOCAL_COMBAT_HEARD_SOLO, 16);
+    assert_eq!(VOCAL_COMBAT_GRENADE_INCOMING, 17);
+    assert_eq!(VOCAL_COMBAT_SEARCHING, 18);
+    assert_eq!(VOCAL_COMBAT_HURT, 19);
+    assert_eq!(VOCAL_COMBAT_DEATH, 20);
+    assert_eq!(MAX_VOCAL_KIND, 20);
+
+    // 1. IndirectAimRequest (0x07): world coords <= 32_000_000.0 & zone_radius_m in 0.0..=2_000.0
+    let valid_aim = IndirectAimRequestMsg {
+        vehicle_id: 7,
+        mode: 4,
+        arc: 1,
+        charge_index: 0xFF,
+        mrsi_rounds: 2,
+        salvo_count: 4,
+        zone_radius_m: 2_000.0,
+        target_a: [32_000_000.0, 64.0, -32_000_000.0],
+        target_b: Some([100.0, 64.0, -200.0]),
+        extra_targets: vec![[150.0, 65.0, -250.0]],
+    };
+    let valid_aim_bytes = encode_client(&ClientMessage::IndirectAimRequest(valid_aim.clone()))
+        .expect("boundary IndirectAimRequest encodes");
+    assert_eq!(valid_aim_bytes.len(), 90);
+    assert_eq!(
+        decode_client(&valid_aim_bytes),
+        Ok(ClientMessage::IndirectAimRequest(valid_aim.clone()))
+    );
+    for bad_coord in [1e200_f64, 33_000_000.0, -33_000_000.0] {
+        let mut m_a = valid_aim.clone();
+        m_a.target_a[0] = bad_coord;
+        assert_eq!(
+            encode_client(&ClientMessage::IndirectAimRequest(m_a)),
+            Err(ProtocolError::OutOfRange { field: "target_a" })
+        );
+        let mut raw_a = valid_aim_bytes.clone();
+        raw_a[16..24].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_a),
+            Err(ProtocolError::OutOfRange { field: "target_a" })
+        );
+
+        let mut m_b = valid_aim.clone();
+        m_b.target_b = Some([bad_coord, 64.0, -200.0]);
+        assert_eq!(
+            encode_client(&ClientMessage::IndirectAimRequest(m_b)),
+            Err(ProtocolError::OutOfRange { field: "target_b" })
+        );
+        let mut raw_b = valid_aim_bytes.clone();
+        raw_b[41..49].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_b),
+            Err(ProtocolError::OutOfRange { field: "target_b" })
+        );
+
+        let mut m_ex = valid_aim.clone();
+        m_ex.extra_targets = vec![[bad_coord, 65.0, -250.0]];
+        assert_eq!(
+            encode_client(&ClientMessage::IndirectAimRequest(m_ex)),
+            Err(ProtocolError::OutOfRange {
+                field: "extra_target"
+            })
+        );
+        let mut raw_ex = valid_aim_bytes.clone();
+        raw_ex[66..74].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_ex),
+            Err(ProtocolError::OutOfRange {
+                field: "extra_target"
+            })
+        );
+    }
+    for bad_radius in [1e9_f32, 2_000.1, -1.0] {
+        let mut m = valid_aim.clone();
+        m.zone_radius_m = bad_radius;
+        assert_eq!(
+            encode_client(&ClientMessage::IndirectAimRequest(m)),
+            Err(ProtocolError::OutOfRange {
+                field: "zone_radius_m"
+            })
+        );
+        let mut raw = valid_aim_bytes.clone();
+        raw[12..16].copy_from_slice(&bad_radius.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::OutOfRange {
+                field: "zone_radius_m"
+            })
+        );
+    }
+    for bad_nf in [f32::NAN, f32::INFINITY] {
+        let mut m = valid_aim.clone();
+        m.zone_radius_m = bad_nf;
+        assert_eq!(
+            encode_client(&ClientMessage::IndirectAimRequest(m)),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "zone_radius_m"
+            })
+        );
+        let mut raw = valid_aim_bytes.clone();
+        raw[12..16].copy_from_slice(&bad_nf.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "zone_radius_m"
+            })
+        );
+    }
+
+    // 2. SpotTargetRequest (0x0A): eye_pos world bounds
+    let valid_spot = SpotTargetRequestMsg {
+        eye_pos: [10.0, 68.0, -20.0],
+        look_dir: [0.0, 0.0, -1.0],
+        flags: 0,
+    };
+    let valid_spot_bytes = encode_client(&ClientMessage::SpotTargetRequest(valid_spot)).unwrap();
+    assert_eq!(valid_spot_bytes.len(), 40);
+    for bad_coord in [1e200_f64, 33_000_000.0, -33_000_000.0] {
+        let mut m = valid_spot;
+        m.eye_pos[0] = bad_coord;
+        assert_eq!(
+            encode_client(&ClientMessage::SpotTargetRequest(m)),
+            Err(ProtocolError::OutOfRange { field: "eye_pos" })
+        );
+        let mut raw = valid_spot_bytes.clone();
+        raw[3..11].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::OutOfRange { field: "eye_pos" })
+        );
+    }
+
+    // 3. ThrowGrenade (0x0F): eye_pos world bounds
+    let valid_grenade = ThrowGrenadeMsg {
+        grenade_id: "m67".into(),
+        action: 2,
+        eye_pos: [10.0, 65.0, -15.0],
+        throw_dir: [0.0, 0.25, -0.968],
+    };
+    let valid_grenade_bytes =
+        encode_client(&ClientMessage::ThrowGrenade(valid_grenade.clone())).unwrap();
+    let grenade_eye_off = valid_grenade_bytes.len() - 36;
+    assert_eq!(grenade_eye_off, 9);
+    for bad_coord in [1e200_f64, 33_000_000.0, -33_000_000.0] {
+        let mut m = valid_grenade.clone();
+        m.eye_pos[2] = bad_coord;
+        assert_eq!(
+            encode_client(&ClientMessage::ThrowGrenade(m)),
+            Err(ProtocolError::OutOfRange { field: "eye_pos" })
+        );
+        let mut raw = valid_grenade_bytes.clone();
+        raw[grenade_eye_off + 16..grenade_eye_off + 24].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::OutOfRange { field: "eye_pos" })
+        );
+    }
+
+    // 4. UavCommand (0x0E): new_target_pos world bounds
+    let valid_cmd = UavCommandMsg {
+        uav_id: 42,
+        action: 1,
+        new_target_pos: Some([100.0, 64.0, -200.0]),
+    };
+    let valid_cmd_bytes = encode_client(&ClientMessage::UavCommand(valid_cmd)).unwrap();
+    assert_eq!(valid_cmd_bytes.len(), 33);
+    for bad_coord in [1e200_f64, 33_000_000.0, -33_000_000.0] {
+        let mut m = valid_cmd;
+        m.new_target_pos = Some([bad_coord, 64.0, -200.0]);
+        assert_eq!(
+            encode_client(&ClientMessage::UavCommand(m)),
+            Err(ProtocolError::OutOfRange {
+                field: "new_target_pos"
+            })
+        );
+        let mut raw = valid_cmd_bytes.clone();
+        raw[9..17].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::OutOfRange {
+                field: "new_target_pos"
+            })
+        );
+    }
+
+    // 5. UavLaunchOrder (0x0D): target_pos & waypoint x/z world bounds
+    let valid_launch = UavLaunchOrderMsg {
+        launcher_id: 11,
+        uav_spec_id: "shahed_136".into(),
+        terminal_mode: 0,
+        default_cruise_alt_m: 80.0,
+        dive_angle_deg: 48.0,
+        orbit_radius_m: 120.0,
+        waypoints: vec![UavWaypointEntry {
+            x: 100.0,
+            z: -200.0,
+            cruise_alt_m: 80.0,
+        }],
+        target_pos: [500.0, 64.0, -500.0],
+    };
+    let valid_launch_bytes =
+        encode_client(&ClientMessage::UavLaunchOrder(valid_launch.clone())).unwrap();
+    let target_off = valid_launch_bytes.len() - 24;
+    let wp_x_off = valid_launch_bytes.len() - 44;
+    let wp_z_off = valid_launch_bytes.len() - 36;
+    for bad_coord in [1e200_f64, 33_000_000.0, -33_000_000.0] {
+        let mut m = valid_launch.clone();
+        m.target_pos[1] = bad_coord;
+        assert_eq!(
+            encode_client(&ClientMessage::UavLaunchOrder(m)),
+            Err(ProtocolError::OutOfRange {
+                field: "target_pos"
+            })
+        );
+        let mut raw_t = valid_launch_bytes.clone();
+        raw_t[target_off + 8..target_off + 16].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_t),
+            Err(ProtocolError::OutOfRange {
+                field: "target_pos"
+            })
+        );
+
+        let mut m_wp_x = valid_launch.clone();
+        m_wp_x.waypoints[0].x = bad_coord;
+        assert_eq!(
+            encode_client(&ClientMessage::UavLaunchOrder(m_wp_x)),
+            Err(ProtocolError::OutOfRange { field: "x" })
+        );
+        let mut raw_x = valid_launch_bytes.clone();
+        raw_x[wp_x_off..wp_x_off + 8].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_x),
+            Err(ProtocolError::OutOfRange { field: "x" })
+        );
+
+        let mut m_wp_z = valid_launch.clone();
+        m_wp_z.waypoints[0].z = bad_coord;
+        assert_eq!(
+            encode_client(&ClientMessage::UavLaunchOrder(m_wp_z)),
+            Err(ProtocolError::OutOfRange { field: "z" })
+        );
+        let mut raw_z = valid_launch_bytes.clone();
+        raw_z[wp_z_off..wp_z_off + 8].copy_from_slice(&bad_coord.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_z),
+            Err(ProtocolError::OutOfRange { field: "z" })
+        );
+    }
+
+    // 6. VehicleInput (0x01): throttle & steer in [-1.0, 1.0]
+    let mut boundary_in = sample_vehicle_input();
+    boundary_in.throttle = -1.0;
+    boundary_in.steer = 1.0;
+    let valid_in_bytes = encode_client(&ClientMessage::VehicleInput(boundary_in.clone())).unwrap();
+    assert_eq!(
+        decode_client(&valid_in_bytes),
+        Ok(ClientMessage::VehicleInput(boundary_in))
+    );
+    for bad_throttle in [5.0_f32, -1.01, 1.01] {
+        let mut m = sample_vehicle_input();
+        m.throttle = bad_throttle;
+        assert_eq!(
+            encode_client(&ClientMessage::VehicleInput(m)),
+            Err(ProtocolError::OutOfRange { field: "throttle" })
+        );
+        let mut raw = valid_in_bytes.clone();
+        raw[11..15].copy_from_slice(&bad_throttle.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::OutOfRange { field: "throttle" })
+        );
+    }
+    for bad_steer in [-2.0_f32, 1.5, -1.01] {
+        let mut m = sample_vehicle_input();
+        m.steer = bad_steer;
+        assert_eq!(
+            encode_client(&ClientMessage::VehicleInput(m)),
+            Err(ProtocolError::OutOfRange { field: "steer" })
+        );
+        let mut raw = valid_in_bytes.clone();
+        raw[15..19].copy_from_slice(&bad_steer.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::OutOfRange { field: "steer" })
+        );
+    }
+
+    // 7. StrategicViewCenter (0x20): radius <= 64
+    let max_svc = ClientMessage::StrategicViewCenter(StrategicViewCenterMsg {
+        active: true,
+        chunk_x: 10,
+        chunk_z: -20,
+        radius: 64,
+    });
+    let svc_bytes = encode_client(&max_svc).expect("radius=64 should encode");
+    assert_eq!(svc_bytes.len(), 13);
+    assert_eq!(decode_client(&svc_bytes), Ok(max_svc));
+    for bad_radius in [65_u8, 255] {
+        assert_eq!(
+            encode_client(&ClientMessage::StrategicViewCenter(
+                StrategicViewCenterMsg {
+                    active: true,
+                    chunk_x: 10,
+                    chunk_z: -20,
+                    radius: bad_radius,
+                }
+            )),
+            Err(ProtocolError::LimitExceeded {
+                field: "radius",
+                len: usize::from(bad_radius),
+                max: 64,
+            })
+        );
+        let mut raw = svc_bytes.clone();
+        raw[12] = bad_radius;
+        assert_eq!(
+            decode_client(&raw),
+            Err(ProtocolError::LimitExceeded {
+                field: "radius",
+                len: usize::from(bad_radius),
+                max: 64,
+            })
+        );
+    }
+
+    // 8. ManualQuadrantInput (0x09): finite and bounded deltas (|delta| <= TAU)
+    let valid_quad = ManualQuadrantInputMsg {
+        vehicle_id: 7,
+        charge_index: 2,
+        arc: 1,
+        salvo_count: 6,
+        azimuth_delta_rad: std::f32::consts::TAU,
+        elevation_delta_rad: -std::f32::consts::TAU,
+    };
+    let valid_quad_bytes = encode_client(&ClientMessage::ManualQuadrantInput(valid_quad)).unwrap();
+    assert_eq!(valid_quad_bytes.len(), 18);
+    assert_eq!(
+        decode_client(&valid_quad_bytes),
+        Ok(ClientMessage::ManualQuadrantInput(valid_quad))
+    );
+    for bad_delta in [10.0_f32, -10.0, 400.0] {
+        let mut m_az = valid_quad;
+        m_az.azimuth_delta_rad = bad_delta;
+        assert_eq!(
+            encode_client(&ClientMessage::ManualQuadrantInput(m_az)),
+            Err(ProtocolError::OutOfRange {
+                field: "azimuth_delta_rad"
+            })
+        );
+        let mut raw_az = valid_quad_bytes.clone();
+        raw_az[10..14].copy_from_slice(&bad_delta.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_az),
+            Err(ProtocolError::OutOfRange {
+                field: "azimuth_delta_rad"
+            })
+        );
+
+        let mut m_el = valid_quad;
+        m_el.elevation_delta_rad = bad_delta;
+        assert_eq!(
+            encode_client(&ClientMessage::ManualQuadrantInput(m_el)),
+            Err(ProtocolError::OutOfRange {
+                field: "elevation_delta_rad"
+            })
+        );
+        let mut raw_el = valid_quad_bytes.clone();
+        raw_el[14..18].copy_from_slice(&bad_delta.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_el),
+            Err(ProtocolError::OutOfRange {
+                field: "elevation_delta_rad"
+            })
+        );
+    }
+    for bad_nf in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut m_el = valid_quad;
+        m_el.elevation_delta_rad = bad_nf;
+        assert_eq!(
+            encode_client(&ClientMessage::ManualQuadrantInput(m_el)),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "elevation_delta_rad"
+            })
+        );
+        let mut raw_el = valid_quad_bytes.clone();
+        raw_el[14..18].copy_from_slice(&bad_nf.to_be_bytes());
+        assert_eq!(
+            decode_client(&raw_el),
+            Err(ProtocolError::NonFiniteFloat {
+                field: "elevation_delta_rad"
+            })
+        );
+    }
+
+    // 9. PlayerVocalEvent (0x3A): accepts vocal_kind 15..=20 (incl. VOCAL_COMBAT_DEATH), rejects 21
+    for kind in VOCAL_COMBAT_HEARD_SQUAD..=VOCAL_COMBAT_DEATH {
+        let vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+            entity_id: 99,
+            vocal_kind: kind,
+            intensity_q: 180,
+            pos: [12.5, 64.0, -3.25],
+        });
+        let bytes = encode_server(&vocal).expect("vocal_kind <= 20 should encode");
+        assert_eq!(decode_server(&bytes), Ok(vocal));
+    }
+    let death_vocal = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+        entity_id: 99,
+        vocal_kind: VOCAL_COMBAT_DEATH,
+        intensity_q: 255,
+        pos: [12.5, 64.0, -3.25],
+    });
+    let death_bytes = encode_server(&death_vocal).expect("VOCAL_COMBAT_DEATH encodes");
+    assert_eq!(death_bytes.len(), 33);
+    assert_eq!(decode_server(&death_bytes), Ok(death_vocal));
+
+    assert_eq!(
+        encode_server(&ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+            entity_id: 99,
+            vocal_kind: 21,
+            intensity_q: 100,
+            pos: [0.0, 64.0, 0.0],
+        })),
+        Err(ProtocolError::InvalidTag {
+            field: "vocal_kind",
+            value: 21,
+        })
+    );
+    let mut raw_bad_vocal = death_bytes;
+    raw_bad_vocal[7] = 21;
+    assert_eq!(
+        decode_server(&raw_bad_vocal),
+        Err(ProtocolError::InvalidTag {
+            field: "vocal_kind",
+            value: 21,
+        })
+    );
 }

@@ -792,7 +792,20 @@ pub fn evaluate_environmental_armor_mitigation(
     if !raw_damage.is_finite() || raw_damage <= 0.0 {
         return (0.0, None);
     }
-    let Some(plate) = select_plate_mut(armor, zone, surface_side, surface_v) else {
+    let plate = if zone == BodyZone::Head
+        && matches!(
+            cause,
+            DamageCause::Blast | DamageCause::Backblast | DamageCause::Fire
+        ) {
+        // Area hazards engulf the helmet dome regardless of default face-center `surface_v`.
+        armor
+            .helmet
+            .as_mut()
+            .filter(|p| p.covers(zone) && p.durability > 0.0)
+    } else {
+        select_plate_mut(armor, zone, surface_side, surface_v)
+    };
+    let Some(plate) = plate else {
         return (raw_damage, None);
     };
     let mat = plate.material;
@@ -1202,5 +1215,92 @@ mod tests {
         assert!(nan_eval.effective_damage.is_finite());
         assert!(nan_eval.effective_caliber_mm.is_finite());
         assert!(helm_6b47.helmet.unwrap().durability.is_finite());
+    }
+
+    #[test]
+    fn helmet_mitigates_blast_backblast_and_fire_at_default_surface_v() {
+        for (gear_id, expected_mat) in [
+            (GEAR_ID_HELMET_6B47, ArmorMaterial::Aramid),
+            (GEAR_ID_HELMET_OPSCORE_FAST, ArmorMaterial::Uhmwpe),
+        ] {
+            let mut loadout = ArmorLoadout {
+                helmet: ArmorZonePlate::from_gear_id(gear_id, None),
+                ..ArmorLoadout::default()
+            };
+
+            // Blast at default face-center v = 0.5 must still be mitigated by the worn helmet.
+            let dur0 = loadout.helmet.unwrap().durability;
+            let (blast_dmg, blast_mat) = evaluate_environmental_armor_mitigation(
+                &mut loadout,
+                BodyZone::Head,
+                0,
+                0.5,
+                DamageCause::Blast,
+                40.0,
+            );
+            let dur1 = loadout.helmet.unwrap().durability;
+            assert!((blast_dmg - 40.0 * 0.78).abs() < 1e-3);
+            assert_eq!(blast_mat, Some(expected_mat));
+            assert!(dur1 < dur0, "{gear_id} blast must degrade helmet durability");
+
+            // Backblast at default v = 0.5 must be mitigated and wear durability.
+            let (bb_dmg, bb_mat) = evaluate_environmental_armor_mitigation(
+                &mut loadout,
+                BodyZone::Head,
+                0,
+                0.5,
+                DamageCause::Backblast,
+                30.0,
+            );
+            let dur2 = loadout.helmet.unwrap().durability;
+            assert!((bb_dmg - 30.0 * 0.78).abs() < 1e-3);
+            assert_eq!(bb_mat, Some(expected_mat));
+            assert!(dur2 < dur1, "{gear_id} backblast must degrade helmet durability");
+
+            // Fire at default v = 0.5 must be mitigated and wear durability.
+            let (fire_dmg, fire_mat) = evaluate_environmental_armor_mitigation(
+                &mut loadout,
+                BodyZone::Head,
+                0,
+                0.5,
+                DamageCause::Fire,
+                25.0,
+            );
+            let dur3 = loadout.helmet.unwrap().durability;
+            assert!((fire_dmg - 25.0 * 0.82).abs() < 1e-3);
+            assert_eq!(fire_mat, Some(expected_mat));
+            assert!(dur3 < dur2, "{gear_id} fire must degrade helmet durability");
+
+            // Non-blast/fire BluntImpact to open face (side 0, v = 0.5) stays unarmored.
+            let (blunt_dmg, blunt_mat) = evaluate_environmental_armor_mitigation(
+                &mut loadout,
+                BodyZone::Head,
+                0,
+                0.5,
+                DamageCause::BluntImpact,
+                20.0,
+            );
+            assert!((blunt_dmg - 20.0).abs() < 1e-3);
+            assert_eq!(blunt_mat, None);
+            assert_eq!(loadout.helmet.unwrap().durability, dur3);
+        }
+
+        // Broken 0-durability helmet offers no protection against Blast, Backblast, or Fire.
+        let mut broken = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, Some(0.0)),
+            ..ArmorLoadout::default()
+        };
+        for cause in [DamageCause::Blast, DamageCause::Backblast, DamageCause::Fire] {
+            let (dmg, mat) = evaluate_environmental_armor_mitigation(
+                &mut broken,
+                BodyZone::Head,
+                0,
+                0.5,
+                cause,
+                40.0,
+            );
+            assert!((dmg - 40.0).abs() < 1e-3);
+            assert_eq!(mat, None);
+        }
     }
 }
