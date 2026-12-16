@@ -239,11 +239,16 @@ mod uav_frame_tests {
     }
 }
 
-/// Client-side tracked active artillery/tank projectile for shell whistle & supersonic crack audio.
+/// Client-side tracked active artillery/tank projectile for 3D rendering, shell whistle, and supersonic crack audio.
 #[derive(Clone, Debug)]
 pub struct ClientProjectileRecord {
     pub projectile_id: u32,
     pub owner_vehicle_id: u32,
+    pub shell_id: String,
+    pub projectile_model_id: Option<String>,
+    pub render_scale: f32,
+    pub origin: [f64; 3],
+    pub spin_rad_s: f32,
     pub caliber_mm: f32,
     pub drag_coeff: f32,
     pub motor_burn_s: f32,
@@ -258,6 +263,95 @@ pub struct ClientProjectileRecord {
     pub whistle_played: bool,
     pub flyby_played: bool,
     pub age_s: f32,
+}
+
+impl Default for ClientProjectileRecord {
+    fn default() -> Self {
+        Self {
+            projectile_id: 0,
+            owner_vehicle_id: 0,
+            shell_id: String::new(),
+            projectile_model_id: None,
+            render_scale: 1.0,
+            origin: [0.0; 3],
+            spin_rad_s: 0.0,
+            caliber_mm: 0.0,
+            drag_coeff: 0.0,
+            motor_burn_s: 0.0,
+            motor_accel_mps2: 0.0,
+            guidance_mode: 0,
+            max_age_s: 6.5,
+            pos: [0.0; 3],
+            prev_pos: [0.0; 3],
+            vel: [0.0; 3],
+            flight_phase: 0,
+            crack_played: false,
+            whistle_played: false,
+            flyby_played: false,
+            age_s: 0.0,
+        }
+    }
+}
+
+fn resolve_projectile_model_and_spin(
+    explicit_model_id: &str,
+    shell_id: &str,
+    caliber_mm: f32,
+    motor_burn_s: f32,
+    guidance_mode: u8,
+) -> (Option<String>, f32) {
+    let trimmed = explicit_model_id.trim();
+    let model_id = if !trimmed.is_empty() {
+        Some(trimmed.to_owned())
+    } else if caliber_mm < 40.0 {
+        None
+    } else {
+        let lower = shell_id.to_ascii_lowercase();
+        if motor_burn_s > 0.0
+            || lower.contains("rocket")
+            || lower.contains("gmlrs")
+            || lower.contains("grad")
+            || lower.contains("9m22")
+            || lower.contains("m31")
+        {
+            if caliber_mm >= 200.0
+                || lower.contains("227")
+                || lower.contains("gmlrs")
+                || lower.contains("m31")
+            {
+                Some("rocket_227_gmlrs".to_owned())
+            } else {
+                Some("rocket_122_grad".to_owned())
+            }
+        } else if caliber_mm >= 140.0
+            || guidance_mode != 0
+            || lower.contains("155")
+            || lower.contains("152")
+            || lower.contains("krasnopol")
+            || lower.contains("excalibur")
+        {
+            Some("artillery_155_he".to_owned())
+        } else if lower.contains("apfsds")
+            || lower.contains("sabot")
+            || lower.contains("m829")
+            || lower.contains("dm73")
+            || lower.contains("3bm")
+            || lower.contains("3vb")
+        {
+            Some("apfsds_120_125".to_owned())
+        } else {
+            Some("heat_he_120_125".to_owned())
+        }
+    };
+    let spin_rad_s = match model_id.as_deref() {
+        Some("rocket_122_grad") => 12.0,
+        Some("rocket_227_gmlrs") => 8.0,
+        Some("artillery_155_he") => 45.0,
+        Some("apfsds_120_125") => 18.0,
+        Some("heat_he_120_125") => 32.0,
+        _ => 0.0,
+    };
+    (model_id, spin_rad_s)
 }
 
 /// Decoded 64×64 satellite map tile from `MapTileChunkMsg` (`9 B` per cell).
@@ -416,6 +510,40 @@ impl Default for SampledVehiclePose {
     }
 }
 
+/// Per-door client-side pendulum physics state for wheeled cab vehicles (`0..75 deg`).
+#[derive(Clone, Copy, Debug)]
+pub struct CabDoorState {
+    pub latched: bool,
+    pub angle_deg: f32,
+    pub prev_angle_deg: f32,
+    pub ang_vel_deg_s: f32,
+}
+
+impl Default for CabDoorState {
+    fn default() -> Self {
+        Self {
+            latched: true,
+            angle_deg: 0.0,
+            prev_angle_deg: 0.0,
+            ang_vel_deg_s: 0.0,
+        }
+    }
+}
+
+impl CabDoorState {
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        !self.latched && self.angle_deg >= 12.0
+    }
+
+    #[must_use]
+    pub fn smooth_angle_rad(&self, t: f32) -> f32 {
+        let deg = self.prev_angle_deg
+            + (self.angle_deg - self.prev_angle_deg) * t.clamp(0.0, 1.0);
+        deg.clamp(0.0, 75.0).to_radians()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientVehicleRecord {
     pub vehicle_id: u32,
@@ -478,6 +606,20 @@ pub struct ClientVehicleRecord {
     pub era_depleted_mask: u32,
     pub headlights_on: bool,
     pub cab_doors_open: bool,
+    pub left_door: CabDoorState,
+    pub right_door: CabDoorState,
+    pub(crate) left_door_closing: bool,
+    pub(crate) right_door_closing: bool,
+    pub(crate) left_door_open_assist_s: f32,
+    pub(crate) right_door_open_assist_s: f32,
+    pub(crate) chassis_accel_world: [f32; 3],
+    pub(crate) chassis_yaw_rate_rad_s: f32,
+    pub(crate) last_state_arrival_ns: i64,
+    pub(crate) door_pending_slam_sound: bool,
+    pub rocket_tube_mask: u64,
+    pub tube_reload_anim: [f32; 64],
+    pub active_charge_index: u8,
+    pub remaining_salvo_rounds: u8,
     pub last_tick: u32,
     pub state_interp_t: f32,
     pub main_recoil_elapsed_s: f32,
@@ -552,6 +694,20 @@ impl Default for ClientVehicleRecord {
             era_depleted_mask: 0,
             headlights_on: false,
             cab_doors_open: false,
+            left_door: CabDoorState::default(),
+            right_door: CabDoorState::default(),
+            left_door_closing: false,
+            right_door_closing: false,
+            left_door_open_assist_s: 0.0,
+            right_door_open_assist_s: 0.0,
+            chassis_accel_world: [0.0; 3],
+            chassis_yaw_rate_rad_s: 0.0,
+            last_state_arrival_ns: 0,
+            door_pending_slam_sound: false,
+            rocket_tube_mask: 0,
+            tube_reload_anim: [1.0; 64],
+            active_charge_index: 0,
+            remaining_salvo_rounds: 0,
             last_tick: 0,
             state_interp_t: 1.0,
             main_recoil_elapsed_s: 10.0,
@@ -645,6 +801,11 @@ impl ClientVehicleRecord {
         }
         let prev_tyaw = self.turret_yaw_rad;
         let prev_tpitch = self.turret_pitch_rad;
+        let old_pos = self.pos;
+        let old_vel = self.vel;
+        let old_yaw = self.yaw_rad;
+        let old_tick = self.last_tick;
+        let old_arrival_ns = self.last_state_arrival_ns;
         self.prev_pos = self.pos;
         self.prev_yaw_rad = self.yaw_rad;
         self.prev_pitch_rad = self.pitch_rad;
@@ -759,6 +920,46 @@ impl ClientVehicleRecord {
         self.destructible_deco_mask = msg.destroyed_deco_mask;
         self.era_depleted_mask = msg.era_depleted_mask;
         self.headlights_on = (msg.flags & FLAG_HEADLIGHTS) != 0;
+        self.active_charge_index = msg.active_charge_index;
+        self.remaining_salvo_rounds = msg.remaining_salvo_rounds;
+        let newly_loaded = msg.rocket_tube_mask & !self.rocket_tube_mask;
+        if newly_loaded != 0 {
+            for (i, anim) in self.tube_reload_anim.iter_mut().enumerate() {
+                if (newly_loaded & (1_u64 << i)) != 0 {
+                    *anim = 0.0;
+                }
+            }
+        }
+        self.rocket_tube_mask = msg.rocket_tube_mask;
+        // Track world-space chassis acceleration & yaw rate for cab door pendulum physics.
+        let dt_state_s = if old_tick > 0 && msg.tick > old_tick {
+            (msg.tick - old_tick) as f32 * 0.05
+        } else if old_arrival_ns > 0 && now_ns > old_arrival_ns {
+            (now_ns - old_arrival_ns) as f32 * 1e-9
+        } else {
+            0.0
+        };
+        let jump_sq = (self.pos[0] - old_pos[0]).powi(2)
+            + (self.pos[1] - old_pos[1]).powi(2)
+            + (self.pos[2] - old_pos[2]).powi(2);
+        if !dt_state_s.is_finite()
+            || dt_state_s < 0.015
+            || dt_state_s > 0.5
+            || !jump_sq.is_finite()
+            || jump_sq > 36.0
+        {
+            self.chassis_accel_world = [0.0; 3];
+            self.chassis_yaw_rate_rad_s = 0.0;
+        } else {
+            self.chassis_accel_world = [
+                ((self.vel[0] - old_vel[0]) / dt_state_s).clamp(-25.0, 25.0),
+                ((self.vel[1] - old_vel[1]) / dt_state_s).clamp(-25.0, 25.0),
+                ((self.vel[2] - old_vel[2]) / dt_state_s).clamp(-25.0, 25.0),
+            ];
+            self.chassis_yaw_rate_rad_s =
+                (shortest_angle_diff(old_yaw, self.yaw_rad) / dt_state_s).clamp(-6.0, 6.0);
+        }
+        self.last_state_arrival_ns = now_ns;
         self.last_tick = msg.tick;
         self.state_interp_t = 0.0;
 
@@ -1034,6 +1235,13 @@ impl ClientVehicleRecord {
         self.state_interp_t = (self.state_interp_t + dt_s * 20.0).min(1.0);
         self.main_recoil_elapsed_s = (self.main_recoil_elapsed_s + dt_s).min(10.0);
         self.rcws_recoil_elapsed_s = (self.rcws_recoil_elapsed_s + dt_s).min(10.0);
+        let tube_anim_step = dt_s / 0.25;
+        for anim in &mut self.tube_reload_anim {
+            if *anim < 1.0 {
+                *anim = (*anim + tube_anim_step).clamp(0.0, 1.0);
+            }
+        }
+        self.cab_doors_open = self.left_door.is_open() || self.right_door.is_open();
         if self.state_interp_t >= 1.0 {
             self.turret_angular_vel_rad_s *= (-6.0 * dt_s).exp();
             if self.turret_angular_vel_rad_s < 1e-3 {
@@ -1228,6 +1436,25 @@ impl ClientVehicleRecord {
 
     pub fn is_repairing(&self) -> bool {
         (self.flags & FLAG_REPAIRING) != 0
+    }
+
+    /// Resolves the live rocket tube occupancy bitmask, falling back to the lowest `ammo.min(tube_count)`
+    /// bits when `rocket_tube_mask == 0` while total ammo is still non-zero.
+    #[must_use]
+    pub fn resolve_effective_rocket_tube_mask(&self, tube_count: usize) -> u64 {
+        if self.rocket_tube_mask != 0 {
+            return self.rocket_tube_mask;
+        }
+        let total_ammo = usize::from(self.bustle_ammo_count.saturating_add(self.hull_ammo_count))
+            .max(self.per_slot_ammo.iter().map(|&n| usize::from(n)).sum::<usize>());
+        let count = total_ammo.min(tube_count).min(64);
+        if count == 0 {
+            0
+        } else if count >= 64 {
+            u64::MAX
+        } else {
+            (1_u64 << count) - 1
+        }
     }
 }
 
@@ -1628,6 +1855,8 @@ pub struct Sector0ClientWorldState {
     pub(crate) npc_falls: HashMap<u32, u32>,
     /// Latest armor penetration X-Ray hitcam payload with remaining display TTL (s).
     pub latest_xray_hit: Option<(XRayHitMsg, f32)>,
+    /// Cached normalized incoming projectile direction in target vehicle hull-local space (`vehicle_id -> dir`).
+    pub latest_impact_in_dir_local: HashMap<u32, [f32; 3]>,
     /// Only the target of an outstanding inspection can supply HUD data.
     pub expected_medical_inspect: Option<(u8, u32)>,
     /// Latest medical inspection snapshot (self or ally/NPC).
@@ -1845,6 +2074,7 @@ impl Sector0ClientWorldState {
                 self.vehicles.remove(id);
                 self.seat_occupancy.remove(id);
                 self.detached_turrets.remove(id);
+                self.latest_impact_in_dir_local.remove(id);
             }
             ServerMessage::VehicleState(state) => {
                 self.vehicle_states_received = self.vehicle_states_received.saturating_add(1);
@@ -1988,6 +2218,18 @@ impl Sector0ClientWorldState {
                 let drag_coeff = sanitize_f32(proj.drag_coeff, 0.0).clamp(0.0, 0.05);
                 let motor_burn_s = sanitize_f32(proj.motor_burn_s, 0.0).clamp(0.0, 30.0);
                 let motor_accel_mps2 = sanitize_f32(proj.motor_accel_mps2, 0.0).clamp(0.0, 2000.0);
+                let render_scale = if proj.render_scale.is_finite() && proj.render_scale > 0.0 {
+                    proj.render_scale.clamp(0.1, 10.0)
+                } else {
+                    1.0
+                };
+                let (projectile_model_id, spin_rad_s) = resolve_projectile_model_and_spin(
+                    &proj.projectile_model_id,
+                    &proj.shell_id,
+                    caliber_mm,
+                    motor_burn_s,
+                    proj.guidance_mode,
+                );
                 let max_age_s =
                     if motor_burn_s > 0.0 || proj.guidance_mode != 0 || caliber_mm >= 145.0 {
                         45.0
@@ -1999,6 +2241,11 @@ impl Sector0ClientWorldState {
                     ClientProjectileRecord {
                         projectile_id: proj.projectile_id,
                         owner_vehicle_id: proj.owner_vehicle_id,
+                        shell_id: proj.shell_id.clone(),
+                        projectile_model_id,
+                        render_scale,
+                        origin,
+                        spin_rad_s,
                         caliber_mm,
                         drag_coeff,
                         motor_burn_s,
@@ -2030,6 +2277,25 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::ProjectileImpact(imp) => {
                 self.last_message_kind = format!("ProjectileImpact({})", imp.projectile_id);
+                if let Some(vid) = imp.hit_vehicle_id
+                    && let Some(rec) = self.vehicles.get(&vid)
+                {
+                    let in_dir_world = Vec3::from_array(sanitize_vec3(imp.in_dir));
+                    if in_dir_world.length_squared() > 1e-6 {
+                        let hull_quat = Quat::from_euler(
+                            glam::EulerRot::YXZ,
+                            rec.yaw_rad,
+                            rec.pitch_rad,
+                            rec.roll_rad,
+                        )
+                        .normalize();
+                        let local_dir = (hull_quat.inverse() * in_dir_world).normalize_or_zero();
+                        if local_dir.length_squared() > 1e-6 {
+                            self.latest_impact_in_dir_local
+                                .insert(vid, local_dir.to_array());
+                        }
+                    }
+                }
                 self.projectiles.remove(&imp.projectile_id);
             }
             ServerMessage::WeaponStateSync(ws) => {
@@ -3092,5 +3358,180 @@ mod tests {
         });
         assert_eq!(q.spheres.len(), MAX_SMOKE_CARVE_SPHERES);
         assert!((q.spheres.last().expect("merged").radius_m - 5.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cab_door_state_open_threshold_and_smooth_angle_clamping() {
+        let mut door = CabDoorState::default();
+        assert!(door.latched);
+        assert!(!door.is_open());
+        assert_eq!(door.smooth_angle_rad(0.5), 0.0);
+
+        door.latched = false;
+        door.prev_angle_deg = 10.0;
+        door.angle_deg = 11.9;
+        assert!(!door.is_open());
+
+        door.angle_deg = 12.0;
+        assert!(door.is_open());
+        let mid_rad = door.smooth_angle_rad(0.5);
+        assert!((mid_rad - 11.0_f32.to_radians()).abs() < 1e-5);
+
+        door.prev_angle_deg = 70.0;
+        door.angle_deg = 95.0;
+        assert!((door.smooth_angle_rad(1.0) - 75.0_f32.to_radians()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rocket_tube_mask_fallback_and_reload_anim_transition() {
+        let mut rec = ClientVehicleRecord {
+            vehicle_id: 5,
+            spec_id: "m142_himars".to_owned(),
+            bustle_ammo_count: 4,
+            ..ClientVehicleRecord::default()
+        };
+        // Fallback sets lowest ammo.min(tube_count) bits when mask == 0 and ammo > 0.
+        assert_eq!(rec.resolve_effective_rocket_tube_mask(6), 0b00_1111);
+        assert_eq!(rec.resolve_effective_rocket_tube_mask(2), 0b11);
+        rec.bustle_ammo_count = 0;
+        assert_eq!(rec.resolve_effective_rocket_tube_mask(6), 0);
+        // 64-tube overflow check.
+        rec.bustle_ammo_count = 80;
+        assert_eq!(rec.resolve_effective_rocket_tube_mask(64), u64::MAX);
+
+        // Explicit mask takes precedence over ammo fallback.
+        rec.rocket_tube_mask = 0b10_0101;
+        assert_eq!(rec.resolve_effective_rocket_tube_mask(6), 0b10_0101);
+        assert!((rec.tube_reload_anim[1] - 1.0).abs() < 1e-6);
+
+        // Apply state flipping bit 1 from 0 -> 1 resets only tube_reload_anim[1] to 0.0.
+        let msg = VehicleStateMsg {
+            vehicle_id: 5,
+            tick: 20,
+            pos: [0.0, 64.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            gear: 0,
+            engine_rpm: 800.0,
+            left_wheel_offsets: vec![],
+            right_wheel_offsets: vec![],
+            left_track_distance: 0.0,
+            right_track_distance: 0.0,
+            left_slip: 0.0,
+            right_slip: 0.0,
+            barrel_heat: vec![],
+            lrf_distance_m: None,
+            reload_progress: 1.0,
+            crew_swap_timer_s: None,
+            flags: 0,
+            selected_ammo_slot: 0,
+            bustle_ammo_count: 4,
+            hull_ammo_count: 0,
+            smoke_charges: 0,
+            fpe_charges: 0,
+            crew_alive_mask: 0x0F,
+            module_health: vec![],
+            loaded_ammo_slot: 0,
+            per_slot_ammo: vec![4],
+            mg_mag_ammo: vec![],
+            mg_reserve_ammo: vec![],
+            mg_reload_progress: vec![],
+            era_depleted_mask: 0,
+            repair_progress: 0.0,
+            lrf_zero_m: None,
+            destroyed_deco_mask: 0,
+            ext_flags: 0,
+            deploy_progress: 0.0,
+            steer_angle_rad: 0.0,
+            pod_reload_progress: 0.0,
+            active_charge_index: 2,
+            remaining_salvo_rounds: 3,
+            rocket_tube_mask: 0b10_0111,
+        };
+        rec.apply_state_at(&msg, 1_000_000_000);
+        assert_eq!(rec.active_charge_index, 2);
+        assert_eq!(rec.remaining_salvo_rounds, 3);
+        assert_eq!(rec.rocket_tube_mask, 0b10_0111);
+        assert_eq!(rec.tube_reload_anim[1], 0.0);
+        assert_eq!(rec.tube_reload_anim[0], 1.0);
+        assert_eq!(rec.tube_reload_anim[2], 1.0);
+
+        rec.advance_timers(0.125);
+        assert!((rec.tube_reload_anim[1] - 0.5).abs() < 1e-5);
+        rec.advance_timers(0.20);
+        assert_eq!(rec.tube_reload_anim[1], 1.0);
+    }
+
+    #[test]
+    fn projectile_spawn_populates_3d_metadata_and_impact_caches_local_in_dir() {
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::VehicleSpawn(VehicleSpawnMsg {
+            vehicle_id: 10,
+            spec_id: "m1a2_sepv3_abrams".to_owned(),
+            pos: [0.0, 64.0, 0.0],
+            yaw_rad: std::f32::consts::FRAC_PI_2,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            team_id: 1,
+        }));
+        ws.apply_server_message(&ServerMessage::ProjectileSpawn(
+            sector0_protocol::messages::ProjectileSpawnMsg {
+                projectile_id: 99,
+                owner_vehicle_id: 1,
+                shell_id: "m31_227_gmlrs".to_owned(),
+                origin: [10.0, 70.0, -5.0],
+                velocity: [0.0, 12.0, -28.0],
+                caliber_mm: 227.0,
+                drag_coeff: 0.00032,
+                motor_burn_s: 2.8,
+                motor_accel_mps2: 72.0,
+                guidance_mode: 1,
+                projectile_model_id: "rocket_227_gmlrs".to_owned(),
+                render_scale: 1.0,
+            },
+        ));
+        let p = ws.projectiles.get(&99).expect("projectile stored");
+        assert_eq!(p.shell_id, "m31_227_gmlrs");
+        assert_eq!(p.projectile_model_id.as_deref(), Some("rocket_227_gmlrs"));
+        assert!((p.render_scale - 1.0).abs() < 1e-6);
+        assert_eq!(p.origin, [10.0, 70.0, -5.0]);
+        assert!((p.spin_rad_s - 8.0).abs() < 1e-6);
+
+        // World incoming direction along -X on a vehicle rotated +90 deg around Y maps to +Z in hull-local space.
+        ws.apply_server_message(&ServerMessage::ProjectileImpact(
+            sector0_protocol::messages::ProjectileImpactMsg {
+                projectile_id: 99,
+                pos: [0.0, 65.0, 0.0],
+                normal: [1.0, 0.0, 0.0],
+                kind: sector0_protocol::messages::ImpactKind::Penetration,
+                hit_vehicle_id: Some(10),
+                in_dir: [-1.0, 0.0, 0.0],
+                caliber_mm: 227.0,
+                tnt_eq_kg: 23.0,
+            },
+        ));
+        assert!(!ws.projectiles.contains_key(&99));
+        let local_in = ws
+            .latest_impact_in_dir_local
+            .get(&10)
+            .copied()
+            .expect("cached hull-local in_dir");
+        let expected = (Quat::from_rotation_y(std::f32::consts::FRAC_PI_2).inverse()
+            * Vec3::NEG_X)
+            .normalize();
+        assert!((Vec3::from_array(local_in) - expected).length() < 1e-4);
+
+        ws.apply_server_message(&ServerMessage::VehicleDespawn(10));
+        assert!(!ws.latest_impact_in_dir_local.contains_key(&10));
     }
 }

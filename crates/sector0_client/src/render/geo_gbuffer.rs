@@ -29,7 +29,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery
 use bevy::render::view::{ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use mcrs_minecraft_client_entity::NetworkEntities;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
@@ -40,15 +40,20 @@ use mcrs_minecraft_render::{DEPTH_COMPARE, DeferredFrame, FrameView, GBUFFER_FOR
 use mcrs_minecraft_volume::LightVolume;
 use mcrs_voxel::BlockPos;
 use sector0_data::vehicle::VehicleSpec;
-use sector0_protocol::messages::{FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT};
+use sector0_protocol::messages::{FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT, UavLauncherStateMsg};
 
 use crate::geo_mesh::{
-    BakedGeoMesh, BakedTrackLinksMesh, GeoVertex, MAX_VEHICLE_BONES, VehicleBoneRoles,
-    bake_geo_model, bake_track_links_mesh, evaluate_detached_turret_matrices,
+    BakedGeoMesh, BakedTrackLinksMesh, GeoVertex, LauncherBonePose, MAX_VEHICLE_BONES,
+    VehicleBoneRoles, apply_live_uav_bone_overrides, apply_mounted_uav_bone_animation,
+    bake_geo_model, bake_rocket_tubes_mesh, bake_track_links_mesh,
+    evaluate_detached_turret_matrices, evaluate_launcher_bone_matrices,
     evaluate_steered_bone_matrices_into, resolve_vehicle_bone_roles, steering_wheel_deg,
-    vehicle_hull_matrix, write_track_link_matrices,
+    vehicle_hull_matrix, write_rocket_tube_matrices, write_track_link_matrices,
 };
-use crate::protocol_bridge::{ClientVehicleRecord, DetachedTurretRecord, Sector0ClientWorldState};
+use crate::protocol_bridge::{
+    ClientProjectileRecord, ClientVehicleRecord, DetachedTurretRecord, Sector0ClientWorldState,
+    shortest_angle_diff,
+};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::tactical::uav::UavControlState;
@@ -131,6 +136,14 @@ pub struct GpuTrackLinks {
     pub baked: BakedTrackLinksMesh,
 }
 
+#[derive(Clone, Debug)]
+pub struct RocketTubesMeta {
+    pub asset_key: String,
+    pub parent_bone_idx: usize,
+    pub tube_count: usize,
+    pub slide_dist_m: f32,
+}
+
 pub struct GpuGeoAsset {
     clips: crate::infantry::anim::WeaponAnimSet,
     span: f32,
@@ -144,6 +157,8 @@ pub struct GpuGeoAsset {
     pub baked: BakedGeoMesh,
     pub roles: VehicleBoneRoles,
     pub track_links: Option<GpuTrackLinks>,
+    pub rocket_tubes: Option<RocketTubesMeta>,
+    pending_tubes_mesh: Option<BakedGeoMesh>,
     pub detached_turret_bones: Option<Vec<[[f32; 4]; 4]>>,
 }
 
@@ -234,18 +249,293 @@ struct SwallowToyDraw {
     light: [f32; 2],
 }
 
+/// Per-launcher client animation state driving Deploy (`0°->18°/22°`), Idle BIT, Launch slide/recoil,
+/// and Reload choreography across frames inside `ExtractedGeoFrame`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientLauncherAnim {
+    pub prev_state: u8,
+    pub smooth_yaw_rad: f32,
+    pub smooth_reload_p: f32,
+    pub idle_t: f32,
+    pub firing_t: f32,
+    pub just_armed_t: f32,
+    pub has_ever_been_empty: bool,
+    pub deploy_t: f32,
+}
+
+impl ClientLauncherAnim {
+    pub(crate) fn new(l: &UavLauncherStateMsg) -> Self {
+        let yaw = if l.yaw_rad.is_finite() { l.yaw_rad } else { 0.0 };
+        let rp = if l.reload_progress.is_finite() {
+            l.reload_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let is_deploying = l.state == 2 && rp < 0.99;
+        Self {
+            prev_state: l.state,
+            smooth_yaw_rad: yaw,
+            smooth_reload_p: rp,
+            idle_t: 0.0,
+            firing_t: if l.state == 1 { 0.0 } else { 10.0 },
+            just_armed_t: 10.0,
+            has_ever_been_empty: l.state == 1 || l.state == 3,
+            deploy_t: if is_deploying { rp } else { 0.0 },
+        }
+    }
+
+    pub(crate) fn advance(&mut self, l: &UavLauncherStateMsg, dt: f32) {
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let target_yaw = if l.yaw_rad.is_finite() {
+            l.yaw_rad
+        } else {
+            self.smooth_yaw_rad
+        };
+        let dyaw = shortest_angle_diff(self.smooth_yaw_rad, target_yaw);
+        self.smooth_yaw_rad += dyaw * (1.0 - (-12.0 * dt).exp());
+
+        let target_rp = if l.reload_progress.is_finite() {
+            l.reload_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.prev_state != l.state && l.state == 2 {
+            self.smooth_reload_p = target_rp;
+        } else {
+            self.smooth_reload_p += (target_rp - self.smooth_reload_p) * (1.0 - (-14.0 * dt).exp());
+        }
+
+        if l.state == 1 || l.state == 3 {
+            self.has_ever_been_empty = true;
+        }
+        if l.state == 1 && self.prev_state != 1 {
+            self.firing_t = 0.0;
+        }
+        if l.state == 0 && self.prev_state == 2 {
+            self.just_armed_t = 0.0;
+        }
+
+        self.idle_t = (self.idle_t + dt) % 1000.0;
+        self.firing_t = (self.firing_t + dt).min(10.0);
+        self.just_armed_t = (self.just_armed_t + dt).min(10.0);
+        if l.state == 2 && !self.has_ever_been_empty {
+            self.deploy_t = self.smooth_reload_p.clamp(0.0, 1.0);
+        } else {
+            self.deploy_t = (self.deploy_t + dt / 0.75).clamp(0.0, 1.0);
+        }
+        self.prev_state = l.state;
+    }
+
+    pub(crate) fn to_bone_pose(self, is_lancet: bool, state: u8) -> LauncherBonePose {
+        LauncherBonePose {
+            is_lancet,
+            state,
+            smooth_reload_p: self.smooth_reload_p,
+            idle_t: self.idle_t,
+            firing_t: self.firing_t,
+            just_armed_t: self.just_armed_t,
+            has_ever_been_empty: self.has_ever_been_empty,
+            deploy_t: self.deploy_t,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn launcher_child_uav_spec(launcher_spec_id: &str) -> Option<&'static str> {
+    if launcher_spec_id.contains("lancet") {
+        Some("uav:lancet_3")
+    } else if launcher_spec_id.contains("shahed") {
+        Some("uav:shahed_136")
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn should_emit_launcher_child(
+    state: u8,
+    anim: &ClientLauncherAnim,
+    has_live_uav_from_launcher: bool,
+) -> bool {
+    match state {
+        0 => true,
+        1 => !has_live_uav_from_launcher,
+        2 => anim.has_ever_been_empty && anim.smooth_reload_p >= 0.20,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClientUavVisualState {
+    age_s: f32,
+    flags: u16,
+}
+
+#[derive(Clone, Debug)]
+struct ExtractedProjectileEntry {
+    projectile_id: u32,
+    spec_id: &'static str,
+    pos: [f64; 3],
+    prev_pos: [f64; 3],
+    vel: [f32; 3],
+    age_s: f32,
+    motor_burn_s: f32,
+    render_scale: f32,
+    spin_rad_s: f32,
+    block_light_240: f32,
+    sky_light_240: f32,
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn projectile_upm_for_spec(spec_id: &str) -> Option<f32> {
+    match spec_id {
+        "ordnance:rocket_122_grad" => Some(16.0),
+        "ordnance:rocket_227_gmlrs" => Some(16.05),
+        "ordnance:artillery_155_he" => Some(29.0),
+        "ordnance:apfsds_120_125" => Some(28.2),
+        "ordnance:heat_he_120_125" => Some(30.1),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub(crate) fn resolve_projectile_model(
+    model_id: Option<&str>,
+    shell_id: &str,
+    caliber_mm: f32,
+    motor_burn_s: f32,
+) -> Option<(&'static str, f32)> {
+    if let Some(raw) = model_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = raw.strip_prefix("ordnance:").unwrap_or(raw);
+        match key {
+            "rocket_122_grad" => return Some(("ordnance:rocket_122_grad", 12.0)),
+            "rocket_227_gmlrs" => return Some(("ordnance:rocket_227_gmlrs", 8.0)),
+            "artillery_155_he" => return Some(("ordnance:artillery_155_he", 18.0)),
+            "apfsds" | "apfsds_120_125" => return Some(("ordnance:apfsds_120_125", 0.0)),
+            "heat_he" | "heat_he_120_125" => return Some(("ordnance:heat_he_120_125", 0.0)),
+            _ => {}
+        }
+    }
+    let cal = if caliber_mm.is_finite() { caliber_mm } else { 0.0 };
+    let burn = if motor_burn_s.is_finite() { motor_burn_s } else { 0.0 };
+    if burn > 0.0 {
+        let lower = shell_id.to_ascii_lowercase();
+        if cal >= 180.0 || lower.contains("gmlrs") || lower.contains("227") {
+            return Some(("ordnance:rocket_227_gmlrs", 8.0));
+        }
+        return Some(("ordnance:rocket_122_grad", 12.0));
+    }
+    if cal < 40.0 {
+        return None;
+    }
+    let lower = shell_id.to_ascii_lowercase();
+    if lower.contains("gmlrs") || lower.contains("227") {
+        Some(("ordnance:rocket_227_gmlrs", 8.0))
+    } else if lower.contains("rocket") || lower.contains("grad") || lower.contains("9m22") {
+        Some(("ordnance:rocket_122_grad", 12.0))
+    } else if cal >= 145.0
+        || lower.contains("152")
+        || lower.contains("155")
+        || lower.contains("krasnopol")
+        || lower.contains("excalibur")
+    {
+        Some(("ordnance:artillery_155_he", 18.0))
+    } else if lower.contains("apfsds")
+        || lower.contains("m829")
+        || lower.contains("dm63")
+        || lower.contains("3bm")
+    {
+        Some(("ordnance:apfsds_120_125", 0.0))
+    } else {
+        Some(("ordnance:heat_he_120_125", 0.0))
+    }
+}
+
+fn resolve_projectile_model_spec(proj: &ClientProjectileRecord) -> Option<(&'static str, f32)> {
+    resolve_projectile_model(
+        proj.projectile_model_id.as_deref(),
+        &proj.shell_id,
+        proj.caliber_mm,
+        proj.motor_burn_s,
+    )
+}
+
+/// Aligns a `-Z`-forward projectile mesh along live velocity `vel` and spins around its forward axis.
+#[must_use]
+pub(crate) fn projectile_orientation(vel: Vec3, spin_angle_rad: f32) -> Quat {
+    let Some(fwd) = vel.try_normalize() else {
+        return Quat::IDENTITY;
+    };
+    let horiz = fwd.x.hypot(fwd.z);
+    let yaw = if horiz > 1e-5 {
+        (-fwd.x).atan2(-fwd.z)
+    } else {
+        0.0
+    };
+    let pitch = fwd.y.clamp(-1.0, 1.0).asin();
+    let spin = if spin_angle_rad.is_finite() {
+        spin_angle_rad
+    } else {
+        0.0
+    };
+    (Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0) * Quat::from_rotation_z(spin)).normalize()
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn projectile_flir_heat_scale(motor_burn_s: f32, age_s: f32) -> f32 {
+    if motor_burn_s.is_finite() && age_s.is_finite() && motor_burn_s > 0.0 && age_s < motor_burn_s {
+        // Active rocket motor burn glows blazing white-hot in FLIR.
+        2.2
+    } else if motor_burn_s.is_finite() && motor_burn_s > 0.0 {
+        // Residual hot rocket casing after motor burnout.
+        1.55
+    } else {
+        // Hot cannon/artillery projectile in flight.
+        1.35
+    }
+}
+
+fn rocket_tubes_palette_rgba() -> image::RgbaImage {
+    let mut img = image::RgbaImage::new(16, 4);
+    let swatches = [
+        image::Rgba([74, 88, 60, 255]),    // olive-drab warhead body
+        image::Rgba([184, 158, 94, 255]),  // brass/steel nose fuze tip
+        image::Rgba([118, 124, 130, 255]), // machined gunmetal rear nozzle
+        image::Rgba([10, 11, 13, 255]),    // near-black hollow empty bore
+    ];
+    for (idx, col) in swatches.into_iter().enumerate() {
+        let x0 = (idx as u32) * 4;
+        for y in 0..4 {
+            for x in x0..(x0 + 4) {
+                img.put_pixel(x, y, col);
+            }
+        }
+    }
+    img
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
     pub(crate) probe: Option<PoseProbe>,
     probe_info: HashMap<u32, diagnostics::ProbeInfo>,
     wheels: HashMap<u32, f32>,
     aircraft: HashMap<u32, crate::tactical::presentation::Motion>,
+    launcher_anims: HashMap<u32, ClientLauncherAnim>,
+    launcher_poses: HashMap<u32, LauncherBonePose>,
+    uav_visuals: HashMap<u32, ClientUavVisualState>,
     sockets: FxSockets,
     local_fx: Option<(u32, fx::Origins)>,
     peers: Vec<peer_draw::PeerDraw>,
     swallow_toy: Option<SwallowToyDraw>,
     vehicles: Vec<ExtractedVehicleEntry>,
     detached_turrets: Vec<ExtractedDetachedTurretEntry>,
+    projectiles: Vec<ExtractedProjectileEntry>,
     assets_root: PathBuf,
     config: Sector0RenderConfig,
     /// Local vehicle hidden in 1P optics camera draws (still casts shadows in `shadow_pass`).
@@ -368,15 +658,17 @@ fn pack_animated(
         .collect();
     pack_animated_with_lookup(
         &entries,
-        |spec_id| meshes.get(spec_id).map(|&(b, r)| (b, r, None, 7.5)),
+        |spec_id| meshes.get(spec_id).map(|&(b, r)| (b, r, None, None, 7.5)),
         prev_hulls,
         camera_section,
         aircraft,
         wheels,
+        &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn pack_animated_with_lookup<'a, F>(
     vehicles: &[ExtractedVehicleEntry],
     lookup: F,
@@ -384,9 +676,19 @@ fn pack_animated_with_lookup<'a, F>(
     camera_section: [i32; 3],
     aircraft: &HashMap<u32, crate::tactical::presentation::Motion>,
     wheels: &HashMap<u32, f32>,
+    launcher_poses: &HashMap<u32, LauncherBonePose>,
+    uav_visuals: &HashMap<u32, ClientUavVisualState>,
 ) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>)
 where
-    F: Fn(&str) -> Option<(&'a BakedGeoMesh, &'a VehicleBoneRoles, Option<&'a BakedTrackLinksMesh>, f32)>,
+    F: Fn(
+        &str,
+    ) -> Option<(
+        &'a BakedGeoMesh,
+        &'a VehicleBoneRoles,
+        Option<&'a BakedTrackLinksMesh>,
+        Option<&'a RocketTubesMeta>,
+        f32,
+    )>,
 {
     let mut instances = Vec::with_capacity(vehicles.len() * 2);
     let mut bones_flat: Vec<[[f32; 4]; 4]> = Vec::new();
@@ -394,56 +696,119 @@ where
     let mut bone_mats: Vec<Mat4> = Vec::with_capacity(MAX_VEHICLE_BONES);
     let mut computed: Vec<bool> = Vec::with_capacity(MAX_VEHICLE_BONES);
     let mut track_pose_buf = Vec::with_capacity(128);
+    let mut launcher_mount_mats: HashMap<u32, (Mat4, Quat)> = HashMap::new();
 
     for entry in vehicles {
         let record = &entry.record;
         let block_l = entry.block_light_240;
         let sky_l = entry.sky_light_240;
-        let Some((baked, roles, track_links, bound_r)) = lookup(&record.spec_id) else {
+        let Some((baked, roles, track_links, rocket_tubes, bound_r)) = lookup(&record.spec_id)
+        else {
             continue;
         };
         let bone_offset = bones_flat.len() as u32;
-        let spin = wheels
-            .get(&record.vehicle_id)
-            .copied()
-            .unwrap_or_else(|| steering_wheel_deg(record.smooth_steer_angle_rad(), roles.max_steer_rad));
-        let hide_static_belts = track_links.is_some();
-        evaluate_steered_bone_matrices_into(
-            baked,
-            roles,
-            record,
-            spin,
-            hide_static_belts,
-            &mut bone_mats,
-            &mut computed,
-        );
-        if let Some(animation) = aircraft.get(&record.vehicle_id) {
-            animation.apply(baked, &mut bone_mats);
-        }
-        // Live thrown world grenades (`0x7000_0000` ID space): hide pulled pin & safety spoon
-        // and shift model to its physical centroid so spin tumbles cleanly around the body center.
-        if (record.vehicle_id >> 28) == 0x7
-            && record.spec_id.starts_with("ordnance:")
-            && !bone_mats.is_empty()
+        let id_prefix = record.vehicle_id >> 24;
+        let (hull_mat, hull_normal_mat) = if id_prefix == 0x50
+            && let Some(pose) = launcher_poses.get(&(record.vehicle_id & 0x0FFF_FFFF))
         {
-            let min_y = baked.vertices.iter().map(|v| v.pos[1]).fold(f32::INFINITY, f32::min);
-            let max_y = baked.vertices.iter().map(|v| v.pos[1]).fold(f32::NEG_INFINITY, f32::max);
-            let mid_y = if min_y.is_finite() && max_y.is_finite() {
-                (min_y + max_y) * 0.5
+            let child_local = evaluate_launcher_bone_matrices(baked, pose, &mut bone_mats);
+            let hmat = vehicle_hull_matrix(record, camera_section);
+            if let Some(child_in_launcher) = child_local {
+                let mount_world = hmat * child_in_launcher;
+                let mount_rot = Quat::from_mat4(&mount_world).normalize();
+                launcher_mount_mats
+                    .insert(record.vehicle_id & 0x0FFF_FFFF, (mount_world, mount_rot));
+            }
+            (hmat, Mat4::from_quat(record.smooth_hull_quat()))
+        } else if id_prefix == 0x58 {
+            evaluate_steered_bone_matrices_into(
+                baked,
+                roles,
+                record,
+                0.0,
+                false,
+                &mut bone_mats,
+                &mut computed,
+            );
+            if let Some(pose) = launcher_poses.get(&(record.vehicle_id & 0x0FFF_FFFF)) {
+                apply_mounted_uav_bone_animation(baked, pose, &mut bone_mats);
+            }
+            if let Some(&(mount_world, mount_rot)) =
+                launcher_mount_mats.get(&(record.vehicle_id & 0x0FFF_FFFF))
+            {
+                (mount_world, Mat4::from_quat(mount_rot))
             } else {
-                0.0
-            };
-            let center_shift = Mat4::from_translation(Vec3::new(0.0, -mid_y, 0.0));
-            for (idx, bone) in baked.bones.iter().enumerate() {
-                if let Some(m) = bone_mats.get_mut(idx) {
-                    if matches!(bone.name.as_str(), "pin_ring" | "safety_spoon" | "spoon" | "pin") {
-                        *m = Mat4::ZERO;
-                    } else {
-                        *m = center_shift * *m;
+                (
+                    vehicle_hull_matrix(record, camera_section),
+                    Mat4::from_quat(record.smooth_hull_quat()),
+                )
+            }
+        } else {
+            let spin = wheels.get(&record.vehicle_id).copied().unwrap_or_else(|| {
+                steering_wheel_deg(record.smooth_steer_angle_rad(), roles.max_steer_rad)
+            });
+            let hide_static_belts = track_links.is_some();
+            evaluate_steered_bone_matrices_into(
+                baked,
+                roles,
+                record,
+                spin,
+                hide_static_belts,
+                &mut bone_mats,
+                &mut computed,
+            );
+            if let Some(animation) = aircraft.get(&record.vehicle_id) {
+                animation.apply(baked, &mut bone_mats);
+            }
+            if id_prefix == 0x40
+                && let Some(vis) = uav_visuals.get(&record.vehicle_id)
+            {
+                apply_live_uav_bone_overrides(
+                    baked,
+                    &record.spec_id,
+                    vis.flags,
+                    vis.age_s,
+                    &mut bone_mats,
+                );
+            }
+            // Live thrown world grenades (`0x7000_0000` ID space): hide pulled pin & safety spoon
+            // and shift model to its physical centroid so spin tumbles cleanly around the body center.
+            if (record.vehicle_id >> 28) == 0x7
+                && record.spec_id.starts_with("ordnance:")
+                && !bone_mats.is_empty()
+            {
+                let min_y = baked
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos[1])
+                    .fold(f32::INFINITY, f32::min);
+                let max_y = baked
+                    .vertices
+                    .iter()
+                    .map(|v| v.pos[1])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let mid_y = if min_y.is_finite() && max_y.is_finite() {
+                    (min_y + max_y) * 0.5
+                } else {
+                    0.0
+                };
+                let center_shift = Mat4::from_translation(Vec3::new(0.0, -mid_y, 0.0));
+                for (idx, bone) in baked.bones.iter().enumerate() {
+                    if let Some(m) = bone_mats.get_mut(idx) {
+                        if matches!(bone.name.as_str(), "pin_ring" | "safety_spoon" | "spoon" | "pin")
+                        {
+                            *m = Mat4::ZERO;
+                        } else {
+                            *m = center_shift * *m;
+                        }
                     }
                 }
             }
-        }
+            (
+                vehicle_hull_matrix(record, camera_section),
+                Mat4::from_quat(record.smooth_hull_quat()),
+            )
+        };
         for m in &bone_mats {
             bones_flat.push(m.to_cols_array_2d());
         }
@@ -451,14 +816,13 @@ where
             bones_flat.push(Mat4::IDENTITY.to_cols_array_2d());
         }
 
-        let hull_mat = vehicle_hull_matrix(record, camera_section);
         let prev_hull = prev_hulls
             .get(&record.vehicle_id)
             .copied()
             .unwrap_or(hull_mat);
-        let hull_normal_mat = Mat4::from_quat(record.smooth_hull_quat());
         let rel_origin = hull_mat.w_axis.truncate();
-        let cull_sphere = [rel_origin.x, rel_origin.y + 1.4, rel_origin.z, bound_r];
+        let cull_y_off = if id_prefix == 0x58 { 0.0 } else { 1.4 };
+        let cull_sphere = [rel_origin.x, rel_origin.y + cull_y_off, rel_origin.z, bound_r];
 
         let heat_scale = if (record.flags & FLAG_FIRE_ACTIVE) != 0 {
             1.45
@@ -534,6 +898,37 @@ where
                 instance_index: link_inst_idx,
                 caster_id: record.vehicle_id,
                 is_track_links: true,
+                cull_sphere,
+            });
+        }
+
+        // Companion single-batch draw for per-tube 40/6 MLRS rockets (loaded warheads + empty recesses).
+        if let Some(tubes) = rocket_tubes {
+            let parent_mat = bone_mats
+                .get(tubes.parent_bone_idx)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            let tube_bone_offset = bones_flat.len() as u32;
+            write_rocket_tube_matrices(
+                tubes.tube_count,
+                tubes.slide_dist_m,
+                parent_mat,
+                record,
+                &mut bones_flat,
+            );
+            let tube_inst_idx = instances.len() as u32;
+            instances.push(GeoInstanceGpu {
+                hull_from_model: hull_cols,
+                prev_hull_from_model: prev_cols,
+                hull_normal_mat: norm_cols,
+                meta: [tube_bone_offset, 0, 0, record.vehicle_id],
+                light_heat,
+            });
+            batches.push(GeoDrawBatch {
+                spec_id: tubes.asset_key.clone(),
+                instance_index: tube_inst_idx,
+                caster_id: record.vehicle_id,
+                is_track_links: false,
                 cull_sphere,
             });
         }
@@ -660,6 +1055,8 @@ fn extract_geo_frame(
     extracted.swallow_toy = None;
     extracted.vehicles.clear();
     extracted.detached_turrets.clear();
+    extracted.projectiles.clear();
+    extracted.launcher_poses.clear();
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
         extracted.assets_root = root.0.clone();
     }
@@ -740,14 +1137,23 @@ fn extract_geo_frame(
         extracted
             .aircraft
             .retain(|key, _| world_state.uavs.contains_key(&(key & 0x0fff_ffff)));
+        extracted
+            .uav_visuals
+            .retain(|key, _| world_state.uavs.contains_key(&(key & 0x0fff_ffff)));
         let mut uavs: Vec<_> = world_state.uavs.values().collect();
         uavs.sort_by_key(|u| u.uav_id);
         for u in uavs {
-            extracted
-                .aircraft
-                .entry(0x4000_0000 | (u.uav_id & 0x0FFF_FFFF))
-                .or_default()
-                .advance(u, dt);
+            let uav_vid = 0x4000_0000 | (u.uav_id & 0x0FFF_FFFF);
+            extracted.aircraft.entry(uav_vid).or_default().advance(u, dt);
+            let vis = extracted
+                .uav_visuals
+                .entry(uav_vid)
+                .or_insert(ClientUavVisualState {
+                    age_s: 0.0,
+                    flags: u.flags,
+                });
+            vis.age_s = (vis.age_s + dt).min(600.0);
+            vis.flags = u.flags;
             if active_uav_feed == Some(u.uav_id) {
                 continue;
             }
@@ -756,7 +1162,7 @@ fn extract_geo_frame(
             let (block_l, sky_l) = sample_voxel_light(columns, pose.pos.to_array());
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
-                    vehicle_id: 0x4000_0000 | (u.uav_id & 0x0FFF_FFFF),
+                    vehicle_id: uav_vid,
                     spec_id: format!("uav:{}", u.spec_id),
                     pos: pose.pos.to_array(),
                     prev_pos: pose.pos.to_array(),
@@ -801,19 +1207,111 @@ fn extract_geo_frame(
                 });
             }
         }
-        for l in world_state.uav_launchers.values() {
+        extracted
+            .launcher_anims
+            .retain(|lid, _| world_state.uav_launchers.contains_key(lid));
+        let mut launchers: Vec<_> = world_state.uav_launchers.values().collect();
+        launchers.sort_by_key(|l| l.launcher_id);
+        for l in launchers {
+            if l.state == 4 || !l.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let anim = match extracted.launcher_anims.get_mut(&l.launcher_id) {
+                Some(existing) => {
+                    existing.advance(l, dt);
+                    *existing
+                }
+                None => {
+                    let created = ClientLauncherAnim::new(l);
+                    extracted.launcher_anims.insert(l.launcher_id, created);
+                    created
+                }
+            };
+            let is_lancet = l.spec_id.contains("lancet");
+            let lid_masked = l.launcher_id & 0x0FFF_FFFF;
+            extracted
+                .launcher_poses
+                .insert(lid_masked, anim.to_bone_pose(is_lancet, l.state));
             let (block_l, sky_l) = sample_voxel_light(columns, l.pos);
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
-                    vehicle_id: 0x5000_0000 | (l.launcher_id & 0x0FFF_FFFF),
+                    vehicle_id: 0x5000_0000 | lid_masked,
                     spec_id: format!("uav:{}", l.spec_id),
                     pos: l.pos,
                     prev_pos: l.pos,
-                    yaw_rad: l.yaw_rad,
-                    prev_yaw_rad: l.yaw_rad,
+                    yaw_rad: anim.smooth_yaw_rad,
+                    prev_yaw_rad: anim.smooth_yaw_rad,
                     state_interp_t: 1.0,
                     ..ClientVehicleRecord::default()
                 },
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+            let has_live_uav_from_launcher = l.launcher_id != 0
+                && world_state
+                    .uavs
+                    .values()
+                    .any(|u| u.owner_launcher_id == l.launcher_id);
+            if should_emit_launcher_child(l.state, &anim, has_live_uav_from_launcher)
+                && let Some(child_spec) = launcher_child_uav_spec(&l.spec_id)
+            {
+                extracted.vehicles.push(ExtractedVehicleEntry {
+                    record: ClientVehicleRecord {
+                        vehicle_id: 0x5800_0000 | lid_masked,
+                        spec_id: child_spec.to_owned(),
+                        pos: l.pos,
+                        prev_pos: l.pos,
+                        yaw_rad: anim.smooth_yaw_rad,
+                        prev_yaw_rad: anim.smooth_yaw_rad,
+                        state_interp_t: 1.0,
+                        ..ClientVehicleRecord::default()
+                    },
+                    block_light_240: block_l,
+                    sky_light_240: sky_l,
+                });
+            }
+        }
+        let mut projs: Vec<_> = world_state.projectiles.values().collect();
+        projs.sort_by_key(|p| p.projectile_id);
+        for p in projs {
+            if !p.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let Some((spec_id, default_spin)) = resolve_projectile_model_spec(p) else {
+                continue;
+            };
+            let prev_pos = if p.prev_pos.iter().all(|v| v.is_finite()) {
+                p.prev_pos
+            } else if p.origin.iter().all(|v| v.is_finite()) {
+                p.origin
+            } else {
+                p.pos
+            };
+            let spin_rad_s = if p.spin_rad_s.is_finite() && p.spin_rad_s.abs() > 1e-4 {
+                p.spin_rad_s
+            } else {
+                default_spin
+            };
+            let render_scale = if p.render_scale.is_finite() && p.render_scale > 0.05 {
+                p.render_scale.clamp(0.1, 8.0)
+            } else {
+                1.0
+            };
+            let (block_l, sky_l) = sample_voxel_light(columns, p.pos);
+            extracted.projectiles.push(ExtractedProjectileEntry {
+                projectile_id: p.projectile_id,
+                spec_id,
+                pos: p.pos,
+                prev_pos,
+                vel: p.vel,
+                age_s: if p.age_s.is_finite() { p.age_s } else { 0.0 },
+                motor_burn_s: if p.motor_burn_s.is_finite() {
+                    p.motor_burn_s
+                } else {
+                    0.0
+                },
+                render_scale,
+                spin_rad_s,
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
@@ -1580,6 +2078,8 @@ fn load_geo_asset(
             .map_or(32., |s| s.units_per_meter.max(1.))
     } else if spec_id == "ordnance:m67_frag_grenade" || spec_id == "ordnance:f1_frag_grenade" {
         54.0
+    } else if let Some(proj_upm) = projectile_upm_for_spec(spec_id) {
+        proj_upm
     } else if spec_id.starts_with("medicine:") {
         24.
     } else if spec_id == swallow::demo::TOY_SPEC_ID
@@ -1596,7 +2096,7 @@ fn load_geo_asset(
     let mut baked = bake_geo_model(&model, upm);
     if matches!(
         spec_id,
-        "uav:rq20_puma" | "uav:mavic_3t" | "uav:fpv_quad_10"
+        "uav:rq20_puma" | "uav:mavic_3t" | "uav:fpv_quad_10" | "uav:shahed_136" | "uav:lancet_3"
     ) {
         crate::tactical::presentation::add_trails(&mut baked);
     }
@@ -1661,6 +2161,24 @@ fn load_geo_asset(
             index_count,
             baked: baked_links,
         });
+    }
+    if let Some(def) = spec.as_ref()
+        && let Some(baked_tubes) = bake_rocket_tubes_mesh(def, &asset.baked)
+    {
+        let tubes_key = format!("mlrs_tubes:{spec_id}");
+        tracing::info!(
+            %spec_id,
+            tubes = baked_tubes.tube_count,
+            verts = baked_tubes.mesh.vertices.len(),
+            "baked per-tube MLRS rocket mesh"
+        );
+        asset.rocket_tubes = Some(RocketTubesMeta {
+            asset_key: tubes_key,
+            parent_bone_idx: baked_tubes.parent_bone_idx,
+            tube_count: baked_tubes.tube_count,
+            slide_dist_m: baked_tubes.slide_dist_m,
+        });
+        asset.pending_tubes_mesh = Some(baked_tubes.mesh);
     }
     if asset.roles.turret_yaw_bone.is_some() {
         let dt_mats = evaluate_detached_turret_matrices(&asset.baked, &asset.roles);
@@ -1791,6 +2309,8 @@ fn upload_geo_asset(
         baked,
         roles,
         track_links: None,
+        rocket_tubes: None,
+        pending_tubes_mesh: None,
         detached_turret_bones: None,
     })
 }
@@ -1841,6 +2361,7 @@ fn prepare_geo_gpu_buffers(
                 .iter()
                 .map(|t| t.record.spec_id.as_str()),
         )
+        .chain(extracted.projectiles.iter().map(|p| p.spec_id))
         .chain(extracted.xray_target_spec_id.as_deref())
         .chain(
             extracted
@@ -1850,7 +2371,7 @@ fn prepare_geo_gpu_buffers(
         )
     {
         if !reg.assets.contains_key(spec_id) {
-            let loaded = load_geo_asset(
+            let mut loaded = load_geo_asset(
                 wgpu_dev,
                 wgpu_queue,
                 &reg.texture_layout,
@@ -1858,7 +2379,28 @@ fn prepare_geo_gpu_buffers(
                 &extracted.assets_root,
                 spec_id,
             );
+            let pending_tubes = loaded.as_mut().and_then(|a| {
+                Some((
+                    a.rocket_tubes.as_ref()?.asset_key.clone(),
+                    a.pending_tubes_mesh.take()?,
+                ))
+            });
             reg.assets.insert(spec_id.to_owned(), loaded);
+            if let Some((tubes_key, tubes_mesh)) = pending_tubes
+                && !reg.assets.contains_key(&tubes_key)
+            {
+                let tubes_asset = upload_geo_asset(
+                    wgpu_dev,
+                    wgpu_queue,
+                    &reg.texture_layout,
+                    &reg.sampler,
+                    &tubes_key,
+                    tubes_mesh,
+                    VehicleBoneRoles::default(),
+                    rocket_tubes_palette_rgba(),
+                );
+                reg.assets.insert(tubes_key, tubes_asset);
+            }
         }
     }
 
@@ -1917,6 +2459,7 @@ fn prepare_geo_gpu_buffers(
                     &a.baked,
                     &a.roles,
                     a.track_links.as_ref().map(|tl| &tl.baked),
+                    a.rocket_tubes.as_ref(),
                     a.bounding_radius_m,
                 )
             })
@@ -1925,6 +2468,8 @@ fn prepare_geo_gpu_buffers(
         cam_sec,
         &extracted.aircraft,
         &extracted.wheels,
+        &extracted.launcher_poses,
+        &extracted.uav_visuals,
     );
     let veh_batch_end = batches.len();
 
@@ -2048,6 +2593,66 @@ fn prepare_geo_gpu_buffers(
             caster_id: swallow::demo::TOY_CASTER_ID,
             is_track_links: false,
             cull_sphere: [rel_p.x, rel_p.y, rel_p.z, 2.0],
+        });
+    }
+    // Render active 3D rockets & heavy shells in flight oriented along live velocity with axial spin.
+    for proj in &extracted.projectiles {
+        let Some(Some(asset)) = reg.assets.get(proj.spec_id) else {
+            continue;
+        };
+        let rel_pos = Vec3::new(
+            (proj.pos[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+            (proj.pos[1] - f64::from(cam_sec[1]) * 16.0) as f32,
+            (proj.pos[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+        );
+        if !rel_pos.is_finite() {
+            continue;
+        }
+        let prev_rel = Vec3::new(
+            (proj.prev_pos[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+            (proj.prev_pos[1] - f64::from(cam_sec[1]) * 16.0) as f32,
+            (proj.prev_pos[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+        );
+        let spin_angle = (proj.age_s * proj.spin_rad_s).rem_euclid(std::f32::consts::TAU);
+        let rot = projectile_orientation(Vec3::from_array(proj.vel), spin_angle);
+        let scale = proj.render_scale;
+        let model = Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, rel_pos);
+        let caster_id = 0x5C00_0000 | (proj.projectile_id & 0x03FF_FFFF);
+        let prev_model = reg.prev_hulls.get(&caster_id).copied().unwrap_or_else(|| {
+            let p = if prev_rel.is_finite() {
+                prev_rel
+            } else {
+                rel_pos
+            };
+            Mat4::from_scale_rotation_translation(Vec3::splat(scale), rot, p)
+        });
+        let bone_offset = bones_flat.len() as u32;
+        let bone_count = asset.baked.bones.len().max(1);
+        bones_flat.resize(
+            bones_flat.len() + bone_count,
+            Mat4::IDENTITY.to_cols_array_2d(),
+        );
+        let heat_scale = projectile_flir_heat_scale(proj.motor_burn_s, proj.age_s);
+        let inst_idx = instances.len() as u32;
+        instances.push(GeoInstanceGpu {
+            hull_from_model: model.to_cols_array_2d(),
+            prev_hull_from_model: prev_model.to_cols_array_2d(),
+            hull_normal_mat: Mat4::from_quat(rot).to_cols_array_2d(),
+            meta: [bone_offset, 0, 0, caster_id],
+            light_heat: [
+                proj.block_light_240.clamp(0.0, 240.0),
+                proj.sky_light_240.clamp(0.0, 240.0),
+                heat_scale,
+                0.0,
+            ],
+        });
+        let radius = (asset.bounding_radius_m * scale).max(2.0);
+        batches.push(GeoDrawBatch {
+            spec_id: proj.spec_id.to_owned(),
+            instance_index: inst_idx,
+            caster_id,
+            is_track_links: false,
+            cull_sphere: [rel_pos.x, rel_pos.y, rel_pos.z, radius],
         });
     }
     extracted.sockets.replace(fx);
@@ -2539,5 +3144,116 @@ mod tests {
         assert!(sphere_in_frustum(&ortho, [0.0, 0.0, -50.0, 4.0], false));
         assert!(sphere_in_frustum(&ortho, [0.0, 0.0, 15.0, 4.0], false));
         assert!(!sphere_in_frustum(&ortho, [45.0, 0.0, -50.0, 4.0], false));
+    }
+
+    #[test]
+    fn launcher_anim_state_machine_handles_deploy_reload_firing_dedup_and_just_armed_bit() {
+        let mk = |state: u8, reload_progress: f32, yaw_rad: f32| UavLauncherStateMsg {
+            launcher_id: 7,
+            team_id: 1,
+            spec_id: "lancet_3_catapult".to_owned(),
+            pos: [0.0, 64.0, 0.0],
+            yaw_rad,
+            state,
+            reload_progress,
+            reserve_drones: 2,
+        };
+        // Initial deploy (state == 2, never empty): child must NOT emit during deploy.
+        let mut anim = ClientLauncherAnim::new(&mk(2, 0.0, 0.0));
+        assert!(!anim.has_ever_been_empty);
+        anim.advance(&mk(2, 0.5, 0.0), 0.1);
+        assert!(!should_emit_launcher_child(2, &anim, false));
+        assert!(anim.deploy_t > 0.2);
+
+        // Transitions to Empty -> marks has_ever_been_empty; no child drone.
+        anim.advance(&mk(3, 0.0, 0.0), 0.05);
+        assert!(anim.has_ever_been_empty);
+        assert!(!should_emit_launcher_child(3, &anim, false));
+
+        // Reload starts -> child hidden below 0.20, visible at >= 0.20.
+        anim.advance(&mk(2, 0.10, 0.0), 0.05);
+        assert!(!should_emit_launcher_child(2, &anim, false));
+        anim.advance(&mk(2, 0.65, 0.0), 0.10);
+        anim.advance(&mk(2, 0.65, 0.0), 0.10);
+        assert!(should_emit_launcher_child(2, &anim, false));
+
+        // Armed after Reload -> resets just_armed_t for BIT wiggle and emits child.
+        anim.advance(&mk(0, 1.0, 0.5), 0.05);
+        assert!(anim.just_armed_t < 0.2);
+        assert!(should_emit_launcher_child(0, &anim, false));
+
+        // Firing -> resets firing_t and deduplicates when live UAV with matching owner_launcher_id exists.
+        anim.advance(&mk(1, 0.0, 0.5), 0.02);
+        assert!(anim.firing_t < 0.1);
+        assert!(should_emit_launcher_child(1, &anim, false));
+        assert!(!should_emit_launcher_child(1, &anim, true));
+        assert_eq!(launcher_child_uav_spec("shahed_launcher_rail"), Some("uav:shahed_136"));
+        assert_eq!(launcher_child_uav_spec("lancet_3_catapult"), Some("uav:lancet_3"));
+    }
+
+    #[test]
+    fn projectile_models_load_at_exact_upm_and_orient_spin_and_heat_cleanly() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let specs = [
+            ("ordnance:rocket_122_grad", "rocket_122_grad", 16.0, 2.5..=3.2),
+            ("ordnance:rocket_227_gmlrs", "rocket_227_gmlrs", 16.05, 3.6..=4.3),
+            ("ordnance:artillery_155_he", "artillery_155_he", 29.0, 0.75..=1.10),
+            ("ordnance:apfsds_120_125", "apfsds_120_125", 28.2, 0.70..=1.00),
+            ("ordnance:heat_he_120_125", "heat_he_120_125", 30.1, 0.65..=0.90),
+        ];
+        for (spec_id, stem, expected_upm, len_range) in specs {
+            assert_eq!(projectile_upm_for_spec(spec_id), Some(expected_upm));
+            let geo_path = root.join("ordnance").join(stem).join(format!("{stem}.geo.json"));
+            let raw = std::fs::read_to_string(&geo_path).expect("read projectile geo");
+            let model = sector0_data::geo::parse_geo_json(&raw).expect("parse projectile geo");
+            let baked = bake_geo_model(&model, expected_upm);
+            assert!(!baked.vertices.is_empty());
+            assert!(!baked.indices.is_empty());
+            let min_z = baked.vertices.iter().map(|v| v.pos[2]).fold(f32::INFINITY, f32::min);
+            let max_z = baked.vertices.iter().map(|v| v.pos[2]).fold(f32::NEG_INFINITY, f32::max);
+            let len_m = max_z - min_z;
+            assert!(
+                len_range.contains(&len_m),
+                "{spec_id} baked length {len_m}m outside expected {len_range:?}"
+            );
+        }
+
+        // Resolution & spin defaults.
+        assert_eq!(
+            resolve_projectile_model(Some("rocket_122_grad"), "9m22u_122_rocket", 122.0, 1.6),
+            Some(("ordnance:rocket_122_grad", 12.0))
+        );
+        assert_eq!(
+            resolve_projectile_model(Some("rocket_227_gmlrs"), "m31_227_gmlrs", 227.0, 2.8),
+            Some(("ordnance:rocket_227_gmlrs", 8.0))
+        );
+        assert_eq!(
+            resolve_projectile_model(None, "m829a4", 120.0, 0.0),
+            Some(("ordnance:apfsds_120_125", 0.0))
+        );
+        assert_eq!(
+            resolve_projectile_model(None, "m830a1", 120.0, 0.0),
+            Some(("ordnance:heat_he_120_125", 0.0))
+        );
+        assert_eq!(resolve_projectile_model(None, "762x51_m80", 7.62, 0.0), None);
+
+        // Velocity alignment keeps -Z nose locked onto velocity across spin angles and steep dives.
+        for vel in [
+            Vec3::new(0.0, 18.0, -45.0),
+            Vec3::new(30.0, -75.0, 22.0),
+            Vec3::new(0.0, -90.0, 0.0),
+            Vec3::new(0.0, 0.0, 60.0),
+        ] {
+            let dir = vel.normalize();
+            let q0 = projectile_orientation(vel, 0.0);
+            let q1 = projectile_orientation(vel, 1.7);
+            assert!(((q0 * Vec3::NEG_Z) - dir).length() < 1e-4, "vel={vel:?}");
+            assert!(((q1 * Vec3::NEG_Z) - dir).length() < 1e-4, "vel={vel:?}");
+            assert!((q0 * Vec3::X - q1 * Vec3::X).length() > 0.5, "axial spin should rotate radial axis");
+        }
+
+        // FLIR thermal emission boosts while motor burns.
+        assert!(projectile_flir_heat_scale(1.6, 0.4) > projectile_flir_heat_scale(1.6, 2.5));
+        assert!(projectile_flir_heat_scale(1.6, 2.5) > projectile_flir_heat_scale(0.0, 0.4));
     }
 }

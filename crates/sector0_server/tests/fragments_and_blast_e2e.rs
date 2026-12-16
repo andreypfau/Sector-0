@@ -1110,6 +1110,7 @@ fn shahed_explosion_digs_deep_crater_spawns_fuel_fires_and_splashes_tank_without
         overpressure_reach_m: 2.4,
         spawn_fuel_fire_count: 5,
         max_crater_depth_override: Some(5),
+        smoke_tnt_kg: None,
     });
 
     let pkts = server.ticks_all(2);
@@ -1273,6 +1274,7 @@ fn vog17_small_charge_preserves_honest_tnt_eq_and_leaves_no_deep_crater() {
         overpressure_reach_m: 0.0,
         spawn_fuel_fire_count: 0,
         max_crater_depth_override: Some(0),
+        smoke_tnt_kg: None,
     });
 
     let pkts = server.ticks_all(2);
@@ -1449,6 +1451,7 @@ fn bm21_grad_sub_breach_blast_spares_enclosed_cab_crew_even_when_exposed_gunner_
         overpressure_reach_m: 0.0,
         spawn_fuel_fire_count: 0,
         max_crater_depth_override: Some(1),
+        smoke_tnt_kg: None,
     });
 
     server.ticks_all(2);

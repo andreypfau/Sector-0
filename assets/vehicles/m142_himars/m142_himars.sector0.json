@@ -84,7 +84,7 @@
     },
     "backblast": {
       "parent_bone": "rocket_pod_6",
-      "pos": [0.0, 40.5, 51.4],
+      "pos": [0.0, 40.5, 47.2],
       "dir": [0.0, 0.0, 1.0],
       "length_m": 18.0,
       "half_angle_deg": 28.0,
@@ -535,9 +535,9 @@
       "rocket_pod_grid": {
         "rows": 2,
         "cols": 3,
-        "origin_u": [6.6, 37.4, 1.0],
-        "col_step_u": [-6.6, 0.0, 0.0],
-        "row_step_u": [0.0, 6.2, 0.0],
+        "origin_u": [8.2, 35.8, 2.9],
+        "col_step_u": [-8.2, 0.0, 0.0],
+        "row_step_u": [0.0, 8.0, 0.0],
         "fire_order": [0, 5, 2, 3, 1, 4]
       },
       "heat_bone": "rocket_pod_6",

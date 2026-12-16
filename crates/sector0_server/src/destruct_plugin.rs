@@ -136,6 +136,9 @@ pub struct ExplosionRequest {
     pub overpressure_reach_m: f32,
     pub spawn_fuel_fire_count: u8,
     pub max_crater_depth_override: Option<i32>,
+    /// Optional explosive yield (kg TNT eq.) used ONLY for volumetric blast-smoke lobe sizing
+    /// when the caller already broadcast `BlastWaveEventMsg` (e.g. `ballistics_plugin::emit_shell_explosion`).
+    pub smoke_tnt_kg: Option<f32>,
 }
 
 /// Internal server notification emitted whenever an external `BlastWaveEventMsg` fires,
@@ -166,6 +169,7 @@ impl Default for ExplosionRequest {
             overpressure_reach_m: 0.0,
             spawn_fuel_fire_count: 0,
             max_crater_depth_override: None,
+            smoke_tnt_kg: None,
         }
     }
 }
@@ -1612,10 +1616,14 @@ pub(crate) fn process_explosions(
             && req.blast_power >= 3.0
             && let Some(clouds) = aux.smoke_clouds.as_deref_mut()
         {
+            let smoke_tnt = req
+                .smoke_tnt_kg
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .or(req.tnt_eq_kg_override);
             let lobes = build_blast_smoke_lobes(
                 req.center,
                 req.blast_power,
-                req.tnt_eq_kg_override,
+                smoke_tnt,
                 req.seed,
             );
             for msg in push_blast_smoke_lobes(clouds, lobes) {
@@ -2144,5 +2152,48 @@ mod tests {
         );
         let unique_ids: HashSet<u32> = clouds.0.iter().map(|c| c.cloud_id).collect();
         assert_eq!(unique_ids.len(), clouds.0.len());
+    }
+
+    #[test]
+    fn mlrs_smoke_tnt_kg_sizes_grad_four_lobes_and_himars_five_lobes() {
+        let center = glam::DVec3::new(12.0, 64.0, -18.0);
+        let req_default = ExplosionRequest::default();
+        assert_eq!(req_default.smoke_tnt_kg, None);
+        assert_eq!(req_default.tnt_eq_kg_override, None);
+
+        // BM-21 Grad (6.4 kg TNT, blast_power = 8.84): 4 lobes (2 skirt + 1 stem + 1 cap).
+        let grad_req = ExplosionRequest {
+            center,
+            blast_power: 8.84,
+            smoke_tnt_kg: Some(6.4),
+            seed: 122,
+            ..Default::default()
+        };
+        let grad_tnt = grad_req
+            .smoke_tnt_kg
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .or(grad_req.tnt_eq_kg_override);
+        let grad_lobes = build_blast_smoke_lobes(center, grad_req.blast_power, grad_tnt, grad_req.seed);
+        assert_eq!(grad_lobes.len(), 4, "6.4 kg Grad rocket must emit 4 heavy blast-smoke lobes");
+
+        // M142 HIMARS GMLRS (23.0 kg TNT, blast_power = 11.96): 5 lobes (2 skirt + 1 stem + 2 caps).
+        let himars_req = ExplosionRequest {
+            center,
+            blast_power: 11.96,
+            smoke_tnt_kg: Some(23.0),
+            seed: 227,
+            ..Default::default()
+        };
+        let himars_tnt = himars_req
+            .smoke_tnt_kg
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .or(himars_req.tnt_eq_kg_override);
+        let himars_lobes =
+            build_blast_smoke_lobes(center, himars_req.blast_power, himars_tnt, himars_req.seed);
+        assert_eq!(
+            himars_lobes.len(),
+            5,
+            "23.0 kg HIMARS GMLRS must emit 5 blast-smoke lobes with dual mushroom caps"
+        );
     }
 }

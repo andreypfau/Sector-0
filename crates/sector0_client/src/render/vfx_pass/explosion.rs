@@ -22,7 +22,7 @@ use super::{
 };
 
 pub const MAX_RICOCHET_SPARKS: usize = 1_024;
-pub const MAX_BLAST_EMITTERS: usize = 32;
+pub const MAX_BLAST_EMITTERS: usize = 64;
 pub const INDOOR_CEILING_CRUMBLE_RANGE_M: f64 = 18.0;
 
 /// Ordnance/detonation profile governing all 4 explosion phases.
@@ -33,16 +33,18 @@ pub enum ExplosionProfile {
     He125,
     Arty152,
     Cookoff,
+    HeavyRocket,
 }
 
 impl ExplosionProfile {
     #[cfg(test)]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Frag,
         Self::HeatFpv,
         Self::He125,
         Self::Arty152,
         Self::Cookoff,
+        Self::HeavyRocket,
     ];
 
     /// Maps authoritative `(tnt_eq_kg, source_kind)` to a canonical explosion profile.
@@ -71,8 +73,10 @@ impl ExplosionProfile {
             Self::HeatFpv
         } else if tnt < 6.0 {
             Self::He125
-        } else {
+        } else if tnt < 16.0 {
             Self::Arty152
+        } else {
+            Self::HeavyRocket
         }
     }
 
@@ -198,6 +202,27 @@ impl ExplosionProfile {
                 light_radius_m: 48.0,
                 scorch_radius_m: 4.8,
                 shock_radius_m: 8.2,
+            },
+            Self::HeavyRocket => ExplosionParams {
+                flash_intensity: 2.35,
+                flash_radius_m: 5.40,
+                fireball_count: 16,
+                ejecta_count: 26,
+                skirt_count: 24,
+                chip_count: 34,
+                spark_count: 42,
+                smoke_count: 40,
+                smoke_lift: 6.20,
+                smoke_lifetime_s: 14.0,
+                debris_rain_delay_s: 0.50,
+                debris_rain_duration_s: 2.50,
+                debris_rain_radius_m: 15.0,
+                ember_duration_s: 10.5,
+                light_color: [1.00, 0.50, 0.14],
+                light_intensity: 23.5,
+                light_radius_m: 56.0,
+                scorch_radius_m: 7.2,
+                shock_radius_m: 13.5,
             },
         }
     }
@@ -923,6 +948,561 @@ pub(crate) fn spawn_parametric_explosion(
     lights: Option<&mut Sector0DynamicLights>,
     decals: Option<&mut Sector0DecalStore>,
 ) {
+    spawn_parametric_explosion_with_yield(
+        pool,
+        pos,
+        profile,
+        columns,
+        blocks,
+        camera_pos,
+        wind_xz_raw,
+        lights,
+        decals,
+        None,
+    );
+}
+
+/// Dedicated heavy MLRS rocket detonation (`ExplosionProfile::HeavyRocket`):
+/// 2-3 layered core flash bursts, rapid translucent Wilson condensation dome,
+/// tall dark dirt/soot ejector columns (4-cluster for 6.4 kg Grad, towering 2-cap mushroom for 23 kg HIMARS),
+/// double ground dust skirt (fast inner shock skirt + rolling outer apron),
+/// 10-14 under-lit orange->charcoal smoke anchors, and smoldering crater embers/smoke.
+#[allow(clippy::too_many_arguments)]
+fn spawn_heavy_rocket_explosion(
+    pool: &mut Sector0VfxPool,
+    pos: [f64; 3],
+    params: ExplosionParams,
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    camera_pos: Option<[f64; 3]>,
+    wind_xz: [f32; 2],
+    lights: Option<&mut Sector0DynamicLights>,
+    decals: Option<&mut Sector0DecalStore>,
+    yield_tnt_kg: Option<f32>,
+) {
+    let surface = classify_surface(columns, blocks, pos);
+    let spec = SurfaceImpactTable::lookup(surface);
+    let tnt = yield_tnt_kg
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(23.0);
+    let is_himars_tier = tnt >= 14.0;
+    let y_scale = if is_himars_tier {
+        (tnt / 16.0).clamp(1.15, 1.55)
+    } else {
+        (tnt / 6.4).clamp(0.85, 1.12)
+    };
+    let s = (1.65 * y_scale).clamp(1.35, 2.55);
+
+    // --- 1. 2-3 layered core flash bursts (incandescent white-gold -> amber -> deep orange fireball) ---
+    let flash_layers: [(f64, f32, f32, [f32; 3], f32, f32); 3] = [
+        (0.75, 2.30 * y_scale, 18.0 * y_scale, [7.2, 6.2, 4.1], 0.98, 0.11),
+        (1.15, 1.85 * y_scale, 11.2 * y_scale, [5.4, 2.8, 0.74], 0.95, 0.22),
+        (1.65, 1.50 * y_scale, 6.0 * y_scale, [3.7, 1.38, 0.26], 0.92, 0.36),
+    ];
+    let layer_cnt = if is_himars_tier { 3 } else { 2 };
+    for &(y_off, size, grow, col, alpha, life) in flash_layers.iter().take(layer_cnt) {
+        let rot = pool.next_rand() * std::f32::consts::TAU;
+        pool.push(Particle {
+            pos_world: [pos[0], pos[1] + y_off * f64::from(y_scale), pos[2]],
+            vel: [wind_xz[0] * 0.15, 1.4 * y_scale, wind_xz[1] * 0.15],
+            size,
+            grow_rate: grow,
+            color_hdr: col,
+            alpha,
+            kind: ParticleKind::Fireball,
+            rot_rad: rot,
+            gravity: -0.6,
+            drag: 3.6,
+            age: 0.0,
+            lifetime: life,
+            soft_fade: 0.65,
+        });
+    }
+
+    // Fireball clusters: 4-cluster radial lobes for 6.4 kg Grad; towering double-tier core for 23 kg HIMARS.
+    let base_az = pool.next_rand() * std::f32::consts::TAU;
+    if !is_himars_tier {
+        for cluster in 0..4 {
+            let c_az = base_az + (cluster as f32) * std::f32::consts::FRAC_PI_2 + pool.rand_signed() * 0.22;
+            let cx = c_az.cos() * 1.15 * y_scale;
+            let cz = c_az.sin() * 1.15 * y_scale;
+            for j in 0..3 {
+                let lift = (2.2 + j as f32 * 1.6 + pool.next_rand() * 2.4) * y_scale;
+                let rot = pool.next_rand() * std::f32::consts::TAU;
+                let part = Particle {
+                    pos_world: [
+                        pos[0] + f64::from(cx + pool.rand_signed() * 0.45),
+                        pos[1] + 0.55 + f64::from(j as f32 * 0.55),
+                        pos[2] + f64::from(cz + pool.rand_signed() * 0.45),
+                    ],
+                    vel: [
+                        c_az.cos() * (2.6 + pool.next_rand() * 2.2) + wind_xz[0] * 0.25,
+                        lift,
+                        c_az.sin() * (2.6 + pool.next_rand() * 2.2) + wind_xz[1] * 0.25,
+                    ],
+                    size: (0.78 + pool.next_rand() * 0.44) * y_scale,
+                    grow_rate: 2.4 * y_scale,
+                    color_hdr: if j == 0 {
+                        [3.4, 1.55, 0.34]
+                    } else {
+                        [2.7, 1.05, 0.22]
+                    },
+                    alpha: 0.94,
+                    kind: ParticleKind::Fireball,
+                    rot_rad: rot,
+                    gravity: -1.1,
+                    drag: 2.1,
+                    age: 0.0,
+                    lifetime: 0.34 + pool.next_rand() * 0.28,
+                    soft_fade: 0.78,
+                };
+                pool.push(part);
+            }
+        }
+    } else {
+        for i in 0..16 {
+            let upper = i >= 10;
+            let ang = base_az + (i as f32) * 0.78 + pool.rand_signed() * 0.3;
+            let rad = if upper { 1.45 } else { 0.95 } * y_scale * (0.4 + pool.next_rand() * 0.7);
+            let rot = pool.next_rand() * std::f32::consts::TAU;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(ang.cos() * rad),
+                    pos[1] + if upper { 2.4 } else { 0.85 } + f64::from(pool.next_rand() * 1.4 * y_scale),
+                    pos[2] + f64::from(ang.sin() * rad),
+                ],
+                vel: [
+                    ang.cos() * (2.4 + pool.next_rand() * 3.0) * y_scale + wind_xz[0] * 0.25,
+                    (if upper { 5.2 } else { 3.2 } + pool.next_rand() * 4.4) * y_scale,
+                    ang.sin() * (2.4 + pool.next_rand() * 3.0) * y_scale + wind_xz[1] * 0.25,
+                ],
+                size: (0.95 + pool.next_rand() * 0.52) * y_scale,
+                grow_rate: 2.85 * y_scale,
+                color_hdr: if i < 6 {
+                    [3.8, 1.75, 0.38]
+                } else {
+                    [2.85, 1.08, 0.20]
+                },
+                alpha: 0.95,
+                kind: ParticleKind::Fireball,
+                rot_rad: rot,
+                gravity: -1.35,
+                drag: 1.9,
+                age: 0.0,
+                lifetime: 0.44 + pool.next_rand() * 0.34,
+                soft_fade: 0.85,
+            };
+            pool.push(part);
+        }
+    }
+
+    // --- 2. Wilson condensation dome (rapidly expanding translucent white shock vapor shell) ---
+    for ring_i in 0..2 {
+        let grow = (if ring_i == 0 { 24.0 } else { 16.5 }) * y_scale;
+        pool.push(Particle {
+            pos_world: [pos[0], pos[1] + 0.65 + f64::from(ring_i as f32 * 0.45 * y_scale), pos[2]],
+            vel: [0.0, 0.45 * y_scale, 0.0],
+            size: (0.95 + ring_i as f32 * 0.45) * y_scale,
+            grow_rate: grow,
+            color_hdr: [1.85, 1.96, 2.15],
+            alpha: if ring_i == 0 { 0.60 } else { 0.44 },
+            kind: ParticleKind::ShockRing,
+            rot_rad: 0.0,
+            gravity: 0.0,
+            drag: 0.0,
+            age: 0.0,
+            lifetime: if ring_i == 0 { 0.28 } else { 0.36 },
+            soft_fade: 0.90,
+        });
+    }
+    // Translucent hemispherical white vapor condensation mist shell that flashes and evaporates fast.
+    for dome_i in 0..7 {
+        let (dx, dy, dz) = if dome_i == 0 {
+            (0.0_f32, 1.0_f32, 0.0_f32)
+        } else {
+            let az = ((dome_i - 1) as f32 / 6.0) * std::f32::consts::TAU + base_az * 0.5;
+            (az.cos() * 0.78, 0.62, az.sin() * 0.78)
+        };
+        let rot = pool.next_rand() * std::f32::consts::TAU;
+        let part = Particle {
+            pos_world: [
+                pos[0] + f64::from(dx * 1.15 * y_scale),
+                pos[1] + f64::from(0.75 + dy * 1.35 * y_scale),
+                pos[2] + f64::from(dz * 1.15 * y_scale),
+            ],
+            vel: [
+                dx * (7.2 * y_scale),
+                dy * (6.4 * y_scale),
+                dz * (7.2 * y_scale),
+            ],
+            size: (1.25 + pool.next_rand() * 0.35) * y_scale,
+            grow_rate: 7.8 * y_scale,
+            color_hdr: [0.96, 0.98, 1.04],
+            alpha: 0.38,
+            kind: ParticleKind::Smoke,
+            rot_rad: rot,
+            gravity: 0.0,
+            drag: 3.1,
+            age: 0.0,
+            lifetime: 0.30 + pool.next_rand() * 0.14,
+            soft_fade: 0.85,
+        };
+        pool.push(part);
+    }
+
+    if let Some(lights) = lights {
+        lights.push_transient(
+            DynamicLightInput::point(
+                [pos[0], pos[1] + 1.8 * f64::from(y_scale), pos[2]],
+                (params.light_radius_m * y_scale.sqrt()).clamp(36.0, 72.0),
+                [1.0, 0.90, 0.66],
+                (params.light_intensity * 1.40 * y_scale.sqrt()).clamp(18.0, 38.0),
+            ),
+            0.15,
+        );
+        lights.push_transient(
+            DynamicLightInput::point(
+                [pos[0], pos[1] + 1.4 * f64::from(y_scale), pos[2]],
+                (params.light_radius_m * 0.92).clamp(32.0, 62.0),
+                params.light_color,
+                (params.light_intensity * 0.82).clamp(12.0, 24.0),
+            ),
+            if is_himars_tier { 0.68 } else { 0.50 },
+        );
+    }
+    if let Some(decals) = decals
+        && surface != SurfaceMaterial::Water
+    {
+        decals.push_scorch(pos, (params.scorch_radius_m * y_scale.sqrt()).clamp(4.8, 8.5));
+    }
+
+    // --- 3. Crater voxel chips, surface spray, indoor ceiling crumble ---
+    let sampled_blocks = match (columns, blocks) {
+        (Some(cols), Some(blks)) => sample_crater_blocks(cols, blks, pos),
+        _ => Vec::new(),
+    };
+    let primary_chip = sampled_blocks.first().copied();
+    if surface != SurfaceMaterial::Water {
+        spawn_crater_block_chips(pool, pos, params, spec, &sampled_blocks);
+    }
+    spawn_surface_spray_burst(pool, pos, params, spec, wind_xz);
+    spawn_indoor_ceiling_crumble(pool, pos, params, columns, blocks, camera_pos);
+
+    // --- 4. Tall dark dirt/soot ejector columns (4-cluster Grad vs towering 2-cap HIMARS) ---
+    let soot_mix = [
+        (spec.dust_tint[0] * 0.45 + 0.055).clamp(0.04, 0.95),
+        (spec.dust_tint[1] * 0.45 + 0.048).clamp(0.04, 0.95),
+        (spec.dust_tint[2] * 0.45 + 0.044).clamp(0.04, 0.98),
+    ];
+    if !is_himars_tier {
+        // 6.4 kg Grad: 4 angled dark dirt/soot ejector columns erupting around the blast core.
+        for col_i in 0..4 {
+            let az = base_az + (col_i as f32) * std::f32::consts::FRAC_PI_2 + pool.rand_signed() * 0.26;
+            for stack in 0..5 {
+                let frac = stack as f32 / 4.0;
+                let var = 0.76 + pool.next_rand() * 0.44;
+                let out_spd = (1.6 + frac * 2.4 + pool.next_rand() * 1.5) * y_scale;
+                let up_spd = (7.2 + frac * 7.8 + pool.next_rand() * 3.4) * y_scale;
+                let part = Particle {
+                    pos_world: [
+                        pos[0] + f64::from(az.cos() * (0.65 + frac * 0.85) * y_scale),
+                        pos[1] + 0.35 + f64::from(frac * 1.4),
+                        pos[2] + f64::from(az.sin() * (0.65 + frac * 0.85) * y_scale),
+                    ],
+                    vel: [
+                        az.cos() * out_spd + wind_xz[0] * 0.35,
+                        up_spd,
+                        az.sin() * out_spd + wind_xz[1] * 0.35,
+                    ],
+                    size: (0.78 + frac * 0.46 + pool.next_rand() * 0.25) * y_scale,
+                    grow_rate: 1.55 * y_scale,
+                    color_hdr: [
+                        (soot_mix[0] * var).clamp(0.03, 1.0),
+                        (soot_mix[1] * var).clamp(0.03, 1.0),
+                        (soot_mix[2] * var).clamp(0.03, 1.02),
+                    ],
+                    alpha: 0.90,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: if spec.water_geyser { 3.6 } else { 2.55 },
+                    drag: 1.08,
+                    age: 0.0,
+                    lifetime: 2.8 + pool.next_rand() * 2.2,
+                    soft_fade: 0.48,
+                };
+                pool.push(part);
+            }
+        }
+    } else {
+        // 23 kg HIMARS: towering central dark stem + dual upper mushroom cap lobes.
+        for i in 0..14 {
+            let frac = i as f32 / 13.0;
+            let var = 0.74 + pool.next_rand() * 0.42;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(pool.rand_signed() * 0.95 * y_scale),
+                    pos[1] + 0.40 + f64::from(frac * 2.8 * y_scale),
+                    pos[2] + f64::from(pool.rand_signed() * 0.95 * y_scale),
+                ],
+                vel: [
+                    pool.rand_signed() * 1.9 * y_scale + wind_xz[0] * 0.35,
+                    (10.5 + frac * 10.5 + pool.next_rand() * 3.8) * y_scale,
+                    pool.rand_signed() * 1.9 * y_scale + wind_xz[1] * 0.35,
+                ],
+                size: (1.05 + frac * 0.55 + pool.next_rand() * 0.30) * y_scale,
+                grow_rate: 1.95 * y_scale,
+                color_hdr: [
+                    (soot_mix[0] * var).clamp(0.03, 1.0),
+                    (soot_mix[1] * var).clamp(0.03, 1.0),
+                    (soot_mix[2] * var).clamp(0.03, 1.02),
+                ],
+                alpha: 0.92,
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: if spec.water_geyser { 3.2 } else { 2.15 },
+                drag: 0.96,
+                age: 0.0,
+                lifetime: 3.8 + pool.next_rand() * 2.6,
+                soft_fade: 0.55,
+            };
+            pool.push(part);
+        }
+        // Dual billowing upper mushroom cap lobes.
+        let perp_x = -base_az.sin();
+        let perp_z = base_az.cos();
+        for cap_sign in [-1.0_f32, 1.0_f32] {
+            let cap_lat = cap_sign * 2.1 * y_scale;
+            for j in 0..5 {
+                let ang = (j as f32 / 5.0) * std::f32::consts::TAU + base_az;
+                let var = 0.78 + pool.next_rand() * 0.38;
+                let part = Particle {
+                    pos_world: [
+                        pos[0] + f64::from(perp_x * cap_lat + ang.cos() * 0.9 * y_scale),
+                        pos[1] + f64::from((3.4 + if cap_sign > 0.0 { 0.8 } else { 0.0 }) * y_scale),
+                        pos[2] + f64::from(perp_z * cap_lat + ang.sin() * 0.9 * y_scale),
+                    ],
+                    vel: [
+                        perp_x * cap_sign * 2.4 * y_scale + ang.cos() * 3.2 * y_scale + wind_xz[0] * 0.5,
+                        (12.0 + pool.next_rand() * 5.2) * y_scale,
+                        perp_z * cap_sign * 2.4 * y_scale + ang.sin() * 3.2 * y_scale + wind_xz[1] * 0.5,
+                    ],
+                    size: (1.35 + pool.next_rand() * 0.45) * y_scale,
+                    grow_rate: 2.45 * y_scale,
+                    color_hdr: [
+                        (soot_mix[0] * var).clamp(0.03, 1.0),
+                        (soot_mix[1] * var).clamp(0.03, 1.0),
+                        (soot_mix[2] * var).clamp(0.03, 1.02),
+                    ],
+                    alpha: 0.88,
+                    kind: ParticleKind::Smoke,
+                    rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                    gravity: 0.65,
+                    drag: 1.18,
+                    age: 0.0,
+                    lifetime: 5.5 + pool.next_rand() * 3.2,
+                    soft_fade: 0.62,
+                };
+                pool.push(part);
+            }
+        }
+    }
+
+    // --- 5. Double ground dust skirt: fast inner shock skirt + rolling outer dust apron ---
+    let inner_skirt_cnt = if is_himars_tier { 14 } else { 12 };
+    for k in 0..inner_skirt_cnt {
+        let ang = (k as f32 / inner_skirt_cnt as f32) * std::f32::consts::TAU + pool.rand_signed() * 0.18;
+        let spd = (8.4 + pool.next_rand() * 5.6) * y_scale;
+        let var = 0.84 + pool.next_rand() * 0.34;
+        let part = Particle {
+            pos_world: [
+                pos[0] + f64::from(ang.cos() * 0.85 * y_scale),
+                pos[1] + 0.30 + f64::from(pool.next_rand() * 0.25),
+                pos[2] + f64::from(ang.sin() * 0.85 * y_scale),
+            ],
+            vel: [
+                ang.cos() * spd + wind_xz[0] * 0.4,
+                0.65 + pool.next_rand() * 0.95,
+                ang.sin() * spd + wind_xz[1] * 0.4,
+            ],
+            size: (0.68 + pool.next_rand() * 0.32) * y_scale,
+            grow_rate: 2.25 * y_scale,
+            color_hdr: [
+                (spec.dust_tint[0] * var).clamp(0.04, 1.05),
+                (spec.dust_tint[1] * var).clamp(0.04, 1.05),
+                (spec.dust_tint[2] * var).clamp(0.04, 1.08),
+            ],
+            alpha: 0.84,
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: 0.28,
+            drag: 2.65,
+            age: 0.0,
+            lifetime: 2.4 + pool.next_rand() * 1.4,
+            soft_fade: 0.42,
+        };
+        pool.push(part);
+    }
+    let outer_skirt_cnt = if is_himars_tier { 16 } else { 12 };
+    for k in 0..outer_skirt_cnt {
+        let ang = ((k as f32 + 0.5) / outer_skirt_cnt as f32) * std::f32::consts::TAU
+            + pool.rand_signed() * 0.22;
+        let spd = (4.2 + pool.next_rand() * 3.8) * y_scale;
+        let var = 0.76 + pool.next_rand() * 0.38;
+        let part = Particle {
+            pos_world: [
+                pos[0] + f64::from(ang.cos() * 1.95 * y_scale),
+                pos[1] + 0.48 + f64::from(pool.next_rand() * 0.40),
+                pos[2] + f64::from(ang.sin() * 1.95 * y_scale),
+            ],
+            vel: [
+                ang.cos() * spd + wind_xz[0] * 0.55,
+                0.85 + pool.next_rand() * 1.25,
+                ang.sin() * spd + wind_xz[1] * 0.55,
+            ],
+            size: (0.98 + pool.next_rand() * 0.46) * y_scale,
+            grow_rate: 1.85 * y_scale,
+            color_hdr: [
+                (spec.dust_tint[0] * var).clamp(0.04, 1.05),
+                (spec.dust_tint[1] * var).clamp(0.04, 1.05),
+                (spec.dust_tint[2] * var).clamp(0.04, 1.08),
+            ],
+            alpha: 0.80,
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: 0.14,
+            drag: 1.55,
+            age: 0.0,
+            lifetime: 4.6 + pool.next_rand() * 3.0,
+            soft_fade: 0.50,
+        };
+        pool.push(part);
+    }
+
+    // --- 6. 10-14 under-lit smoke anchors (warm orange underneath early -> cools to lingering dark smoke) ---
+    let anchor_count: usize = if is_himars_tier { 14 } else { 10 };
+    for i in 0..anchor_count {
+        let ang = (i as f32 / anchor_count as f32) * std::f32::consts::TAU + pool.rand_signed() * 0.25;
+        let is_lower = i < (anchor_count * 2) / 3;
+        let y_off = if is_lower {
+            0.95 + pool.next_rand() * 1.65 * y_scale
+        } else {
+            2.40 + pool.next_rand() * 2.20 * y_scale
+        };
+        let rad = (if is_lower { 1.35 } else { 1.85 }) * y_scale * (0.45 + pool.next_rand() * 0.65);
+        let underglow = if surface == SurfaceMaterial::Water {
+            0.0
+        } else if is_lower {
+            0.68 + pool.next_rand() * 0.22
+        } else {
+            0.22 + pool.next_rand() * 0.16
+        };
+        let dark_base = [
+            (spec.smoke_tint[0] * 0.85).clamp(0.05, 0.85),
+            (spec.smoke_tint[1] * 0.85).clamp(0.05, 0.85),
+            (spec.smoke_tint[2] * 0.85).clamp(0.05, 0.88),
+        ];
+        let col = [
+            dark_base[0] + (1.72 - dark_base[0]) * underglow,
+            dark_base[1] + (0.58 - dark_base[1]) * underglow,
+            dark_base[2] + (0.14 - dark_base[2]) * underglow,
+        ];
+        let wind_gain = 0.60 + pool.next_rand() * 0.50;
+        let part = Particle {
+            pos_world: [
+                pos[0] + f64::from(ang.cos() * rad),
+                pos[1] + f64::from(y_off),
+                pos[2] + f64::from(ang.sin() * rad),
+            ],
+            vel: [
+                ang.cos() * (1.2 + pool.next_rand() * 1.4) * y_scale + wind_xz[0] * wind_gain,
+                (3.4 + pool.next_rand() * 3.4) * y_scale,
+                ang.sin() * (1.2 + pool.next_rand() * 1.4) * y_scale + wind_xz[1] * wind_gain,
+            ],
+            size: (1.15 + pool.next_rand() * 0.68) * y_scale,
+            grow_rate: 1.85 * y_scale,
+            color_hdr: col,
+            alpha: 0.88,
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: if spec.water_geyser { 0.35 } else { -0.32 },
+            drag: 0.92,
+            age: 0.0,
+            lifetime: (9.0 + pool.next_rand() * 5.8) * y_scale.sqrt(),
+            soft_fade: 0.58,
+        };
+        pool.push(part);
+    }
+
+    // --- 7. Hot ricocheting spark-fragments, delayed debris rain, and smoldering crater embers/smoke ---
+    let spark_cnt = ((params.spark_count as f32 * spec.spark_mult).round() as usize).clamp(10, 64);
+    for _ in 0..spark_cnt {
+        let ang = pool.next_rand() * std::f32::consts::TAU;
+        let spd = (7.0 + pool.next_rand() * 13.5) * s.sqrt();
+        let up_v = (4.8 + pool.next_rand() * 9.5) * s.sqrt();
+        let spark = RicochetSpark {
+            pos_world: [pos[0], pos[1] + 0.45, pos[2]],
+            vel: [ang.cos() * spd, up_v, ang.sin() * spd],
+            size: 0.10 + pool.next_rand() * 0.09,
+            color_hdr: spec.spark_color_hdr,
+            alpha: 0.97,
+            gravity: 13.5,
+            drag: 0.38,
+            age: 0.0,
+            lifetime: 0.65 + pool.next_rand() * 1.35,
+            bounces_left: 2,
+        };
+        pool.push_ricochet_spark(spark);
+    }
+
+    pool.push_debris_rain(DebrisRainEmitter {
+        origin: pos,
+        radius_m: (params.debris_rain_radius_m * y_scale.sqrt()).clamp(9.0, 20.0),
+        delay_s: params.debris_rain_delay_s,
+        elapsed_s: 0.0,
+        duration_s: params.debris_rain_duration_s,
+        accum_s: 0.0,
+        interval_s: (0.09 / y_scale.sqrt()).clamp(0.05, 0.095),
+        surface,
+        clod_tint: spec.clod_tint,
+        dust_tint: spec.dust_tint,
+        chip_block_state: primary_chip.map(|(_, st, _)| st),
+        chip_fallback_rgb: primary_chip.map_or(spec.clod_tint, |(_, _, rgb)| rgb),
+    });
+
+    pool.push_crater_ember(CraterEmberEmitter {
+        origin: pos,
+        radius_m: (params.scorch_radius_m * 0.70 * y_scale.sqrt()).clamp(2.4, 5.8),
+        elapsed_s: 0.0,
+        duration_s: if is_himars_tier {
+            params.ember_duration_s
+        } else {
+            (params.ember_duration_s * 0.82).max(7.5)
+        },
+        accum_s: 0.0,
+        interval_s: 0.12,
+        surface,
+        smoke_tint: spec.smoke_tint,
+        smoke_lift: params.smoke_lift * 0.56,
+        is_cookoff: is_himars_tier,
+        emit_smoke: true,
+    });
+}
+
+/// Spawns a complete 4-phase parametric explosion with optional authoritative TNT yield (kg)
+/// for tier-specific scaling (e.g. 6.4 kg Grad 4-cluster vs 23 kg HIMARS 2-cap mushroom).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_parametric_explosion_with_yield(
+    pool: &mut Sector0VfxPool,
+    pos: [f64; 3],
+    profile: ExplosionProfile,
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    camera_pos: Option<[f64; 3]>,
+    wind_xz_raw: [f32; 2],
+    lights: Option<&mut Sector0DynamicLights>,
+    decals: Option<&mut Sector0DecalStore>,
+    yield_tnt_kg: Option<f32>,
+) {
     if !pos.iter().all(|v| v.is_finite()) {
         return;
     }
@@ -939,6 +1519,21 @@ pub(crate) fn spawn_parametric_explosion(
         },
     ];
     let params = profile.params();
+    if profile == ExplosionProfile::HeavyRocket {
+        spawn_heavy_rocket_explosion(
+            pool,
+            pos,
+            params,
+            columns,
+            blocks,
+            camera_pos,
+            wind_xz,
+            lights,
+            decals,
+            yield_tnt_kg,
+        );
+        return;
+    }
     let surface = classify_surface(columns, blocks, pos);
     let spec = SurfaceImpactTable::lookup(surface);
     let s = (params.flash_radius_m / 2.2).clamp(0.58, 2.25);
@@ -1649,7 +2244,7 @@ mod tests {
             assert!(p.smoke_lifetime_s.is_finite() && p.smoke_lifetime_s > 0.0);
             assert!(p.debris_rain_delay_s.is_finite() && p.debris_rain_delay_s >= 0.4);
             assert!(p.debris_rain_duration_s.is_finite() && p.debris_rain_duration_s > 0.0);
-            assert!(p.ember_duration_s.is_finite() && (3.5..=9.0).contains(&p.ember_duration_s));
+            assert!(p.ember_duration_s.is_finite() && (3.5..=12.0).contains(&p.ember_duration_s));
             assert!(p.light_intensity.is_finite() && p.light_intensity > 0.0);
             assert!(p.light_radius_m.is_finite() && p.light_radius_m > 0.0);
             assert!(p.light_color.iter().all(|c| c.is_finite() && *c >= 0.0));
@@ -1689,6 +2284,10 @@ mod tests {
         assert_eq!(
             ExplosionProfile::from_blast(8.5, BLAST_SOURCE_EXPLOSION),
             ExplosionProfile::Arty152
+        );
+        assert_eq!(
+            ExplosionProfile::from_blast(23.0, BLAST_SOURCE_EXPLOSION),
+            ExplosionProfile::HeavyRocket
         );
         assert_eq!(
             ExplosionProfile::from_blast(1.0, BLAST_SOURCE_SHAHED_DETONATION),
@@ -1886,5 +2485,72 @@ mod tests {
             "Frag grenade has no server volumetric smoke cloud and must keep rising 2D smoke"
         );
         assert!(frag_pool.crater_embers[0].emit_smoke);
+    }
+
+    #[test]
+    fn heavy_rocket_profile_emits_wilson_dome_double_skirt_underlit_anchors_and_smoldering_embers() {
+        assert_eq!(MAX_BLAST_EMITTERS, 64);
+        let wind = [1.0, 0.6];
+        for (yield_kg, expected_anchors) in [(6.4_f32, 10usize), (23.0_f32, 14usize)] {
+            let mut pool = Sector0VfxPool::default();
+            let mut lights = Sector0DynamicLights::default();
+            spawn_parametric_explosion_with_yield(
+                &mut pool,
+                [0.0, 64.0, 0.0],
+                ExplosionProfile::HeavyRocket,
+                None,
+                None,
+                None,
+                wind,
+                Some(&mut lights),
+                None,
+                Some(yield_kg),
+            );
+            let shock_rings = pool
+                .particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::ShockRing)
+                .count();
+            let wilson_vapor = pool
+                .particles
+                .iter()
+                .filter(|p| {
+                    p.kind == ParticleKind::Smoke
+                        && p.color_hdr[2] > 1.0
+                        && p.lifetime <= 0.5
+                })
+                .count();
+            let underlit_anchors = pool
+                .particles
+                .iter()
+                .filter(|p| {
+                    p.kind == ParticleKind::Smoke && p.gravity < 0.0 && p.lifetime >= 8.0
+                })
+                .count();
+            let orange_underlit = pool
+                .particles
+                .iter()
+                .filter(|p| {
+                    p.kind == ParticleKind::Smoke
+                        && p.gravity < 0.0
+                        && p.color_hdr[0] > 0.95
+                        && p.color_hdr[0] > p.color_hdr[2] * 2.5
+                })
+                .count();
+            assert_eq!(shock_rings, 2, "Wilson shock dome should emit 2 shock rings");
+            assert_eq!(wilson_vapor, 7, "Wilson vapor dome should emit 7 dome mist puffs");
+            assert_eq!(
+                underlit_anchors, expected_anchors,
+                "yield {yield_kg} kg must emit {expected_anchors} under-lit smoke anchors"
+            );
+            assert!(
+                orange_underlit >= 6,
+                "lower smoke anchors must start warm-orange under-lit"
+            );
+            assert_eq!(pool.debris_rains.len(), 1);
+            assert_eq!(pool.crater_embers.len(), 1);
+            assert!(pool.crater_embers[0].emit_smoke);
+            assert_eq!(lights.transient_lights.len(), 2);
+        }
     }
 }

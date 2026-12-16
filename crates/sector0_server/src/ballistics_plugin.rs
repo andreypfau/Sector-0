@@ -1546,6 +1546,7 @@ fn emit_shell_explosion(
     max_crater_depth: i32,
     exclude_player: Option<Entity>,
 ) {
+    let smoke_tnt_kg = (tnt_mass_kg.is_finite() && tnt_mass_kg > 0.0).then_some(tnt_mass_kg);
     explosions.write(ExplosionRequest {
         center,
         in_dir,
@@ -1554,6 +1555,7 @@ fn emit_shell_explosion(
         blast_radius_m,
         max_crater_depth,
         exclude_player,
+        smoke_tnt_kg,
         ..Default::default()
     });
     if let Some(atlas) = map_atlas {

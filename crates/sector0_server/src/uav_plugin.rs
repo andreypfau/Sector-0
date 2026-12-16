@@ -1450,6 +1450,7 @@ fn queue_warhead_detonation(
         overpressure_reach_m: w.overpressure_reach_m,
         spawn_fuel_fire_count: fire_count,
         max_crater_depth_override: Some(crater_depth),
+        smoke_tnt_kg: None,
     });
     mark_atlas_dirty_for_blast(map_atlas, pos, w.blast_power);
 
@@ -1506,6 +1507,7 @@ fn queue_ordnance_detonation(
         overpressure_reach_m: (ord.blast_radius_m * 0.85).clamp(1.8, 5.0),
         spawn_fuel_fire_count: 0,
         max_crater_depth_override: Some(crater_depth),
+        smoke_tnt_kg: None,
     });
     mark_atlas_dirty_for_blast(map_atlas, pos, ord.blast_power);
     if let Some(profile) = ord.fragments.as_ref() {
@@ -7777,6 +7779,7 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
                     overpressure_reach_m: w.overpressure_reach_m,
                     spawn_fuel_fire_count: 0,
                     max_crater_depth_override: Some(0),
+                    smoke_tnt_kg: None,
                 });
                 mark_atlas_dirty_for_blast(map_atlas, uav_pos, w.blast_power);
                 true
@@ -7821,6 +7824,7 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
                     overpressure_reach_m: 0.0,
                     spawn_fuel_fire_count: 0,
                     max_crater_depth_override: Some(0),
+                    smoke_tnt_kg: None,
                 });
                 mark_atlas_dirty_for_blast(map_atlas, uav_pos, ord.blast_power);
                 true

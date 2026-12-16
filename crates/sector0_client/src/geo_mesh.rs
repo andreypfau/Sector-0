@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use sector0_data::geo::{GeoBone, GeoCorner, GeoCube, GeoModel, GeoPolyMesh, GeoPolys, GeoUv};
-use sector0_data::vehicle::{TrackSideDef, VehicleSpec};
-use sector0_protocol::messages::EXT_FLAG_POD_RELOADING;
+use sector0_data::vehicle::{PodReloadMode, TrackSideDef, VehicleSpec};
+use sector0_protocol::messages::{EXT_FLAG_POD_RELOADING, UAV_FLAG_RATO_ATTACHED};
 use sector0_vehicle_physics::tracks::{
     TrackLinkPose, compute_rest_track_len, solve_broken_track_links_into, solve_track_links_into,
     track_link_count,
@@ -164,6 +164,7 @@ pub struct VehicleBoneRoles {
     pub running_gear: Vec<RunningGearBone>,
     /// Keyframed deploy bones (spade, outriggers, cab shields) driven by `deploy_progress`.
     pub deploy_bones: Vec<DeployBoneRole>,
+    pub pod_reload_mode: PodReloadMode,
     pub pod_crane_bone: Option<usize>,
     pub pod_box_bone: Option<usize>,
     /// True for `turret_yaw_bone` and all its descendants (hidden on hull when detached).
@@ -679,16 +680,19 @@ pub fn resolve_vehicle_bone_roles(
                     .collect()
             })
             .unwrap_or_default();
-        let pod_crane_bone = spec
+        let pod_reload_def = spec
             .indirect_fire
             .as_ref()
-            .and_then(|i| i.pod_reload.as_ref())
+            .and_then(|i| i.pod_reload.as_ref());
+        let pod_reload_mode = pod_reload_def
+            .map(|pr| pr.reload_mode)
+            .unwrap_or(PodReloadMode::PerTube);
+        let pod_crane_bone = pod_reload_def
+            .filter(|pr| pr.reload_mode == PodReloadMode::PodSwap)
             .and_then(|pr| pr.crane_bone.as_deref())
             .and_then(find);
-        let pod_box_bone = spec
-            .indirect_fire
-            .as_ref()
-            .and_then(|i| i.pod_reload.as_ref())
+        let pod_box_bone = pod_reload_def
+            .filter(|pr| pr.reload_mode == PodReloadMode::PodSwap && pod_crane_bone.is_some())
             .and_then(|pr| pr.pod_bone.as_deref())
             .and_then(find);
         let recoil_barrel_bone = find("barrel").or_else(|| {
@@ -721,6 +725,7 @@ pub fn resolve_vehicle_bone_roles(
             wheeled,
             running_gear,
             deploy_bones,
+            pod_reload_mode,
             pod_crane_bone,
             pod_box_bone,
             turret_subtree: vec![false; mesh.bones.len()],
@@ -747,6 +752,7 @@ pub fn resolve_vehicle_bone_roles(
             wheeled: Vec::new(),
             running_gear: vec![RunningGearBone::None; mesh.bones.len()],
             deploy_bones: Vec::new(),
+            pod_reload_mode: PodReloadMode::PerTube,
             pod_crane_bone: None,
             pod_box_bone: None,
             turret_subtree: vec![false; mesh.bones.len()],
@@ -989,10 +995,16 @@ fn compute_bone_recursive(
 
     if roles.steering_wheel_bone == Some(idx) {
         post_rot = Quat::from_rotation_z(-spin_deg.to_radians());
-    } else if record.cab_doors_open && roles.door_left_bone == Some(idx) {
-        anim_rot = Quat::from_rotation_y(-65.0_f32.to_radians());
-    } else if record.cab_doors_open && roles.door_right_bone == Some(idx) {
-        anim_rot = Quat::from_rotation_y(65.0_f32.to_radians());
+    } else if roles.door_left_bone == Some(idx) {
+        anim_rot = cab_door_rotation(
+            record.left_door.smooth_angle_rad(record.state_interp_t),
+            true,
+        );
+    } else if roles.door_right_bone == Some(idx) {
+        anim_rot = cab_door_rotation(
+            record.right_door.smooth_angle_rad(record.state_interp_t),
+            false,
+        );
     }
 
     // O(1) running-gear animation (tracked idler/sprocket/roadwheels + wheeled steer/spin).
@@ -1113,14 +1125,18 @@ fn compute_bone_recursive(
         }
     }
 
-    // HIMARS / MLRS pod-swap reload crane & pod lift animation.
-    if (record.ext_flags & EXT_FLAG_POD_RELOADING) != 0 {
-        let arch = (record.smooth_pod_reload_progress().clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+    // M142 HIMARS pod-swap reload crane & pod lift (never lifts BM-21 Grad per-tube pack).
+    if (record.ext_flags & EXT_FLAG_POD_RELOADING) != 0
+        && roles.pod_reload_mode == PodReloadMode::PodSwap
+        && roles.pod_crane_bone.is_some()
+    {
+        let p = record.smooth_pod_reload_progress().clamp(0.0, 1.0);
+        let arch = (p * std::f32::consts::PI).sin();
         if roles.pod_crane_bone == Some(idx) {
-            offset_m.z += (arch * 12.0) / u_per_m;
-            offset_m.y += (arch * 3.0) / u_per_m;
+            offset_m.y += (arch * 2.0) / u_per_m;
+            anim_rot *= Quat::from_rotation_y((-12.0_f32 * arch).to_radians());
         } else if roles.pod_box_bone == Some(idx) {
-            offset_m.y += (arch * 5.0) / u_per_m;
+            offset_m.y += (arch * 4.0) / u_per_m;
         }
     }
 
@@ -1134,6 +1150,796 @@ fn compute_bone_recursive(
     world_mats[idx] = result;
     computed[idx] = true;
     result
+}
+
+/// Converts an independent cab door opening angle (`0..=75°` in radians) into its
+/// outward-swinging Y-axis bone rotation (`-angle` for left door, `+angle` for right door).
+#[inline]
+#[must_use]
+pub(crate) fn cab_door_rotation(angle_rad: f32, is_left: bool) -> Quat {
+    if !angle_rad.is_finite() || angle_rad.abs() <= 1e-4 {
+        return Quat::IDENTITY;
+    }
+    let clamped = angle_rad.clamp(0.0, 80.0_f32.to_radians());
+    Quat::from_rotation_y(if is_left { -clamped } else { clamped })
+}
+
+#[inline]
+fn smoothstep01(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Static baked per-tube MLRS rocket geometry (loaded 8-sided warheads + metallic rear nozzles
+/// on bones `0..tube_count`, empty dark recessed bores on bones `tube_count..2*tube_count`).
+#[derive(Clone, Debug)]
+pub struct BakedRocketTubesMesh {
+    pub mesh: BakedGeoMesh,
+    pub parent_bone_idx: usize,
+    pub tube_count: usize,
+    pub slide_dist_m: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_oct_frustum(
+    cx: f32,
+    cy: f32,
+    z0: f32,
+    r0: f32,
+    z1: f32,
+    r1: f32,
+    uv: [f32; 2],
+    bone_idx: u32,
+    heat: f32,
+    vertices: &mut Vec<GeoVertex>,
+    indices: &mut Vec<u32>,
+) {
+    const SIDES: usize = 8;
+    for k in 0..SIDES {
+        let a_ang = (k as f32) * (std::f32::consts::TAU / SIDES as f32);
+        let b_ang = ((k + 1) % SIDES) as f32 * (std::f32::consts::TAU / SIDES as f32);
+        let (sa, ca) = a_ang.sin_cos();
+        let (sb, cb) = b_ang.sin_cos();
+        let a0 = Vec3::new(cx + r0 * ca, cy + r0 * sa, z0);
+        let a1 = Vec3::new(cx + r0 * cb, cy + r0 * sb, z0);
+        let b0 = Vec3::new(cx + r1 * ca, cy + r1 * sa, z1);
+        let b1 = Vec3::new(cx + r1 * cb, cy + r1 * sb, z1);
+        let normal = ((a1 - a0) + (b1 - b0))
+            .cross(b0 - a0)
+            .normalize_or_zero();
+        let Ok(base) = u32::try_from(vertices.len()) else {
+            return;
+        };
+        if base.checked_add(3).is_none() {
+            return;
+        }
+        for p in [a0, a1, b1, b0] {
+            vertices.push(GeoVertex {
+                pos: p.to_array(),
+                normal: normal.to_array(),
+                uv,
+                bone_idx,
+                deco_bit: -1,
+                heat,
+                _pad: 0.0,
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 3, base + 1, base + 2, base + 3]);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_oct_cap(
+    cx: f32,
+    cy: f32,
+    z: f32,
+    r: f32,
+    facing_neg_z: bool,
+    uv: [f32; 2],
+    bone_idx: u32,
+    heat: f32,
+    vertices: &mut Vec<GeoVertex>,
+    indices: &mut Vec<u32>,
+) {
+    const SIDES: usize = 8;
+    let Ok(base) = u32::try_from(vertices.len()) else {
+        return;
+    };
+    if base.checked_add(SIDES as u32).is_none() {
+        return;
+    }
+    let normal = if facing_neg_z {
+        Vec3::NEG_Z.to_array()
+    } else {
+        Vec3::Z.to_array()
+    };
+    vertices.push(GeoVertex {
+        pos: [cx, cy, z],
+        normal,
+        uv,
+        bone_idx,
+        deco_bit: -1,
+        heat,
+        _pad: 0.0,
+    });
+    for k in 0..SIDES {
+        let ang = (k as f32) * (std::f32::consts::TAU / SIDES as f32);
+        let (s, c) = ang.sin_cos();
+        vertices.push(GeoVertex {
+            pos: [cx + r * c, cy + r * s, z],
+            normal,
+            uv,
+            bone_idx,
+            deco_bit: -1,
+            heat,
+            _pad: 0.0,
+        });
+    }
+    for k in 0..SIDES as u32 {
+        let i0 = base + 1 + k;
+        let i1 = base + 1 + ((k + 1) % SIDES as u32);
+        if facing_neg_z {
+            indices.extend_from_slice(&[base, i1, i0]);
+        } else {
+            indices.extend_from_slice(&[base, i0, i1]);
+        }
+    }
+}
+
+/// Bakes all 40 (BM-21 Grad) or 6 (M142 HIMARS) MLRS rocket tubes into a single GPU-skinned mesh
+/// attached to the `rocket_pod_grid` weapon's `parent_bone`.
+pub fn bake_rocket_tubes_mesh(
+    spec: &VehicleSpec,
+    vehicle_mesh: &BakedGeoMesh,
+) -> Option<BakedRocketTubesMesh> {
+    let weapon = spec
+        .weapons
+        .iter()
+        .find(|w| w.rocket_pod_grid.is_some())?;
+    let grid = weapon.rocket_pod_grid.as_ref()?;
+    let parent_bone_idx = *vehicle_mesh.bone_by_name.get(&weapon.parent_bone)?;
+    let rows = usize::from(grid.rows);
+    let cols = usize::from(grid.cols);
+    let tube_count = rows.saturating_mul(cols).min(64);
+    if tube_count == 0 {
+        return None;
+    }
+    let upm = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+        spec.units_per_meter
+    } else {
+        16.0
+    };
+    let inv_u = 1.0 / upm;
+    let rear_z_u = spec
+        .indirect_fire
+        .as_ref()
+        .and_then(|i| i.backblast.as_ref())
+        .map(|b| b.pos[2])
+        .filter(|z| z.is_finite() && *z > grid.origin_u[2] + 4.0)
+        .unwrap_or(grid.origin_u[2] + 44.0);
+
+    let col_step = Vec3::from_array(grid.col_step_u).length();
+    let row_step = Vec3::from_array(grid.row_step_u).length();
+    let pitch_u = col_step.min(row_step).max(1.5);
+    let r_bore_m = if pitch_u > 4.0 {
+        (pitch_u * 0.27).min(2.10) * inv_u
+    } else {
+        (pitch_u * 0.37) * inv_u
+    };
+    let r_warhead_m = r_bore_m * 0.90;
+    let nose_len_m = (r_warhead_m * 2.75).clamp(0.11, 0.28);
+    let slide_dist_m = if pitch_u > 4.0 { 0.65 } else { 0.50 };
+
+    // Four horizontal palette swatches in `rocket_tubes_palette_rgba()`:
+    // [0] olive warhead body, [1] brass/steel fuze tip, [2] gunmetal nozzle, [3] near-black bore.
+    const UV_WARHEAD_BODY: [f32; 2] = [0.125, 0.5];
+    const UV_FUZE_TIP: [f32; 2] = [0.375, 0.5];
+    const UV_NOZZLE: [f32; 2] = [0.625, 0.5];
+    const UV_HOLLOW: [f32; 2] = [0.875, 0.5];
+
+    let mut vertices = Vec::with_capacity(tube_count * 240);
+    let mut indices = Vec::with_capacity(tube_count * 384);
+    let origin = Vec3::from_array(grid.origin_u);
+    let col_vec = Vec3::from_array(grid.col_step_u);
+    let row_vec = Vec3::from_array(grid.row_step_u);
+
+    for tube_idx in 0..tube_count {
+        let row = tube_idx / cols;
+        let col = tube_idx % cols;
+        let muzzle_u = origin + col_vec * (col as f32) + row_vec * (row as f32);
+        let cx = -muzzle_u.x * inv_u;
+        let cy = muzzle_u.y * inv_u;
+        let front_z = muzzle_u.z * inv_u;
+        let rear_z = rear_z_u * inv_u;
+
+        // Loaded rocket: 8-sided tapered warhead sticking cleanly out the front + metallic rear nozzle.
+        let loaded_bone = tube_idx as u32;
+        emit_oct_frustum(
+            cx,
+            cy,
+            front_z - 0.015,
+            r_warhead_m,
+            front_z + 0.08,
+            r_warhead_m,
+            UV_WARHEAD_BODY,
+            loaded_bone,
+            0.58,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_frustum(
+            cx,
+            cy,
+            front_z - nose_len_m * 0.68,
+            r_warhead_m * 0.48,
+            front_z - 0.015,
+            r_warhead_m,
+            UV_WARHEAD_BODY,
+            loaded_bone,
+            0.58,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_frustum(
+            cx,
+            cy,
+            front_z - nose_len_m,
+            r_warhead_m * 0.20,
+            front_z - nose_len_m * 0.68,
+            r_warhead_m * 0.48,
+            UV_FUZE_TIP,
+            loaded_bone,
+            0.62,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_cap(
+            cx,
+            cy,
+            front_z - nose_len_m,
+            r_warhead_m * 0.20,
+            true,
+            UV_FUZE_TIP,
+            loaded_bone,
+            0.62,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_frustum(
+            cx,
+            cy,
+            rear_z - 0.09,
+            r_warhead_m * 0.92,
+            rear_z + 0.018,
+            r_warhead_m * 0.72,
+            UV_NOZZLE,
+            loaded_bone,
+            0.78,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_cap(
+            cx,
+            cy,
+            rear_z + 0.018,
+            r_warhead_m * 0.72,
+            false,
+            UV_NOZZLE,
+            loaded_bone,
+            0.78,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_cap(
+            cx,
+            cy,
+            rear_z + 0.022,
+            r_warhead_m * 0.44,
+            false,
+            UV_HOLLOW,
+            loaded_bone,
+            0.86,
+            &mut vertices,
+            &mut indices,
+        );
+
+        // Empty tube: dark recessed hollow tube sleeve/disc front & rear.
+        let empty_bone = (tube_count + tube_idx) as u32;
+        emit_oct_frustum(
+            cx,
+            cy,
+            front_z - 0.010,
+            r_bore_m * 1.02,
+            front_z + 0.025,
+            r_bore_m * 1.02,
+            UV_NOZZLE,
+            empty_bone,
+            0.50,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_cap(
+            cx,
+            cy,
+            front_z - 0.008,
+            r_bore_m * 0.94,
+            true,
+            UV_HOLLOW,
+            empty_bone,
+            0.42,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_frustum(
+            cx,
+            cy,
+            rear_z - 0.025,
+            r_bore_m * 1.02,
+            rear_z + 0.010,
+            r_bore_m * 1.02,
+            UV_NOZZLE,
+            empty_bone,
+            0.50,
+            &mut vertices,
+            &mut indices,
+        );
+        emit_oct_cap(
+            cx,
+            cy,
+            rear_z + 0.008,
+            r_bore_m * 0.94,
+            false,
+            UV_HOLLOW,
+            empty_bone,
+            0.42,
+            &mut vertices,
+            &mut indices,
+        );
+    }
+
+    let bones: Vec<BakedBone> = (0..(tube_count * 2))
+        .map(|i| BakedBone {
+            name: format!("tube_{i}"),
+            parent: None,
+            pivot_m: Vec3::ZERO,
+            rest_rot: Quat::IDENTITY,
+        })
+        .collect();
+
+    Some(BakedRocketTubesMesh {
+        mesh: BakedGeoMesh {
+            vertices,
+            indices,
+            bones,
+            bone_by_name: HashMap::new(),
+            units_per_meter: upm,
+        },
+        parent_bone_idx,
+        tube_count,
+        slide_dist_m,
+    })
+}
+
+/// Writes `2 * tube_count` bone matrices for an MLRS vehicle's per-tube rocket batch:
+/// loaded warheads/nozzles slide forward along the tube axis over `0.25 s` via `tube_reload_anim`,
+/// while empty tubes collapse their warhead and reveal the dark hollow tube recess.
+pub fn write_rocket_tube_matrices(
+    tube_count: usize,
+    slide_dist_m: f32,
+    parent_bone_mat: Mat4,
+    record: &ClientVehicleRecord,
+    out_bones: &mut Vec<[[f32; 4]; 4]>,
+) {
+    let count = tube_count.min(64);
+    if count == 0 {
+        return;
+    }
+    let mask = record.resolve_effective_rocket_tube_mask(count);
+    let zero = Mat4::ZERO.to_cols_array_2d();
+    let empty_mat = parent_bone_mat.to_cols_array_2d();
+    let slide = if slide_dist_m.is_finite() && slide_dist_m > 0.0 {
+        slide_dist_m
+    } else {
+        0.50
+    };
+    out_bones.reserve(count * 2);
+
+    for i in 0..count {
+        if (mask >> i) & 1 != 0 {
+            let anim = record.tube_reload_anim.get(i).copied().unwrap_or(1.0);
+            let anim = if anim.is_finite() {
+                anim.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let slide_z = (1.0 - anim) * slide;
+            let mat = if slide_z > 1e-4 {
+                parent_bone_mat * Mat4::from_translation(Vec3::new(0.0, 0.0, slide_z))
+            } else {
+                parent_bone_mat
+            };
+            out_bones.push(mat.to_cols_array_2d());
+        } else {
+            out_bones.push(zero);
+        }
+    }
+    for i in 0..count {
+        if (mask >> i) & 1 == 0 {
+            out_bones.push(empty_mat);
+        } else {
+            out_bones.push(zero);
+        }
+    }
+}
+
+/// Snapshot of client-side animation parameters driving all 4 UAV launcher animation phases
+/// (Idle BIT, Launch impulse/recoil, Deploy elevation, and Reload cycle).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LauncherBonePose {
+    pub is_lancet: bool,
+    pub state: u8,
+    pub smooth_reload_p: f32,
+    pub idle_t: f32,
+    pub firing_t: f32,
+    pub just_armed_t: f32,
+    pub has_ever_been_empty: bool,
+    pub deploy_t: f32,
+}
+
+fn launcher_reload_rail_drop_rad(is_lancet: bool, p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    let drop_rad = if is_lancet {
+        18.0_f32.to_radians()
+    } else {
+        14.0_f32.to_radians()
+    };
+    if p < 0.20 {
+        -smoothstep01(p / 0.20) * drop_rad
+    } else if p < 0.82 {
+        let lock_jolt = if p >= 0.72 {
+            let u = ((p - 0.72) / 0.10).clamp(0.0, 1.0);
+            (u * std::f32::consts::PI).sin() * 0.6_f32.to_radians()
+        } else {
+            0.0
+        };
+        -drop_rad + lock_jolt
+    } else {
+        -(1.0 - smoothstep01((p - 0.82) / 0.18)) * drop_rad
+    }
+}
+
+fn launcher_child_reload_offset_m(pose: &LauncherBonePose) -> Vec3 {
+    if pose.state != 2 || !pose.has_ever_been_empty || pose.smooth_reload_p < 0.20 {
+        return Vec3::ZERO;
+    }
+    let p = pose.smooth_reload_p.clamp(0.20, 1.0);
+    if p < 0.72 {
+        let u = ((p - 0.20) / 0.52).clamp(0.0, 1.0);
+        let s = smoothstep01(u);
+        let back_z = (1.0 - s) * if pose.is_lancet { 0.95 } else { 1.35 };
+        let lift_y = (1.0 - s) * (1.0 - s) * if pose.is_lancet { 0.24 } else { 0.28 };
+        Vec3::new(0.0, lift_y, back_z)
+    } else if p < 0.82 {
+        let u = ((p - 0.72) / 0.10).clamp(0.0, 1.0);
+        let clunk = (u * std::f32::consts::PI).sin() * 0.018;
+        Vec3::new(0.0, -clunk, clunk * 0.5)
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Evaluates all bone matrices for a Shahed-136 or Lancet-3 field launcher across Deploy,
+/// Reload, Launch recoil/catapult slide, and Idle phases, returning the exact launcher-local
+/// transform matrix for mounting a child UAV at `rail_assembly * drone_mount`.
+pub fn evaluate_launcher_bone_matrices(
+    mesh: &BakedGeoMesh,
+    pose: &LauncherBonePose,
+    out_mats: &mut Vec<Mat4>,
+) -> Option<Mat4> {
+    let count = mesh.bones.len().min(MAX_VEHICLE_BONES);
+    out_mats.clear();
+    out_mats.resize(count, Mat4::IDENTITY);
+    let mut computed = vec![false; count];
+
+    let rest_pitch_rad = if pose.is_lancet {
+        22.0_f32.to_radians()
+    } else {
+        18.0_f32.to_radians()
+    };
+
+    let mut rail_delta_pitch_rad = 0.0_f32;
+    // Phase 3: Deploy (0° -> 18° Shahed / 22° Lancet).
+    if pose.deploy_t.is_finite() && pose.deploy_t < 1.0 {
+        let d = smoothstep01(pose.deploy_t);
+        rail_delta_pitch_rad += -(1.0 - d) * rest_pitch_rad;
+    }
+    // Phase 4: Reload rail tilt down -> load/clamp -> elevate back.
+    if pose.state == 2 && pose.has_ever_been_empty {
+        rail_delta_pitch_rad += launcher_reload_rail_drop_rad(pose.is_lancet, pose.smooth_reload_p);
+    }
+    // Phase 2: Launch rail recoil oscillation.
+    if pose.firing_t.is_finite() && pose.firing_t >= 0.0 {
+        if pose.is_lancet && pose.firing_t < 0.45 {
+            let t = pose.firing_t;
+            let env = (-7.5 * t).exp() * (1.0 - (t / 0.45).clamp(0.0, 1.0));
+            rail_delta_pitch_rad += (-1.35_f32 * (t * 26.0).sin() * env).to_radians();
+        } else if !pose.is_lancet && pose.firing_t < 0.55 {
+            let t = pose.firing_t;
+            let env = (-6.5 * t).exp() * (1.0 - (t / 0.55).clamp(0.0, 1.0));
+            rail_delta_pitch_rad += (-1.15_f32 * (t * 28.0).sin() * env).to_radians();
+        }
+    }
+
+    let blast_shield_delta_pitch_rad =
+        if !pose.is_lancet && pose.firing_t.is_finite() && (0.0..0.45).contains(&pose.firing_t) {
+            let t = pose.firing_t;
+            let env = (-7.0 * t).exp() * (1.0 - (t / 0.45).clamp(0.0, 1.0));
+            (2.8_f32 * (t * 22.0).sin() * env).to_radians()
+        } else {
+            0.0
+        };
+
+    // Launch slide along local rail axis (-Z):
+    // - Lancet: 8-cube shuttle carriage shoots 0 -> -1.85 m -> rebounds elastically to 0.
+    // - Shahed: drone_mount locator slides 0 -> -3.2 m during active firing state.
+    let mount_slide_z_m = if pose.is_lancet {
+        if pose.firing_t.is_finite() && (0.0..0.75).contains(&pose.firing_t) {
+            let t = pose.firing_t;
+            if t < 0.22 {
+                let u = (t / 0.22).clamp(0.0, 1.0);
+                -1.85 * (1.0 - (1.0 - u) * (1.0 - u))
+            } else {
+                let u = ((t - 0.22) / 0.53).clamp(0.0, 1.0);
+                let ret = smoothstep01(u);
+                let bounce = (u * std::f32::consts::TAU).sin() * 0.12 * (1.0 - u);
+                -1.85 * (1.0 - ret) + bounce
+            }
+        } else {
+            0.0
+        }
+    } else if pose.state == 1 && pose.firing_t.is_finite() && pose.firing_t >= 0.0 {
+        let u = (pose.firing_t / 0.275).clamp(0.0, 1.0);
+        -3.2 * u * u
+    } else {
+        0.0
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_rec(
+        idx: usize,
+        mesh: &BakedGeoMesh,
+        rail_delta: f32,
+        shield_delta: f32,
+        mount_slide_z: f32,
+        out: &mut [Mat4],
+        computed: &mut [bool],
+        depth: usize,
+    ) -> Mat4 {
+        if idx >= out.len() || depth > 32 {
+            return Mat4::IDENTITY;
+        }
+        if computed[idx] {
+            return out[idx];
+        }
+        let Some(bone) = mesh.bones.get(idx) else {
+            return Mat4::IDENTITY;
+        };
+        let parent_mat = match bone.parent {
+            Some(p) if p < out.len() && p != idx => eval_rec(
+                p,
+                mesh,
+                rail_delta,
+                shield_delta,
+                mount_slide_z,
+                out,
+                computed,
+                depth + 1,
+            ),
+            _ => Mat4::IDENTITY,
+        };
+        let extra_rot = match bone.name.as_str() {
+            "rail_assembly" => Quat::from_rotation_x(rail_delta),
+            "blast_shield" => Quat::from_rotation_x(shield_delta),
+            _ => Quat::IDENTITY,
+        };
+        let offset_m = if bone.name == "drone_mount" {
+            Vec3::new(0.0, 0.0, mount_slide_z)
+        } else {
+            Vec3::ZERO
+        };
+        let local_rot = extra_rot * bone.rest_rot;
+        let pivot = bone.pivot_m;
+        let local_mat = Mat4::from_translation(pivot + offset_m)
+            * Mat4::from_quat(local_rot)
+            * Mat4::from_translation(-pivot);
+        let result = parent_mat * local_mat;
+        out[idx] = result;
+        computed[idx] = true;
+        result
+    }
+
+    for idx in 0..count {
+        eval_rec(
+            idx,
+            mesh,
+            rail_delta_pitch_rad,
+            blast_shield_delta_pitch_rad,
+            mount_slide_z_m,
+            out_mats,
+            &mut computed,
+            0,
+        );
+    }
+
+    let child_reload_off = launcher_child_reload_offset_m(pose);
+    mesh.bone_by_name
+        .get("drone_mount")
+        .copied()
+        .and_then(|mount_idx| {
+            let bone = mesh.bones.get(mount_idx)?;
+            let mount_mat = *out_mats.get(mount_idx)?;
+            Some(mount_mat * Mat4::from_translation(bone.pivot_m + child_reload_off))
+        })
+}
+
+/// Applies Phase 1 Idle BIT & post-reload `just_armed_t` self-test animations to control surfaces
+/// (`elevon_left`, `elevon_right`) and optical gimbal (`camera_nose`) of a UAV mounted on a launcher.
+pub fn apply_mounted_uav_bone_animation(
+    mesh: &BakedGeoMesh,
+    pose: &LauncherBonePose,
+    bone_mats: &mut [Mat4],
+) {
+    let (elevon_l, elevon_r, cam_yaw, cam_pitch) = if pose.state == 0 {
+        if pose.just_armed_t.is_finite() && (0.0..1.4).contains(&pose.just_armed_t) {
+            let u = pose.just_armed_t / 1.4;
+            let amp = 18.0_f32.to_radians() * (1.0 - 0.25 * u);
+            let (el, er) = if u < 0.5 {
+                let s = (u * 2.0 * std::f32::consts::TAU).sin() * amp;
+                (s, s)
+            } else {
+                let s = ((u - 0.5) * 2.0 * std::f32::consts::TAU).sin() * amp;
+                (s, -s)
+            };
+            let cy = if pose.is_lancet {
+                (u * std::f32::consts::TAU).sin() * 15.0_f32.to_radians()
+            } else {
+                0.0
+            };
+            let cp = if pose.is_lancet {
+                (u * 2.0 * std::f32::consts::TAU).sin() * 8.0_f32.to_radians() * (1.0 - u)
+            } else {
+                0.0
+            };
+            (el, er, cy, cp)
+        } else {
+            let t = if pose.idle_t.is_finite() {
+                pose.idle_t
+            } else {
+                0.0
+            };
+            let period = if pose.is_lancet { 5.0 } else { 5.5 };
+            let cyc = t.rem_euclid(period);
+            let (el, er) = if cyc < 1.3 {
+                let u = cyc / 1.3;
+                let env = (u * std::f32::consts::PI).sin();
+                let amp = 11.0_f32.to_radians() * env;
+                (
+                    (u * std::f32::consts::TAU).sin() * amp,
+                    (u * std::f32::consts::TAU + 0.65).sin() * amp,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let (cy, cp) = if pose.is_lancet {
+                (
+                    (t * 0.70).sin() * 8.0_f32.to_radians(),
+                    (t * 1.10 + 0.4).sin() * 3.5_f32.to_radians(),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            (el, er, cy, cp)
+        }
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
+
+    if elevon_l.abs() <= 1e-5
+        && elevon_r.abs() <= 1e-5
+        && cam_yaw.abs() <= 1e-5
+        && cam_pitch.abs() <= 1e-5
+    {
+        return;
+    }
+
+    for (i, bone) in mesh.bones.iter().enumerate() {
+        let rot = match bone.name.as_str() {
+            "elevon_left" if elevon_l.abs() > 1e-5 => Quat::from_rotation_x(elevon_l),
+            "elevon_right" if elevon_r.abs() > 1e-5 => Quat::from_rotation_x(elevon_r),
+            "camera_nose" if cam_yaw.abs() > 1e-5 || cam_pitch.abs() > 1e-5 => {
+                Quat::from_euler(EulerRot::YXZ, cam_yaw, cam_pitch, 0.0)
+            }
+            _ => continue,
+        };
+        let parent = bone
+            .parent
+            .and_then(|p| bone_mats.get(p))
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        let pivot = bone.pivot_m;
+        let q = rot * bone.rest_rot;
+        if let Some(m) = bone_mats.get_mut(i) {
+            *m = parent * Mat4::from_rotation_translation(q, pivot - q * pivot);
+        }
+    }
+}
+
+/// Applies live-flight UAV bone overrides:
+/// - Hides `rato_booster` on `uav:shahed_136` once `UAV_FLAG_RATO_ATTACHED == 0`.
+/// - Unfolds `front_wings` & `rear_wings` (and rear elevons) on `uav:lancet_3` over `0.0..0.28 s`.
+pub fn apply_live_uav_bone_overrides(
+    mesh: &BakedGeoMesh,
+    spec_id: &str,
+    flags: u16,
+    age_s: f32,
+    bone_mats: &mut [Mat4],
+) {
+    if spec_id == "uav:shahed_136" && (flags & UAV_FLAG_RATO_ATTACHED) == 0 {
+        if let Some(&idx) = mesh.bone_by_name.get("rato_booster")
+            && let Some(m) = bone_mats.get_mut(idx)
+        {
+            *m = Mat4::ZERO;
+        }
+        return;
+    }
+    if spec_id == "uav:lancet_3" && age_s.is_finite() && (0.0..0.28).contains(&age_s) {
+        let u_front = (age_s / 0.24).clamp(0.0, 1.0);
+        let ease_front = 1.0 - (1.0 - u_front).powi(3);
+        let snap_front = (u_front * std::f32::consts::PI).sin() * 0.05;
+        let s_front = (0.28 + 0.72 * ease_front + snap_front).min(1.05);
+        let twist_front = Quat::from_rotation_z((1.0 - ease_front) * 0.35);
+        let tuck_front_z = (1.0 - ease_front) * 0.14;
+
+        let u_rear = ((age_s - 0.04) / 0.24).clamp(0.0, 1.0);
+        let ease_rear = 1.0 - (1.0 - u_rear).powi(3);
+        let snap_rear = (u_rear * std::f32::consts::PI).sin() * 0.05;
+        let s_rear = (0.28 + 0.72 * ease_rear + snap_rear).min(1.05);
+        let twist_rear = Quat::from_rotation_z(-(1.0 - ease_rear) * 0.35);
+        let tuck_rear_z = (1.0 - ease_rear) * 0.10;
+
+        let rear_pivot = mesh
+            .bone_by_name
+            .get("rear_wings")
+            .and_then(|&idx| mesh.bones.get(idx))
+            .map_or(Vec3::new(0.0, 0.0, 7.6 / 16.0), |b| b.pivot_m);
+        let rear_xform = Mat4::from_translation(rear_pivot + Vec3::new(0.0, 0.0, tuck_rear_z))
+            * Mat4::from_quat(twist_rear)
+            * Mat4::from_scale(Vec3::new(s_rear, s_rear, 1.0))
+            * Mat4::from_translation(-rear_pivot);
+
+        if let Some(&idx) = mesh.bone_by_name.get("front_wings")
+            && let (Some(bone), Some(m)) = (mesh.bones.get(idx), bone_mats.get_mut(idx))
+        {
+            let p = bone.pivot_m;
+            let xf = Mat4::from_translation(p + Vec3::new(0.0, 0.0, tuck_front_z))
+                * Mat4::from_quat(twist_front)
+                * Mat4::from_scale(Vec3::new(s_front, s_front, 1.0))
+                * Mat4::from_translation(-p);
+            *m = xf * *m;
+        }
+        if let Some(&idx) = mesh.bone_by_name.get("rear_wings")
+            && let Some(m) = bone_mats.get_mut(idx)
+        {
+            *m = rear_xform * *m;
+        }
+        for name in ["elevon_left", "elevon_right"] {
+            if let Some(&idx) = mesh.bone_by_name.get(name)
+                && let Some(m) = bone_mats.get_mut(idx)
+            {
+                *m = rear_xform * *m;
+            }
+        }
+    }
 }
 
 /// Builds the vehicle's hull-to-section-relative transform matrix matching `VehicleChassisState::rotation()`.
@@ -1596,5 +2402,273 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn grad_pack_stays_seated_while_himars_crane_and_pod_lift_during_pod_reload() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let load = |id: &str| {
+            let dir = root.join("assets/vehicles").join(id);
+            let geo = sector0_data::geo::parse_geo_json(
+                &std::fs::read_to_string(dir.join(format!("{id}.geo.json"))).unwrap(),
+            )
+            .unwrap();
+            let spec: VehicleSpec = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(format!("{id}.sector0.json"))).unwrap(),
+            )
+            .unwrap();
+            let baked = bake_geo_model(&geo, spec.units_per_meter);
+            let roles = resolve_vehicle_bone_roles(&baked, Some(&spec));
+            (spec, baked, roles)
+        };
+
+        // BM-21 Grad: per_tube reload must NEVER lift rocket_pack_40.
+        let (_, grad_mesh, grad_roles) = load("bm21_grad");
+        assert_eq!(grad_roles.pod_reload_mode, PodReloadMode::PerTube);
+        assert!(grad_roles.pod_crane_bone.is_none());
+        assert!(grad_roles.pod_box_bone.is_none());
+        let pack_idx = *grad_mesh.bone_by_name.get("rocket_pack_40").unwrap();
+        let rest_rec = ClientVehicleRecord {
+            spec_id: "bm21_grad".to_owned(),
+            ..ClientVehicleRecord::default()
+        };
+        let reload_rec = ClientVehicleRecord {
+            spec_id: "bm21_grad".to_owned(),
+            ext_flags: EXT_FLAG_POD_RELOADING,
+            pod_reload_progress: 0.5,
+            prev_pod_reload_progress: 0.5,
+            ..ClientVehicleRecord::default()
+        };
+        let grad_rest = evaluate_bone_matrices(&grad_mesh, &grad_roles, &rest_rec)[pack_idx];
+        let grad_reload = evaluate_bone_matrices(&grad_mesh, &grad_roles, &reload_rec)[pack_idx];
+        assert!(
+            (grad_reload.w_axis - grad_rest.w_axis).length() < 1e-6,
+            "BM-21 Grad rocket_pack_40 must stay seated during reload"
+        );
+
+        // M142 HIMARS: pod_swap lifts crane +2u with -12 deg yaw and pod +4u at p=0.5.
+        let (himars_spec, himars_mesh, himars_roles) = load("m142_himars");
+        assert_eq!(himars_roles.pod_reload_mode, PodReloadMode::PodSwap);
+        let crane_idx = himars_roles.pod_crane_bone.expect("himars crane bone");
+        let pod_idx = himars_roles.pod_box_bone.expect("himars pod bone");
+        let h_rest_rec = ClientVehicleRecord {
+            spec_id: "m142_himars".to_owned(),
+            ..ClientVehicleRecord::default()
+        };
+        let h_reload_rec = ClientVehicleRecord {
+            spec_id: "m142_himars".to_owned(),
+            ext_flags: EXT_FLAG_POD_RELOADING,
+            pod_reload_progress: 0.5,
+            prev_pod_reload_progress: 0.5,
+            ..ClientVehicleRecord::default()
+        };
+        let h_rest = evaluate_bone_matrices(&himars_mesh, &himars_roles, &h_rest_rec);
+        let h_reload = evaluate_bone_matrices(&himars_mesh, &himars_roles, &h_reload_rec);
+        let crane_piv = himars_mesh.bones[crane_idx].pivot_m;
+        let pod_piv = himars_mesh.bones[pod_idx].pivot_m;
+        let crane_dy = h_reload[crane_idx].transform_point3(crane_piv).y
+            - h_rest[crane_idx].transform_point3(crane_piv).y;
+        let pod_dy = h_reload[pod_idx].transform_point3(pod_piv).y
+            - h_rest[pod_idx].transform_point3(pod_piv).y;
+        assert!((crane_dy - 2.0 / himars_spec.units_per_meter).abs() < 1e-4);
+        assert!((pod_dy - 4.0 / himars_spec.units_per_meter).abs() < 1e-4);
+        // Crane yaw rotates by -12 deg around Y (forward -Z tilts toward +X).
+        let fwd_rot = h_reload[crane_idx].transform_vector3(Vec3::NEG_Z);
+        assert!((fwd_rot.x - 12.0_f32.to_radians().sin()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn cab_doors_swing_outward_independently() {
+        let angle = 60.0_f32.to_radians();
+        let left_rear = cab_door_rotation(angle, true) * Vec3::Z;
+        let right_rear = cab_door_rotation(angle, false) * Vec3::Z;
+        // Left door sits at -X and swings outward (-X); right door sits at +X and swings outward (+X).
+        assert!(left_rear.x < -0.5, "left door must swing outward to -X: {left_rear:?}");
+        assert!(right_rear.x > 0.5, "right door must swing outward to +X: {right_rear:?}");
+        assert_eq!(cab_door_rotation(0.0, true), Quat::IDENTITY);
+        assert_eq!(cab_door_rotation(f32::NAN, false), Quat::IDENTITY);
+    }
+
+    #[test]
+    fn bakes_40_grad_and_6_himars_rocket_tubes_with_outward_winding_and_slide_matrices() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (id, expected_tubes) in [("bm21_grad", 40_usize), ("m142_himars", 6_usize)] {
+            let dir = root.join("assets/vehicles").join(id);
+            let geo = sector0_data::geo::parse_geo_json(
+                &std::fs::read_to_string(dir.join(format!("{id}.geo.json"))).unwrap(),
+            )
+            .unwrap();
+            let spec: VehicleSpec = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(format!("{id}.sector0.json"))).unwrap(),
+            )
+            .unwrap();
+            let baked = bake_geo_model(&geo, spec.units_per_meter);
+            let tubes = bake_rocket_tubes_mesh(&spec, &baked).expect("bake tubes");
+            assert_eq!(tubes.tube_count, expected_tubes);
+            assert_eq!(tubes.mesh.bones.len(), expected_tubes * 2);
+            assert!(!tubes.mesh.vertices.is_empty());
+            for tri in tubes.mesh.indices.as_chunks::<3>().0 {
+                let v0 = tubes.mesh.vertices[tri[0] as usize];
+                let v1 = tubes.mesh.vertices[tri[1] as usize];
+                let v2 = tubes.mesh.vertices[tri[2] as usize];
+                let p0 = Vec3::from_array(v0.pos);
+                let p1 = Vec3::from_array(v1.pos);
+                let p2 = Vec3::from_array(v2.pos);
+                let geom_n = (p1 - p0).cross(p2 - p0);
+                let vn = Vec3::from_array(v0.normal);
+                assert!(
+                    geom_n.dot(vn) > 0.0,
+                    "{id} tube triangle must be CCW outward: geom={geom_n:?} n={vn:?}"
+                );
+            }
+
+            let mut rec = ClientVehicleRecord {
+                spec_id: id.to_owned(),
+                hull_ammo_count: 2,
+                rocket_tube_mask: 0b0101,
+                tube_reload_anim: [1.0; 64],
+                ..ClientVehicleRecord::default()
+            };
+            rec.tube_reload_anim[2] = 0.0; // tube 2 newly reloaded -> offset +slide_dist_m along +Z
+            let mut out = Vec::new();
+            write_rocket_tube_matrices(
+                tubes.tube_count,
+                tubes.slide_dist_m,
+                Mat4::IDENTITY,
+                &rec,
+                &mut out,
+            );
+            assert_eq!(out.len(), expected_tubes * 2);
+            assert_eq!(Mat4::from_cols_array_2d(&out[0]), Mat4::IDENTITY);
+            assert_eq!(Mat4::from_cols_array_2d(&out[1]), Mat4::ZERO);
+            assert!((out[2][3][2] - tubes.slide_dist_m).abs() < 1e-5);
+            assert_eq!(Mat4::from_cols_array_2d(&out[expected_tubes]), Mat4::ZERO);
+            assert_eq!(
+                Mat4::from_cols_array_2d(&out[expected_tubes + 1]),
+                Mat4::IDENTITY
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_four_phases_and_uav_rato_hide_and_lancet_wing_unfold() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let load_uav = |id: &str| {
+            let p = root.join("assets/uav").join(id).join(format!("{id}.geo.json"));
+            let model = sector0_data::geo::parse_geo_json(&std::fs::read_to_string(p).unwrap())
+                .unwrap();
+            bake_geo_model(&model, 16.0)
+        };
+
+        // 1. Shahed launcher mount matches launcher.json [0, 1.528, -0.048] m at rest and slides -3.2 m on launch.
+        let shahed_rail = load_uav("shahed_launcher_rail");
+        let mut mats = Vec::new();
+        let rest_mount = evaluate_launcher_bone_matrices(
+            &shahed_rail,
+            &LauncherBonePose {
+                is_lancet: false,
+                state: 0,
+                deploy_t: 1.0,
+                firing_t: 10.0,
+                just_armed_t: 10.0,
+                ..Default::default()
+            },
+            &mut mats,
+        )
+        .expect("shahed mount");
+        let rest_origin = rest_mount.w_axis.truncate();
+        assert!((rest_origin.y - 1.528).abs() < 0.01, "got {rest_origin:?}");
+        assert!((rest_origin.z - (-0.048)).abs() < 0.01, "got {rest_origin:?}");
+
+        let launch_mount = evaluate_launcher_bone_matrices(
+            &shahed_rail,
+            &LauncherBonePose {
+                is_lancet: false,
+                state: 1,
+                deploy_t: 1.0,
+                firing_t: 0.275,
+                just_armed_t: 10.0,
+                ..Default::default()
+            },
+            &mut mats,
+        )
+        .expect("shahed launch mount");
+        assert!(
+            (launch_mount.w_axis.truncate() - rest_origin).length() > 3.1,
+            "shahed should slide ~3.2m along rail"
+        );
+
+        // 2. Lancet catapult deploy 0->22 deg and 8-cube carriage slide 0->-1.85m->0.
+        let lancet_cat = load_uav("lancet_3_catapult");
+        let mount_idx = *lancet_cat.bone_by_name.get("drone_mount").unwrap();
+        let stowed_mount = evaluate_launcher_bone_matrices(
+            &lancet_cat,
+            &LauncherBonePose {
+                is_lancet: true,
+                state: 2,
+                deploy_t: 0.0,
+                firing_t: 10.0,
+                just_armed_t: 10.0,
+                ..Default::default()
+            },
+            &mut mats,
+        )
+        .expect("lancet stowed");
+        let deployed_mount = evaluate_launcher_bone_matrices(
+            &lancet_cat,
+            &LauncherBonePose {
+                is_lancet: true,
+                state: 0,
+                deploy_t: 1.0,
+                firing_t: 10.0,
+                just_armed_t: 10.0,
+                ..Default::default()
+            },
+            &mut mats,
+        )
+        .expect("lancet deployed");
+        assert!(deployed_mount.w_axis.y > stowed_mount.w_axis.y + 0.15);
+
+        let _ = evaluate_launcher_bone_matrices(
+            &lancet_cat,
+            &LauncherBonePose {
+                is_lancet: true,
+                state: 1,
+                deploy_t: 1.0,
+                firing_t: 0.22,
+                just_armed_t: 10.0,
+                ..Default::default()
+            },
+            &mut mats,
+        );
+        let peak_carriage = mats[mount_idx].transform_point3(lancet_cat.bones[mount_idx].pivot_m);
+        let rest_carriage = deployed_mount.w_axis.truncate();
+        assert!(
+            ((peak_carriage - rest_carriage).length() - 1.85).abs() < 0.08,
+            "lancet carriage should slide ~1.85m: got {}",
+            (peak_carriage - rest_carriage).length()
+        );
+
+        // 3. Shahed RATO booster hides when UAV_FLAG_RATO_ATTACHED == 0.
+        let shahed = load_uav("shahed_136");
+        let rato_idx = *shahed.bone_by_name.get("rato_booster").unwrap();
+        let mut s_mats = vec![Mat4::IDENTITY; shahed.bones.len()];
+        apply_live_uav_bone_overrides(&shahed, "uav:shahed_136", UAV_FLAG_RATO_ATTACHED, 0.2, &mut s_mats);
+        assert_ne!(s_mats[rato_idx], Mat4::ZERO);
+        apply_live_uav_bone_overrides(&shahed, "uav:shahed_136", 0, 0.6, &mut s_mats);
+        assert_eq!(s_mats[rato_idx], Mat4::ZERO);
+
+        // 4. Lancet X-wings unfold over 0.0..0.28 s and settle to identity after 0.28 s.
+        let lancet = load_uav("lancet_3");
+        let fw_idx = *lancet.bone_by_name.get("front_wings").unwrap();
+        let rw_idx = *lancet.bone_by_name.get("rear_wings").unwrap();
+        let mut l_mats = vec![Mat4::IDENTITY; lancet.bones.len()];
+        apply_live_uav_bone_overrides(&lancet, "uav:lancet_3", 0, 0.02, &mut l_mats);
+        assert_ne!(l_mats[fw_idx], Mat4::IDENTITY);
+        assert_ne!(l_mats[rw_idx], Mat4::IDENTITY);
+        let mut l_done = vec![Mat4::IDENTITY; lancet.bones.len()];
+        apply_live_uav_bone_overrides(&lancet, "uav:lancet_3", 0, 0.30, &mut l_done);
+        assert_eq!(l_done[fw_idx], Mat4::IDENTITY);
+        assert_eq!(l_done[rw_idx], Mat4::IDENTITY);
     }
 }

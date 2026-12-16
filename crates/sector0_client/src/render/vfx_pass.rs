@@ -28,9 +28,10 @@ use sector0_data::ModuleKind;
 use sector0_data::vehicle::EngineKind;
 use sector0_protocol::ServerMessage;
 use sector0_protocol::messages::{
-    BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST, BLAST_SOURCE_SHAHED_DETONATION,
-    FLAG_BLOWOUT_VENTING, FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE, FLAG_FIRE_ACTIVE,
-    FLAG_KNOCKED_OUT, FLAG_TURRET_DETACHED, ImpactKind, VehicleCueKind,
+    BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST,
+    BLAST_SOURCE_RATO_LAUNCH, BLAST_SOURCE_SHAHED_DETONATION, FLAG_BLOWOUT_VENTING,
+    FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE, FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT,
+    FLAG_TURRET_DETACHED, ImpactKind, VehicleCueKind,
 };
 use sector0_weapons::VoxelMaterialClass;
 
@@ -499,6 +500,10 @@ pub struct Sector0VfxPool {
     pub(crate) last_wind_xz: [f32; 2],
     pub(crate) last_camera_pos: Option<[f64; 3]>,
     pub(crate) recent_voxel_blasts: Vec<([f64; 3], f32)>,
+    pub(crate) recent_backblasts: Vec<([f64; 3], f32)>,
+    pub(crate) rocket_projectile_ids: HashMap<u32, f32>,
+    pub(crate) rocket_trail_anchors: HashMap<u32, ([f64; 3], f32, f32)>,
+    pub(crate) uav_rato_anchors: HashMap<u32, ([f64; 3], f32)>,
     local_1p_muzzle_vfx: VecDeque<(u32, f64)>,
     local_hot_barrel_accum_s: f32,
     lightning_seq: u32,
@@ -628,7 +633,7 @@ impl Sector0VfxPool {
         if !pos.iter().all(|v| v.is_finite()) {
             return;
         }
-        if self.recent_voxel_blasts.len() >= 16 {
+        if self.recent_voxel_blasts.len() >= explosion::MAX_BLAST_EMITTERS {
             self.recent_voxel_blasts.remove(0);
         }
         self.recent_voxel_blasts.push((pos, 0.0));
@@ -641,6 +646,30 @@ impl Sector0VfxPool {
         }
         let tol2 = tol_m * tol_m;
         self.recent_voxel_blasts.iter().any(|(prev, _)| {
+            let dx = prev[0] - pos[0];
+            let dy = prev[1] - pos[1];
+            let dz = prev[2] - pos[2];
+            dx * dx + dy * dy + dz * dz <= tol2
+        })
+    }
+
+    pub(crate) fn record_backblast_vfx(&mut self, pos: [f64; 3]) {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if self.recent_backblasts.len() >= 32 {
+            self.recent_backblasts.remove(0);
+        }
+        self.recent_backblasts.push((pos, 0.0));
+    }
+
+    #[must_use]
+    pub(crate) fn has_recent_backblast_vfx(&self, pos: [f64; 3], tol_m: f64) -> bool {
+        if !pos.iter().all(|v| v.is_finite()) || !tol_m.is_finite() {
+            return false;
+        }
+        let tol2 = tol_m * tol_m;
+        self.recent_backblasts.iter().any(|(prev, _)| {
             let dx = prev[0] - pos[0];
             let dy = prev[1] - pos[1];
             let dz = prev[2] - pos[2];
@@ -2447,6 +2476,17 @@ impl Sector0VfxPool {
                 p.vel[0] += (wind_xz[0] - p.vel[0]) * adv;
                 p.vel[2] += (wind_xz[1] - p.vel[2]) * adv;
             }
+            // Under-lit orange blast smoke cools organically toward lingering dark charcoal smoke.
+            // Fiery under-lit orange blast smoke cools smoothly toward dark lingering charcoal.
+            if p.kind == ParticleKind::Smoke
+                && p.color_hdr[0] > 0.24
+                && p.color_hdr[0] > p.color_hdr[2] * 2.35
+            {
+                let cool = (-1.35 * dt).exp();
+                p.color_hdr[0] = 0.12 + (p.color_hdr[0] - 0.12) * cool;
+                p.color_hdr[1] = 0.11 + (p.color_hdr[1] - 0.11) * cool;
+                p.color_hdr[2] = 0.10 + (p.color_hdr[2] - 0.10) * cool;
+            }
 
             let nx = p.pos_world[0] + f64::from(p.vel[0] * dt);
             let ny = p.pos_world[1] + f64::from(p.vel[1] * dt);
@@ -2498,6 +2538,10 @@ impl Sector0VfxPool {
         });
         explosion::step_blast_emitters(self, dt, wind_xz);
         self.recent_voxel_blasts.retain_mut(|(_, age)| {
+            *age += dt;
+            *age < 0.15
+        });
+        self.recent_backblasts.retain_mut(|(_, age)| {
             *age += dt;
             *age < 0.15
         });
@@ -2750,32 +2794,83 @@ fn consume_server_vfx_events(
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(p) => {
-                let dir = Vec3::from_array(p.velocity).normalize_or(Vec3::NEG_Z);
-                let ground = if p.caliber_mm >= 35.0 {
+                if p.motor_burn_s.is_finite() && p.motor_burn_s > 0.0 {
+                    if pool.rocket_projectile_ids.len() >= 256 {
+                        pool.rocket_projectile_ids.clear();
+                    }
+                    pool.rocket_projectile_ids
+                        .insert(p.projectile_id, p.caliber_mm);
+                    gunfire::spawn_rocket_tube_ignition(
+                        &mut pool,
+                        p.origin,
+                        p.velocity,
+                        p.caliber_mm,
+                        Some(&mut lights),
+                    );
+                } else {
+                    let dir = Vec3::from_array(p.velocity).normalize_or(Vec3::NEG_Z);
+                    let ground = if p.caliber_mm >= 35.0 {
+                        let probe_pos = [
+                            p.origin[0] + f64::from(dir.x * 1.45),
+                            p.origin[1],
+                            p.origin[2] + f64::from(dir.z * 1.45),
+                        ];
+                        gunfire::probe_ground_below(
+                            columns.as_deref(),
+                            blocks.as_deref(),
+                            probe_pos,
+                            5,
+                            atm_wetness,
+                            atm_rain,
+                            atm_snow,
+                        )
+                    } else {
+                        None
+                    };
+                    pool.spawn_muzzle_blast_with_ground(
+                        p.origin,
+                        p.velocity,
+                        p.caliber_mm,
+                        ground,
+                        Some(&mut lights),
+                    );
+                }
+            }
+            ServerMessage::BackblastEvent(bb) => {
+                // Vehicle MLRS pod backblast (`vehicle_id != 0`); launcher RATO (`vehicle_id == 0`)
+                // is rendered with dedicated solid-rocket VFX on `BlastWaveEvent(BLAST_SOURCE_RATO_LAUNCH)`.
+                if bb.vehicle_id != 0
+                    && bb.origin.iter().all(|v| v.is_finite())
+                    && !pool.has_recent_backblast_vfx(bb.origin, 2.5)
+                {
+                    let dir = Vec3::from_array(bb.dir).normalize_or(Vec3::Z);
+                    let probe_d = (bb.length_m * 0.28).clamp(1.5, 5.5);
                     let probe_pos = [
-                        p.origin[0] + f64::from(dir.x * 1.45),
-                        p.origin[1],
-                        p.origin[2] + f64::from(dir.z * 1.45),
+                        bb.origin[0] + f64::from(dir.x * probe_d),
+                        bb.origin[1] + f64::from(dir.y * probe_d),
+                        bb.origin[2] + f64::from(dir.z * probe_d),
                     ];
-                    gunfire::probe_ground_below(
+                    let ground = gunfire::probe_ground_below(
                         columns.as_deref(),
                         blocks.as_deref(),
                         probe_pos,
-                        5,
+                        6,
                         atm_wetness,
                         atm_rain,
                         atm_snow,
-                    )
-                } else {
-                    None
-                };
-                pool.spawn_muzzle_blast_with_ground(
-                    p.origin,
-                    p.velocity,
-                    p.caliber_mm,
-                    ground,
-                    Some(&mut lights),
-                );
+                    );
+                    gunfire::spawn_backblast_cone(
+                        &mut pool,
+                        bb.origin,
+                        bb.dir,
+                        bb.length_m,
+                        bb.half_angle_deg,
+                        bb.intensity,
+                        ground,
+                        Some(&mut lights),
+                    );
+                    pool.record_backblast_vfx(bb.origin);
+                }
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 let dir = Vec3::from_array(shot.velocity)
@@ -2837,6 +2932,10 @@ fn consume_server_vfx_events(
                 }
             }
             ServerMessage::ProjectileImpact(imp) => {
+                let was_rocket = pool
+                    .rocket_projectile_ids
+                    .remove(&imp.projectile_id)
+                    .is_some();
                 if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
                     // Ricochet / non-penetration: bright pixel spark fan + short flash, no scorch crater.
                     let spark_cnt = if imp.caliber_mm >= 40.0 { 14 } else { 6 };
@@ -2862,17 +2961,28 @@ fn consume_server_vfx_events(
                         };
                         pool.push(part);
                     }
+                    if imp.hit_vehicle_id.is_some() && imp.caliber_mm >= 40.0 {
+                        gunfire::spawn_armor_spark_shower(
+                            &mut pool,
+                            imp.pos,
+                            imp.normal,
+                            imp.caliber_mm,
+                            0.0,
+                        );
+                    }
                 } else if imp.tnt_eq_kg.is_finite() && imp.tnt_eq_kg > 0.01 {
                     let profile = if matches!(imp.kind, ImpactKind::TurretToss | ImpactKind::Blowout)
                     {
                         explosion::ExplosionProfile::Cookoff
+                    } else if was_rocket {
+                        explosion::ExplosionProfile::HeavyRocket
                     } else {
                         explosion::ExplosionProfile::from_blast(
                             imp.tnt_eq_kg,
                             BLAST_SOURCE_EXPLOSION,
                         )
                     };
-                    explosion::spawn_parametric_explosion(
+                    explosion::spawn_parametric_explosion_with_yield(
                         &mut pool,
                         imp.pos,
                         profile,
@@ -2882,7 +2992,17 @@ fn consume_server_vfx_events(
                         wind_xz,
                         Some(&mut lights),
                         Some(&mut decals),
+                        Some(imp.tnt_eq_kg),
                     );
+                    if imp.hit_vehicle_id.is_some() {
+                        gunfire::spawn_armor_spark_shower(
+                            &mut pool,
+                            imp.pos,
+                            imp.normal,
+                            imp.caliber_mm,
+                            imp.tnt_eq_kg,
+                        );
+                    }
                     pool.record_voxel_blast(imp.pos);
                 } else {
                     let surface = gunfire::sample_impact_surface(
@@ -2902,13 +3022,75 @@ fn consume_server_vfx_events(
                         surface,
                         Some(&mut lights),
                     );
+                    if imp.hit_vehicle_id.is_some() && imp.caliber_mm >= 40.0 {
+                        gunfire::spawn_armor_spark_shower(
+                            &mut pool,
+                            imp.pos,
+                            imp.normal,
+                            imp.caliber_mm,
+                            0.0,
+                        );
+                    }
                 }
             }
             ServerMessage::BlastWaveEvent(blast) => {
-                // Never double-spawn a full explosion fireball/mushroom cloud at the cannon muzzle;
-                // for non-muzzle explosions already spawned via `spawn_explosion` without world
-                // columns (grenades, UAV/drop ordnance), attach voxel chips, spray & ceiling crumble.
-                if matches!(
+                if blast.source_kind == BLAST_SOURCE_RATO_LAUNCH
+                    && blast.origin.iter().all(|v| v.is_finite())
+                {
+                    let dir = Vec3::from_array(blast.dir).normalize_or(Vec3::Z);
+                    let probe_pos = [
+                        blast.origin[0] + f64::from(dir.x * 2.5),
+                        blast.origin[1] + f64::from(dir.y * 2.5),
+                        blast.origin[2] + f64::from(dir.z * 2.5),
+                    ];
+                    let ground = gunfire::probe_ground_below(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        probe_pos,
+                        6,
+                        atm_wetness,
+                        atm_rain,
+                        atm_snow,
+                    );
+                    gunfire::spawn_rato_launch_vfx(
+                        &mut pool,
+                        blast.origin,
+                        blast.dir,
+                        ground,
+                        Some(&mut lights),
+                    );
+                    pool.record_backblast_vfx(blast.origin);
+                } else if blast.source_kind == BLAST_SOURCE_BACKBLAST
+                    && blast.origin.iter().all(|v| v.is_finite())
+                    && !pool.has_recent_backblast_vfx(blast.origin, 2.5)
+                {
+                    let dir = Vec3::from_array(blast.dir).normalize_or(Vec3::Z);
+                    let probe_pos = [
+                        blast.origin[0] + f64::from(dir.x * 3.5),
+                        blast.origin[1] + f64::from(dir.y * 3.5),
+                        blast.origin[2] + f64::from(dir.z * 3.5),
+                    ];
+                    let ground = gunfire::probe_ground_below(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        probe_pos,
+                        6,
+                        atm_wetness,
+                        atm_rain,
+                        atm_snow,
+                    );
+                    gunfire::spawn_backblast_cone(
+                        &mut pool,
+                        blast.origin,
+                        blast.dir,
+                        14.0,
+                        26.0,
+                        1.0,
+                        ground,
+                        Some(&mut lights),
+                    );
+                    pool.record_backblast_vfx(blast.origin);
+                } else if matches!(
                     blast.source_kind,
                     BLAST_SOURCE_EXPLOSION
                         | BLAST_SOURCE_SHAHED_DETONATION
@@ -2917,6 +3099,9 @@ fn consume_server_vfx_events(
                     && blast.tnt_eq_kg > 0.01
                     && !pool.has_recent_voxel_blast(blast.origin, 2.0)
                 {
+                    // Never double-spawn a full explosion fireball/mushroom cloud at the cannon muzzle;
+                    // for non-muzzle explosions already spawned via `spawn_explosion` without world
+                    // columns (grenades, UAV/drop ordnance), attach voxel chips, spray & ceiling crumble.
                     let profile = explosion::ExplosionProfile::from_blast(
                         blast.tnt_eq_kg,
                         blast.source_kind,
@@ -3098,6 +3283,10 @@ fn step_vfx_pool(
         pool.debris_rains.clear();
         pool.crater_embers.clear();
         pool.recent_voxel_blasts.clear();
+        pool.recent_backblasts.clear();
+        pool.rocket_projectile_ids.clear();
+        pool.rocket_trail_anchors.clear();
+        pool.uav_rato_anchors.clear();
         pool.local_1p_muzzle_vfx.clear();
         pool.local_hot_barrel_accum_s = 0.0;
         pool.vehicle_tracks.clear();
@@ -3143,8 +3332,9 @@ fn step_vfx_pool(
     }
     if let Some(ws) = world_state.as_deref() {
         let mut accum = pool.projectile_trail_accum_s;
-        gunfire::step_projectile_trails(&mut pool, ws, &mut accum, dt);
+        gunfire::step_projectile_trails(&mut pool, ws, &mut accum, dt, lights.as_deref_mut());
         pool.projectile_trail_accum_s = accum;
+        gunfire::step_uav_rato_trails(&mut pool, ws, dt, lights.as_deref_mut());
     }
 
     // Step post-shot bore-evacuator and heated small-arms wisps with shared wind drift.
@@ -5347,5 +5537,79 @@ mod tests {
             assert!((0.18..=0.321).contains(&p.alpha), "wisp alpha={}", p.alpha);
             assert!(p.vel[1] > 0.25, "wisp must drift gently upward: {:?}", p.vel);
         }
+    }
+
+    #[test]
+    fn uav_rato_boost_emits_tail_flame_smoke_and_light_and_stops_in_cruise() {
+        use sector0_protocol::messages::{UavFlightPhase, UavSpawnMsg};
+
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::UavSpawn(UavSpawnMsg {
+            uav_id: 77,
+            owner_launcher_id: 3,
+            owner_entity_id: 1,
+            team_id: 1,
+            spec_id: "shahed_136".to_owned(),
+            payload_id: "shahed_136_warhead".to_owned(),
+            pos: [0.0, 68.0, 0.0],
+            vel: [0.0, 12.0, -36.0],
+            yaw_rad: 0.0,
+            pitch_rad: 0.31,
+            roll_rad: 0.0,
+            flags: sector0_protocol::messages::UAV_FLAG_RATO_ATTACHED,
+            terminal_mode: 0,
+            orbit_radius_m: 120.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, 64.0, -500.0],
+        }));
+        if let Some(u) = ws.uavs.get_mut(&77) {
+            u.flight_phase = UavFlightPhase::RatoBoost;
+        }
+        let mut pool = Sector0VfxPool::default();
+        let mut lights = Sector0DynamicLights::default();
+        gunfire::step_uav_rato_trails(&mut pool, &ws, 0.02, Some(&mut lights));
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::FlameJet));
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Fireball));
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Smoke));
+        assert_eq!(lights.transient_lights.len(), 1);
+
+        // Switch to Cruise: no more RATO flame/smoke/light emitted.
+        pool.particles.clear();
+        lights.transient_lights.clear();
+        if let Some(u) = ws.uavs.get_mut(&77) {
+            u.flight_phase = UavFlightPhase::Cruise;
+        }
+        gunfire::step_uav_rato_trails(&mut pool, &ws, 0.02, Some(&mut lights));
+        assert!(pool.particles.is_empty());
+        assert!(lights.transient_lights.is_empty());
+    }
+
+    #[test]
+    fn underlit_orange_blast_smoke_cools_toward_dark_charcoal_over_time() {
+        let mut pool = Sector0VfxPool::default();
+        pool.push(Particle {
+            pos_world: [0.0, 66.0, 0.0],
+            vel: [0.0, 2.0, 0.0],
+            size: 1.4,
+            grow_rate: 1.0,
+            color_hdr: [1.55, 0.50, 0.14],
+            alpha: 0.88,
+            kind: ParticleKind::Smoke,
+            rot_rad: 0.0,
+            gravity: -0.3,
+            drag: 1.0,
+            age: 0.0,
+            lifetime: 10.0,
+            soft_fade: 0.5,
+        });
+        let initial_r = pool.particles[0].color_hdr[0];
+        for _ in 0..20 {
+            pool.step(0.05, |_| false);
+        }
+        assert!(
+            pool.particles[0].color_hdr[0] < initial_r * 0.55,
+            "under-lit orange smoke must cool toward dark lingering smoke, got {:?}",
+            pool.particles[0].color_hdr
+        );
     }
 }

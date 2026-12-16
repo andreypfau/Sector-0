@@ -6,7 +6,7 @@ use glam::Vec3;
 use sector0_data::ammo::ShellDef;
 use sector0_data::geo::{GeoModel, parse_geo_json};
 use sector0_data::vehicle::{
-    OpticDef, SeatDef, SeatRole, VehicleSpec, WeaponMountDef, parse_vehicle_spec,
+    OpticDef, ReticleStyle, SeatDef, SeatRole, VehicleSpec, WeaponMountDef, parse_vehicle_spec,
 };
 
 #[derive(Resource, Clone, Default, Debug)]
@@ -86,10 +86,23 @@ impl VehicleSpecCatalog {
     }
 
     pub fn turret_pivot_local_m(&self, spec_id: &str) -> Vec3 {
-        self.turret_pivots_m
-            .get(spec_id)
-            .copied()
-            .unwrap_or(Vec3::new(0.0, 1.45, -0.1875))
+        if let Some(&piv) = self.turret_pivots_m.get(spec_id) {
+            return piv;
+        }
+        if let Some(spec) = self.specs.get(spec_id)
+            && let Some(td) = spec
+                .modules
+                .iter()
+                .find(|m| m.id == "turret_drive" && m.parent_bone == spec.turret.yaw_bone)
+        {
+            let upm = if spec.units_per_meter.is_finite() && spec.units_per_meter > 0.0 {
+                spec.units_per_meter
+            } else {
+                16.0
+            };
+            return Vec3::new(-td.center[0] / upm, td.center[1] / upm, td.center[2] / upm);
+        }
+        Vec3::new(0.0, 1.45, -0.1875)
     }
 
     pub fn seat_order<'a>(&'a self, spec_id: &str) -> Vec<&'a str> {
@@ -132,6 +145,15 @@ pub fn find_optic_for_seat<'a>(
         return Some(optic);
     }
     spec.optics.first()
+}
+
+/// Returns `true` for independent panoramic / MLRS fire-control optics whose camera
+/// aims freely without being coupled to lagging gun/launcher boresight.
+#[must_use]
+pub fn is_independent_panoramic_optic(optic: &OpticDef) -> bool {
+    optic.reticle_style == ReticleStyle::MlrsQuadrant
+        || optic.id.contains("panoramic")
+        || optic.id.contains("fire_control")
 }
 
 pub fn has_hunter_killer(spec: &VehicleSpec) -> bool {
@@ -209,5 +231,11 @@ mod tests {
         assert!(!abrams.optics.is_empty());
         assert!(primary_weapon(abrams).is_some());
         assert!(active_shell_for_slot(abrams, 0).is_some());
+        assert!(!is_independent_panoramic_optic(&abrams.optics[0]));
+
+        let grad = cat.get("bm21_grad").expect("grad spec");
+        assert!(is_independent_panoramic_optic(&grad.optics[0]));
+        let himars = cat.get("m142_himars").expect("himars spec");
+        assert!(is_independent_panoramic_optic(&himars.optics[0]));
     }
 }

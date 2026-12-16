@@ -1093,6 +1093,7 @@ fn detonate_grenade(
         overpressure_reach_m: 0.0,
         spawn_fuel_fire_count: 0,
         max_crater_depth_override: Some(i32::from(spec.max_crater_depth)),
+        smoke_tnt_kg: None,
     });
     if let Some(profile) = spec.fragments.clone() {
         fragment_bursts.0.push(CustomFragmentBurst {

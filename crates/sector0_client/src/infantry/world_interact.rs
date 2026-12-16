@@ -1052,16 +1052,32 @@ pub(crate) fn read_sector0_hand_keys(
     keys: Res<ButtonInput<KeyCode>>,
     guard: InteractUiGuard,
     inf: Res<InfantryControlState>,
-    player: Query<Entity, With<Player>>,
+    player: Query<(Entity, Option<&PhysicsTransform>), With<Player>>,
+    world_state: Option<Res<Sector0ClientWorldState>>,
+    catalog: Option<Res<crate::vehicle::catalog::VehicleSpecCatalog>>,
     mut inputs: MessageWriter<HandInput>,
 ) {
     if !guard.cursor_ready(&inf) {
         return;
     }
-    let Some(viewer) = player.iter().next() else {
+    let Some((viewer, ptf)) = player.iter().next() else {
         return;
     };
+    let near_cab_door = ptf
+        .zip(world_state.as_deref())
+        .zip(catalog.as_deref())
+        .is_some_and(|((tf, ws), cat)| {
+            crate::vehicle::control::find_nearest_cab_door(
+                glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+                ws,
+                cat,
+            )
+            .is_some()
+        });
     for action in sector0_hand_actions_for_keys(&keys) {
+        if near_cab_door && action == HandAction::SwapHands {
+            continue;
+        }
         inputs.write(HandInput { viewer, action });
     }
 }

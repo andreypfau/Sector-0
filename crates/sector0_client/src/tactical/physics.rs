@@ -1778,7 +1778,9 @@ pub(crate) fn handle_secondary_physics_events(
                     clip_pending_smoke_rays_at_impact(carve, DVec3::from_array(imp.pos));
                 }
             }
-            ServerMessage::ProjectileSpawn(proj) if proj.caliber_mm >= 145.0 => {
+            ServerMessage::ProjectileSpawn(proj)
+                if proj.caliber_mm >= 145.0 && proj.motor_burn_s <= 0.0 =>
+            {
                 if proj.origin.iter().all(|v| v.is_finite()) {
                     phys.spawn_casing(
                         DVec3::from_array(proj.origin),
@@ -1898,10 +1900,8 @@ pub(crate) fn handle_secondary_physics_events(
                     });
                 }
             }
-            ServerMessage::BackblastEvent(bb) => {
-                if bb.origin.iter().all(|v| v.is_finite()) {
-                    vfx.spawn_explosion(bb.origin, 2.2, Some(&mut lights), None);
-                }
+            ServerMessage::BackblastEvent(_) => {
+                // Directional backblast cone VFX is handled with surface probing in `vfx_pass`.
             }
             ServerMessage::UavDespawn(d) if d.warhead_detonated => {
                 if d.pos.iter().all(|v| v.is_finite()) {
@@ -2973,28 +2973,22 @@ mod tests {
         // 3. Stepping 125mm tank shell projectile emits 1.15..1.40 m smoke-carve ray.
         app.world_mut()
             .resource_mut::<Sector0ClientWorldState>()
-            .projectiles
-            .insert(
-                404,
-                crate::protocol_bridge::ClientProjectileRecord {
+            .apply_server_message(&ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
                     projectile_id: 404,
                     owner_vehicle_id: 1,
+                    shell_id: String::new(),
+                    origin: [5.0, 3.0, 0.0],
+                    velocity: [0.0, 0.0, 900.0],
                     caliber_mm: 125.0,
                     drag_coeff: 0.0002,
                     motor_burn_s: 0.0,
                     motor_accel_mps2: 0.0,
                     guidance_mode: 0,
-                    max_age_s: 6.5,
-                    pos: [5.0, 3.0, 0.0],
-                    prev_pos: [5.0, 3.0, 0.0],
-                    vel: [0.0, 0.0, 900.0],
-                    flight_phase: 0,
-                    crack_played: false,
-                    whistle_played: false,
-                    flyby_played: false,
-                    age_s: 0.0,
+                    projectile_model_id: String::new(),
+                    render_scale: 1.0,
                 },
-            );
+            ));
 
         app.update();
 
@@ -3095,5 +3089,62 @@ mod tests {
             phys.casings[0].pos
         );
         assert_eq!(phys.bullets.len(), 2, "both shots must still track bullets");
+    }
+
+    #[test]
+    fn himars_rocket_launch_does_not_eject_artillery_casing_while_howitzer_does() {
+        let mut app = build_secondary_physics_test_app(7);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+
+        // 227mm HIMARS GMLRS rocket (motor_burn_s > 0): must NOT eject 152mm brass casing.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
+                    projectile_id: 501,
+                    owner_vehicle_id: 10,
+                    shell_id: "m31_227_gmlrs".to_owned(),
+                    origin: [0.0, 66.0, 0.0],
+                    velocity: [0.0, 14.0, -24.0],
+                    caliber_mm: 227.0,
+                    drag_coeff: 0.00032,
+                    motor_burn_s: 2.8,
+                    motor_accel_mps2: 72.0,
+                    guidance_mode: 1,
+                    projectile_model_id: "rocket_227_gmlrs".to_owned(),
+                    render_scale: 1.0,
+                },
+            ),
+        });
+        app.update();
+        assert!(
+            app.world().resource::<SecondaryPhysicsState>().casings.is_empty(),
+            "rocket artillery with active motor burn must never eject a 152mm shell casing"
+        );
+
+        // 155mm howitzer shell (motor_burn_s == 0): MUST still eject an Artillery152 casing.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
+                    projectile_id: 502,
+                    owner_vehicle_id: 11,
+                    shell_id: "l15a2_155_he".to_owned(),
+                    origin: [4.0, 66.0, 0.0],
+                    velocity: [0.0, 120.0, -320.0],
+                    caliber_mm: 155.0,
+                    drag_coeff: 0.00025,
+                    motor_burn_s: 0.0,
+                    motor_accel_mps2: 0.0,
+                    guidance_mode: 0,
+                    projectile_model_id: "artillery_155_he".to_owned(),
+                    render_scale: 1.0,
+                },
+            ),
+        });
+        app.update();
+        let casings = &app.world().resource::<SecondaryPhysicsState>().casings;
+        assert_eq!(casings.len(), 1);
+        assert_eq!(casings[0].kind, CasingKind::Artillery152);
     }
 }

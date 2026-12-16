@@ -29,17 +29,20 @@ use sector0_protocol::messages::{
 use sector0_protocol::{ClientMessage, ServerMessage};
 
 use crate::audio::PlaySoundRequest;
+use crate::infantry::state::{InfantryControlState, ToastIcon, ToastKind};
 use crate::protocol_bridge::{
-    ClientVehicleRecord, Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
+    ClientVehicleRecord, Sector0ClientWorldState, Sector0ServerEvent, monotonic_now_ns,
+    send_sector0_client_message,
 };
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::tactical::TacticalInputGuard;
 use crate::vehicle::catalog::{
     VehicleSpecCatalog, find_optic_for_seat, find_seat, has_hunter_killer, has_ir_spotlight,
-    main_ammo_slot_count,
+    is_independent_panoramic_optic, main_ammo_slot_count,
 };
 
 pub const ENTER_SURFACE_REACH_M: f64 = 2.95;
+pub const CAB_DOOR_INTERACT_REACH_M: f64 = 2.0;
 pub const MAX_AIM_DISTANCE_M: f32 = 2000.0;
 pub const THIRD_PERSON_PARALLAX_NEAR_M: f32 = 6.0;
 pub const THIRD_PERSON_PARALLAX_FAR_M: f32 = 18.0;
@@ -48,6 +51,28 @@ pub const MAX_ORBIT_DIST_M: f32 = 12.5;
 pub const DEFAULT_ORBIT_DIST_M: f32 = 8.5;
 pub const MAX_GUNNER_LEAD_YAW_DEG: f32 = 18.0;
 pub const MAX_GUNNER_LEAD_PITCH_DEG: f32 = 12.0;
+
+const CAB_DOOR_MAX_SWING_DEG: f32 = 75.0;
+const CAB_DOOR_MAX_SWING_RAD: f32 = CAB_DOOR_MAX_SWING_DEG * (std::f32::consts::PI / 180.0);
+const CAB_DOOR_EFF_LENGTH_M: f32 = 0.73;
+const CAB_DOOR_DAMPING_PER_S: f32 = 2.4;
+const CAB_DOOR_AERO_COEFF: f32 = 0.045;
+const CAB_DOOR_HINGE_RESTITUTION: f32 = 0.28;
+const CAB_DOOR_OPEN_IMPULSE_DEG_S: f32 = 190.0;
+const CAB_DOOR_CLOSE_IMPULSE_DEG_S: f32 = -240.0;
+const CAB_DOOR_OPEN_ASSIST_S: f32 = 0.36;
+const CAB_DOOR_OPEN_ASSIST_ACCEL_RAD_S2: f32 = 8.5;
+const CAB_DOOR_CLOSE_PULL_ACCEL_RAD_S2: f32 = -16.0;
+const CAB_DOOR_SLAM_ANGLE_DEG: f32 = 2.0;
+const CAB_DOOR_SLAM_ANGLE_RAD: f32 = CAB_DOOR_SLAM_ANGLE_DEG * (std::f32::consts::PI / 180.0);
+const CAB_DOOR_SLAM_VEL_RAD_S: f32 = -0.35;
+const CAB_DOOR_MAX_ANG_VEL_RAD_S: f32 = 12.0;
+const CAB_DOOR_MAX_ANG_VEL_DEG_S: f32 = CAB_DOOR_MAX_ANG_VEL_RAD_S * (180.0 / std::f32::consts::PI);
+const CAB_DOOR_MAX_CHASSIS_ACCEL_MPS2: f32 = 25.0;
+const CAB_DOOR_GRAVITY_MPS2: f32 = 9.81;
+const CAB_DOOR_MAX_SUBSTEP_S: f32 = 0.02;
+const CAB_DOOR_MAX_STEP_S: f32 = 0.5;
+const CAB_DOOR_CLOSED_TOAST: &str = "[F] Сначала откройте дверь";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VehicleCameraMode {
@@ -199,16 +224,50 @@ impl Default for VehicleControlState {
 
 impl VehicleControlState {
     pub(crate) fn view_pitch_limits(&self, commander: bool) -> (f32, f32) {
+        self.view_pitch_limits_for_spec(commander, None, false)
+    }
+
+    pub(crate) fn view_pitch_limits_for_spec(
+        &self,
+        commander: bool,
+        spec: Option<&VehicleSpec>,
+        panoramic_optic: bool,
+    ) -> (f32, f32) {
         // Both front seats need the actual cab view arc to look down at the
         // dashboard. The independent camera limits only apply outside that view.
         if !self.first_person_optics && self.camera_mode == VehicleCameraMode::FirstPersonCab {
             (-45.0, 50.0)
+        } else if self.first_person_optics && panoramic_optic {
+            let max_elev = spec
+                .map(|s| s.turret.max_pitch_deg)
+                .filter(|v| v.is_finite())
+                .unwrap_or(78.0)
+                .clamp(60.0, 82.0);
+            (-max_elev, 20.0)
         } else if self.hunter_killer_active || commander {
             (-60.0, 15.0)
         } else if !self.first_person_optics {
             (-75.0, 75.0)
         } else {
             (-85.0, 85.0)
+        }
+    }
+
+    #[must_use]
+    pub const fn is_aim_frozen(&self) -> bool {
+        self.free_look_active || (!self.first_person_optics && self.camera_mode.is_non_aiming())
+    }
+
+    #[must_use]
+    pub(crate) fn mouse_look_sensitivity(&self, zoom: f32, panoramic_optic: bool) -> f32 {
+        if self.first_person_optics {
+            if panoramic_optic {
+                0.15 / zoom.max(1.0).powf(0.85)
+            } else {
+                0.15 * (0.48 / zoom.max(1.0).powf(0.96))
+            }
+        } else {
+            0.15
         }
     }
 
@@ -361,6 +420,589 @@ pub fn vehicle_hull_half_extents_m(spec: Option<&VehicleSpec>) -> Vec3 {
 
 pub fn vehicle_hull_quat(rec: &ClientVehicleRecord) -> Quat {
     rec.smooth_hull_quat()
+}
+
+/// Returns `true` if the vehicle has hinged cab doors (BM-21 Grad, M142 HIMARS, or any vehicle
+/// whose `.geo.json` declares `door_left`/`door_right` bones).
+#[must_use]
+pub fn vehicle_has_cab_doors(spec_id: &str, catalog: &VehicleSpecCatalog) -> bool {
+    if let Some(geo) = catalog.geo(spec_id) {
+        return geo.find_bone("door_left").is_some()
+            || geo.find_bone("door_right").is_some()
+            || geo.find_bone("cab_door_left").is_some()
+            || geo.find_bone("cab_door_right").is_some();
+    }
+    catalog
+        .get(spec_id)
+        .is_some_and(|s| s.chassis_kind == ChassisKind::Wheeled || s.cab_radio.is_some())
+}
+
+/// Returns `true` when `world_pos` lies on the vehicle's left (`door_left`, hull-local `X <= 0`) side.
+#[must_use]
+pub fn is_player_on_left_door_side(rec: &ClientVehicleRecord, world_pos: DVec3) -> bool {
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    let inv_rot = vehicle_hull_quat(rec).inverse();
+    let local = inv_rot * (world_pos - hull_pos).as_vec3();
+    local.x <= 0.0
+}
+
+/// Returns `true` when a cab seat belongs to the left (`driver_main`) door rather than right door.
+#[must_use]
+pub fn is_left_cab_door_seat(spec: Option<&VehicleSpec>, seat_id: &str) -> bool {
+    if let Some(seat) = spec.and_then(|s| find_seat(s, seat_id)) {
+        return seat.seat_pos[0] >= 0.0;
+    }
+    seat_id != "commander_sight" && !seat_id.contains("passenger")
+}
+
+/// Returns `true` when exiting `seat_id` requires an open cab door (enclosed cab seat on an upright wheeled vehicle).
+#[must_use]
+pub fn seat_requires_open_cab_door(
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+    seat_id: &str,
+    catalog: &VehicleSpecCatalog,
+) -> bool {
+    if !vehicle_has_cab_doors(&rec.spec_id, catalog) || rec.smooth_roll_rad().abs() > 0.85 {
+        return false;
+    }
+    match spec.and_then(|s| find_seat(s, seat_id)) {
+        Some(seat) => seat.parent_bone == "cab" && seat.is_enclosed,
+        None => true,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CabDoorGeomLocal {
+    hinge_m: Vec3,
+    live_tip_m: Vec3,
+    bot_y_m: f32,
+    top_y_m: f32,
+}
+
+fn cab_door_geom_local(
+    rec: &ClientVehicleRecord,
+    left: bool,
+    catalog: &VehicleSpecCatalog,
+) -> CabDoorGeomLocal {
+    let spec = catalog.get(&rec.spec_id);
+    let upm = spec
+        .map(|s| s.units_per_meter)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(16.0);
+    let bone = catalog.geo(&rec.spec_id).and_then(|g| {
+        if left {
+            g.find_bone("door_left")
+                .or_else(|| g.find_bone("cab_door_left"))
+                .or_else(|| g.find_bone("door_l"))
+        } else {
+            g.find_bone("door_right")
+                .or_else(|| g.find_bone("cab_door_right"))
+                .or_else(|| g.find_bone("door_r"))
+        }
+    });
+    let (hinge_m, leaf_len_m, bot_y_m, top_y_m) = if let Some(b) = bone {
+        let hinge = Vec3::new(-b.pivot[0], b.pivot[1], b.pivot[2]) / upm;
+        if let Some(c) = b.cubes.first() {
+            let len = (c.size[2] / upm).clamp(0.70, 1.45);
+            let bot = c.origin[1] / upm;
+            let top = (c.origin[1] + c.size[1]) / upm;
+            (hinge, len, bot, top)
+        } else {
+            (hinge, 0.95, hinge.y - 0.35, hinge.y + 0.35)
+        }
+    } else {
+        let half = vehicle_hull_half_extents_m(spec);
+        let side_sign = if left { -1.0 } else { 1.0 };
+        let hinge = Vec3::new(side_sign * (half.x * 0.85), 1.70, -half.z * 0.55);
+        (hinge, 0.95, 1.35, 2.05)
+    };
+    let door = if left { &rec.left_door } else { &rec.right_door };
+    let angle_rad = door.angle_deg.clamp(0.0, CAB_DOOR_MAX_SWING_DEG).to_radians();
+    let rot_y = Quat::from_rotation_y(if left { -angle_rad } else { angle_rad });
+    let live_tip_m = hinge_m + rot_y * Vec3::new(0.0, 0.0, leaf_len_m);
+    CabDoorGeomLocal {
+        hinge_m,
+        live_tip_m,
+        bot_y_m,
+        top_y_m,
+    }
+}
+
+/// Distance in meters from an on-foot player's upper body (`feet + 1.25 m`) to the live cab door leaf.
+#[must_use]
+pub fn cab_door_distance_m(
+    rec: &ClientVehicleRecord,
+    left: bool,
+    player_feet: DVec3,
+    catalog: &VehicleSpecCatalog,
+) -> f64 {
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    let hull_rot = vehicle_hull_quat(rec);
+    let geom = cab_door_geom_local(rec, left, catalog);
+    let hinge_world = hull_pos + (hull_rot * geom.hinge_m).as_dvec3();
+    let tip_world = hull_pos + (hull_rot * geom.live_tip_m).as_dvec3();
+    let chest = player_feet + DVec3::Y * 1.25;
+    let seg = tip_world - hinge_world;
+    let len_sq = seg.length_squared();
+    let t = if len_sq > 1e-6 {
+        ((chest - hinge_world).dot(seg) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = hinge_world + seg * t;
+    chest.distance(closest)
+}
+
+/// Finds the nearest cab door (`(vehicle_id, is_left)`) within `CAB_DOOR_INTERACT_REACH_M` (`2.0 m`).
+#[must_use]
+pub fn find_nearest_cab_door(
+    player_feet: DVec3,
+    world_state: &Sector0ClientWorldState,
+    catalog: &VehicleSpecCatalog,
+) -> Option<(u32, bool)> {
+    let mut best: Option<(u32, bool, f64)> = None;
+    for (&vid, rec) in &world_state.vehicles {
+        if rec.is_knocked_out() || !vehicle_has_cab_doors(&rec.spec_id, catalog) {
+            continue;
+        }
+        let left_side = is_player_on_left_door_side(rec, player_feet);
+        let dist = cab_door_distance_m(rec, left_side, player_feet, catalog);
+        if dist <= CAB_DOOR_INTERACT_REACH_M && best.is_none_or(|(_, _, bd)| dist < bd) {
+            best = Some((vid, left_side, dist));
+        }
+    }
+    best.map(|(vid, is_left, _)| (vid, is_left))
+}
+
+/// Returns `true` when an on-foot player may board a cab-door vehicle (their side door is open,
+/// or the opposite cab door is open and within reach).
+#[must_use]
+pub fn cab_boarding_door_open(
+    rec: &ClientVehicleRecord,
+    player_feet: DVec3,
+    catalog: &VehicleSpecCatalog,
+) -> bool {
+    let left_side = is_player_on_left_door_side(rec, player_feet);
+    let side_open = if left_side {
+        rec.left_door.is_open()
+    } else {
+        rec.right_door.is_open()
+    };
+    if side_open {
+        return true;
+    }
+    let other_left = !left_side;
+    let other_open = if other_left {
+        rec.left_door.is_open()
+    } else {
+        rec.right_door.is_open()
+    };
+    other_open && cab_door_distance_m(rec, other_left, player_feet, catalog) <= 2.2
+}
+
+/// Returns `true` when the cab door corresponding to `seat_id` is open for exiting.
+#[must_use]
+pub fn cab_exit_door_open(
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+    seat_id: &str,
+) -> bool {
+    if let Some(seat) = spec.and_then(|s| find_seat(s, seat_id))
+        && seat.seat_pos[0].abs() < 1e-3
+    {
+        return rec.left_door.is_open() || rec.right_door.is_open();
+    }
+    if is_left_cab_door_seat(spec, seat_id) {
+        rec.left_door.is_open()
+    } else {
+        rec.right_door.is_open()
+    }
+}
+
+fn sync_cab_doors_open_flag(rec: &mut ClientVehicleRecord) {
+    rec.cab_doors_open = rec.left_door.is_open() || rec.right_door.is_open();
+}
+
+/// Toggles a single cab door (`left` vs `right`) with Java-parity opening/closing impulses.
+/// Returns `true` when the door is commanded open, `false` when commanded closed.
+pub fn toggle_cab_door(rec: &mut ClientVehicleRecord, left: bool) -> bool {
+    let currently_open = if left {
+        !rec.left_door.latched && !rec.left_door_closing
+    } else {
+        !rec.right_door.latched && !rec.right_door_closing
+    };
+    let next_open = !currently_open;
+    set_cab_door_open(rec, left, next_open);
+    next_open
+}
+
+/// Commands a single cab door open (unlatch + `190 deg/s` outward impulse) or closed (`-240 deg/s` inward slam).
+pub fn set_cab_door_open(rec: &mut ClientVehicleRecord, left: bool, open: bool) {
+    let (door, closing, open_assist) = if left {
+        (
+            &mut rec.left_door,
+            &mut rec.left_door_closing,
+            &mut rec.left_door_open_assist_s,
+        )
+    } else {
+        (
+            &mut rec.right_door,
+            &mut rec.right_door_closing,
+            &mut rec.right_door_open_assist_s,
+        )
+    };
+    if open {
+        door.latched = false;
+        *closing = false;
+        *open_assist = CAB_DOOR_OPEN_ASSIST_S;
+        if door.angle_deg < CAB_DOOR_SLAM_ANGLE_DEG {
+            door.angle_deg = CAB_DOOR_SLAM_ANGLE_DEG;
+        }
+        door.ang_vel_deg_s = door
+            .ang_vel_deg_s
+            .max(CAB_DOOR_OPEN_IMPULSE_DEG_S)
+            .clamp(-CAB_DOOR_MAX_ANG_VEL_DEG_S, CAB_DOOR_MAX_ANG_VEL_DEG_S);
+    } else if !door.latched {
+        *open_assist = 0.0;
+        if door.angle_deg <= CAB_DOOR_SLAM_ANGLE_DEG {
+            door.angle_deg = 0.0;
+            door.prev_angle_deg = 0.0;
+            door.ang_vel_deg_s = 0.0;
+            door.latched = true;
+            *closing = false;
+            rec.door_pending_slam_sound = true;
+        } else {
+            *closing = true;
+            door.ang_vel_deg_s = door
+                .ang_vel_deg_s
+                .min(CAB_DOOR_CLOSE_IMPULSE_DEG_S)
+                .clamp(-CAB_DOOR_MAX_ANG_VEL_DEG_S, CAB_DOOR_MAX_ANG_VEL_DEG_S);
+        }
+    }
+    sync_cab_doors_open_flag(rec);
+}
+
+/// Gently nudges an open cab door wider when exiting the cab (matches Java `swingCabDoorForExit`).
+pub fn swing_cab_door_for_exit(rec: &mut ClientVehicleRecord, left: bool) {
+    let (door, closing) = if left {
+        (&mut rec.left_door, &mut rec.left_door_closing)
+    } else {
+        (&mut rec.right_door, &mut rec.right_door_closing)
+    };
+    if door.latched {
+        set_cab_door_open(rec, left, true);
+        return;
+    }
+    *closing = false;
+    if door.angle_deg < CAB_DOOR_MAX_SWING_DEG * 0.75 {
+        door.ang_vel_deg_s = door
+            .ang_vel_deg_s
+            .max(126.0)
+            .clamp(-CAB_DOOR_MAX_ANG_VEL_DEG_S, CAB_DOOR_MAX_ANG_VEL_DEG_S);
+    }
+    sync_cab_doors_open_flag(rec);
+}
+
+/// Applies an angular velocity impulse (`deg/s`) to an unlatched cab door (e.g., player body push).
+pub fn apply_cab_door_impulse_deg_s(
+    rec: &mut ClientVehicleRecord,
+    left: bool,
+    delta_omega_deg_s: f32,
+) {
+    if !delta_omega_deg_s.is_finite() || delta_omega_deg_s.abs() < 0.01 {
+        return;
+    }
+    let (door, closing, open_assist) = if left {
+        (
+            &mut rec.left_door,
+            &mut rec.left_door_closing,
+            &mut rec.left_door_open_assist_s,
+        )
+    } else {
+        (
+            &mut rec.right_door,
+            &mut rec.right_door_closing,
+            &mut rec.right_door_open_assist_s,
+        )
+    };
+    if door.latched {
+        return;
+    }
+    *open_assist = 0.0;
+    if delta_omega_deg_s > 0.0 {
+        *closing = false;
+    }
+    door.ang_vel_deg_s = (door.ang_vel_deg_s + delta_omega_deg_s)
+        .clamp(-CAB_DOOR_MAX_ANG_VEL_DEG_S, CAB_DOOR_MAX_ANG_VEL_DEG_S);
+    sync_cab_doors_open_flag(rec);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_single_cab_door(
+    door: &mut crate::protocol_bridge::CabDoorState,
+    closing: &mut bool,
+    open_assist: &mut f32,
+    pending_slam: &mut bool,
+    left: bool,
+    dt: f32,
+    ax: f32,
+    az: f32,
+    gx: f32,
+    gz: f32,
+    forward_speed_mps: f32,
+    yaw_rate: f32,
+) {
+    let mut angle = door.angle_deg.clamp(0.0, CAB_DOOR_MAX_SWING_DEG).to_radians();
+    let mut omega = door
+        .ang_vel_deg_s
+        .to_radians()
+        .clamp(-CAB_DOOR_MAX_ANG_VEL_RAD_S, CAB_DOOR_MAX_ANG_VEL_RAD_S);
+    let side_sign = if left { -1.0_f32 } else { 1.0_f32 };
+    let sin_t = angle.sin();
+    let cos_t = angle.cos();
+
+    // Inertial (-a_hull) + gravity (+g_hull) projected onto door opening tangent (side_sign*cosT, 0, -sinT).
+    let alpha_inertial = (-side_sign * ax * cos_t + az * sin_t) / CAB_DOOR_EFF_LENGTH_M;
+    let alpha_gravity = (side_sign * gx * cos_t - gz * sin_t) / CAB_DOOR_EFF_LENGTH_M;
+    let alpha_aero = -CAB_DOOR_AERO_COEFF
+        * forward_speed_mps
+        * forward_speed_mps.abs()
+        * sin_t
+        * sin_t.abs();
+    let alpha_yaw_centrifugal = 0.12 * yaw_rate * yaw_rate * cos_t;
+    let alpha_manual = if *closing {
+        CAB_DOOR_CLOSE_PULL_ACCEL_RAD_S2
+    } else if *open_assist > 0.0 {
+        *open_assist = (*open_assist - dt).max(0.0);
+        CAB_DOOR_OPEN_ASSIST_ACCEL_RAD_S2
+    } else {
+        0.0
+    };
+
+    let mut alpha = alpha_inertial
+        + alpha_gravity
+        + alpha_aero
+        + alpha_yaw_centrifugal
+        + alpha_manual
+        - CAB_DOOR_DAMPING_PER_S * omega;
+    if !alpha.is_finite() {
+        alpha = 0.0;
+    }
+    omega = (omega + alpha * dt).clamp(-CAB_DOOR_MAX_ANG_VEL_RAD_S, CAB_DOOR_MAX_ANG_VEL_RAD_S);
+    angle += omega * dt;
+
+    if angle >= CAB_DOOR_MAX_SWING_RAD {
+        angle = CAB_DOOR_MAX_SWING_RAD;
+        *open_assist = 0.0;
+        if omega > 0.0 {
+            omega = -omega * CAB_DOOR_HINGE_RESTITUTION;
+        }
+    } else if angle <= CAB_DOOR_SLAM_ANGLE_RAD {
+        if *closing || omega < CAB_DOOR_SLAM_VEL_RAD_S {
+            door.angle_deg = 0.0;
+            door.ang_vel_deg_s = 0.0;
+            door.latched = true;
+            *closing = false;
+            *open_assist = 0.0;
+            *pending_slam = true;
+            return;
+        } else if angle < 0.0 {
+            angle = 0.0;
+            omega = (-omega * 0.2).max(0.0);
+        }
+    } else if !*closing && *open_assist <= 0.0 && omega.abs() < 0.03 && alpha.abs() < 0.12 {
+        omega = 0.0;
+    }
+
+    door.angle_deg = angle.to_degrees().clamp(0.0, CAB_DOOR_MAX_SWING_DEG);
+    door.ang_vel_deg_s = omega.to_degrees();
+}
+
+/// Steps Java-parity pendulum door physics (`0..75 deg`) for a single vehicle.
+/// Returns `true` if either door slammed shut and latched during this step.
+pub fn step_cab_doors_for_vehicle(
+    rec: &mut ClientVehicleRecord,
+    dt_s: f32,
+    now_ns: i64,
+) -> bool {
+    if !dt_s.is_finite() || dt_s <= 0.0 {
+        return false;
+    }
+    if rec.left_door.latched {
+        rec.left_door.prev_angle_deg = 0.0;
+        rec.left_door.angle_deg = 0.0;
+        rec.left_door.ang_vel_deg_s = 0.0;
+    } else {
+        rec.left_door.prev_angle_deg = rec.left_door.angle_deg;
+    }
+    if rec.right_door.latched {
+        rec.right_door.prev_angle_deg = 0.0;
+        rec.right_door.angle_deg = 0.0;
+        rec.right_door.ang_vel_deg_s = 0.0;
+    } else {
+        rec.right_door.prev_angle_deg = rec.right_door.angle_deg;
+    }
+    if rec.left_door.latched && rec.right_door.latched {
+        rec.cab_doors_open = false;
+        return std::mem::take(&mut rec.door_pending_slam_sound);
+    }
+
+    let total_dt = dt_s.min(CAB_DOOR_MAX_STEP_S);
+    if rec.last_state_arrival_ns > 0
+        && now_ns.saturating_sub(rec.last_state_arrival_ns) > 150_000_000
+    {
+        let decay = (-8.0 * total_dt).exp();
+        for c in &mut rec.chassis_accel_world {
+            *c *= decay;
+        }
+        rec.chassis_yaw_rate_rad_s *= decay;
+    }
+
+    let inv_rot = vehicle_hull_quat(rec).inverse();
+    let accel_hull = inv_rot * Vec3::from_array(rec.chassis_accel_world);
+    let ax = if accel_hull.x.is_finite() {
+        accel_hull
+            .x
+            .clamp(-CAB_DOOR_MAX_CHASSIS_ACCEL_MPS2, CAB_DOOR_MAX_CHASSIS_ACCEL_MPS2)
+    } else {
+        0.0
+    };
+    let az = if accel_hull.z.is_finite() {
+        accel_hull
+            .z
+            .clamp(-CAB_DOOR_MAX_CHASSIS_ACCEL_MPS2, CAB_DOOR_MAX_CHASSIS_ACCEL_MPS2)
+    } else {
+        0.0
+    };
+    let grav_hull = inv_rot * Vec3::new(0.0, -CAB_DOOR_GRAVITY_MPS2, 0.0);
+    let gx = if grav_hull.x.is_finite() { grav_hull.x } else { 0.0 };
+    let gz = if grav_hull.z.is_finite() { grav_hull.z } else { 0.0 };
+    let vel_w = Vec3::from_array(rec.vel);
+    let vel_hull = inv_rot * if vel_w.is_finite() { vel_w } else { Vec3::ZERO };
+    let forward_speed_mps = if vel_hull.z.is_finite() { -vel_hull.z } else { 0.0 };
+    let yaw_rate = if rec.chassis_yaw_rate_rad_s.is_finite() {
+        rec.chassis_yaw_rate_rad_s
+    } else {
+        0.0
+    };
+
+    let substeps = ((total_dt / CAB_DOOR_MAX_SUBSTEP_S).ceil() as u32).max(1);
+    let h = total_dt / substeps as f32;
+    for _ in 0..substeps {
+        if !rec.left_door.latched {
+            step_single_cab_door(
+                &mut rec.left_door,
+                &mut rec.left_door_closing,
+                &mut rec.left_door_open_assist_s,
+                &mut rec.door_pending_slam_sound,
+                true,
+                h,
+                ax,
+                az,
+                gx,
+                gz,
+                forward_speed_mps,
+                yaw_rate,
+            );
+        }
+        if !rec.right_door.latched {
+            step_single_cab_door(
+                &mut rec.right_door,
+                &mut rec.right_door_closing,
+                &mut rec.right_door_open_assist_s,
+                &mut rec.door_pending_slam_sound,
+                false,
+                h,
+                ax,
+                az,
+                gx,
+                gz,
+                forward_speed_mps,
+                yaw_rate,
+            );
+        }
+    }
+    sync_cab_doors_open_flag(rec);
+    std::mem::take(&mut rec.door_pending_slam_sound)
+}
+
+/// Applies gentle angular velocity nudges to unlatched open cab doors when an on-foot player brushes past them.
+pub fn apply_body_push_to_cab_doors(
+    rec: &mut ClientVehicleRecord,
+    catalog: &VehicleSpecCatalog,
+    player_feet: DVec3,
+    player_move: Vec3,
+) {
+    if (rec.left_door.latched && rec.right_door.latched)
+        || rec.is_knocked_out()
+        || !vehicle_has_cab_doors(&rec.spec_id, catalog)
+    {
+        return;
+    }
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    if player_feet.distance_squared(hull_pos) > 64.0 {
+        return;
+    }
+    let hull_rot = vehicle_hull_quat(rec);
+    let hull_up = (hull_rot * Vec3::Y).normalize_or(Vec3::Y);
+    let foot_y = player_feet.y as f32;
+    let head_y = foot_y + 1.8;
+
+    for left in [true, false] {
+        let latched = if left {
+            rec.left_door.latched
+        } else {
+            rec.right_door.latched
+        };
+        if latched {
+            continue;
+        }
+        let geom = cab_door_geom_local(rec, left, catalog);
+        let hinge_w = hull_pos + (hull_rot * geom.hinge_m).as_dvec3();
+        let tip_w = hull_pos + (hull_rot * geom.live_tip_m).as_dvec3();
+        let door_bot_y = hull_pos.y as f32 + geom.bot_y_m;
+        let door_top_y = hull_pos.y as f32 + geom.top_y_m;
+        if foot_y >= door_top_y + 0.15 || head_y <= door_bot_y - 0.15 {
+            continue;
+        }
+        // Horizontal closest point on the door leaf segment.
+        let sx = tip_w.x - hinge_w.x;
+        let sz = tip_w.z - hinge_w.z;
+        let seg_len_sq = sx * sx + sz * sz;
+        if seg_len_sq < 1e-4 {
+            continue;
+        }
+        let t = (((player_feet.x - hinge_w.x) * sx + (player_feet.z - hinge_w.z) * sz)
+            / seg_len_sq)
+            .clamp(0.15, 1.0);
+        let cx = hinge_w.x + sx * t;
+        let cz = hinge_w.z + sz * t;
+        let dx = cx - player_feet.x;
+        let dz = cz - player_feet.z;
+        let horiz_dist = dx.hypot(dz);
+        if horiz_dist > 0.55 {
+            continue;
+        }
+        let lever = Vec3::new((cx - hinge_w.x) as f32, 0.0, (cz - hinge_w.z) as f32);
+        let move_h = player_move.x.hypot(player_move.z);
+        let (push_vec, gain) = if move_h > 1e-4 {
+            (Vec3::new(player_move.x, 0.0, player_move.z), 14.0_f32)
+        } else if horiz_dist > 1e-4 {
+            (
+                Vec3::new((dx / horiz_dist) as f32 * 0.06, 0.0, (dz / horiz_dist) as f32 * 0.06),
+                7.0_f32,
+            )
+        } else {
+            continue;
+        };
+        let side_sign = if left { -1.0_f32 } else { 1.0_f32 };
+        let tau_open = side_sign * lever.cross(push_vec).dot(hull_up);
+        let impulse_rad_s = (tau_open * gain).clamp(-3.2, 3.2);
+        if impulse_rad_s.abs() > 0.05 {
+            apply_cab_door_impulse_deg_s(rec, left, impulse_rad_s.to_degrees());
+        }
+    }
 }
 
 #[must_use]
@@ -541,15 +1183,19 @@ pub fn send_seat_action(
             if ctrl.first_person_optics
                 && let Some(rec) = world_state.vehicles.get(&vehicle_id)
             {
-                let (_, bore_dir, _) = crate::vehicle::camera::vehicle_boresight_pose(
+                let turret_pivot = catalog.turret_pivot_local_m(&rec.spec_id);
+                let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                     rec,
                     spec,
                     &seat_id,
                     ctrl.hunter_killer_active,
+                    turret_pivot,
                 );
-                let (by, bp) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
-                ctrl.view_yaw_deg = by;
-                ctrl.view_pitch_deg = bp;
+                if coupled {
+                    let (by, bp) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
+                    ctrl.view_yaw_deg = by;
+                    ctrl.view_pitch_deg = bp;
+                }
             }
         }
         SeatActionKind::Exit => {
@@ -682,7 +1328,14 @@ pub fn compute_aim_world_with_targets(
     };
     let hull_pos = DVec3::from_array(rec.smooth_pos());
     let hull_rot = vehicle_hull_quat(rec);
-    let turret_pivot = hull_pos + (hull_rot * Vec3::new(0.0, 2.25, 0.0)).as_dvec3();
+    let turret_pivot_local = if ctrl.first_person_optics {
+        catalog
+            .map(|cat| cat.turret_pivot_local_m(&rec.spec_id))
+            .unwrap_or(Vec3::new(0.0, 2.25, 0.0))
+    } else {
+        Vec3::new(0.0, 2.25, 0.0)
+    };
+    let turret_pivot = hull_pos + (hull_rot * turret_pivot_local).as_dvec3();
 
     if ctrl.first_person_optics {
         let end = turret_pivot + (dir * MAX_AIM_DISTANCE_M).as_dvec3();
@@ -736,13 +1389,18 @@ pub fn compute_aim_world_with_targets(
     [end.x as f32, end.y as f32, end.z as f32]
 }
 
-/// Reconciles local seat state with authoritative server `SeatOccupancy` & vehicle lifecycle.
+/// Reconciles local seat state with authoritative server `SeatOccupancy` & vehicle lifecycle,
+/// and steps client-side cab door pendulum physics + on-foot body push nudges.
+#[allow(clippy::too_many_arguments)]
 pub fn reconcile_seat_state(
     time: Res<Time>,
     mut ctrl: ResMut<VehicleControlState>,
-    world_state: Res<Sector0ClientWorldState>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
     catalog: Res<VehicleSpecCatalog>,
     joined: Query<&JoinedGame>,
+    player_q: Query<&PhysicsTransform, With<Player>>,
+    mut prev_player_feet: Local<Option<DVec3>>,
+    mut sound_requests: MessageWriter<PlaySoundRequest>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
     if ctrl.pending_confirm_timer_s > 0.0 {
@@ -752,6 +1410,39 @@ pub fn reconcile_seat_state(
     ctrl.optic_smoke_veil_s = (ctrl.optic_smoke_veil_s - dt).max(0.0);
     ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma - dt * 1.8).max(0.0);
     ctrl.shake_time_s += dt;
+
+    let on_foot_pose = if ctrl.seated_vehicle_id.is_none() {
+        player_q
+            .iter()
+            .next()
+            .map(|ptf| DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z))
+    } else {
+        None
+    };
+    let player_move = match (on_foot_pose, *prev_player_feet) {
+        (Some(cur), Some(prev)) => {
+            let delta = (cur - prev).as_vec3();
+            if delta.is_finite() && delta.length_squared() < 4.0 {
+                delta
+            } else {
+                Vec3::ZERO
+            }
+        }
+        _ => Vec3::ZERO,
+    };
+    *prev_player_feet = on_foot_pose;
+
+    let now_ns = monotonic_now_ns();
+    for rec in world_state.vehicles.values_mut() {
+        if let Some(feet) = on_foot_pose {
+            apply_body_push_to_cab_doors(rec, &catalog, feet, player_move);
+        }
+        if step_cab_doors_for_vehicle(rec, dt, now_ns) {
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "abrams/hatch_clank.ogg".to_owned(),
+            });
+        }
+    }
 
     let Some(local_player_id) = joined
         .iter()
@@ -868,17 +1559,16 @@ pub fn poll_vehicle_controls(
     buttons: Res<ButtonInput<MouseButton>>,
     mouse_motion: Res<AccumulatedMouseMotion>,
     mut wheel: MessageReader<MouseWheel>,
-    screens: Option<Res<ScreenStack>>,
-    screen_state: Option<Res<Screen>>,
+    (screens, screen_state): (Option<Res<ScreenStack>>, Option<Res<Screen>>),
     cursor: Query<&CursorOptions, With<PrimaryWindow>>,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
+    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
     mut player_q: Query<&mut PhysicsTransform, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
     mut world_state: ResMut<Sector0ClientWorldState>,
     catalog: Res<VehicleSpecCatalog>,
     mut ctrl: ResMut<VehicleControlState>,
     tactical: TacticalInputGuard,
+    mut inf: Option<ResMut<InfantryControlState>>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
 ) {
     let screen_open = screens.as_ref().is_some_and(|s| !s.is_empty())
@@ -899,10 +1589,58 @@ pub fn poll_vehicle_controls(
         return;
     };
 
-    // Boarding / Exit (`E`). Consume `KeyE` only when a vehicle action triggers so
-    // pressing `E` on foot in open space cleanly opens the 36-slot player inventory.
-    if keys.just_pressed(KeyCode::KeyE) {
-        if let (Some(vid), Some(seat_id)) = (ctrl.seated_vehicle_id, ctrl.seated_seat_id.clone()) {
+    // On-foot `[F]` toggles ONLY the nearest cab door within 2.0 m (SwapHands is suppressed in world_interact).
+    if !ctrl.is_seated()
+        && keys.just_pressed(KeyCode::KeyF)
+        && let Some(ptf) = player_q.iter().next()
+    {
+        let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
+        if let Some((target_vid, is_left)) = find_nearest_cab_door(ppos, &world_state, &catalog)
+            && let Some(rec_mut) = world_state.vehicles.get_mut(&target_vid)
+        {
+            toggle_cab_door(rec_mut, is_left);
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "abrams/hatch_clank.ogg".to_owned(),
+            });
+            keys.clear_just_pressed(KeyCode::KeyF);
+            wheel.clear();
+            return;
+        }
+    }
+
+    // Boarding / Exit (`E`, plus `RMB` to board an open cab door). Consume `KeyE` only when a
+    // vehicle action triggers so pressing `E` on foot in open space opens the 36-slot inventory.
+    let pressed_e = keys.just_pressed(KeyCode::KeyE);
+    let pressed_rmb_on_foot = !ctrl.is_seated() && buttons.just_pressed(MouseButton::Right);
+    if pressed_e || pressed_rmb_on_foot {
+        if pressed_e
+            && let (Some(vid), Some(seat_id)) = (ctrl.seated_vehicle_id, ctrl.seated_seat_id.clone())
+        {
+            let exit_blocked = world_state.vehicles.get(&vid).is_some_and(|rec| {
+                let spec = catalog.get(&rec.spec_id);
+                seat_requires_open_cab_door(rec, spec, &seat_id, &catalog)
+                    && !cab_exit_door_open(rec, spec, &seat_id)
+            });
+            if exit_blocked {
+                if let Some(ref mut inf_state) = inf {
+                    inf_state.push_toast(
+                        CAB_DOOR_CLOSED_TOAST,
+                        [0.98, 0.78, 0.30, 1.0],
+                        ToastKind::Warning,
+                        ToastIcon::Warning,
+                    );
+                }
+                keys.clear_just_pressed(KeyCode::KeyE);
+                wheel.clear();
+                return;
+            }
+            if let Some(rec_mut) = world_state.vehicles.get_mut(&vid) {
+                let spec = catalog.get(&rec_mut.spec_id);
+                if seat_requires_open_cab_door(rec_mut, spec, &seat_id, &catalog) {
+                    let left_door = is_left_cab_door_seat(spec, &seat_id);
+                    swing_cab_door_for_exit(rec_mut, left_door);
+                }
+            }
             let exit_yaw = ctrl.view_yaw_deg;
             let exit_pitch = ctrl.view_pitch_deg;
             let _ = send_seat_action(
@@ -921,31 +1659,70 @@ pub fn poll_vehicle_controls(
             keys.clear_just_pressed(KeyCode::KeyE);
             wheel.clear();
             return;
-        } else if let Some(ptf) = player_q.iter().next() {
+        } else if !ctrl.is_seated() && let Some(ptf) = player_q.iter().next() {
             let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
             let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
             if let Some(target_vid) = find_boardable_vehicle(ppos, look, &world_state, &catalog)
-                && let Some(rec) = world_state.vehicles.get(&target_vid)
+                && let Some((spec_id, has_doors, door_open, left_side)) =
+                    world_state.vehicles.get(&target_vid).map(|rec| {
+                        let hd = vehicle_has_cab_doors(&rec.spec_id, &catalog);
+                        let open = !hd || cab_boarding_door_open(rec, ppos, &catalog);
+                        let ls = is_player_on_left_door_side(rec, ppos);
+                        (rec.spec_id.clone(), hd, open, ls)
+                    })
             {
-                let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-                if let Some(seat_id) =
-                    pick_entry_seat(target_vid, &rec.spec_id, shift, &world_state, &catalog)
-                {
-                    ctrl.view_yaw_deg = ptf.rotation.yaw();
-                    ctrl.view_pitch_deg = ptf.rotation.pitch();
-                    let _ = send_seat_action(
-                        &mut conn,
-                        &mut ctrl,
-                        &world_state,
-                        &catalog,
-                        SeatActionKind::Enter,
-                        target_vid,
-                        seat_id,
-                        &mut sound_requests,
-                    );
-                    keys.clear_just_pressed(KeyCode::KeyE);
-                    wheel.clear();
-                    return;
+                let near_this_cab_door = has_doors
+                    && find_nearest_cab_door(ppos, &world_state, &catalog)
+                        .is_some_and(|(vid, _)| vid == target_vid);
+                let allow_board_trigger = pressed_e
+                    || (near_this_cab_door && (door_open || world_state.local_weapon.is_none()));
+                if allow_board_trigger {
+                    if has_doors && !door_open {
+                        if let Some(ref mut inf_state) = inf {
+                            inf_state.push_toast(
+                                CAB_DOOR_CLOSED_TOAST,
+                                [0.98, 0.78, 0.30, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        if pressed_e {
+                            keys.clear_just_pressed(KeyCode::KeyE);
+                        }
+                        wheel.clear();
+                        return;
+                    }
+                    let shift =
+                        keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+                    if let Some(seat_id) =
+                        pick_entry_seat(target_vid, &spec_id, shift, &world_state, &catalog)
+                    {
+                        ctrl.view_yaw_deg = ptf.rotation.yaw();
+                        ctrl.view_pitch_deg = ptf.rotation.pitch();
+                        let res = send_seat_action(
+                            &mut conn,
+                            &mut ctrl,
+                            &world_state,
+                            &catalog,
+                            SeatActionKind::Enter,
+                            target_vid,
+                            seat_id,
+                            &mut sound_requests,
+                        );
+                        if res.is_ok()
+                            && has_doors
+                            && let Some(rec_mut) = world_state.vehicles.get_mut(&target_vid)
+                        {
+                            let close_left = (left_side && rec_mut.left_door.is_open())
+                                || (!left_side && !rec_mut.right_door.is_open());
+                            set_cab_door_open(rec_mut, close_left, false);
+                        }
+                        if pressed_e {
+                            keys.clear_just_pressed(KeyCode::KeyE);
+                        }
+                        wheel.clear();
+                        return;
+                    }
                 }
             }
         }
@@ -998,30 +1775,31 @@ pub fn poll_vehicle_controls(
     }
 
     // Mouse look scaled by optical zoom in 1P optics, clamped to active camera pitch limits.
+    let active_optic_for_look =
+        spec.and_then(|s| find_optic_for_seat(s, &current_seat, ctrl.hunter_killer_active));
+    let is_panoramic = active_optic_for_look.is_some_and(is_independent_panoramic_optic);
+    let is_commander_seat = spec
+        .and_then(|s| find_seat(s, &current_seat))
+        .is_some_and(|s| s.role == SeatRole::CommanderSight);
+    let turret_pivot = catalog.turret_pivot_local_m(&rec.spec_id);
     let zoom = ctrl.current_zoom_factor(&catalog, &rec.spec_id);
-    let sens = if ctrl.first_person_optics {
-        0.15 * (0.48 / zoom.max(1.0).powf(0.96))
-    } else {
-        0.15
-    };
+    let sens = ctrl.mouse_look_sensitivity(zoom, is_panoramic);
     let delta = mouse_motion.delta;
     if delta.x.is_finite() && delta.y.is_finite() {
         let dyaw = (delta.x * sens).clamp(-15.0, 15.0);
         let dpitch = (delta.y * sens).clamp(-10.0, 10.0);
         ctrl.view_yaw_deg = (ctrl.view_yaw_deg + dyaw).rem_euclid(360.0);
-        let (min_p, max_p) = ctrl.view_pitch_limits(
-            spec.and_then(|s| find_seat(s, &current_seat))
-                .is_some_and(|s| s.role == SeatRole::CommanderSight),
-        );
+        let (min_p, max_p) = ctrl.view_pitch_limits_for_spec(is_commander_seat, spec, is_panoramic);
         ctrl.view_pitch_deg = (ctrl.view_pitch_deg + dpitch).clamp(min_p, max_p);
 
         // Clamp boresight-coupled 1P gunner/RCWS lead around live boresight so view angles never wind up.
         if ctrl.first_person_optics {
-            let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose(
+            let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                 rec,
                 spec,
                 &current_seat,
                 ctrl.hunter_killer_active,
+                turret_pivot,
             );
             if coupled {
                 let (bore_y, bore_p) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
@@ -1055,19 +1833,24 @@ pub fn poll_vehicle_controls(
     if buttons.just_pressed(MouseButton::Right) || keys.just_pressed(KeyCode::ShiftLeft) {
         ctrl.first_person_optics = !ctrl.first_person_optics;
         if ctrl.first_person_optics {
-            let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose(
+            let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                 rec,
                 spec,
                 &current_seat,
                 ctrl.hunter_killer_active,
+                turret_pivot,
             );
             if coupled {
                 let (bore_y, bore_p) = crate::vehicle::camera::dir_to_mc_yaw_pitch(bore_dir);
                 ctrl.view_yaw_deg = bore_y.rem_euclid(360.0);
                 ctrl.view_pitch_deg = bore_p.clamp(-85.0, 85.0);
-                ctrl.gunner_lead_yaw_deg = 0.0;
-                ctrl.gunner_lead_pitch_deg = 0.0;
+            } else {
+                let (min_p, max_p) =
+                    ctrl.view_pitch_limits_for_spec(is_commander_seat, spec, is_panoramic);
+                ctrl.view_pitch_deg = ctrl.view_pitch_deg.clamp(min_p, max_p);
             }
+            ctrl.gunner_lead_yaw_deg = 0.0;
+            ctrl.gunner_lead_pitch_deg = 0.0;
         } else {
             ctrl.sensor_mode = OpticsMode::None;
         }
@@ -1178,15 +1961,19 @@ pub fn poll_vehicle_controls(
         ctrl.latched_fire_secondary = true;
     }
 
-    // Wheeled vehicle cab door toggle (`F`).
-    if keys.just_pressed(KeyCode::KeyF)
-        && spec.is_some_and(|s| s.chassis_kind == ChassisKind::Wheeled)
-        && let Some(rec_mut) = world_state.vehicles.get_mut(&vid)
-    {
-        rec_mut.cab_doors_open = !rec_mut.cab_doors_open;
-        sound_requests.write(PlaySoundRequest {
-            relative_path: "abrams/hatch_clank.ogg".to_owned(),
-        });
+    // Seated cab door toggle (`F`): toggles ONLY the seat's corresponding door (`left` for driver, `right` for passenger).
+    let has_cab_doors = vehicle_has_cab_doors(&rec.spec_id, &catalog);
+    let seated_in_cab = spec
+        .and_then(|s| find_seat(s, &current_seat))
+        .is_none_or(|s| s.parent_bone == "cab");
+    if keys.just_pressed(KeyCode::KeyF) && has_cab_doors && seated_in_cab {
+        let left_door = is_left_cab_door_seat(spec, &current_seat);
+        if let Some(rec_mut) = world_state.vehicles.get_mut(&vid) {
+            toggle_cab_door(rec_mut, left_door);
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "abrams/hatch_clank.ogg".to_owned(),
+            });
+        }
     }
 }
 
@@ -1436,7 +2223,7 @@ pub fn tick_vehicle_input_sender(
             ctrl.last_aim_world = raw_aim;
         }
         (ctrl.last_aim_world, raw_aim, false)
-    } else if ctrl.free_look_active || ctrl.camera_mode.is_non_aiming() {
+    } else if ctrl.is_aim_frozen() {
         (ctrl.last_aim_world, ctrl.last_aim_world, fire_primary)
     } else {
         ctrl.last_aim_world = raw_aim;
@@ -1667,5 +2454,175 @@ mod tests {
             app.world().entity(player_ent).get::<Selected>(),
             Some(&Selected(4))
         );
+    }
+
+    #[test]
+    fn mlrs_cab_door_pendulum_open_stop_aero_close_and_body_push() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let mut rec = ClientVehicleRecord {
+            vehicle_id: 11,
+            spec_id: "bm21_grad".to_owned(),
+            pos: [0.0, 64.0, 0.0],
+            state_interp_t: 1.0,
+            ..ClientVehicleRecord::default()
+        };
+        assert!(vehicle_has_cab_doors(&rec.spec_id, &catalog));
+        assert!(rec.left_door.latched);
+        assert!(!rec.cab_doors_open);
+
+        // Open left door only: right door stays latched.
+        assert!(toggle_cab_door(&mut rec, true));
+        assert!(!rec.left_door.latched);
+        assert!(rec.right_door.latched);
+        assert!((rec.left_door.angle_deg - 2.0).abs() < 1e-4);
+        assert!((rec.left_door.ang_vel_deg_s - 190.0).abs() < 1e-4);
+
+        // Step 0.6s on stationary vehicle -> door opens wide and clamps <= 75 deg without slamming shut.
+        let mut slammed = false;
+        for _ in 0..36 {
+            slammed |= step_cab_doors_for_vehicle(&mut rec, 1.0 / 60.0, 0);
+        }
+        assert!(!slammed);
+        assert!(rec.left_door.is_open());
+        assert!(rec.cab_doors_open);
+        assert!(rec.left_door.angle_deg >= 40.0 && rec.left_door.angle_deg <= 75.0);
+
+        // Driving fast forward (22 m/s along -Z) creates aerodynamic drag that slams the open door shut.
+        rec.vel = [0.0, 0.0, -22.0];
+        let mut aero_slammed = false;
+        for _ in 0..120 {
+            if step_cab_doors_for_vehicle(&mut rec, 1.0 / 60.0, 0) {
+                aero_slammed = true;
+                break;
+            }
+        }
+        assert!(aero_slammed, "high forward airspeed must slam open cab door latched");
+        assert!(rec.left_door.latched);
+        assert_eq!(rec.left_door.angle_deg, 0.0);
+        assert!(!rec.cab_doors_open);
+
+        // Manual open -> manual close slam latches cleanly.
+        rec.vel = [0.0; 3];
+        toggle_cab_door(&mut rec, false);
+        for _ in 0..24 {
+            step_cab_doors_for_vehicle(&mut rec, 1.0 / 60.0, 0);
+        }
+        assert!(rec.right_door.is_open());
+        assert!(!toggle_cab_door(&mut rec, false));
+        assert!(rec.right_door.ang_vel_deg_s <= -240.0 + 1e-3);
+        let mut close_slammed = false;
+        for _ in 0..60 {
+            if step_cab_doors_for_vehicle(&mut rec, 1.0 / 60.0, 0) {
+                close_slammed = true;
+                break;
+            }
+        }
+        assert!(close_slammed);
+        assert!(rec.right_door.latched);
+        assert!(!rec.cab_doors_open);
+
+        // Player body push nudges an open left door wider when walking forward (-Z) into the open leaf.
+        rec.left_door.latched = false;
+        rec.left_door.angle_deg = 40.0;
+        rec.left_door.ang_vel_deg_s = 0.0;
+        rec.left_door_open_assist_s = 0.0;
+        rec.left_door_closing = false;
+        apply_body_push_to_cab_doors(
+            &mut rec,
+            &catalog,
+            DVec3::new(-1.35, 64.0, -1.45),
+            Vec3::new(0.0, 0.0, -0.15),
+        );
+        assert!(
+            rec.left_door.ang_vel_deg_s > 5.0,
+            "walking forward into open left door must push it wider, got {}",
+            rec.left_door.ang_vel_deg_s
+        );
+    }
+
+    #[test]
+    fn mlrs_cab_door_proximity_and_boarding_exit_gates() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let mut world = Sector0ClientWorldState::default();
+        let rec = ClientVehicleRecord {
+            vehicle_id: 21,
+            spec_id: "m142_himars".to_owned(),
+            pos: [0.0, 64.0, 0.0],
+            state_interp_t: 1.0,
+            ..ClientVehicleRecord::default()
+        };
+        world.vehicles.insert(21, rec);
+
+        // Standing beside left cab door (hull-local X < 0, near Z = -2.8 m) -> selects left door.
+        let left_feet = DVec3::new(-1.85, 64.0, -2.75);
+        assert_eq!(find_nearest_cab_door(left_feet, &world, &catalog), Some((21, true)));
+        // Standing beside right cab door (hull-local X > 0) -> selects right door.
+        let right_feet = DVec3::new(1.85, 64.0, -2.75);
+        assert_eq!(find_nearest_cab_door(right_feet, &world, &catalog), Some((21, false)));
+        // Standing far away at rear of truck -> None (SwapHands remains active).
+        let rear_feet = DVec3::new(0.0, 64.0, 4.5);
+        assert_eq!(find_nearest_cab_door(rear_feet, &world, &catalog), None);
+
+        // Boarding and exit are blocked while doors are closed, allowed once open.
+        let himars_spec = catalog.get("m142_himars");
+        let rec_ref = world.vehicles.get(&21).expect("himars");
+        assert!(!cab_boarding_door_open(rec_ref, left_feet, &catalog));
+        assert!(seat_requires_open_cab_door(rec_ref, himars_spec, "driver_main", &catalog));
+        assert!(!cab_exit_door_open(rec_ref, himars_spec, "driver_main"));
+
+        let rec_mut = world.vehicles.get_mut(&21).expect("himars mut");
+        rec_mut.left_door.latched = false;
+        rec_mut.left_door.angle_deg = 45.0;
+        sync_cab_doors_open_flag(rec_mut);
+        assert!(cab_boarding_door_open(rec_mut, left_feet, &catalog));
+        assert!(!cab_boarding_door_open(rec_mut, right_feet, &catalog));
+        assert!(cab_exit_door_open(rec_mut, himars_spec, "driver_main"));
+        assert!(!cab_exit_door_open(rec_mut, himars_spec, "commander_sight"));
+
+        // Exterior BM-21 gunner seat and tracked tanks are never gated by cab doors.
+        let grad_spec = catalog.get("bm21_grad");
+        let grad_rec = ClientVehicleRecord {
+            vehicle_id: 22,
+            spec_id: "bm21_grad".to_owned(),
+            ..ClientVehicleRecord::default()
+        };
+        assert!(!seat_requires_open_cab_door(
+            &grad_rec,
+            grad_spec,
+            "gunner_override",
+            &catalog
+        ));
+        assert!(!vehicle_has_cab_doors("m1a2_sepv3_abrams", &catalog));
+    }
+
+    #[test]
+    fn mlrs_rmb_panoramic_sight_unfreezes_from_cab_and_uses_full_elevation_and_1x_sens() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        let grad = catalog.get("bm21_grad").expect("grad");
+        let himars = catalog.get("m142_himars").expect("himars");
+
+        let mut ctrl = VehicleControlState {
+            camera_mode: VehicleCameraMode::FirstPersonCab,
+            first_person_optics: false,
+            ..Default::default()
+        };
+        assert!(ctrl.is_aim_frozen(), "cab view without optics must freeze turret aim");
+
+        ctrl.first_person_optics = true;
+        assert!(
+            !ctrl.is_aim_frozen(),
+            "RMB into 1P optics from FirstPersonCab must unfreeze launcher aim"
+        );
+        assert_eq!(
+            ctrl.view_pitch_limits_for_spec(false, Some(grad), true),
+            (-78.0, 20.0)
+        );
+        assert_eq!(
+            ctrl.view_pitch_limits_for_spec(false, Some(himars), true),
+            (-82.0, 20.0)
+        );
+        assert!((ctrl.mouse_look_sensitivity(1.0, true) - 0.15).abs() < 1e-6);
+        assert!(ctrl.mouse_look_sensitivity(4.0, true) < ctrl.mouse_look_sensitivity(1.0, true));
+        assert!(ctrl.mouse_look_sensitivity(1.0, false) < 0.10);
     }
 }

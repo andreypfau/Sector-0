@@ -21,9 +21,11 @@ use mcrs_minecraft_item_component::{Count, CustomData, Kind};
 use mcrs_minecraft_nbt::tag::NbtTag;
 use mcrs_minecraft_render::FrameView;
 use sector0_data::ShellKind;
-use sector0_data::vehicle::{ReticleStyle, VehicleSpec};
+use sector0_data::ammo::ShellDef;
+use sector0_data::vehicle::{DeployKind, NationId, ReticleStyle, VehicleSpec};
 use sector0_protocol::messages::{
-    FLAG_FIRE_ACTIVE, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
+    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_POD_RELOADING,
+    EXT_FLAG_SALVO_ACTIVE, FLAG_FIRE_ACTIVE, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
     MedicalInspectSnapshotMsg, MedicalStateMsg, XRayHitMsg,
 };
 
@@ -53,7 +55,7 @@ use crate::tactical::radio_ew::{AimedEwJammerInfo, CabRadioAimInfo, RadioEwState
 use crate::tactical::uav::{
     UavCameraKind, UavControlState, active_uav_record, active_uav_telemetry,
 };
-use crate::vehicle::camera::vehicle_boresight_pose;
+use crate::vehicle::camera::{vehicle_boresight_pose, wrap_deg_180};
 use crate::vehicle::catalog::{
     VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon,
 };
@@ -257,6 +259,7 @@ struct ExtractedHudState {
     zoom_factor: f32,
     active_fov_deg: f32,
     view_yaw_deg: f32,
+    view_pitch_deg: f32,
     gunner_lead_yaw_deg: f32,
     gunner_lead_pitch_deg: f32,
     last_aim_world: [f32; 3],
@@ -321,6 +324,7 @@ impl Default for ExtractedHudState {
             zoom_factor: 1.0,
             active_fov_deg: 70.0,
             view_yaw_deg: 0.0,
+            view_pitch_deg: 0.0,
             gunner_lead_yaw_deg: 0.0,
             gunner_lead_pitch_deg: 0.0,
             last_aim_world: [0.0; 3],
@@ -558,6 +562,7 @@ fn extract_hud_state(
             .unwrap_or(1.0);
         state.active_fov_deg = ctrl.active_fov_deg;
         state.view_yaw_deg = ctrl.view_yaw_deg;
+        state.view_pitch_deg = ctrl.view_pitch_deg;
         state.gunner_lead_yaw_deg = ctrl.gunner_lead_yaw_deg;
         state.gunner_lead_pitch_deg = ctrl.gunner_lead_pitch_deg;
         state.last_aim_world = ctrl.last_aim_world;
@@ -2015,10 +2020,15 @@ fn build_nearest_vehicle_callout(
                     .or_else(|| g.find_bone("door_r")),
             ),
         ];
-        let mut best_door: Option<(bool, DVec3, f64)> = None;
+        let mut best_door: Option<(bool, bool, DVec3, f64)> = None;
         for (is_left, bone_opt) in door_candidates {
             let Some(bone) = bone_opt else {
                 continue;
+            };
+            let door = if is_left {
+                &rec.left_door
+            } else {
+                &rec.right_door
             };
             let pivot_m = Vec3::new(-bone.pivot[0], bone.pivot[1], bone.pivot[2]) / upm;
             let rest_mid_m = bone.cubes.first().map_or(
@@ -2030,25 +2040,22 @@ fn build_nearest_vehicle_callout(
                     Vec3::new(-cx, cy, cz) / upm
                 },
             );
-            let open_rad = if rec.cab_doors_open {
-                if is_left {
-                    -65.0_f32.to_radians()
-                } else {
-                    65.0_f32.to_radians()
-                }
+            let angle_rad = door.smooth_angle_rad(rec.state_interp_t);
+            let open_rad = if angle_rad.is_finite() {
+                if is_left { -angle_rad } else { angle_rad }
             } else {
                 0.0
             };
             let live_local = pivot_m + Quat::from_rotation_y(open_rad) * (rest_mid_m - pivot_m);
             let world_pt = hull_pos + (hull_quat * live_local).as_dvec3();
             let dist_sq = world_pt.distance_squared(player_pos);
-            if best_door.is_none_or(|(_, _, d)| dist_sq < d) {
-                best_door = Some((is_left, world_pt, dist_sq));
+            if best_door.is_none_or(|(_, _, _, d)| dist_sq < d) {
+                best_door = Some((is_left, door.is_open(), world_pt, dist_sq));
             }
         }
-        if let Some((is_left, door_world, _)) = best_door {
+        if let Some((is_left, door_is_open, door_world, _)) = best_door {
             let id = (u64::from(vid) << 8) | if is_left { 0x11 } else { 0x12 };
-            return if rec.cab_doors_open {
+            return if door_is_open {
                 WorldCallout {
                     id,
                     world_pos: door_world.to_array(),
@@ -3477,6 +3484,15 @@ fn build_vehicle_hud_vertices_with_scope(
     let shell = spec.and_then(|s| active_shell_for_slot(s, rec.loaded_ammo_slot));
     let muzzle_vel = shell.map(|s| s.muzzle_velocity_mps).unwrap_or(1650.0);
     let drag_coeff = shell.map(|s| s.drag_coeff).unwrap_or(0.00012);
+    let is_ru_platform = st.tactical.arty_theme_ru
+        || ArtilleryTheme::for_spec(&rec.spec_id) == ArtilleryTheme::RuAsuno
+        || spec.is_some_and(|s| s.nation == NationId::Ru);
+    let (loaded_tubes, total_tubes) = resolve_mlrs_tube_counts(rec, spec);
+    let pod_reload_prog = rec.smooth_pod_reload_progress().clamp(0.0, 1.0);
+    let pod_reloading = (pod_reload_prog > 0.001 && pod_reload_prog < 0.999)
+        || (rec.ext_flags & EXT_FLAG_POD_RELOADING) != 0;
+    let active_1p_mlrs = st.first_person_optics
+        && optic.is_some_and(|o| o.reticle_style == ReticleStyle::MlrsQuadrant);
 
     // 1. 1P Optics Aperture + Ballistic Reticle OR 3P Dual Reticle.
     if st.first_person_optics {
@@ -3519,22 +3535,14 @@ fn build_vehicle_hud_vertices_with_scope(
             (_, ReticleStyle::RuSosna | ReticleStyle::RuArtillery) => [1.0, 0.36, 0.16, 0.96],
             (_, ReticleStyle::NatoLeopard) => [0.96, 0.98, 1.0, 0.94],
             (_, ReticleStyle::RuTshsm) => [1.0, 0.80, 0.24, 0.96],
+            (_, ReticleStyle::MlrsQuadrant) if is_ru_platform => [1.0, 0.62, 0.16, 0.96],
+            (_, ReticleStyle::MlrsQuadrant) => [0.24, 0.94, 0.78, 0.96],
             _ => [0.24, 1.0, 0.44, 0.96],
         };
         let sh_col = [0.01, 0.015, 0.02, 0.82];
         let br_col = [ret_col[0], ret_col[1], ret_col[2], 0.58];
         let ap_r = aperture_u[2];
 
-        // Crisp optical framing brackets + subtle azimuth compass ring markers inside aperture.
-        let br_x = ap_r * 0.62;
-        let br_y = ap_r * 0.44;
-        let br_l = 20.0;
-        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let bx = cx + sx * br_x;
-            let by = cy + sy * br_y;
-            b.shadow_line(bx, by, bx - sx * br_l, by, 1.5, br_col);
-            b.shadow_line(bx, by, bx, by - sy * br_l, 1.5, br_col);
-        }
         // Subtle 12/3/6/9 o'clock index notches along the inner aperture rim.
         for (dx, dy) in [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
             b.shadow_line(
@@ -3545,6 +3553,37 @@ fn build_vehicle_hud_vertices_with_scope(
                 1.6,
                 br_col,
             );
+        }
+
+        if style == ReticleStyle::MlrsQuadrant {
+            draw_mlrs_quadrant_optic(
+                &mut b,
+                st,
+                rec,
+                spec,
+                shell,
+                cx,
+                cy,
+                ap_r,
+                w,
+                h,
+                ret_col,
+                is_ru_platform,
+                loaded_tubes,
+                total_tubes,
+                pod_reloading,
+                pod_reload_prog,
+            );
+        } else {
+        // Crisp optical framing brackets inside aperture for tank/SPG sights.
+        let br_x = ap_r * 0.62;
+        let br_y = ap_r * 0.44;
+        let br_l = 20.0;
+        for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let bx = cx + sx * br_x;
+            let by = cy + sy * br_y;
+            b.shadow_line(bx, by, bx - sx * br_l, by, 1.5, br_col);
+            b.shadow_line(bx, by, bx, by - sy * br_l, 1.5, br_col);
         }
 
         let center_col = pen_col.unwrap_or(ret_col);
@@ -3788,6 +3827,20 @@ fn build_vehicle_hud_vertices_with_scope(
         b.rect(cx - fw * 0.5, fy, fw, 22.0, [0.02, 0.03, 0.03, 0.80]);
         b.rect(cx - fw * 0.5, fy, fw, 1.5, br_col);
         b.text_centered(cx, fy + 5.0, 1.35, &footer, ret_col);
+        if pod_reloading {
+            draw_pod_reload_progress_bar(
+                &mut b,
+                cx,
+                fy - 36.0,
+                w,
+                h,
+                pod_reload_prog,
+                loaded_tubes,
+                total_tubes,
+                is_ru_platform,
+            );
+        }
+        }
     } else if !st.camera_mode.is_non_aiming() {
         // 3P Dual Reticle: outer desired-aim ring + inner lagging barrel-boresight ring + reload arc.
         let aim_pt = clip_from_rel.and_then(|m| {
@@ -3845,57 +3898,65 @@ fn build_vehicle_hud_vertices_with_scope(
         }
     }
 
-    // 2. Top-Center Scrolling Compass Ribbon + Numeric Heading Badge.
-    let cam_heading = (st.view_yaw_deg + 180.0).rem_euclid(360.0);
-    let strip_w = 240.0;
-    let strip_x = cx - strip_w * 0.5;
-    b.rect(strip_x, 12.0, strip_w, 20.0, [OLIVE_BG[0], OLIVE_BG[1], OLIVE_BG[2], 0.68]);
-    let px_per_deg = 2.4_f32;
-    let start_deg = ((cam_heading - 50.0) / 15.0).floor() as i32 * 15;
-    for step in 0..=8 {
-        let deg = start_deg + step * 15;
-        let mut diff = deg as f32 - cam_heading;
-        if diff > 180.0 {
-            diff -= 360.0;
-        } else if diff < -180.0 {
-            diff += 360.0;
+    // 2. Top-Center Scrolling Compass Ribbon + Numeric Heading Badge (MLRS 1P optics renders its own azimuth tape).
+    if !active_1p_mlrs {
+        let cam_heading = (st.view_yaw_deg + 180.0).rem_euclid(360.0);
+        let strip_w = 240.0;
+        let strip_x = cx - strip_w * 0.5;
+        b.rect(
+            strip_x,
+            12.0,
+            strip_w,
+            20.0,
+            [OLIVE_BG[0], OLIVE_BG[1], OLIVE_BG[2], 0.68],
+        );
+        let px_per_deg = 2.4_f32;
+        let start_deg = ((cam_heading - 50.0) / 15.0).floor() as i32 * 15;
+        for step in 0..=8 {
+            let deg = start_deg + step * 15;
+            let mut diff = deg as f32 - cam_heading;
+            if diff > 180.0 {
+                diff -= 360.0;
+            } else if diff < -180.0 {
+                diff += 360.0;
+            }
+            let tx = cx + diff * px_per_deg;
+            if tx < strip_x + 8.0 || tx > strip_x + strip_w - 8.0 || (tx - cx).abs() < 34.0 {
+                continue;
+            }
+            let norm_deg = deg.rem_euclid(360);
+            let cardinal = match norm_deg {
+                0 => Some("N"),
+                45 => Some("NE"),
+                90 => Some("E"),
+                135 => Some("SE"),
+                180 => Some("S"),
+                225 => Some("SW"),
+                270 => Some("W"),
+                315 => Some("NW"),
+                _ => None,
+            };
+            if let Some(lbl) = cardinal {
+                b.text_centered(tx, 15.5, 1.25, lbl, CREAM_TEXT);
+            } else {
+                b.line(tx, 23.0, tx, 29.0, 1.2, OLIVE_BORDER);
+            }
         }
-        let tx = cx + diff * px_per_deg;
-        if tx < strip_x + 8.0 || tx > strip_x + strip_w - 8.0 || (tx - cx).abs() < 34.0 {
-            continue;
-        }
-        let norm_deg = deg.rem_euclid(360);
-        let cardinal = match norm_deg {
-            0 => Some("N"),
-            45 => Some("NE"),
-            90 => Some("E"),
-            135 => Some("SE"),
-            180 => Some("S"),
-            225 => Some("SW"),
-            270 => Some("W"),
-            315 => Some("NW"),
-            _ => None,
-        };
-        if let Some(lbl) = cardinal {
-            b.text_centered(tx, 15.5, 1.25, lbl, CREAM_TEXT);
-        } else {
-            b.line(tx, 23.0, tx, 29.0, 1.2, OLIVE_BORDER);
-        }
+        let hdg_txt = format!("{:03}°", cam_heading.round() as i32 % 360);
+        let badge_w = 64.0;
+        let badge_h = 26.0;
+        b.chamfered_panel(
+            cx - badge_w * 0.5,
+            10.0,
+            badge_w,
+            badge_h,
+            5.0,
+            OLIVE_BG,
+            OLIVE_BORDER,
+            1.4,
+        );
+        b.text_centered(cx, 16.5, 1.85, &hdg_txt, CREAM_TEXT);
     }
-    let hdg_txt = format!("{:03}°", cam_heading.round() as i32 % 360);
-    let badge_w = 64.0;
-    let badge_h = 26.0;
-    b.chamfered_panel(
-        cx - badge_w * 0.5,
-        10.0,
-        badge_w,
-        badge_h,
-        5.0,
-        OLIVE_BG,
-        OLIVE_BORDER,
-        1.4,
-    );
-    b.text_centered(cx, 16.5, 1.85, &hdg_txt, CREAM_TEXT);
 
     // 3. Bottom-Left: 3D Own-Tank Olive Hologram (Variant 3) + Compact Telemetry Pill.
     let tele_x = 18.0;
@@ -4154,6 +4215,19 @@ fn build_vehicle_hud_vertices_with_scope(
             b.rect(track_x, track_y, track_w * prog, 3.0, bar_col);
         }
         sx += slot_w + slot_gap;
+    }
+    if !st.first_person_optics && pod_reloading {
+        draw_pod_reload_progress_bar(
+            &mut b,
+            cx,
+            sy - 38.0,
+            w,
+            h,
+            pod_reload_prog,
+            loaded_tubes,
+            total_tubes,
+            is_ru_platform,
+        );
     }
 
     // 5. Bottom-Right: ONLY Smoke (`[G]`) and Fire Extinguisher (`[6]`) Cards (`01-tank-approved.png`).
@@ -4542,6 +4616,779 @@ fn draw_reload_arc(b: &mut HudBatch, cx: f32, cy: f32, radius: f32, progress: f3
     };
     if p > 0.01 {
         b.arc(cx, cy, radius, -90.0, -90.0 + 360.0 * p, 20, 2.2, col);
+    }
+}
+
+fn resolve_mlrs_tube_counts(
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+) -> (usize, usize) {
+    let total = spec
+        .and_then(primary_weapon)
+        .and_then(|w| w.rocket_pod_grid.as_ref())
+        .map(|g| (usize::from(g.rows) * usize::from(g.cols)).clamp(1, 64))
+        .unwrap_or_else(|| match rec.spec_id.as_str() {
+            "bm21_grad" => 40,
+            "m142_himars" => 6,
+            _ => 0,
+        });
+    if total == 0 {
+        return (0, 0);
+    }
+    let mask = rec.resolve_effective_rocket_tube_mask(total);
+    let loaded = (mask.count_ones() as usize).min(total);
+    (loaded, total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pod_reload_progress_bar(
+    b: &mut HudBatch,
+    cx: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    progress: f32,
+    loaded_tubes: usize,
+    total_tubes: usize,
+    is_ru: bool,
+) {
+    let prog = progress.clamp(0.0, 1.0);
+    let pct = (prog * 100.0).round() as i32;
+    let pw = 236.0_f32.min((w - 24.0).max(140.0));
+    let ph = 30.0_f32;
+    let px = (cx - pw * 0.5).clamp(8.0, (w - pw - 8.0).max(8.0));
+    let py = y.clamp(8.0, (h - ph - 8.0).max(8.0));
+    let (bg, border, fill) = if is_ru {
+        (
+            [0.095, 0.075, 0.038, 0.86],
+            [0.98, 0.72, 0.22, 0.96],
+            [1.0, 0.76, 0.24, 0.98],
+        )
+    } else {
+        (
+            [0.038, 0.082, 0.086, 0.86],
+            [0.32, 0.90, 0.78, 0.96],
+            [0.36, 0.96, 0.82, 0.98],
+        )
+    };
+    b.ui_panel(px, py, pw, ph, -5.0, bg, border, true, w, h);
+    let lbl = format!("ПОПОЛН. {pct}%");
+    b.text_shadow(px + 10.0, py + 5.5, 1.25, &lbl, fill);
+    if total_tubes > 0 {
+        let count_txt = format!("{loaded_tubes}/{total_tubes}");
+        b.text_shadow_right(px + pw - 10.0, py + 5.5, 1.25, &count_txt, CREAM_TEXT);
+    }
+    b.ui_progress_bar(
+        px + 10.0,
+        py + ph - 9.0,
+        pw - 20.0,
+        4.5,
+        prog,
+        [0.04, 0.05, 0.04, 0.85],
+        fill,
+        [border[0], border[1], border[2], 0.55],
+    );
+}
+
+/// Complete panoramic MLRS quadrant fire-control optic (`ReticleStyle::MlrsQuadrant`):
+/// top azimuth tape with cab danger zone + launcher/target markers, right 0..+60° elevation scale
+/// with cab clearance threshold, convergence laying readout, contextual frosted alerts, and clean
+/// `АЗ/УГ` telemetry free of tank penetration/drop clutter.
+#[allow(clippy::too_many_arguments)]
+fn draw_mlrs_quadrant_optic(
+    b: &mut HudBatch,
+    st: &ExtractedHudState,
+    rec: &ClientVehicleRecord,
+    spec: Option<&VehicleSpec>,
+    shell: Option<&ShellDef>,
+    cx: f32,
+    cy: f32,
+    ap_r: f32,
+    w: f32,
+    h: f32,
+    ret_col: [f32; 4],
+    is_ru: bool,
+    loaded_tubes: usize,
+    total_tubes: usize,
+    pod_reloading: bool,
+    pod_reload_prog: f32,
+) {
+    let br_col = [ret_col[0], ret_col[1], ret_col[2], 0.54];
+    let panel_bg = if is_ru {
+        [0.062, 0.046, 0.022, 0.82]
+    } else {
+        [0.022, 0.056, 0.060, 0.82]
+    };
+    let panel_border = [ret_col[0], ret_col[1], ret_col[2], 0.68];
+    let accent_bright = if is_ru {
+        [1.0, 0.82, 0.34, 0.98]
+    } else {
+        [0.44, 1.0, 0.86, 0.98]
+    };
+    let launcher_col = if is_ru {
+        [1.0, 0.88, 0.36, 0.98]
+    } else {
+        [0.34, 1.0, 0.56, 0.98]
+    };
+    let target_col = [1.0, 0.34, 0.22, 0.98];
+    let danger_bright = [1.0, 0.32, 0.18, 0.98];
+    let warn_amber = [1.0, 0.76, 0.22, 0.98];
+    let ready_green = [0.30, 0.96, 0.48, 0.98];
+
+    // Normalized panoramic sight azimuth (`000.0..359.9°`, North=0°, East=90°) & elevation (positive UP).
+    let raw_sight_az = if st.view_yaw_deg.is_finite() {
+        (st.view_yaw_deg + 180.0).rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let sight_az_deg = if (raw_sight_az * 10.0).round() >= 3600.0 {
+        0.0
+    } else {
+        raw_sight_az
+    };
+    let sight_pitch_deg = if st.view_pitch_deg.is_finite() {
+        -st.view_pitch_deg
+    } else {
+        0.0
+    };
+
+    // Live hull heading and launcher pack azimuth/elevation from authoritative smooth pose.
+    let hull_rot = rec.smooth_hull_quat();
+    let hull_fwd = hull_rot * Vec3::NEG_Z;
+    let hull_az_deg = if hull_fwd.x.is_finite()
+        && hull_fwd.z.is_finite()
+        && hull_fwd.x.hypot(hull_fwd.z) > 1e-4
+    {
+        hull_fwd.x.atan2(-hull_fwd.z).to_degrees().rem_euclid(360.0)
+    } else {
+        (-rec.smooth_yaw_rad()).to_degrees().rem_euclid(360.0)
+    };
+    let turret_yaw_rad = rec.smooth_turret_yaw_rad();
+    let turret_rot = hull_rot * Quat::from_rotation_y(turret_yaw_rad);
+    let launcher_fwd = turret_rot * Vec3::NEG_Z;
+    let launcher_az_deg = if launcher_fwd.x.is_finite()
+        && launcher_fwd.z.is_finite()
+        && launcher_fwd.x.hypot(launcher_fwd.z) > 1e-4
+    {
+        launcher_fwd
+            .x
+            .atan2(-launcher_fwd.z)
+            .to_degrees()
+            .rem_euclid(360.0)
+    } else {
+        (-(rec.smooth_yaw_rad() + turret_yaw_rad))
+            .to_degrees()
+            .rem_euclid(360.0)
+    };
+    let raw_lp = rec.smooth_turret_pitch_rad().to_degrees();
+    let launcher_pitch_deg = if raw_lp.is_finite() { raw_lp } else { 0.0 };
+
+    let (cab_yaw_half_deg, cab_min_pitch_deg) = spec
+        .and_then(|s| s.indirect_fire.as_ref())
+        .and_then(|i| i.cab_exclusion_zone.as_ref())
+        .map(|z| {
+            let yh = if z.yaw_half_deg.is_finite() {
+                z.yaw_half_deg.clamp(5.0, 90.0)
+            } else {
+                20.0
+            };
+            let mp = if z.min_pitch_deg.is_finite() {
+                z.min_pitch_deg.clamp(1.0, 55.0)
+            } else {
+                12.0
+            };
+            (yh, mp)
+        })
+        .unwrap_or((20.0, 12.0));
+
+    let sol_for_veh = st
+        .tactical
+        .arty_solution
+        .as_ref()
+        .filter(|s| s.vehicle_id == rec.vehicle_id || s.vehicle_id == 0);
+    let own_pos = rec.smooth_pos();
+    let map_target_az_deg: Option<f32> = st
+        .tactical
+        .arty_target_a
+        .and_then(|tgt| {
+            let dx = (tgt[0] - own_pos[0]) as f32;
+            let dz = (tgt[2] - own_pos[2]) as f32;
+            (dx.is_finite() && dz.is_finite() && dx.hypot(dz) > 1.0)
+                .then(|| dx.atan2(-dz).to_degrees().rem_euclid(360.0))
+        })
+        .or_else(|| {
+            sol_for_veh
+                .filter(|s| s.target_yaw_rad.is_finite())
+                .map(|s| (-s.target_yaw_rad).to_degrees().rem_euclid(360.0))
+        });
+    let map_target_pitch_deg: Option<f32> = sol_for_veh
+        .filter(|s| s.feasible && s.target_pitch_rad.is_finite())
+        .map(|s| s.target_pitch_rad.to_degrees());
+
+    let min_pitch_deg = spec
+        .map(|s| s.turret.min_pitch_deg)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let max_pitch_deg = spec
+        .map(|s| s.turret.max_pitch_deg)
+        .filter(|v| v.is_finite())
+        .unwrap_or(60.0)
+        .max(min_pitch_deg + 1.0);
+    let (cmd_az_deg, cmd_pitch_deg) = if (rec.ext_flags & EXT_FLAG_SALVO_ACTIVE) != 0
+        && let (Some(taz), Some(tp)) = (map_target_az_deg, map_target_pitch_deg)
+    {
+        (taz, tp.clamp(min_pitch_deg, max_pitch_deg))
+    } else {
+        (
+            sight_az_deg,
+            sight_pitch_deg.clamp(min_pitch_deg, max_pitch_deg),
+        )
+    };
+    let yaw_err_deg = wrap_deg_180(cmd_az_deg - launcher_az_deg).abs();
+    let pitch_err_deg = (cmd_pitch_deg - launcher_pitch_deg).abs();
+    let ang_err_deg = yaw_err_deg.hypot(pitch_err_deg);
+    let convergence_01 = (1.0 - ((ang_err_deg - 0.35).max(0.0) / 36.0)).clamp(0.0, 1.0);
+    let conv_pct = (convergence_01 * 100.0).round() as i32;
+
+    let sight_in_cab_az = wrap_deg_180(sight_az_deg - hull_az_deg).abs() <= cab_yaw_half_deg;
+    let launcher_in_cab_az =
+        wrap_deg_180(launcher_az_deg - hull_az_deg).abs() <= cab_yaw_half_deg;
+    let sight_in_cab = sight_in_cab_az && sight_pitch_deg < cab_min_pitch_deg;
+    let launcher_in_cab = launcher_in_cab_az && launcher_pitch_deg < cab_min_pitch_deg;
+    let cab_zone_alert =
+        sight_in_cab || launcher_in_cab || (rec.ext_flags & EXT_FLAG_CAB_HAZARD) != 0;
+
+    let deploy_progress = rec.smooth_deploy_progress().clamp(0.0, 1.0);
+    let deploy_required = spec
+        .and_then(|s| s.deploy.as_ref())
+        .is_some_and(|d| d.kind != DeployKind::None && !d.can_fire_undeployed);
+    let outriggers_alert = deploy_required
+        && (rec.ext_flags & EXT_FLAG_DEPLOYED) == 0
+        && deploy_progress < 0.99;
+
+    // 1. Clean panoramic quadrant crosshair (zero tank pen-pip / ballistic drop clutter).
+    b.shadow_line(cx - 76.0, cy, cx - 10.0, cy, 1.6, ret_col);
+    b.shadow_line(cx + 10.0, cy, cx + 76.0, cy, 1.6, ret_col);
+    b.shadow_line(cx, cy - 54.0, cx, cy - 10.0, 1.6, ret_col);
+    b.shadow_line(cx, cy + 10.0, cx, cy + 54.0, 1.6, ret_col);
+    for (idx, off) in [24.0_f32, 48.0, 72.0].iter().enumerate() {
+        let th = if idx == 1 { 7.5 } else { 4.5 };
+        b.shadow_line(cx - off, cy - th, cx - off, cy + th, 1.3, ret_col);
+        b.shadow_line(cx + off, cy - th, cx + off, cy + th, 1.3, ret_col);
+    }
+    for off in [20.0_f32, 40.0] {
+        b.shadow_line(cx - 4.5, cy - off, cx + 4.5, cy - off, 1.2, ret_col);
+        b.shadow_line(cx - 4.5, cy + off, cx + 4.5, cy + off, 1.2, ret_col);
+    }
+    for (a0, a1) in [(20.0, 70.0), (110.0, 160.0), (200.0, 250.0), (290.0, 340.0)] {
+        b.arc(cx, cy, 26.0, a0, a1, 6, 1.2, br_col);
+    }
+    b.rect(cx - 1.2, cy - 1.2, 2.4, 2.4, accent_bright);
+
+    // 2. Top station header strip.
+    let station_tag = if is_ru {
+        "ПРИЦЕЛ РСЗО · АСУНО"
+    } else {
+        "ПРИЦЕЛ РСЗО · СУО"
+    };
+    let sensor_tag = match st.sensor_mode {
+        OpticsMode::None => "ДЕНЬ",
+        OpticsMode::Nvg => "ПНВ",
+        OpticsMode::FlirWhiteHot => "ТПВ-Б",
+        OpticsMode::FlirBlackHot => "ТПВ-Ч",
+    };
+    let header = format!("{station_tag} · {:.1}X · {sensor_tag}", st.zoom_factor);
+    let max_hw = (ap_r * 0.94).min((w - 24.0).max(160.0));
+    let hw = (header.chars().count() as f32 * 8.0 + 26.0).clamp(210.0, max_hw);
+    let hy = (cy - ap_r + 34.0).clamp(16.0, 82.0);
+    let hx = (cx - hw * 0.5).clamp(8.0, (w - hw - 8.0).max(8.0));
+    b.sdf_rect_grad(hx, hy, hw, 22.0, -3.5, lift_srgb(panel_bg, 0.02), panel_bg);
+    b.sdf_border(hx, hy, hw, 22.0, -3.5, 1.0, panel_border);
+    b.rect(hx + 4.0, hy + 20.0, (hw - 8.0).max(4.0), 1.8, ret_col);
+    let h_scale = fit_text_scale(&header, 1.32, hw - 16.0, 13.0);
+    b.text_shadow_centered(cx, hy + (21.0 - 7.0 * h_scale) * 0.5, h_scale, &header, accent_bright);
+
+    // 3. Top Azimuth Tape: panoramic heading, cardinal/10° ticks, ±cab danger zone, launcher caret, map target marker.
+    let tape_w = (ap_r * 1.04)
+        .clamp(220.0, 368.0)
+        .min((w - 24.0).max(120.0));
+    let tape_h = 34.0_f32;
+    let tape_x = (cx - tape_w * 0.5).clamp(8.0, (w - tape_w - 8.0).max(8.0));
+    let tape_y = (hy + 27.0).clamp(16.0, (h - tape_h - 8.0).max(16.0));
+    let half_span_deg = 55.0_f32;
+    let px_per_deg = (tape_w * 0.5) / half_span_deg;
+    b.sdf_rect_grad(
+        tape_x,
+        tape_y,
+        tape_w,
+        tape_h,
+        -4.0,
+        lift_srgb(panel_bg, 0.015),
+        panel_bg,
+    );
+    b.sdf_border(tape_x, tape_y, tape_w, tape_h, -4.0, 1.15, panel_border);
+
+    // Translucent red/amber cab danger zone (`±cab_yaw_half_deg` around hull forward heading).
+    let hull_diff = wrap_deg_180(hull_az_deg - sight_az_deg);
+    for shift in [-360.0_f32, 0.0, 360.0] {
+        let d0 = (hull_diff + shift - cab_yaw_half_deg).max(-half_span_deg);
+        let d1 = (hull_diff + shift + cab_yaw_half_deg).min(half_span_deg);
+        if d1 > d0 + 0.25 {
+            let zx0 = (cx + d0 * px_per_deg).clamp(tape_x + 1.5, tape_x + tape_w - 1.5);
+            let zx1 = (cx + d1 * px_per_deg).clamp(tape_x + 1.5, tape_x + tape_w - 1.5);
+            if zx1 > zx0 + 1.0 {
+                let danger_a = if cab_zone_alert { 0.40 } else { 0.24 };
+                b.rect(
+                    zx0,
+                    tape_y + 2.0,
+                    zx1 - zx0,
+                    tape_h - 4.0,
+                    [0.92, 0.20, 0.14, danger_a],
+                );
+                b.rect(zx0, tape_y + 1.5, zx1 - zx0, 2.0, danger_bright);
+                b.rect(zx0, tape_y + tape_h - 3.5, zx1 - zx0, 2.0, danger_bright);
+                if zx1 - zx0 >= 32.0 {
+                    b.text_centered(
+                        (zx0 + zx1) * 0.5,
+                        tape_y + 16.0,
+                        0.92,
+                        "КАБ",
+                        [1.0, 0.82, 0.68, 0.92],
+                    );
+                }
+            }
+        }
+    }
+
+    // 10° azimuth ticks & cardinal/30° labels.
+    let start_deg = ((sight_az_deg - half_span_deg) / 10.0).floor() as i32 * 10;
+    for step in 0..=13 {
+        let deg = start_deg + step * 10;
+        let diff = wrap_deg_180(deg as f32 - sight_az_deg);
+        if diff.abs() > half_span_deg - 1.5 {
+            continue;
+        }
+        let tx = cx + diff * px_per_deg;
+        if tx < tape_x + 8.0 || tx > tape_x + tape_w - 8.0 {
+            continue;
+        }
+        let norm = deg.rem_euclid(360);
+        let is_cardinal = norm % 90 == 0;
+        let is_major = norm % 30 == 0;
+        let tick_h = if is_cardinal {
+            9.0
+        } else if is_major {
+            7.0
+        } else {
+            4.5
+        };
+        b.line(
+            tx,
+            tape_y + tape_h - tick_h - 1.5,
+            tx,
+            tape_y + tape_h - 1.5,
+            if is_major { 1.4 } else { 1.0 },
+            if is_cardinal { accent_bright } else { ret_col },
+        );
+        if is_cardinal {
+            let lbl = if is_ru {
+                match norm {
+                    0 => "С",
+                    90 => "В",
+                    180 => "Ю",
+                    _ => "З",
+                }
+            } else {
+                match norm {
+                    0 => "N",
+                    90 => "E",
+                    180 => "S",
+                    _ => "W",
+                }
+            };
+            b.text_shadow_centered(tx, tape_y + 5.5, 1.2, lbl, accent_bright);
+        } else if is_major {
+            let lbl = format!("{norm:03}");
+            b.text_centered(tx, tape_y + 6.5, 1.0, &lbl, ret_col);
+        }
+    }
+
+    // Center sight index caret at top edge of tape.
+    b.push_tri(
+        [cx, tape_y + 7.0],
+        [cx - 4.5, tape_y + 0.5],
+        [cx + 4.5, tape_y + 0.5],
+        accent_bright,
+    );
+
+    // Bright launcher pack azimuth caret (actual turret_yaw_rad heading).
+    let l_diff = wrap_deg_180(launcher_az_deg - sight_az_deg);
+    let l_col = if launcher_in_cab {
+        danger_bright
+    } else {
+        launcher_col
+    };
+    if l_diff.abs() <= half_span_deg - 2.0 {
+        let lx = (cx + l_diff * px_per_deg).clamp(tape_x + 7.0, tape_x + tape_w - 7.0);
+        b.line(lx, tape_y + 13.0, lx, tape_y + tape_h - 8.0, 1.6, l_col);
+        b.push_tri(
+            [lx, tape_y + tape_h - 9.0],
+            [lx - 5.5, tape_y + tape_h - 0.5],
+            [lx + 5.5, tape_y + tape_h - 0.5],
+            l_col,
+        );
+    } else if l_diff < 0.0 {
+        let ex = tape_x + 3.0;
+        let ey = tape_y + tape_h * 0.5;
+        b.push_tri([ex, ey], [ex + 7.0, ey - 4.5], [ex + 7.0, ey + 4.5], l_col);
+    } else {
+        let ex = tape_x + tape_w - 3.0;
+        let ey = tape_y + tape_h * 0.5;
+        b.push_tri([ex, ey], [ex - 7.0, ey - 4.5], [ex - 7.0, ey + 4.5], l_col);
+    }
+
+    // Map target azimuth diamond marker (when an artillery map target / solution is set).
+    if let Some(tgt_az) = map_target_az_deg {
+        let t_diff = wrap_deg_180(tgt_az - sight_az_deg);
+        if t_diff.abs() <= half_span_deg - 2.0 {
+            let tx = (cx + t_diff * px_per_deg).clamp(tape_x + 7.0, tape_x + tape_w - 7.0);
+            b.line(tx, tape_y + 9.0, tx, tape_y + tape_h - 3.0, 1.4, target_col);
+            b.push_tri(
+                [tx, tape_y + 0.5],
+                [tx - 4.5, tape_y + 5.0],
+                [tx + 4.5, tape_y + 5.0],
+                target_col,
+            );
+            b.push_tri(
+                [tx, tape_y + 9.5],
+                [tx - 4.5, tape_y + 5.0],
+                [tx + 4.5, tape_y + 5.0],
+                target_col,
+            );
+        } else if t_diff < 0.0 {
+            let ex = tape_x + 3.0;
+            let ey = tape_y + 7.0;
+            b.push_tri([ex, ey], [ex + 6.0, ey - 3.5], [ex + 6.0, ey + 3.5], target_col);
+        } else {
+            let ex = tape_x + tape_w - 3.0;
+            let ey = tape_y + 7.0;
+            b.push_tri([ex, ey], [ex - 6.0, ey - 3.5], [ex - 6.0, ey + 3.5], target_col);
+        }
+    }
+
+    // 4. Contextual bold frosted alert pills (`ЗОНА КАБИНЫ`, `ОПОРЫ [N]`).
+    let mut alert_y = tape_y + tape_h + 10.0;
+    if cab_zone_alert {
+        let aw = 168.0_f32.min((w - 24.0).max(110.0));
+        let ax = (cx - aw * 0.5).clamp(8.0, (w - aw - 8.0).max(8.0));
+        b.ui_panel(
+            ax,
+            alert_y,
+            aw,
+            24.0,
+            -4.0,
+            [0.42, 0.08, 0.06, 0.88],
+            danger_bright,
+            true,
+            w,
+            h,
+        );
+        b.rect(ax + 3.0, alert_y + 4.0, 3.0, 16.0, danger_bright);
+        b.text_shadow_centered(
+            ax + aw * 0.5 + 2.0,
+            alert_y + 6.5,
+            1.35,
+            "ЗОНА КАБИНЫ",
+            [1.0, 0.90, 0.72, 1.0],
+        );
+        alert_y += 30.0;
+    }
+    if outriggers_alert {
+        let lbl = if (rec.ext_flags & EXT_FLAG_DEPLOYING) != 0 || deploy_progress > 0.02 {
+            format!("ОПОРЫ [N] {}%", (deploy_progress * 100.0).round() as i32)
+        } else {
+            "ОПОРЫ [N]".to_owned()
+        };
+        let aw = (lbl.chars().count() as f32 * 8.4 + 30.0)
+            .clamp(138.0, 210.0)
+            .min((w - 24.0).max(110.0));
+        let ax = (cx - aw * 0.5).clamp(8.0, (w - aw - 8.0).max(8.0));
+        b.ui_panel(
+            ax,
+            alert_y,
+            aw,
+            24.0,
+            -4.0,
+            [0.34, 0.20, 0.04, 0.88],
+            warn_amber,
+            true,
+            w,
+            h,
+        );
+        b.rect(ax + 3.0, alert_y + 4.0, 3.0, 16.0, warn_amber);
+        b.text_shadow_centered(
+            ax + aw * 0.5 + 2.0,
+            alert_y + 6.5,
+            1.32,
+            &lbl,
+            [1.0, 0.94, 0.76, 1.0],
+        );
+    }
+
+    // 5. Right Elevation Scale (`0°..+60°`) with red cab clearance zone/threshold + sight & launcher markers.
+    let scale_h = (ap_r * 0.68).clamp(150.0, 240.0);
+    let el_top = (cy - scale_h * 0.5).clamp(tape_y + tape_h + 12.0, (cy - 30.0).max(24.0));
+    let el_bot = (el_top + scale_h).min(h - 96.0);
+    let eff_scale_h = (el_bot - el_top).max(60.0);
+    let el_panel_w = 68.0_f32;
+    let el_panel_x = (cx + ap_r * 0.52).clamp(cx + 84.0, (w - el_panel_w - 8.0).max(8.0));
+    let rail_x = el_panel_x + 24.0;
+    let y_for_deg = |deg: f32| -> f32 { el_bot - (deg / 60.0).clamp(0.0, 1.0) * eff_scale_h };
+
+    b.sdf_rect_grad(
+        el_panel_x,
+        el_top - 18.0,
+        el_panel_w,
+        eff_scale_h + 36.0,
+        -4.0,
+        lift_srgb(panel_bg, 0.015),
+        panel_bg,
+    );
+    b.sdf_border(
+        el_panel_x,
+        el_top - 18.0,
+        el_panel_w,
+        eff_scale_h + 36.0,
+        -4.0,
+        1.1,
+        panel_border,
+    );
+    b.text_centered(
+        el_panel_x + el_panel_w * 0.5,
+        el_top - 13.0,
+        1.05,
+        "УГ°",
+        accent_bright,
+    );
+
+    // Red cab interference band (`0°..cab_min_pitch_deg`) and clearance threshold line.
+    let cab_y = y_for_deg(cab_min_pitch_deg);
+    let cab_band_h = (el_bot - cab_y).max(0.0);
+    if cab_band_h > 1.0 {
+        let band_a = if sight_in_cab_az || launcher_in_cab_az {
+            0.34
+        } else {
+            0.18
+        };
+        b.rect(
+            el_panel_x + 4.0,
+            cab_y,
+            el_panel_w - 8.0,
+            cab_band_h,
+            [0.92, 0.20, 0.14, band_a],
+        );
+    }
+    b.line(
+        el_panel_x + 3.0,
+        cab_y,
+        el_panel_x + el_panel_w - 3.0,
+        cab_y,
+        1.8,
+        danger_bright,
+    );
+    b.text(
+        el_panel_x + 5.0,
+        (cab_y - 9.0).max(el_top + 1.0),
+        0.85,
+        "КАБ",
+        danger_bright,
+    );
+
+    // Vertical scale spine & 5°/10° ticks (`0..=60`).
+    b.line(rail_x, el_top, rail_x, el_bot, 1.4, ret_col);
+    for deg in (0..=60).step_by(5) {
+        let ty = y_for_deg(deg as f32);
+        let major = deg % 10 == 0;
+        let tick_w = if major { 9.0 } else { 5.0 };
+        b.line(
+            rail_x,
+            ty,
+            rail_x + tick_w,
+            ty,
+            if major { 1.4 } else { 1.0 },
+            if major { ret_col } else { br_col },
+        );
+        if major {
+            let lbl = format!("{deg}");
+            b.text(rail_x + 12.5, ty - 3.5, 1.0, &lbl, ret_col);
+        }
+    }
+
+    // Optional map target elevation tick on the scale.
+    if let Some(tp) = map_target_pitch_deg {
+        let tpy = y_for_deg(tp);
+        b.line(rail_x - 6.0, tpy, rail_x + 12.0, tpy, 1.8, target_col);
+    }
+
+    // Panoramic sight pitch pointer on left side of rail.
+    let sy_el = y_for_deg(sight_pitch_deg);
+    b.line(rail_x - 10.0, sy_el, rail_x + 2.0, sy_el, 1.6, accent_bright);
+    b.line(rail_x - 10.0, sy_el - 3.5, rail_x - 10.0, sy_el + 3.5, 1.4, accent_bright);
+
+    // Live launcher pod pitch wedge marker on the elevation rail.
+    let ly_el = y_for_deg(launcher_pitch_deg);
+    b.push_tri(
+        [rail_x, ly_el],
+        [rail_x - 9.0, ly_el - 4.5],
+        [rail_x - 9.0, ly_el + 4.5],
+        l_col,
+    );
+    b.line(rail_x, ly_el, rail_x + 10.0, ly_el, 1.6, l_col);
+
+    // Bottom live mechanical pod pitch readout inside elevation panel footer.
+    let pod_el_lbl = format!(
+        "П {}{:.0}°",
+        if launcher_pitch_deg >= -0.5 { "+" } else { "-" },
+        launcher_pitch_deg.abs()
+    );
+    b.text_centered(
+        el_panel_x + el_panel_w * 0.5,
+        el_bot + 6.0,
+        1.0,
+        &pod_el_lbl,
+        l_col,
+    );
+
+    // 6. Left Convergence / Laying Readout (`СВЕДЕНИЕ XX%` + slim progress bar + tube/salvo status).
+    let conv_w = 148.0_f32;
+    let conv_h = 56.0_f32;
+    let conv_x = (cx - ap_r * 0.72).clamp(12.0, (cx - 86.0 - conv_w).max(12.0));
+    let conv_y = (cy - conv_h * 0.5).clamp(tape_y + tape_h + 10.0, (h - conv_h - 96.0).max(16.0));
+    b.sdf_rect_grad(
+        conv_x,
+        conv_y,
+        conv_w,
+        conv_h,
+        -4.0,
+        lift_srgb(panel_bg, 0.015),
+        panel_bg,
+    );
+    b.sdf_border(conv_x, conv_y, conv_w, conv_h, -4.0, 1.15, panel_border);
+    let conv_col = if conv_pct >= 98 {
+        ready_green
+    } else if conv_pct >= 60 {
+        accent_bright
+    } else {
+        warn_amber
+    };
+    b.text_shadow(conv_x + 8.0, conv_y + 8.0, 1.15, "СВЕДЕНИЕ", CREAM_MUTED);
+    b.text_shadow_right(
+        conv_x + conv_w - 8.0,
+        conv_y + 7.5,
+        1.25,
+        &format!("{conv_pct}%"),
+        conv_col,
+    );
+    b.ui_progress_bar(
+        conv_x + 8.0,
+        conv_y + 24.5,
+        conv_w - 16.0,
+        5.5,
+        convergence_01,
+        [0.04, 0.05, 0.04, 0.85],
+        conv_col,
+        panel_border,
+    );
+    if rec.remaining_salvo_rounds > 0 {
+        b.text(conv_x + 8.0, conv_y + 38.0, 1.1, "ЗАЛП", CREAM_MUTED);
+        b.text_right(
+            conv_x + conv_w - 8.0,
+            conv_y + 38.0,
+            1.15,
+            &format!("{} ШТ", rec.remaining_salvo_rounds),
+            warn_amber,
+        );
+    } else if total_tubes > 0 {
+        b.text(conv_x + 8.0, conv_y + 38.0, 1.1, "ПАКЕТ", CREAM_MUTED);
+        b.text_right(
+            conv_x + conv_w - 8.0,
+            conv_y + 38.0,
+            1.15,
+            &format!("{loaded_tubes}/{total_tubes}"),
+            if loaded_tubes > 0 {
+                CREAM_TEXT
+            } else {
+                danger_bright
+            },
+        );
+    } else {
+        b.text(conv_x + 8.0, conv_y + 38.0, 1.1, "ПАКЕТ", CREAM_MUTED);
+        b.text_right(
+            conv_x + conv_w - 8.0,
+            conv_y + 38.0,
+            1.15,
+            &format!("{launcher_az_deg:05.1}°"),
+            l_col,
+        );
+    }
+
+    // 7. Lower Angle Telemetry Strip: `АЗ XXX.X°  УГ +XX.X°` (replaces tank `Д/М ----`).
+    let el_sign = if sight_pitch_deg >= -0.05 { "+" } else { "-" };
+    let angle_txt = format!(
+        "АЗ {:05.1}°  УГ {}{:04.1}°",
+        sight_az_deg,
+        el_sign,
+        sight_pitch_deg.abs()
+    );
+    let shell_txt = shell
+        .map(|s| {
+            s.id.split('_')
+                .next()
+                .unwrap_or(&s.id)
+                .to_ascii_uppercase()
+        })
+        .unwrap_or_else(|| "РСЗО".to_owned());
+    let rdy_txt = if cab_zone_alert {
+        "БЛОК КАБ"
+    } else if outriggers_alert {
+        "НЕТ ОПОР"
+    } else if (rec.ext_flags & EXT_FLAG_SALVO_ACTIVE) != 0 {
+        "ЗАЛП"
+    } else if rec.reload_progress >= 0.99 {
+        "ГОТОВ"
+    } else {
+        "ЗАРЯЖ."
+    };
+    let footer = format!("{angle_txt}  ·  {shell_txt}  ·  {rdy_txt}");
+    let max_fw = (ap_r * 1.28).min((w - 24.0).max(180.0));
+    let fw = (footer.chars().count() as f32 * 8.0 + 28.0).clamp(240.0, max_fw);
+    let fy = (cy + ap_r - 86.0).min(h - 92.0).max(cy + 68.0);
+    let fx = (cx - fw * 0.5).clamp(8.0, (w - fw - 8.0).max(8.0));
+    b.sdf_rect_grad(fx, fy, fw, 24.0, -3.5, lift_srgb(panel_bg, 0.02), panel_bg);
+    b.sdf_border(fx, fy, fw, 24.0, -3.5, 1.0, panel_border);
+    b.rect(fx + 4.0, fy + 1.0, (fw - 8.0).max(4.0), 1.6, ret_col);
+    let f_scale = fit_text_scale(&footer, 1.28, fw - 16.0, 13.0);
+    b.text_shadow_centered(
+        cx,
+        fy + (24.0 - 7.0 * f_scale) * 0.5,
+        f_scale,
+        &footer,
+        accent_bright,
+    );
+
+    // 8. Frosted pod reload / tube resupply progress bar inside 1P MLRS optics when active.
+    if pod_reloading {
+        draw_pod_reload_progress_bar(
+            b,
+            cx,
+            fy - 36.0,
+            w,
+            h,
+            pod_reload_prog,
+            loaded_tubes,
+            total_tubes,
+            is_ru,
+        );
     }
 }
 
@@ -6627,5 +7474,210 @@ mod tests {
         let (v_opt, _) =
             build_vehicle_hud_vertices(&st_cab, 1280.0, 720.0, None, [0; 3], false, false, false);
         assert!(v_opt.iter().all(|v| v.mode != 14.0));
+    }
+
+    fn decode_rendered_text(verts: &[HudVertex]) -> String {
+        let mut out = String::new();
+        let mut last_xy: Option<(f32, f32)> = None;
+        let mut i = 0usize;
+        while i + 6 <= verts.len() {
+            if verts[i].mode == 1.0 && verts[i + 1].mode == 1.0 && verts[i + 5].mode == 1.0 {
+                let col = (verts[i].uv[0] * ATLAS_W as f32 / CELL_W as f32).round() as usize;
+                let row = (verts[i].uv[1] * ATLAS_H as f32 / CELL_H as f32).round() as usize;
+                let code = row * FONT_COLS + col;
+                let ch = match code {
+                    0..64 => char::from_u32((code + 32) as u32).unwrap_or('?'),
+                    64..96 => char::from_u32(('А' as u32) + (code - 64) as u32).unwrap_or('?'),
+                    96 => 'Ё',
+                    97 => '°',
+                    98 => '—',
+                    100 => '·',
+                    101 => '←',
+                    102 => '→',
+                    103 => '«',
+                    104 => '»',
+                    105 => '×',
+                    106 => '∅',
+                    107 => '↑',
+                    108 => '↓',
+                    _ => '?',
+                };
+                let [x, y] = verts[i].pos_px;
+                let adv = ((verts[i + 1].pos_px[0] - x).max(1.0) / 5.0) * 6.0;
+                if let Some((lx, ly)) = last_xy {
+                    if (y - ly).abs() > 2.0 || x < lx - 0.5 {
+                        out.push('\n');
+                    } else if x - lx > adv * 1.45 {
+                        out.push(' ');
+                    }
+                }
+                out.push(ch);
+                last_xy = Some((x, y));
+                i += 6;
+            } else {
+                i += 3;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mlrs_quadrant_optic_renders_telemetry_alerts_and_pod_reload_without_tank_clutter() {
+        let catalog =
+            VehicleSpecCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        let himars_spec = catalog.get("m142_himars").expect("m142_himars spec").clone();
+        let grad_spec = catalog.get("bm21_grad").expect("bm21_grad spec").clone();
+
+        let assert_in_bounds = |verts: &[HudVertex], label: &str| {
+            assert!(verts.len() > 300, "{label} emitted too few vertices");
+            assert!(
+                verts.iter().all(|v| {
+                    v.pos_px[0].is_finite()
+                        && v.pos_px[1].is_finite()
+                        && (0.0..=1280.0).contains(&v.pos_px[0])
+                        && (0.0..=720.0).contains(&v.pos_px[1])
+                }),
+                "{label} emitted out-of-bounds or non-finite vertices"
+            );
+        };
+
+        // 1. NATO M142 HIMARS 1P MlrsQuadrant with cab hazard, undeployed outriggers, map target, & pod resupply.
+        let mut st = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 41,
+                spec_id: "m142_himars".to_owned(),
+                pos: [0.0, 64.0, 0.0],
+                prev_pos: [0.0, 64.0, 0.0],
+                yaw_rad: 0.0,
+                prev_yaw_rad: 0.0,
+                turret_yaw_rad: -15.0_f32.to_radians(),
+                prev_turret_yaw_rad: -15.0_f32.to_radians(),
+                turret_pitch_rad: 8.0_f32.to_radians(),
+                prev_turret_pitch_rad: 8.0_f32.to_radians(),
+                deploy_progress: 0.0,
+                prev_deploy_progress: 0.0,
+                pod_reload_progress: 0.45,
+                prev_pod_reload_progress: 0.45,
+                reload_progress: 1.0,
+                per_slot_ammo: vec![3],
+                bustle_ammo_count: 3,
+                rocket_tube_mask: 0b00_0111,
+                ..ClientVehicleRecord::default()
+            }),
+            seated_spec: Some(himars_spec),
+            seated_seat_id: "driver_main".to_owned(),
+            first_person_optics: true,
+            view_yaw_deg: -170.0, // compass heading 010.0° (inside ±20° cab zone)
+            view_pitch_deg: -6.0, // +06.0° elevation (below HIMARS 18° cab clearance)
+            zoom_factor: 1.0,
+            active_fov_deg: 70.0,
+            tactical: ExtractedTacticalHud {
+                arty_target_a: Some([120.0, 64.0, -180.0]),
+                ..ExtractedTacticalHud::default()
+            },
+            ..ExtractedHudState::default()
+        };
+
+        let (v_base, ap) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_base, "himars_mlrs_quadrant");
+        assert!(ap[2] > 200.0);
+        assert!(
+            v_base.iter().any(|v| v.mode == 14.0),
+            "expected frosted alert/reload panels in MlrsQuadrant"
+        );
+
+        let txt = decode_rendered_text(&v_base);
+        assert!(txt.contains("АЗ 010.0°"), "missing azimuth readout in:\n{txt}");
+        assert!(txt.contains("УГ +06.0°"), "missing elevation readout in:\n{txt}");
+        assert!(txt.contains("СВЕДЕНИЕ"), "missing convergence readout in:\n{txt}");
+        assert!(txt.contains("ЗОНА КАБИНЫ"), "missing cab hazard alert in:\n{txt}");
+        assert!(txt.contains("ОПОРЫ [N]"), "missing outriggers alert in:\n{txt}");
+        assert!(txt.contains("ПОПОЛН. 45%"), "missing pod reload progress in:\n{txt}");
+        assert!(txt.contains("3/6"), "missing loaded tube count in:\n{txt}");
+        assert!(!txt.contains("Д/М"), "tank LRF readout leaked into MlrsQuadrant:\n{txt}");
+
+        // Tank armor penetration preview pip must be completely suppressed in MlrsQuadrant.
+        st.pen_preview = Some(sector0_ballistics::ArmorPenPreview {
+            distance_m: 420.0,
+            effective_armor_mm: 240.0,
+            shell_pen_mm: 680.0,
+            will_ricochet: false,
+            tier: 2,
+        });
+        let (v_pen, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_eq!(
+            bytemuck::cast_slice::<HudVertex, u8>(&v_base),
+            bytemuck::cast_slice::<HudVertex, u8>(&v_pen),
+            "tank pen_preview must be suppressed in ReticleStyle::MlrsQuadrant"
+        );
+
+        // Clearing cab hazard, deploying outriggers, aligning launcher, and finishing pod reload clears alerts.
+        st.view_yaw_deg = -90.0; // East 090.0°
+        st.view_pitch_deg = -30.0; // +30.0° elevation
+        if let Some(rec) = st.seated_vehicle.as_mut() {
+            rec.turret_yaw_rad = -90.0_f32.to_radians();
+            rec.prev_turret_yaw_rad = rec.turret_yaw_rad;
+            rec.turret_pitch_rad = 30.0_f32.to_radians();
+            rec.prev_turret_pitch_rad = rec.turret_pitch_rad;
+            rec.deploy_progress = 1.0;
+            rec.prev_deploy_progress = 1.0;
+            rec.ext_flags = EXT_FLAG_DEPLOYED;
+            rec.pod_reload_progress = 0.0;
+            rec.prev_pod_reload_progress = 0.0;
+        }
+        let (v_clear, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_clear, "himars_mlrs_quadrant_clear");
+        let txt_clear = decode_rendered_text(&v_clear);
+        assert!(txt_clear.contains("АЗ 090.0°"), "{txt_clear}");
+        assert!(txt_clear.contains("УГ +30.0°"), "{txt_clear}");
+        assert!(txt_clear.contains("СВЕДЕНИЕ 100%"), "{txt_clear}");
+        assert!(!txt_clear.contains("ЗОНА КАБИНЫ"), "{txt_clear}");
+        assert!(!txt_clear.contains("ОПОРЫ [N]"), "{txt_clear}");
+        assert!(!txt_clear.contains("ПОПОЛН."), "{txt_clear}");
+
+        // 2. RU BM-21 Grad: verify 1P MlrsQuadrant + 3P/cab HUD pod resupply bar and tube count (`18/40`).
+        let mut st_grad = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 42,
+                spec_id: "bm21_grad".to_owned(),
+                pod_reload_progress: 0.60,
+                prev_pod_reload_progress: 0.60,
+                per_slot_ammo: vec![18],
+                bustle_ammo_count: 18,
+                rocket_tube_mask: (1u64 << 18) - 1,
+                ..ClientVehicleRecord::default()
+            }),
+            seated_spec: Some(grad_spec),
+            seated_seat_id: "driver_main".to_owned(),
+            first_person_optics: true,
+            view_yaw_deg: 180.0,
+            view_pitch_deg: -25.0,
+            tactical: ExtractedTacticalHud {
+                arty_theme_ru: true,
+                ..ExtractedTacticalHud::default()
+            },
+            ..ExtractedHudState::default()
+        };
+        let (v_grad_1p, _) =
+            build_vehicle_hud_vertices(&st_grad, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_grad_1p, "grad_1p");
+        let txt_grad_1p = decode_rendered_text(&v_grad_1p);
+        assert!(txt_grad_1p.contains("ПОПОЛН. 60%"), "{txt_grad_1p}");
+        assert!(txt_grad_1p.contains("18/40"), "{txt_grad_1p}");
+
+        st_grad.first_person_optics = false;
+        let (v_grad_3p, _) =
+            build_vehicle_hud_vertices(&st_grad, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_grad_3p, "grad_3p");
+        assert!(
+            v_grad_3p.iter().any(|v| v.mode == 14.0),
+            "expected frosted pod resupply bar on 3P/cab vehicle HUD"
+        );
+        let txt_grad_3p = decode_rendered_text(&v_grad_3p);
+        assert!(txt_grad_3p.contains("ПОПОЛН. 60%"), "{txt_grad_3p}");
+        assert!(txt_grad_3p.contains("18/40"), "{txt_grad_3p}");
     }
 }

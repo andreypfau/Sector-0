@@ -11,7 +11,9 @@ use mcrs_minecraft_render::CameraOrigin;
 use sector0_data::vehicle::{SeatRole, VehicleSpec};
 
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState, monotonic_now_ns};
-use crate::vehicle::catalog::{VehicleSpecCatalog, find_optic_for_seat, find_seat};
+use crate::vehicle::catalog::{
+    VehicleSpecCatalog, find_optic_for_seat, find_seat, is_independent_panoramic_optic,
+};
 use crate::vehicle::control::{
     MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_YAW_DEG, VehicleCameraMode, VehicleControlState,
     mc_look_dir, raycast_solid_voxels, vehicle_hull_quat,
@@ -64,12 +66,25 @@ pub fn vehicle_boresight_pose(
     seat_id: &str,
     hunter_killer_active: bool,
 ) -> (DVec3, Vec3, bool) {
+    let fallback_pivot = spec
+        .and_then(|s| {
+            let u = if s.units_per_meter.is_finite() && s.units_per_meter > 0.0 {
+                s.units_per_meter
+            } else {
+                16.0
+            };
+            s.modules
+                .iter()
+                .find(|m| m.id == "turret_drive" && m.parent_bone == s.turret.yaw_bone)
+                .map(|td| Vec3::new(-td.center[0] / u, td.center[1] / u, td.center[2] / u))
+        })
+        .unwrap_or(Vec3::new(0.0, 1.45, -0.1875));
     vehicle_boresight_pose_with_pivot(
         rec,
         spec,
         seat_id,
         hunter_killer_active,
-        Vec3::new(0.0, 1.45, -0.1875),
+        fallback_pivot,
     )
 }
 
@@ -113,6 +128,9 @@ pub fn vehicle_boresight_pose_with_pivot(
             turret_pivot_local + turret_rel_rot * (local_m - turret_pivot_local)
         };
         let pos = hull_pos + (hull_rot * posed_local).as_dvec3();
+        if is_independent_panoramic_optic(optic) {
+            return (pos, gun_rot * Vec3::NEG_Z, false);
+        }
         if is_commander {
             return (pos, turret_rot * Vec3::NEG_Z, false);
         }
@@ -252,10 +270,23 @@ pub fn override_vehicle_camera(
         } else {
             ctrl.gunner_lead_yaw_deg = 0.0;
             ctrl.gunner_lead_pitch_deg = 0.0;
+            let is_panoramic = spec
+                .and_then(|s| find_optic_for_seat(s, &seat_id, ctrl.hunter_killer_active))
+                .is_some_and(is_independent_panoramic_optic);
+            let (min_p, max_p) = if is_panoramic {
+                let max_elev = spec
+                    .map(|s| s.turret.max_pitch_deg)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(78.0)
+                    .clamp(60.0, 82.0);
+                (-max_elev, 20.0)
+            } else {
+                (-60.0, 15.0)
+            };
             (
                 optic_pos,
                 ctrl.view_yaw_deg + shake_yaw * 0.35,
-                (ctrl.view_pitch_deg.clamp(-60.0, 15.0) + shake_pitch * 0.35).clamp(-89.0, 89.0),
+                (ctrl.view_pitch_deg.clamp(min_p, max_p) + shake_pitch * 0.35).clamp(-89.0, 89.0),
                 shake_roll * 0.35,
                 fov,
             )
@@ -428,5 +459,73 @@ mod tests {
         assert!(y.abs() <= 1.5);
         assert!(p.abs() <= 1.9);
         assert!(r.abs() <= 0.03);
+    }
+
+    #[test]
+    fn mlrs_panoramic_optic_is_decoupled_and_uses_real_turret_pivot() {
+        let catalog =
+            VehicleSpecCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        for spec_id in ["bm21_grad", "m142_himars"] {
+            let spec = catalog.get(spec_id).expect("mlrs spec");
+            let pivot = catalog.turret_pivot_local_m(spec_id);
+            assert!(
+                pivot.z > 1.5,
+                "{spec_id} real launcher_turntable pivot must be at rear of chassis, got {pivot:?}"
+            );
+            let rec0 = ClientVehicleRecord {
+                vehicle_id: 1,
+                spec_id: spec_id.to_owned(),
+                pos: [0.0, 64.0, 0.0],
+                turret_yaw_rad: 0.0,
+                prev_turret_yaw_rad: 0.0,
+                state_interp_t: 1.0,
+                ..ClientVehicleRecord::default()
+            };
+            let (pos0, _, coupled0) =
+                vehicle_boresight_pose_with_pivot(&rec0, Some(spec), "driver_main", false, pivot);
+            assert!(
+                !coupled0,
+                "{spec_id} panoramic sight must set boresight_coupled = false"
+            );
+
+            let rec90 = ClientVehicleRecord {
+                turret_yaw_rad: std::f32::consts::FRAC_PI_2,
+                prev_turret_yaw_rad: std::f32::consts::FRAC_PI_2,
+                ..rec0
+            };
+            let (pos90, _, coupled90) =
+                vehicle_boresight_pose_with_pivot(&rec90, Some(spec), "driver_main", false, pivot);
+            assert!(!coupled90);
+            // Rotating 90 deg around real rear pivot keeps optic near the rear turntable Z.
+            let pivot_world = DVec3::new(f64::from(pivot.x), 64.0 + f64::from(pivot.y), f64::from(pivot.z));
+            let r0 = (pos0 - pivot_world).length();
+            let r90 = (pos90 - pivot_world).length();
+            assert!(
+                (r0 - r90).abs() < 1e-4,
+                "{spec_id} optic must orbit real turret pivot cleanly: r0={r0}, r90={r90}"
+            );
+            assert!(
+                (pos90.z - f64::from(pivot.z)).abs() < 1.1,
+                "{spec_id} rotated optic must remain anchored near real rear pivot Z={}, got {}",
+                pivot.z,
+                pos90.z
+            );
+        }
+
+        // Standard MBT gunner optic remains boresight-coupled.
+        let abrams = catalog.get("m1a2_sepv3_abrams").expect("abrams spec");
+        let rec = ClientVehicleRecord {
+            vehicle_id: 2,
+            spec_id: "m1a2_sepv3_abrams".to_owned(),
+            ..ClientVehicleRecord::default()
+        };
+        let (_, _, coupled) = vehicle_boresight_pose_with_pivot(
+            &rec,
+            Some(abrams),
+            "driver_main",
+            false,
+            catalog.turret_pivot_local_m("m1a2_sepv3_abrams"),
+        );
+        assert!(coupled);
     }
 }
