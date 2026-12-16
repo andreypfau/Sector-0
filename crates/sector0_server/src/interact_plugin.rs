@@ -6,8 +6,9 @@ use bevy_ecs::message::{MessageCursor, MessageWriter, Messages};
 use bevy_ecs::query::With;
 use bevy_ecs::resource::Resource;
 use bevy_ecs::schedule::IntoScheduleConfigs;
-use bevy_ecs::system::{Local, Query, Res, ResMut};
+use bevy_ecs::system::{Commands, Local, Query, Res, ResMut, SystemParam};
 use mcrs_minecraft_block::definition::{BlockEntry, Blocks};
+use mcrs_minecraft_core::Direction;
 use mcrs_minecraft_engine_block::{BlockBreakSet, UseItemOnRequest, in_reach};
 use mcrs_minecraft_engine_item::{Selected, Slots};
 use mcrs_minecraft_engine_shared::{BlockActionAck, OutboundPlayerPacket, PacketPayload, to};
@@ -20,15 +21,22 @@ use mcrs_minecraft_engine_world::world::dimension::InDimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::CustomData;
+use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol_game::Hand;
-use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
+use mcrs_minecraft_protocol_game::clientbound::{
+    ClientboundLevelEvent, ClientboundSystemChatPacket,
+};
 use mcrs_minecraft_simulation::BlockUpdateFlags;
+use mcrs_minecraft_text::{RawText, Text};
+use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
 
 use crate::add_dimension_scoped_plugin;
+use crate::equipment_items::EquipmentRequestSource;
 use crate::intel_plugin::TEAM_FRIENDLY;
+use crate::medical_items::refill_canteen_slot;
 use crate::npc_plugin::{AiAcousticBus, AiSoundEvent, AiSoundKind};
 
 const INTERACT_REACH_M: f64 = 6.0;
@@ -796,6 +804,65 @@ fn try_interact_block(
     false
 }
 
+/// Returns `true` when `state_id` is water, a bubble column, a water cauldron, or waterlogged.
+#[must_use]
+pub(crate) fn is_water_source_block(blocks: &Blocks, state_id: BlockStateId) -> bool {
+    if state_id == BlockStateId::AIR {
+        return false;
+    }
+    let Some(entry) = blocks.0.owner(state_id) else {
+        return false;
+    };
+    let path = entry.identifier.path();
+    path == "water"
+        || path == "bubble_column"
+        || path == "water_cauldron"
+        || prop_is_true(entry, state_id, "waterlogged")
+}
+
+fn can_refill_canteen_at(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    block_pos: BlockPos,
+    face: Direction,
+    player_pos: bevy_math::DVec3,
+) -> bool {
+    let n = face.normal();
+    let adjacent = BlockPos::new(block_pos.x + n.x, block_pos.y + n.y, block_pos.z + n.z);
+    if view
+        .block(block_pos)
+        .ok()
+        .is_some_and(|st| is_water_source_block(blocks, st))
+        || view
+            .block(adjacent)
+            .ok()
+            .is_some_and(|st| is_water_source_block(blocks, st))
+    {
+        return true;
+    }
+    if !player_pos.is_finite() {
+        return false;
+    }
+    let px = player_pos.x.floor() as i32;
+    let pz = player_pos.z.floor() as i32;
+    let feet_y = player_pos.y.floor() as i32;
+    let body_y = (player_pos.y + 0.9).floor() as i32;
+    [BlockPos::new(px, feet_y, pz), BlockPos::new(px, body_y, pz)]
+        .into_iter()
+        .any(|p| {
+            view.block(p)
+                .ok()
+                .is_some_and(|st| is_water_source_block(blocks, st))
+        })
+}
+
+#[derive(SystemParam)]
+struct CanteenRefillResources<'w> {
+    table: Option<Res<'w, ItemTable>>,
+    vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
+    fallback_source: Option<Res<'w, EquipmentRequestSource>>,
+}
+
 type InteractPlayerQuery<'w, 's> = Query<
     'w,
     's,
@@ -825,6 +892,8 @@ fn handle_block_interactions(
     mut buttons: ResMut<PendingButtonReleases>,
     mut acoustic_bus: Option<ResMut<AiAcousticBus>>,
     mut door_integrity: Option<ResMut<DoorIntegrityMap>>,
+    refill_res: CanteenRefillResources,
+    mut commands: Commands,
 ) {
     let unread: Vec<UseItemOnRequest> = cursor.read(&requests).copied().collect();
     if unread.is_empty() {
@@ -895,7 +964,7 @@ fn handle_block_interactions(
 
         // Only act on Main hand; swallow secondary Off hand click on interactive blocks so it never double-toggles or places items.
         sound_events.clear();
-        let interacted = if req.hand == Hand::Main {
+        let mut interacted = if req.hand == Hand::Main {
             try_interact_block(
                 &view,
                 blocks,
@@ -915,6 +984,38 @@ fn handle_block_interactions(
                 .and_then(|st| blocks.0.owner(st))
                 .is_some_and(|entry| is_interactive_block_name(entry.identifier.path()))
         };
+
+        // Refill a partially empty or empty `canteen_water` when right-clicking water or standing in water.
+        if !interacted
+            && req.hand == Hand::Main
+            && let Some(slots) = slots
+            && let Some(selected) = selected
+            && selected.0 < 9
+            && can_refill_canteen_at(&view, blocks, req.block_pos, req.face, tf.translation)
+            && refill_canteen_slot(
+                req.entity,
+                u16::from(selected.0),
+                slots,
+                Some(gm),
+                &custom_data_q,
+                refill_res.table.as_deref(),
+                refill_res.vanilla_requests.is_some(),
+                refill_res.fallback_source.as_deref().map(|r| r.0),
+                &mut commands,
+            )
+        {
+            interacted = true;
+            sound_events.push((req.block_pos, LEVEL_EVENT_CLICK_ON));
+            if let Ok(content) = RawText::from_text::<mcrs_minecraft_text::ItemHover>(&Text::from("Canteen refilled (4/4)")) {
+                packets.write(to(
+                    owner.0,
+                    PacketPayload::SystemChat(ClientboundSystemChatPacket {
+                        content,
+                        overlay: true,
+                    }),
+                ));
+            }
+        }
 
         if interacted {
             consumed_any = true;
@@ -1195,5 +1296,166 @@ mod tests {
             lower_pos,
             glam::DVec3::new(10.5, 64.12, 20.95)
         ));
+    }
+
+    #[test]
+    fn water_interact_refills_empty_canteen_to_full_and_leaves_full_canteen_unconsumed() {
+        use crate::equipment_items::replace_slot_stack;
+        use crate::medical_items::{
+            ITEM_ID_CANTEEN_WATER, build_medical_or_provision_stack, read_slot_medical_item,
+        };
+        use bevy_app::Update;
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_item::{ItemAppExt, ItemPlugin};
+        use mcrs_minecraft_engine_registries::{test_corpus, test_item_table};
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::{Dimension, DimensionTypeConfig};
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_minecraft_protocol::VarInt;
+        use mcrs_voxel::{LocalPos, SectionPos};
+
+        let (blocks, _) = test_corpus();
+        let water = blocks.default_state("minecraft:water").unwrap();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let cauldron = blocks.default_state("minecraft:water_cauldron").unwrap();
+        assert!(is_water_source_block(blocks, water));
+        assert!(is_water_source_block(blocks, cauldron));
+        assert!(!is_water_source_block(blocks, stone));
+
+        let mut app = App::new();
+        app.add_plugins(ItemPlugin::default().in_schedule(Update));
+        let source = app
+            .allocate_request_source()
+            .expect("allocate request source");
+        app.insert_resource(EquipmentRequestSource(source));
+        app.insert_resource(test_item_table());
+        app.insert_resource(blocks.clone());
+        app.init_resource::<PendingButtonReleases>();
+        app.add_message::<UseItemOnRequest>();
+        app.add_message::<BlockSetRequest>();
+        app.add_message::<BlockActionAck>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_systems(FixedUpdate, handle_block_interactions);
+        app.finish();
+        app.cleanup();
+
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        states.set(LocalPos::new(5, 1, 5), stone);
+        states.set(LocalPos::new(5, 2, 5), water);
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(states), None, false);
+        let dim = app
+            .world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+
+        let session = PlayerSession(7);
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                PlayerGameMode(GameMode::Survival),
+                InDimension(dim),
+                Transform::from_xyz(5.5, 2.0, 4.2),
+                Slots::new(36),
+                Selected(0),
+            ))
+            .id();
+
+        // Give player an empty 0/4 canteen_water in hotbar slot 0.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let empty =
+                        build_medical_or_provision_stack(ITEM_ID_CANTEEN_WATER, 0, &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((empty, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Right-clicking the riverbed stone under water (face = Up -> adjacent is water) refills 0/4 -> 4/4.
+        app.world_mut().write_message(UseItemOnRequest {
+            entity: player,
+            hand: Hand::Main,
+            block_pos: BlockPos::new(5, 1, 5),
+            face: Direction::Up,
+            cursor: bevy_math::Vec3::new(0.5, 1.0, 0.5),
+            sequence: VarInt(1),
+        });
+        app.world_mut().run_schedule(FixedUpdate);
+        app.update();
+
+        app.world_mut()
+            .run_system_once(move |players: Query<&Slots>, cd: Query<&CustomData>| {
+                let slots = players.get(player).unwrap();
+                assert_eq!(
+                    read_slot_medical_item(slots, 0, &cd),
+                    Some((ITEM_ID_CANTEEN_WATER, 4, 4))
+                );
+            })
+            .unwrap();
+        let acks: Vec<BlockActionAck> = app
+            .world_mut()
+            .resource_mut::<Messages<BlockActionAck>>()
+            .drain()
+            .collect();
+        assert_eq!(acks.len(), 1);
+        assert_eq!(acks[0].sequence, 1);
+        let pkts: Vec<OutboundPlayerPacket> = app
+            .world_mut()
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .drain()
+            .collect();
+        assert!(
+            pkts.iter()
+                .any(|p| matches!(p.data, PacketPayload::SystemChat(ref c) if c.overlay)),
+            "expected actionbar refill feedback toast"
+        );
+
+        // Right-clicking water again with an already-full 4/4 canteen must NOT consume the request.
+        app.world_mut().write_message(UseItemOnRequest {
+            entity: player,
+            hand: Hand::Main,
+            block_pos: BlockPos::new(5, 1, 5),
+            face: Direction::Up,
+            cursor: bevy_math::Vec3::new(0.5, 1.0, 0.5),
+            sequence: VarInt(2),
+        });
+        app.world_mut().run_schedule(FixedUpdate);
+        app.update();
+
+        let acks2: Vec<BlockActionAck> = app
+            .world_mut()
+            .resource_mut::<Messages<BlockActionAck>>()
+            .drain()
+            .collect();
+        assert!(
+            acks2.is_empty(),
+            "already-full canteen must not hijack water interact"
+        );
+        let remaining_reqs: Vec<UseItemOnRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<UseItemOnRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(remaining_reqs.len(), 1);
     }
 }

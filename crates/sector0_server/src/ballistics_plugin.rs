@@ -17,6 +17,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_game_mode::PlayerGameMode;
 use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
@@ -57,13 +58,14 @@ use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
     PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_corpse_ballistic_damage,
-    apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage,
+    apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage, is_invulnerable_gamemode,
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::lod::SpatialNpcRef;
 use crate::npc_plugin::{
-    RagdollNpc, ZONE_BIT_OBLITERATED, angle_of_xz, apply_projectile_hit_to_npc,
-    apply_shrapnel_hit_to_npc_armored, classify_lying_corpse_hit_zone, classify_npc_hit_zone,
-    shell_can_hit_dead_corpse,
+    AiAcousticBus, AiSoundEvent, AiSoundKind, NpcSpatialIndex, RagdollNpc, ZONE_BIT_OBLITERATED,
+    angle_of_xz, apply_projectile_hit_to_npc, apply_shrapnel_hit_to_npc_armored,
+    classify_lying_corpse_hit_zone, classify_npc_hit_zone, shell_can_hit_dead_corpse,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs};
@@ -72,8 +74,9 @@ use crate::vehicle_plugin::{
     compute_vehicle_bones,
 };
 use crate::weapon_plugin::{
-    MATERIAL_CLASS_FLESH, PlayerArmorLoadout, estimate_armor_graze_angle_deg,
-    ray_segment_corpse_obb_hit, s0_yaw_from_mc_yaw_deg,
+    MATERIAL_CLASS_FLESH, PlayerArmorLoadout, PlayerStanceServerState,
+    estimate_armor_graze_angle_deg, ray_segment_corpse_obb_hit, ray_segment_prone_obb_hit,
+    s0_yaw_from_mc_yaw_deg,
 };
 
 const FIXED_TICK_DT_S: f32 = 0.05;
@@ -90,6 +93,7 @@ const BACKBLAST_MAX_KNOCKBACK_MPS: f32 = 9.0;
 const BACKBLAST_MAX_BLOCK_RANGE_M: f32 = 24.0;
 const MAX_GLASS_SHATTERS_PER_PROJ_TICK: usize = 4;
 const GLASS_PENETRATION_VEL_MULT: f64 = 0.94;
+const GLASS_BREAK_AI_SOUND_RANGE_M: f32 = 22.0;
 const LEVEL_EVENT_BLOCK_BREAK: i32 = 2001;
 
 /// Returns `true` when a Minecraft block identifier represents shatterable glass
@@ -99,7 +103,7 @@ pub fn is_shatterable_glass_block(name: &str) -> bool {
     bare.contains("glass")
 }
 
-fn is_shatterable_glass_state(blocks: &Blocks, state_id: BlockStateId) -> bool {
+pub(crate) fn is_shatterable_glass_state(blocks: &Blocks, state_id: BlockStateId) -> bool {
     if state_id == BlockStateId::AIR {
         return false;
     }
@@ -310,15 +314,17 @@ impl Plugin for Sector0BallisticsPlugin {
             sub_app.add_systems(
                 FixedUpdate,
                 (
-                    spawn_projectiles,
-                    spawn_fragment_bursts,
-                    process_backblasts,
-                    step_projectiles,
-                    apply_explosion_jammer_damage,
-                )
-                    .chain()
-                    .in_set(TickSet::Simulate)
-                    .after(crate::vehicle_plugin::step_vehicles),
+                    (spawn_projectiles, spawn_fragment_bursts, process_backblasts)
+                        .chain()
+                        .in_set(TickSet::Simulate)
+                        .after(crate::vehicle_plugin::step_vehicles)
+                        .before(crate::destruct_plugin::process_explosions),
+                    (step_projectiles, apply_explosion_jammer_damage)
+                        .chain()
+                        .in_set(TickSet::Simulate)
+                        .after(crate::destruct_plugin::process_explosions)
+                        .before(crate::destruct_plugin::step_fuel_fire_patches),
+                ),
             );
         });
     }
@@ -722,7 +728,7 @@ fn spawn_projectiles(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_backblasts(
+pub(crate) fn process_backblasts(
     dimension: Single<Entity, With<Dimension>>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
@@ -746,7 +752,7 @@ fn process_backblasts(
     let view = world.get(*dimension);
     let sessions: Vec<PlayerSession> = unseated_players
         .iter()
-        .map(|(_, o, _, _, _)| o.0)
+        .map(|(_, o, ..)| o.0)
         .chain(seated_players.iter().map(|o| o.0))
         .collect();
 
@@ -789,14 +795,20 @@ fn process_backblasts(
             }
         }
 
-        for (p_entity, _, tf, med, _) in &unseated_players {
-            if med.0.life_state == LifeState::Dead {
+        for (p_entity, _, tf, med, _, stance_opt, gm) in &unseated_players {
+            if med.0.life_state == LifeState::Dead || is_invulnerable_gamemode(gm) {
                 continue;
             }
-            let torso_y = if matches!(med.0.life_state, LifeState::Downed { .. }) {
-                0.45
+            let downed = matches!(med.0.life_state, LifeState::Downed { .. });
+            let stance = if downed {
+                PlayerStance::Prone
             } else {
-                1.0
+                stance_opt.map_or(PlayerStance::Standing, |s| s.controller.current)
+            };
+            let torso_y = match stance {
+                PlayerStance::Prone => 0.45,
+                PlayerStance::Crouching => 0.80,
+                PlayerStance::Standing => 1.0,
             };
             let torso = glam::DVec3::new(
                 tf.translation.x,
@@ -822,6 +834,7 @@ fn process_backblasts(
                     blast_dist_m: (torso - bb.origin).length() as f32,
                     impulse: hit.impulse.to_array(),
                     ballistic_wound: None,
+                    shrapnel_rng_unit: None,
                 });
             }
         }
@@ -1155,6 +1168,18 @@ pub(crate) fn ray_segment_capsule_hit(
     Some(tmin)
 }
 
+/// Returns `(height_m, body_radius_m)` for unseated player capsule hitboxes by stance.
+/// Keeps `body_radius <= height / 2` for Prone/Downed so swept shrapnel never bulges above cover.
+pub(crate) fn player_projectile_capsule_dims(stance: PlayerStance, downed: bool) -> (f64, f64) {
+    if downed || stance == PlayerStance::Prone {
+        (0.60, 0.30)
+    } else if stance == PlayerStance::Crouching {
+        (1.40, 0.38)
+    } else {
+        (1.80, 0.38)
+    }
+}
+
 type UnseatedPlayerQuery<'w, 's> = Query<
     'w,
     's,
@@ -1164,6 +1189,8 @@ type UnseatedPlayerQuery<'w, 's> = Query<
         &'static Transform,
         &'static PlayerMedical,
         Option<&'static mut PlayerArmorLoadout>,
+        Option<&'static PlayerStanceServerState>,
+        Option<&'static PlayerGameMode>,
     ),
     (With<Player>, Without<VehicleOccupant>),
 >;
@@ -1173,7 +1200,25 @@ struct CachedVehiclePose {
     id: u32,
     spec_id: String,
     center: glam::DVec3,
-    bones: BoneWorldTransforms,
+    bones: Option<BoneWorldTransforms>,
+}
+
+fn ensure_vehicle_bones(
+    veh: &mut CachedVehiclePose,
+    catalog: &VehicleCatalog,
+    vehicles: &Query<(Entity, &mut Vehicle)>,
+) -> bool {
+    if veh.bones.is_some() {
+        return true;
+    }
+    let Ok((_, v)) = vehicles.get(veh.entity) else {
+        return false;
+    };
+    let (Some(spec), Some(geo)) = (catalog.get(&veh.spec_id), catalog.geo(&veh.spec_id)) else {
+        return false;
+    };
+    veh.bones = Some(compute_vehicle_bones(geo, spec, v));
+    true
 }
 
 pub(crate) fn splitmix64(state: &mut u64) -> u64 {
@@ -1296,7 +1341,7 @@ fn shell_fragment_profile(shell: &ShellDef) -> Option<FragmentProfileDef> {
     }
 }
 
-fn default_fragment_shell(profile: &FragmentProfileDef) -> ShellDef {
+pub(crate) fn default_fragment_shell(profile: &FragmentProfileDef) -> ShellDef {
     ShellDef {
         id: "shrapnel_frag".to_owned(),
         display_name: "Shrapnel Fragment".to_owned(),
@@ -1418,19 +1463,20 @@ pub(crate) fn spawn_fragment_burst_entries(
         0.060
     };
 
+    const COMBAT_BELT_FRAC: f32 = 0.84;
+    let combat_belt_max_sin = 27.0_f32.to_radians().sin();
     for i in 0..count {
         let u = (i as f32 + 0.5 + (next_unit_f32(&mut rng) - 0.5) * 0.35).clamp(0.0, count as f32)
             / (count as f32);
         let sin_elev = if spherical {
             (1.0 - 2.0 * u).clamp(-1.0, 1.0)
-        } else if u < 0.72 {
-            // Ground-burst shrapnel covers ankle-to-head elevation at close range (0.8..4 m),
-            // instead of skimming only below knees.
-            let local = u / 0.72;
-            -0.015 + local * 0.495
+        } else if u < COMBAT_BELT_FRAC {
+            // 84% of ground-burst shrapnel launches into the lethal 0..=27° combat belt.
+            let local = u / COMBAT_BELT_FRAC;
+            local * combat_belt_max_sin
         } else {
-            let local = (u - 0.72) / 0.28;
-            0.48 + local * 0.44
+            let local = (u - COMBAT_BELT_FRAC) / (1.0 - COMBAT_BELT_FRAC);
+            combat_belt_max_sin + local * (0.92 - combat_belt_max_sin)
         };
         let cos_elev = (1.0 - sin_elev * sin_elev).max(0.0).sqrt();
         let phi = phi_base + (i as f32) * GOLDEN_ANGLE + (next_unit_f32(&mut rng) - 0.5) * 0.14;
@@ -1745,6 +1791,8 @@ pub struct BallisticsAuxParams<'w> {
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
     journal: Option<ResMut<'w, SectorRestoreJournalRes>>,
     sets: MessageWriter<'w, BlockSetRequest>,
+    npc_spatial: Option<Res<'w, NpcSpatialIndex>>,
+    acoustic_bus: Option<ResMut<'w, AiAcousticBus>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1757,6 +1805,7 @@ fn commit_pending_glass(
     tick_broken: &mut TickBrokenBlocks,
     mut journal: Option<&mut SectorRestoreJournalRes>,
     map_atlas: Option<&mut MapSurfaceAtlas>,
+    mut acoustic_bus: Option<&mut AiAcousticBus>,
     sets: &mut MessageWriter<BlockSetRequest>,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     sessions: &[PlayerSession],
@@ -1772,6 +1821,15 @@ fn commit_pending_glass(
             continue;
         }
         shattered += 1;
+        if let Some(bus) = acoustic_bus.as_deref_mut() {
+            bus.push_sound(AiSoundEvent {
+                pos: vhit.pos,
+                kind: AiSoundKind::GlassBreak,
+                source_team_id: Some(proj.owner_team_id),
+                source_entity: None,
+                base_range_m: GLASS_BREAK_AI_SOUND_RANGE_M,
+            });
+        }
         let bpos = BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]);
         if let Some(j) = journal.as_deref_mut() {
             j.0.record_block(vhit.voxel, u32::from(old_state.number()));
@@ -1970,19 +2028,26 @@ pub fn step_projectiles(
     let view = world.get(*dimension);
     let sessions: Vec<PlayerSession> = unseated_players
         .iter()
-        .map(|(_, o, _, _, _)| o.0)
+        .map(|(_, o, ..)| o.0)
         .chain(seated_players.iter().map(|(_, o, _)| o.0))
         .collect();
 
-    // Pre-compute BoneWorldTransforms ONCE per vehicle per tick outside the projectile loop.
+    // Collect lightweight vehicle broadphase descriptors once per tick; compute full
+    // BoneWorldTransforms lazily only when a vehicle carries an EW jammer or a projectile
+    // enters its broadphase sphere.
     let mut cached_vehicles: Vec<CachedVehiclePose> = vehicles
         .iter()
         .filter_map(|(veh_entity, v)| {
             let (spec, geo) = (catalog.get(&v.spec_id)?, catalog.geo(&v.spec_id)?);
-            let bones = compute_vehicle_bones(geo, spec, v);
-            if let Some(reg) = aux.ew_jammers.as_deref_mut() {
-                reg.sync_mounted_poses_from_bones(v.id, &bones, v.chassis.yaw_rad);
-            }
+            let bones = if let Some(reg) = aux.ew_jammers.as_deref_mut()
+                && reg.vehicle_has_mounted_jammer(v.id)
+            {
+                let b = compute_vehicle_bones(geo, spec, v);
+                reg.sync_mounted_poses_from_bones(v.id, &b, v.chassis.yaw_rad);
+                Some(b)
+            } else {
+                None
+            };
             Some(CachedVehiclePose {
                 entity: veh_entity,
                 id: v.id,
@@ -1992,6 +2057,13 @@ pub fn step_projectiles(
             })
         })
         .collect();
+
+    let total_npcs = ragdoll_npcs.iter().len();
+    let use_npc_spatial = aux
+        .npc_spatial
+        .as_deref()
+        .is_some_and(|sp| total_npcs > 0 && sp.npc_count() == total_npcs);
+    let mut npc_candidates: Vec<SpatialNpcRef> = Vec::new();
 
     let mut jammer_obbs = aux
         .ew_jammers
@@ -2122,20 +2194,26 @@ pub fn step_projectiles(
             0.0
         };
         let mut posed_surface = None;
-        let mut best_player: Option<(Entity, f64, glam::DVec3, f32, bool)> = None;
-        for (p_entity, owner, tf, med, _) in &unseated_players {
-            if med.0.life_state == LifeState::Dead {
+        let mut best_player: Option<(Entity, f64, glam::DVec3, f32, PlayerStance)> = None;
+        for (p_entity, owner, tf, med, _, stance_opt, gm) in &unseated_players {
+            if med.0.life_state == LifeState::Dead || is_invulnerable_gamemode(gm) {
                 continue;
             }
             let downed = matches!(med.0.life_state, LifeState::Downed { .. });
-            let h = if downed { 0.65 } else { 1.8 };
+            let stance = if downed {
+                PlayerStance::Prone
+            } else {
+                stance_opt.map_or(PlayerStance::Standing, |s| s.controller.current)
+            };
+            let (h, body_r) = player_projectile_capsule_dims(stance, downed);
+            let foot = glam::DVec3::from_array(tf.translation.to_array());
             // Swept-radius fragments require the capsule fallback (skin_contact is zero-radius).
             let contact = crate::medical_plugin::pose::avatar_contact(
                 aux.treatment_bodies
                     .as_deref()
-                    .filter(|_| !downed && !proj.is_fragment),
+                    .filter(|_| !downed && stance != PlayerStance::Prone && !proj.is_fragment),
                 player_network_id(owner.0) as u32,
-                glam::DVec3::from_array(tf.translation.to_array()),
+                foot,
                 proj.state.prev_pos,
                 proj.state.pos,
                 || {
@@ -2146,8 +2224,17 @@ pub fn step_projectiles(
                             seg_len,
                             tf.translation,
                             h,
-                            0.38,
+                            body_r,
                             frag_radius,
+                        )
+                    } else if stance == PlayerStance::Prone && !downed {
+                        let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
+                        ray_segment_prone_obb_hit(
+                            proj.state.prev_pos,
+                            seg_dir,
+                            seg_len,
+                            foot,
+                            s0_yaw,
                         )
                     } else {
                         ray_segment_capsule_hit(
@@ -2156,7 +2243,7 @@ pub fn step_projectiles(
                             seg_len,
                             tf.translation,
                             h,
-                            0.38,
+                            body_r,
                         )
                     }
                 },
@@ -2165,13 +2252,7 @@ pub fn step_projectiles(
                 && best_player.as_ref().is_none_or(|(_, pt, _, _, _)| t < *pt)
             {
                 posed_surface = surface;
-                best_player = Some((
-                    p_entity,
-                    t,
-                    glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
-                    tf.rotation.yaw(),
-                    downed,
-                ));
+                best_player = Some((p_entity, t, foot, tf.rotation.yaw(), stance));
             }
         }
 
@@ -2185,44 +2266,73 @@ pub fn step_projectiles(
             && proj.shell.caliber_mm >= 7.62;
         let can_hit_corpse =
             proj.is_fragment || shell_can_hit_dead_corpse(&proj.shell) || is_veh_mg_corpse_round;
+        let npc_max_dist = best_voxel
+            .as_ref()
+            .map_or(seg_len, |h| h.dist.clamp(0.0, seg_len));
         let mut best_npc: Option<(Entity, f64)> = None;
         let mut apfsds_npc_hits: Vec<(Entity, f64)> = Vec::new();
-        for (n_entity, npc) in &ragdoll_npcs {
-            if npc.is_obliterated() || (npc.is_dead() && !can_hit_corpse) {
-                continue;
-            }
-            let hit_t = if (proj.is_fragment || (is_veh_mg_corpse_round && npc.is_dead()))
-                && !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
-            {
-                ray_segment_corpse_obb_hit(
-                    proj.state.prev_pos,
-                    seg_dir,
-                    seg_len,
-                    npc.pos,
-                    npc.lean_dir_rad,
-                )
-            } else {
-                let (h, r) = npc.capsule_dimensions();
-                let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
-                if proj.is_fragment {
-                    ray_segment_swept_capsule_hit(
+        if total_npcs > 0 {
+            let mut test_npc = |n_entity: Entity, npc: &RagdollNpc| {
+                if npc.is_obliterated() || (npc.is_dead() && !can_hit_corpse) {
+                    return;
+                }
+                let hit_t = if (proj.is_fragment || (is_veh_mg_corpse_round && npc.is_dead()))
+                    && !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
+                {
+                    ray_segment_corpse_obb_hit(
                         proj.state.prev_pos,
                         seg_dir,
-                        seg_len,
-                        foot,
-                        h,
-                        r,
-                        frag_radius,
+                        npc_max_dist,
+                        npc.pos,
+                        npc.lean_dir_rad,
                     )
                 } else {
-                    ray_segment_capsule_hit(proj.state.prev_pos, seg_dir, seg_len, foot, h, r)
+                    let (h, r) = npc.capsule_dimensions();
+                    let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                    if proj.is_fragment {
+                        ray_segment_swept_capsule_hit(
+                            proj.state.prev_pos,
+                            seg_dir,
+                            npc_max_dist,
+                            foot,
+                            h,
+                            r,
+                            frag_radius,
+                        )
+                    } else {
+                        ray_segment_capsule_hit(
+                            proj.state.prev_pos,
+                            seg_dir,
+                            npc_max_dist,
+                            foot,
+                            h,
+                            r,
+                        )
+                    }
+                };
+                if let Some(t) = hit_t {
+                    if is_heavy_apfsds {
+                        apfsds_npc_hits.push((n_entity, t));
+                    } else if best_npc.as_ref().is_none_or(|(_, nt)| t < *nt) {
+                        best_npc = Some((n_entity, t));
+                    }
                 }
             };
-            if let Some(t) = hit_t {
-                if is_heavy_apfsds {
-                    apfsds_npc_hits.push((n_entity, t));
-                } else if best_npc.as_ref().is_none_or(|(_, nt)| t < *nt) {
-                    best_npc = Some((n_entity, t));
+
+            if use_npc_spatial
+                && let Some(sp) = aux.npc_spatial.as_deref()
+            {
+                let npc_mid = proj.state.prev_pos + seg_dir * (npc_max_dist * 0.5);
+                let npc_radius = npc_max_dist * 0.5 * seg_dir.x.hypot(seg_dir.z) + 2.5;
+                sp.query_npcs_within(npc_mid, npc_radius, &mut npc_candidates);
+                for cand in &npc_candidates {
+                    if let Ok((n_entity, npc)) = ragdoll_npcs.get(cand.entity) {
+                        test_npc(n_entity, npc);
+                    }
+                }
+            } else {
+                for (n_entity, npc) in &ragdoll_npcs {
+                    test_npc(n_entity, npc);
                 }
             }
         }
@@ -2295,13 +2405,19 @@ pub fn step_projectiles(
 
             let mut hit_vehicle = false;
             for &(_, veh_idx) in &broadphase_hits {
+                if !ensure_vehicle_bones(&mut cached_vehicles[veh_idx], &catalog, &vehicles) {
+                    continue;
+                }
                 let veh = &cached_vehicles[veh_idx];
+                let Some(bones) = veh.bones.as_ref() else {
+                    continue;
+                };
                 if let Ok((_, mut target)) = vehicles.get_mut(veh.entity)
                     && let Some(spec) = catalog.get(&veh.spec_id)
                     && let Some(fhit) = resolve_fragment_vehicle_hit_with_params(
                         spec,
                         &mut target.damage,
-                        &veh.bones,
+                        bones,
                         proj.state.prev_pos,
                         seg_dir,
                         veh_limit as f32,
@@ -2415,7 +2531,7 @@ pub fn step_projectiles(
                         proj.state.alive = false;
                     }
                 } else if tp <= tc && tp <= tw && tp.is_finite() {
-                    if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_downed)) = best_player {
+                    if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_stance)) = best_player {
                         let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                         let (frag_dmg, rha_pen) = calc_frag_dmg_and_pen(t_hit, &mut rng);
                         let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
@@ -2423,11 +2539,7 @@ pub fn step_projectiles(
                             resolve_anatomical_hit_for_stance(
                                 p_foot.to_array(),
                                 s0_yaw,
-                                if p_downed {
-                                    PlayerStance::Prone
-                                } else {
-                                    PlayerStance::Standing
-                                },
+                                p_stance,
                                 hit_pos.to_array(),
                                 seg_dir.as_vec3().to_array(),
                             )
@@ -2446,7 +2558,7 @@ pub fn step_projectiles(
                             cause: DamageCause::Shrapnel,
                         };
                         let (eff_dmg, cause, wound_params, surface, armor_event) =
-                            if let Ok((_, p_owner, _, _, Some(mut armor))) =
+                            if let Ok((_, p_owner, _, _, Some(mut armor), _, _)) =
                                 unseated_players.get_mut(p_entity)
                             {
                                 let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
@@ -2522,6 +2634,7 @@ pub fn step_projectiles(
                                 blast_dist_m: 100.0,
                                 impulse: (seg_dir.as_vec3() * 1.4 + glam::Vec3::Y * 0.4).to_array(),
                                 ballistic_wound: wound_params,
+                                shrapnel_rng_unit: Some(next_unit_f32(&mut rng)),
                             });
                         }
                         if let Some(a_msg) = armor_event {
@@ -2621,6 +2734,7 @@ pub fn step_projectiles(
                 &mut tick_broken,
                 aux.journal.as_deref_mut(),
                 aux.map_atlas.as_deref_mut(),
+                aux.acoustic_bus.as_deref_mut(),
                 &mut aux.sets,
                 &mut packets,
                 &sessions,
@@ -2634,23 +2748,35 @@ pub fn step_projectiles(
             continue;
         }
 
-        // Primary shell: earliest vehicle hit along swept segment using cached bones + broadphase sphere.
+        // Primary shell: earliest vehicle hit along swept segment using lazy per-tick bones + broadphase sphere.
         let mut best_vehicle: Option<(usize, f64, glam::Vec3)> = None;
         let mut best_deco_only: Option<(usize, sector0_ballistics::DecoCubeHit)> = None;
-        for (veh_idx, veh) in cached_vehicles.iter().enumerate() {
-            if proj.bounces == 0 && veh.id == proj.owner_vehicle_id {
+        for veh_idx in 0..cached_vehicles.len() {
+            if proj.bounces == 0 && cached_vehicles[veh_idx].id == proj.owner_vehicle_id {
                 continue;
             }
-            if segment_hits_vehicle_sphere(proj.state.prev_pos, seg_dir, seg_len, veh.center)
-                .is_none()
+            if segment_hits_vehicle_sphere(
+                proj.state.prev_pos,
+                seg_dir,
+                seg_len,
+                cached_vehicles[veh_idx].center,
+            )
+            .is_none()
             {
                 continue;
             }
+            if !ensure_vehicle_bones(&mut cached_vehicles[veh_idx], &catalog, &vehicles) {
+                continue;
+            }
+            let veh = &cached_vehicles[veh_idx];
+            let Some(bones) = veh.bones.as_ref() else {
+                continue;
+            };
             let Some(spec) = catalog.get(&veh.spec_id) else {
                 continue;
             };
             if let Some((t_enter, normal_world)) =
-                first_vehicle_surface_hit(spec, &veh.bones, proj.state.prev_pos, seg_dir)
+                first_vehicle_surface_hit(spec, bones, proj.state.prev_pos, seg_dir)
                 && f64::from(t_enter) <= seg_len
             {
                 let t = f64::from(t_enter);
@@ -2664,7 +2790,7 @@ pub fn step_projectiles(
                 let deco_hits = trace_deco_cubes(
                     deco_cubes,
                     target_ro.destroyed_deco_mask,
-                    &veh.bones,
+                    bones,
                     proj.state.prev_pos,
                     seg_dir,
                     seg_len as f32,
@@ -2726,6 +2852,7 @@ pub fn step_projectiles(
                     &mut tick_broken,
                     aux.journal.as_deref_mut(),
                     aux.map_atlas.as_deref_mut(),
+                    aux.acoustic_bus.as_deref_mut(),
                     &mut aux.sets,
                     &mut packets,
                     &sessions,
@@ -2738,13 +2865,14 @@ pub fn step_projectiles(
             && f64::from(first_deco.t_enter) <= stop_before + 0.05
         {
             let deco_veh = &cached_vehicles[deco_veh_idx];
-            if let Some(deco_cubes) = catalog.deco_cubes(&deco_veh.spec_id)
+            if let Some(deco_bones) = deco_veh.bones.as_ref()
+                && let Some(deco_cubes) = catalog.deco_cubes(&deco_veh.spec_id)
                 && let Ok((_, mut target)) = vehicles.get_mut(deco_veh.entity)
             {
                 let deco_hits = trace_deco_cubes(
                     deco_cubes,
                     target.destroyed_deco_mask,
-                    &deco_veh.bones,
+                    deco_bones,
                     proj.state.prev_pos,
                     seg_dir,
                     (stop_before + 0.35) as f32,
@@ -2779,6 +2907,7 @@ pub fn step_projectiles(
                             &mut tick_broken,
                             aux.journal.as_deref_mut(),
                             aux.map_atlas.as_deref_mut(),
+                            aux.acoustic_bus.as_deref_mut(),
                             &mut aux.sets,
                             &mut packets,
                             &sessions,
@@ -2861,6 +2990,7 @@ pub fn step_projectiles(
                 &mut tick_broken,
                 aux.journal.as_deref_mut(),
                 aux.map_atlas.as_deref_mut(),
+                aux.acoustic_bus.as_deref_mut(),
                 &mut aux.sets,
                 &mut packets,
                 &sessions,
@@ -2881,16 +3011,19 @@ pub fn step_projectiles(
                     let was_on_fire = target.damage.fuel_fire_active;
                     let was_already_dead = target.damage.knocked_out;
 
-                    if let Some(mut outcome) = resolve_vehicle_hit(
-                        spec,
-                        &mut target.damage,
-                        &cached_vehicles[veh_idx].bones,
-                        &proj.shell,
-                        proj.state.prev_pos,
-                        seg_dir,
-                        impact_speed.max(1.0),
-                        seed,
-                    ) {
+                    let hit_outcome = cached_vehicles[veh_idx].bones.as_ref().and_then(|bones| {
+                        resolve_vehicle_hit(
+                            spec,
+                            &mut target.damage,
+                            bones,
+                            &proj.shell,
+                            proj.state.prev_pos,
+                            seg_dir,
+                            impact_speed.max(1.0),
+                            seed,
+                        )
+                    });
+                    if let Some(mut outcome) = hit_outcome {
                         outcome.xray.target_vehicle_id = target.id;
                         let impact_tnt = external_detonation_tnt_kg(
                             &proj.shell,
@@ -3065,10 +3198,10 @@ pub fn step_projectiles(
                                 &sessions,
                                 seed,
                             );
-                            if let Some(geo) = catalog.geo(&veh_spec_id) {
-                                cached_vehicles[veh_idx]
-                                    .bones
-                                    .remove_bone_subtree(geo, &spec.turret.yaw_bone);
+                            if let Some(geo) = catalog.geo(&veh_spec_id)
+                                && let Some(bones) = cached_vehicles[veh_idx].bones.as_mut()
+                            {
+                                bones.remove_bone_subtree(geo, &spec.turret.yaw_bone);
                             }
                         }
 
@@ -3104,6 +3237,7 @@ pub fn step_projectiles(
                                         },
                                         impulse,
                                         ballistic_wound: None,
+                                        shrapnel_rng_unit: None,
                                     });
                                 }
                             }
@@ -3125,11 +3259,13 @@ pub fn step_projectiles(
                             {
                                 // Localized HE/HEAT blast knocks off nearby exterior decorative parts
                                 // (bustle bars, smoke tubes, louvers) without stripping the opposite side.
-                                if let Some(deco_cubes) = catalog.deco_cubes(&veh_spec_id) {
+                                if let Some(deco_cubes) = catalog.deco_cubes(&veh_spec_id)
+                                    && let Some(bones) = cached_vehicles[veh_idx].bones.as_ref()
+                                {
                                     let blast_deco = collect_blast_deco_bits(
                                         deco_cubes,
                                         target.destroyed_deco_mask,
-                                        &cached_vehicles[veh_idx].bones,
+                                        bones,
                                         entry_world,
                                         1.45,
                                     );
@@ -3313,7 +3449,7 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else if tp <= tw && tp.is_finite() {
-            if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_downed)) = best_player {
+            if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_stance)) = best_player {
                 glass_commit_dist = t_hit;
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                 let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
@@ -3321,11 +3457,7 @@ pub fn step_projectiles(
                     resolve_anatomical_hit_for_stance(
                         p_foot.to_array(),
                         s0_yaw,
-                        if p_downed {
-                            PlayerStance::Prone
-                        } else {
-                            PlayerStance::Standing
-                        },
+                        p_stance,
                         hit_pos.to_array(),
                         seg_dir.as_vec3().to_array(),
                     )
@@ -3344,7 +3476,7 @@ pub fn step_projectiles(
                 let is_ballistic_round = !is_expl && proj.shell.kind != ShellKind::SmokeShell;
 
                 let (eff_dmg, eff_cause, wound_params, ricocheted, armor_ev) = if is_ballistic_round
-                    && let Ok((_, p_owner, _, _, Some(mut armor))) =
+                    && let Ok((_, p_owner, _, _, Some(mut armor), _, _)) =
                         unseated_players.get_mut(p_entity)
                 {
                     let veh_pen = if proj.shell.caliber_mm >= 20.0 {
@@ -3435,6 +3567,7 @@ pub fn step_projectiles(
                         blast_dist_m: 0.5,
                         impulse: (seg_dir.as_vec3() * 3.5 + glam::Vec3::Y * 1.5).to_array(),
                         ballistic_wound: wound_params,
+                        shrapnel_rng_unit: None,
                     });
                 }
                 if let Some(a_msg) = armor_ev {
@@ -3709,6 +3842,7 @@ pub fn step_projectiles(
             &mut tick_broken,
             aux.journal.as_deref_mut(),
             aux.map_atlas.as_deref_mut(),
+            aux.acoustic_bus.as_deref_mut(),
             &mut aux.sets,
             &mut packets,
             &sessions,
@@ -4515,6 +4649,227 @@ mod tests {
         assert!(
             pool.iter().all(|f| f.state.age_s < 1.0),
             "oldest fragments (age_s=1.0) must be completely evicted when newer bursts overflow 384"
+        );
+    }
+
+    #[test]
+    fn stance_gamemode_shrapnel_rng_glass_break_and_npc_spatial_index() {
+        use bevy_ecs::message::Messages;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_minecraft_game_mode::GameMode;
+        use mcrs_voxel::{LocalPos, SectionPos};
+
+        // 1) Stance capsule dimensions prevent prone players behind 1-block cover from being hit in thin air.
+        assert_eq!(player_projectile_capsule_dims(PlayerStance::Standing, false), (1.80, 0.38));
+        assert_eq!(player_projectile_capsule_dims(PlayerStance::Crouching, false), (1.40, 0.38));
+        assert_eq!(player_projectile_capsule_dims(PlayerStance::Prone, false), (0.60, 0.30));
+        assert_eq!(player_projectile_capsule_dims(PlayerStance::Standing, true), (0.60, 0.30));
+
+        let foot = bevy_math::DVec3::new(0.0, 1.0, 0.0);
+        let (ph, pr) = player_projectile_capsule_dims(PlayerStance::Prone, false);
+        assert!(
+            ray_segment_swept_capsule_hit(
+                DVec3::new(0.0, 2.05, 5.0),
+                DVec3::NEG_Z,
+                10.0,
+                foot,
+                ph,
+                pr,
+                0.06,
+            )
+            .is_none(),
+            "horizontal shrapnel above a 1-block wall (rel_y=1.05) must miss a Prone player"
+        );
+        let (ch, cr) = player_projectile_capsule_dims(PlayerStance::Crouching, false);
+        assert!(
+            ray_segment_swept_capsule_hit(
+                DVec3::new(0.0, 2.05, 5.0),
+                DVec3::NEG_Z,
+                10.0,
+                foot,
+                ch,
+                cr,
+                0.06,
+            )
+            .is_some(),
+            "rel_y=1.05 must still hit a Crouching player"
+        );
+
+        // 2) Full step_projectiles ECS check: Creative skipped, Prone missed above cover,
+        //    Survival receives distinct per-fragment shrapnel_rng_unit, GlassBreak pushed to
+        //    AiAcousticBus, and NpcSpatialIndex narrows NPC hits cleanly.
+        let (blocks, _) = test_corpus();
+        let glass = blocks.default_state("minecraft:glass").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        states.set(LocalPos::new(3, 2, 12), glass);
+
+        let mut app = App::new();
+        let spos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(spos, section);
+        index.land(spos, section, ChunkBlocks::new(states), None, false);
+        app.world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)));
+        app.insert_resource(blocks.clone());
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<TickBrokenBlocks>();
+        app.init_resource::<NextIds>();
+        app.init_resource::<ActiveProjectiles>();
+        app.init_resource::<AiAcousticBus>();
+        app.init_resource::<NpcSpatialIndex>();
+        app.add_message::<ExplosionRequest>();
+        app.add_message::<PlayerMedicalDamageEvent>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_message::<BlastWaveNotification>();
+        app.add_message::<BlockSetRequest>();
+        app.add_systems(FixedUpdate, step_projectiles);
+
+        let creative_p = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(PlayerSession(1)),
+                Transform::from_translation(bevy_math::DVec3::new(5.0, 1.0, 5.0)),
+                PlayerMedical::default(),
+                PlayerStanceServerState::default(),
+                PlayerGameMode(GameMode::Creative),
+            ))
+            .id();
+
+        let mut prone_stance = PlayerStanceServerState::default();
+        prone_stance.controller.current = PlayerStance::Prone;
+        let prone_p = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(PlayerSession(2)),
+                Transform::from_translation(bevy_math::DVec3::new(5.0, 1.0, 7.0)),
+                PlayerMedical::default(),
+                prone_stance,
+                PlayerGameMode(GameMode::Survival),
+            ))
+            .id();
+
+        let survival_p = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(PlayerSession(3)),
+                Transform::from_translation(bevy_math::DVec3::new(5.0, 1.0, 9.0)),
+                PlayerMedical::default(),
+                PlayerStanceServerState::default(),
+                PlayerGameMode(GameMode::Survival),
+            ))
+            .id();
+
+        let npc_pos = DVec3::new(8.0, 1.0, 14.0);
+        let npc_ent = app
+            .world_mut()
+            .spawn(RagdollNpc::new(77, npc_pos, 0.0))
+            .id();
+        app.world_mut()
+            .resource_mut::<NpcSpatialIndex>()
+            .clear_and_rebuild_npcs([SpatialNpcRef {
+                entity: npc_ent,
+                npc_id: 77,
+                team_id: crate::intel_plugin::TEAM_ENEMY,
+                pos: npc_pos,
+                alive: true,
+                alerted: false,
+                crouching: false,
+                speed_mps: 0.0,
+                shared_target: None,
+            }]);
+
+        let frag_profile = FragmentProfileDef {
+            ground_count: 1,
+            airburst_count: 1,
+            speed_min_mps: 800.0,
+            speed_max_mps: 800.0,
+            drag_min_inv_m: 0.0,
+            drag_max_inv_m: 0.0,
+            hitbox_radius_m: 0.06,
+            mass_min_g: 8.0,
+            mass_max_g: 8.0,
+            rha_pen_min_mm: 6.0,
+            rha_pen_max_mm: 6.0,
+        };
+        let frag_shell = default_fragment_shell(&frag_profile);
+        let make_frag = |id: u32, origin: DVec3, vel: DVec3, seed: u64| ActiveProjectile {
+            id,
+            owner_vehicle_id: 0,
+            owner_team_id: TEAM_FRIENDLY,
+            shooter_player: None,
+            shell: frag_shell.clone(),
+            state: ProjectileState::new(origin, vel, 0.0),
+            seed,
+            bounces: 0,
+            is_fragment: true,
+            ignore_vehicle_id: None,
+            max_age_s: FRAGMENT_MAX_AGE_S,
+            fragment_meta: Some(FragmentMeta {
+                hitbox_radius_m: 0.06,
+                mass_g: 8.0,
+                initial_speed_mps: 800.0,
+                rha_pen_mm: 6.0,
+            }),
+        };
+
+        app.world_mut().resource_mut::<ActiveProjectiles>().0 = vec![
+            // Aimed straight through Creative player chest (must skip).
+            make_frag(1, DVec3::new(1.0, 2.0, 5.0), DVec3::new(800.0, 0.0, 0.0), 101),
+            // Aimed at rel_y=1.05 above Prone player (must miss in thin air).
+            make_frag(2, DVec3::new(1.0, 2.05, 7.0), DVec3::new(800.0, 0.0, 0.0), 102),
+            // Two distinct fragments aimed into Survival player (distinct shrapnel_rng_unit).
+            make_frag(3, DVec3::new(1.0, 2.0, 9.0), DVec3::new(800.0, 0.0, 0.0), 103),
+            make_frag(4, DVec3::new(1.0, 1.9, 9.0), DVec3::new(800.0, 0.0, 0.0), 204),
+            // Aimed through glass block at [3, 2, 12] (must push AiSoundKind::GlassBreak).
+            make_frag(5, DVec3::new(1.0, 2.5, 12.5), DVec3::new(800.0, 0.0, 0.0), 305),
+            // Aimed at spatial-indexed NPC at (8.0, 1.0, 14.0).
+            make_frag(6, DVec3::new(1.0, 2.0, 14.0), DVec3::new(800.0, 0.0, 0.0), 406),
+        ];
+
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let med_events: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert!(
+            med_events.iter().all(|e| e.player != creative_p),
+            "Creative player must never receive shrapnel damage"
+        );
+        assert!(
+            med_events.iter().all(|e| e.player != prone_p),
+            "Prone player behind 1-block height must not be hit at rel_y=1.05"
+        );
+        let surv_rngs: Vec<f32> = med_events
+            .iter()
+            .filter(|e| e.player == survival_p)
+            .map(|e| e.shrapnel_rng_unit.expect("shrapnel hit must carry shrapnel_rng_unit"))
+            .collect();
+        assert_eq!(surv_rngs.len(), 2, "Survival player must receive both shrapnel hits");
+        assert!(surv_rngs.iter().all(|r| (0.0..1.0).contains(r)));
+        assert!(
+            (surv_rngs[0] - surv_rngs[1]).abs() > 1e-6,
+            "distinct fragments must produce distinct shrapnel_rng_unit rolls: {surv_rngs:?}"
+        );
+
+        let bus = app.world().resource::<AiAcousticBus>();
+        assert!(
+            bus.sounds.iter().any(|s| s.kind == AiSoundKind::GlassBreak),
+            "shrapnel shattering glass must push AiSoundKind::GlassBreak onto AiAcousticBus"
+        );
+
+        let npc = app.world().get::<RagdollNpc>(npc_ent).unwrap();
+        assert!(
+            npc.medical.total_hp() < 440.0,
+            "spatial-indexed NPC must be hit by shrapnel"
         );
     }
 }

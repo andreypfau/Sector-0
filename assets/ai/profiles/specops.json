@@ -17,8 +17,8 @@
     "vision_range_m": 56.0,
     "fov_unalerted_cos": 0.36,
     "fov_alerted_cos": -0.35,
-    "reaction_min_s": 0.20,
-    "reaction_max_s": 0.32,
+    "reaction_min_s": 0.32,
+    "reaction_max_s": 0.48,
     "has_nvg": true,
     "hearing_mult": 1.18,
     "memory_s": 24.0
@@ -30,7 +30,8 @@
     "burst_pause_min_s": 0.38,
     "burst_pause_max_s": 0.78,
     "suppressed_weapon": true,
-    "target_lead_skill": 0.85
+    "target_lead_skill": 0.85,
+    "aim_settle_s": 0.20
   },
   "medkit": {
     "bandages": 2,
@@ -50,6 +51,7 @@
     {
       "armor": "heavy",
       "weapon": "m4a1",
+      "ammo": "556_m995",
       "sidearm": "glock17",
       "role": "flanker",
       "weight": 45
@@ -57,6 +59,7 @@
     {
       "armor": "heavy",
       "weapon": "m4a1",
+      "ammo": "556_m995",
       "sidearm": "glock17",
       "role": "assault",
       "weight": 25
@@ -64,6 +67,7 @@
     {
       "armor": "medium",
       "weapon": "m4a1",
+      "ammo": "556_m995",
       "sidearm": "glock17",
       "role": "suppressor",
       "weight": 15
@@ -71,6 +75,7 @@
     {
       "armor": "medium",
       "weapon": "awm",
+      "ammo": "338_ap",
       "sidearm": "glock17",
       "role": "marksman",
       "weight": 15

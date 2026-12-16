@@ -65,6 +65,13 @@ const SCAN_CARRIER_HALF_WINDOW_KHZ: u32 = 50;
 const NEARBY_CAB_RANGE_M: f64 = 16.0;
 const NEARBY_PEER_RANGE_M: f64 = 48.0;
 const RECENT_UDP_TX_WINDOW: Duration = Duration::from_millis(180);
+const RADIO_BAND_HALF_WIDTH_KHZ: u32 = 240;
+const RADIO_OCCLUSION_MAX_DIST_M: f64 = 1_250.0;
+const RADIO_OCCLUSION_MAX_DIST_SQ: f64 = RADIO_OCCLUSION_MAX_DIST_M * RADIO_OCCLUSION_MAX_DIST_M;
+/// Staggered link occlusion refresh cadence (~2.5 Hz at 20 TPS; invalidated immediately on > 2 m move).
+const RADIO_OCC_REFRESH_TICKS: u32 = 8;
+const RADIO_OCC_MOVE_INVALIDATE_SQ: f64 = 2.0 * 2.0;
+const RADIO_OCC_CACHE_TTL_TICKS: u32 = 40;
 
 const SCAN_STATE_STEPPING: u8 = 0;
 const SCAN_STATE_LOCKED: u8 = 1;
@@ -129,11 +136,21 @@ pub struct TestTxBeacon {
     pub pos: DVec3,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedPairOcclusion {
+    src_pos: DVec3,
+    dst_pos: DVec3,
+    solid_voxels: u32,
+    last_tick: u32,
+}
+
 #[derive(Resource, Debug, Default)]
 pub struct RadioServerState {
     players: HashMap<Entity, PlayerRadioState>,
     vehicle_radios: HashMap<u32, VehicleCabRadioState>,
     test_tx_beacons: HashMap<u32, TestTxBeacon>,
+    pair_occ_cache: HashMap<(RadioSourceKey, RadioSinkPosKey), CachedPairOcclusion>,
+    sim_tick: u32,
     spectrum_accum_s: f32,
     udp_handle: Option<RadioUdpHandle>,
 }
@@ -691,8 +708,11 @@ fn step_radio_simulation(
     mut sim: RadioSimWorld<'_, '_>,
 ) {
     if players.is_empty() && state.players.is_empty() && state.vehicle_radios.is_empty() {
+        state.pair_occ_cache.clear();
         return;
     }
+    state.sim_tick = state.sim_tick.wrapping_add(1);
+    let sim_tick = state.sim_tick;
     let view = sim.world_view.get(*sim.dimension);
     let blocks = sim.blocks.as_deref();
     let tick_broken = &sim.tick_broken.0;
@@ -1356,21 +1376,42 @@ fn step_radio_simulation(
         let mut pair_solid_voxels: HashMap<(RadioSourceKey, RadioSinkPosKey), u32> = HashMap::new();
         for vc in &voice_carriers {
             for p in &snap_players {
-                if p.pos.distance(vc.pos) <= 1_250.0 {
-                    let hits = occ_ray(vc.pos, p.pos, 16);
-                    pair_solid_voxels
-                        .insert((vc.source_key, RadioSinkPosKey::Player(p.net_id)), hits);
+                if !should_trace_player_radio_pair(vc, p) {
+                    continue;
                 }
+                let key = (vc.source_key, RadioSinkPosKey::Player(p.net_id));
+                let hits = resolve_cached_pair_occlusion(
+                    &mut state.pair_occ_cache,
+                    key,
+                    vc.pos,
+                    p.pos,
+                    sim_tick,
+                    |a, b| occ_ray(a, b, 16),
+                );
+                pair_solid_voxels.insert(key, hits);
             }
             for cab in &snap_cabs {
-                if cab.pos.distance(vc.pos) <= 1_250.0 {
-                    let hits = occ_ray(vc.pos, cab.pos, 16);
-                    pair_solid_voxels.insert(
-                        (vc.source_key, RadioSinkPosKey::Vehicle(cab.vehicle_id)),
-                        hits,
-                    );
+                if !should_trace_cab_radio_pair(vc, cab) {
+                    continue;
                 }
+                let key = (vc.source_key, RadioSinkPosKey::Vehicle(cab.vehicle_id));
+                let hits = resolve_cached_pair_occlusion(
+                    &mut state.pair_occ_cache,
+                    key,
+                    vc.pos,
+                    cab.pos,
+                    sim_tick,
+                    |a, b| occ_ray(a, b, 16),
+                );
+                pair_solid_voxels.insert(key, hits);
             }
+        }
+        if voice_carriers.is_empty() {
+            state.pair_occ_cache.clear();
+        } else {
+            state.pair_occ_cache.retain(|_, entry| {
+                sim_tick.wrapping_sub(entry.last_tick) <= RADIO_OCC_CACHE_TTL_TICKS
+            });
         }
 
         if let Some(handle) = state.udp_handle.as_ref() {
@@ -1382,6 +1423,81 @@ fn step_radio_simulation(
             });
         }
     }
+}
+
+fn should_trace_player_radio_pair(vc: &VoiceCarrier, p: &PlayerRoutingSnapshot) -> bool {
+    if vc.owner_entity == Some(p.entity) {
+        return false;
+    }
+    if !p.handheld_present
+        || !p.handheld_power
+        || (!p.can_receive && !(p.alive && p.handheld_vol > 0.35))
+    {
+        return false;
+    }
+    if p.handheld_freq_khz.abs_diff(vc.freq_khz) > RADIO_BAND_HALF_WIDTH_KHZ {
+        return false;
+    }
+    vc.pos.is_finite()
+        && p.pos.is_finite()
+        && p.pos.distance_squared(vc.pos) <= RADIO_OCCLUSION_MAX_DIST_SQ
+}
+
+fn should_trace_cab_radio_pair(vc: &VoiceCarrier, cab: &VehicleCabRoutingSnapshot) -> bool {
+    if cab.freq_khz.abs_diff(vc.freq_khz) > RADIO_BAND_HALF_WIDTH_KHZ {
+        return false;
+    }
+    vc.pos.is_finite()
+        && cab.pos.is_finite()
+        && cab.pos.distance_squared(vc.pos) <= RADIO_OCCLUSION_MAX_DIST_SQ
+}
+
+fn radio_pair_stagger(key: (RadioSourceKey, RadioSinkPosKey)) -> u32 {
+    let a = match key.0 {
+        RadioSourceKey::Player(id) => id.wrapping_mul(0x9E37_79B9) ^ 0x1357_9BDF,
+        RadioSourceKey::Beacon(freq) => freq.wrapping_mul(0x85EB_CA6B) ^ 0x2468_ACE0,
+    };
+    let b = match key.1 {
+        RadioSinkPosKey::Player(id) => id.wrapping_mul(0xC2B2_AE35),
+        RadioSinkPosKey::Vehicle(id) => id.wrapping_mul(0x27D4_EB2F) ^ 0x5555_AAAA,
+    };
+    let mut h = a ^ b.rotate_left(13);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h % RADIO_OCC_REFRESH_TICKS
+}
+
+fn resolve_cached_pair_occlusion(
+    cache: &mut HashMap<(RadioSourceKey, RadioSinkPosKey), CachedPairOcclusion>,
+    key: (RadioSourceKey, RadioSinkPosKey),
+    src_pos: DVec3,
+    dst_pos: DVec3,
+    sim_tick: u32,
+    trace_fn: impl FnOnce(DVec3, DVec3) -> u32,
+) -> u32 {
+    if let Some(entry) = cache.get(&key) {
+        let moved = entry.src_pos.distance_squared(src_pos) > RADIO_OCC_MOVE_INVALIDATE_SQ
+            || entry.dst_pos.distance_squared(dst_pos) > RADIO_OCC_MOVE_INVALIDATE_SQ;
+        let age = sim_tick.wrapping_sub(entry.last_tick);
+        let stagger = radio_pair_stagger(key);
+        let periodic_due = age >= RADIO_OCC_REFRESH_TICKS
+            || (age >= 1 && sim_tick.wrapping_add(stagger).is_multiple_of(RADIO_OCC_REFRESH_TICKS));
+        if !moved && !periodic_due {
+            return entry.solid_voxels;
+        }
+    }
+    let hits = trace_fn(src_pos, dst_pos);
+    cache.insert(
+        key,
+        CachedPairOcclusion {
+            src_pos,
+            dst_pos,
+            solid_voxels: hits,
+            last_tick: sim_tick,
+        },
+    );
+    hits
 }
 
 fn next_scan_freq_khz(freq_khz: u32) -> u32 {
@@ -1507,6 +1623,9 @@ fn build_spectrum_snapshot(
 
     for vc in voice_carriers {
         if self_entity.is_some() && vc.owner_entity == self_entity {
+            continue;
+        }
+        if !include_peaks && rx_freq_khz.abs_diff(vc.freq_khz) > RADIO_BAND_HALF_WIDTH_KHZ {
             continue;
         }
         let solid =
@@ -1823,5 +1942,102 @@ mod tests {
         }
         drop(second);
         wait_for(1);
+    }
+
+    #[test]
+    fn pair_filter_skips_off_missing_and_out_of_band_radios_before_raycast() {
+        let tx_entity = Entity::from_raw_u32(10).unwrap();
+        let rx_entity = Entity::from_raw_u32(11).unwrap();
+        let vc = VoiceCarrier {
+            source_key: RadioSourceKey::Player(10),
+            owner_entity: Some(tx_entity),
+            freq_khz: 47_300,
+            pos: DVec3::new(0.0, 1.5, 0.0),
+            enclosure_mult: 1.0,
+            j_tx: 0.0,
+        };
+        let make_rx = |entity, present, power, freq_khz, x| PlayerRoutingSnapshot {
+            entity,
+            net_id: 11,
+            session_token: 1,
+            stream_id: 100,
+            pos: DVec3::new(x, 1.5, 0.0),
+            alive: true,
+            can_receive: true,
+            handheld_present: present,
+            handheld_power: power,
+            handheld_freq_khz: freq_khz,
+            handheld_vol: 0.8,
+            handheld_squelch: true,
+            ptt_active: false,
+            enclosure_mult: 1.0,
+            seated_vehicle_id: None,
+            overhead_voxels: 0,
+            j_rx_handheld: 0.0,
+            j_tx: 0.0,
+        };
+
+        assert!(!should_trace_player_radio_pair(&vc, &make_rx(tx_entity, true, true, 47_300, 0.0)));
+        assert!(!should_trace_player_radio_pair(&vc, &make_rx(rx_entity, false, true, 47_300, 100.0)));
+        assert!(!should_trace_player_radio_pair(&vc, &make_rx(rx_entity, true, false, 47_300, 100.0)));
+        assert!(!should_trace_player_radio_pair(&vc, &make_rx(rx_entity, true, true, 47_600, 100.0)));
+        assert!(!should_trace_player_radio_pair(&vc, &make_rx(rx_entity, true, true, 47_300, 1_300.0)));
+        assert!(should_trace_player_radio_pair(&vc, &make_rx(rx_entity, true, true, 47_540, 1_200.0)));
+
+        let cab_far_freq = VehicleCabRoutingSnapshot {
+            vehicle_id: 1,
+            pos: DVec3::new(200.0, 1.5, 0.0),
+            freq_khz: 48_000,
+            vol: 0.8,
+            overhead_voxels: 0,
+            j_rx: 0.0,
+        };
+        assert!(!should_trace_cab_radio_pair(&vc, &cab_far_freq));
+        let cab_in_band = VehicleCabRoutingSnapshot {
+            freq_khz: 47_400,
+            ..cab_far_freq
+        };
+        assert!(should_trace_cab_radio_pair(&vc, &cab_in_band));
+    }
+
+    #[test]
+    fn pair_occlusion_cache_throttles_and_invalidates_on_movement() {
+        let mut cache: HashMap<(RadioSourceKey, RadioSinkPosKey), CachedPairOcclusion> =
+            HashMap::new();
+        let key = (RadioSourceKey::Player(1), RadioSinkPosKey::Player(2));
+        let src = DVec3::new(0.0, 1.5, 0.0);
+        let mut dst = DVec3::new(100.0, 1.5, 0.0);
+        let mut rays = 0_u32;
+
+        // First call traces once and caches.
+        let hits0 = resolve_cached_pair_occlusion(&mut cache, key, src, dst, 1, |_, _| {
+            rays += 1;
+            3
+        });
+        assert_eq!(hits0, 3);
+        assert_eq!(rays, 1);
+
+        // Over 16 ticks (~0.8 s) with stationary endpoints, throttled to ~2.5 Hz (<= 3 rays, far below 16).
+        for tick in 2..=17_u32 {
+            let h = resolve_cached_pair_occlusion(&mut cache, key, src, dst, tick, |_, _| {
+                rays += 1;
+                3
+            });
+            assert_eq!(h, 3);
+        }
+        assert!(
+            rays <= 4,
+            "expected throttled occlusion rays (<= 4 over 17 ticks), got {rays}"
+        );
+
+        // Moving endpoint by > 2.0 m invalidates cache immediately on the very next tick.
+        let rays_before_move = rays;
+        dst.x += 2.5;
+        let hits_moved = resolve_cached_pair_occlusion(&mut cache, key, src, dst, 18, |_, _| {
+            rays += 1;
+            7
+        });
+        assert_eq!(hits_moved, 7);
+        assert_eq!(rays, rays_before_move + 1);
     }
 }

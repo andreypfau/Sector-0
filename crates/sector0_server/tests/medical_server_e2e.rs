@@ -563,6 +563,7 @@ fn inbound_session_and_commit_heals_bleed_consumes_item_and_emits_detailed_state
         blast_dist_m: 10.0,
         impulse: [0.0; 3],
         ballistic_wound: None,
+        shrapnel_rng_unit: None,
     });
     server.ticks_all(2);
 
@@ -664,6 +665,7 @@ fn medic_moving_beyond_2_5m_or_disconnecting_cancels_session_and_releases_lock()
         blast_dist_m: 10.0,
         impulse: [0.0; 3],
         ballistic_wound: None,
+        shrapnel_rng_unit: None,
     });
     server.ticks_all(2);
 
@@ -801,6 +803,7 @@ fn enclosed_vehicle_fire_or_knockout_cancels_active_medical_session() {
         blast_dist_m: 10.0,
         impulse: [0.0; 3],
         ballistic_wound: None,
+        shrapnel_rng_unit: None,
     });
     server.ticks_all(2);
 
@@ -861,6 +864,7 @@ fn respawn_after_3s_resets_medical_and_postmortem_corpse_crush_leaves_live_playe
         blast_dist_m: 20.0,
         impulse: [1.0, 0.5, 0.0],
         ballistic_wound: None,
+        shrapnel_rng_unit: None,
     });
     server.ticks_all(2);
 

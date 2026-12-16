@@ -85,6 +85,8 @@ pub struct ThrownEwJammer {
     pub mode: EwJamMode,
     pub center_freq_khz: u32,
     pub active: bool,
+    pub battery_s: f32,
+    pub hp: f32,
     pub age_s: f32,
 }
 
@@ -202,6 +204,7 @@ struct CarriedConfig {
     mode: EwJamMode,
     center_freq_khz: u32,
     battery_s: f32,
+    hp: f32,
 }
 
 impl Default for CarriedConfig {
@@ -210,7 +213,26 @@ impl Default for CarriedConfig {
             mode: EwJamMode::UavOnly,
             center_freq_khz: EW_DEFAULT_FREQ_KHZ,
             battery_s: EW_CARRIED_BATTERY_S,
+            hp: EW_JAMMER_MAX_HP,
         }
+    }
+}
+
+#[inline]
+fn sanitize_battery_s(v: f32, max_s: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, max_s)
+    } else {
+        max_s
+    }
+}
+
+#[inline]
+fn sanitize_hp(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.1, EW_JAMMER_MAX_HP)
+    } else {
+        EW_JAMMER_MAX_HP
     }
 }
 
@@ -485,6 +507,18 @@ impl EwJammerRegistry {
         (active, self.jammers.len())
     }
 
+    pub fn prune_offline_owners(&mut self, live_owners: &HashSet<Entity>) {
+        self.carried_configs
+            .retain(|owner, _| live_owners.contains(owner));
+        let before = self.jammers.len();
+        self.jammers.retain(|j| {
+            j.placement != PlacementMode::Carried || live_owners.contains(&j.owner_entity)
+        });
+        if self.jammers.len() != before {
+            self.dirty = true;
+        }
+    }
+
     fn ensure_carried_mut(
         &mut self,
         player: Entity,
@@ -522,9 +556,9 @@ impl EwJammerRegistry {
             attach_bone: String::new(),
             attach_local_pos: [0.0; 3],
             attach_local_normal: [0.0, 1.0, 0.0],
-            battery_s: cfg.battery_s,
+            battery_s: sanitize_battery_s(cfg.battery_s, EW_CARRIED_BATTERY_S),
             using_generator: false,
-            hp: EW_JAMMER_MAX_HP,
+            hp: sanitize_hp(cfg.hp),
             just_destroyed: false,
             destroyed_sync_sent: false,
         });
@@ -1024,6 +1058,7 @@ fn handle_ew_config(
             mode,
             center_freq_khz: freq,
             battery_s: rec.battery_s,
+            hp: sanitize_hp(rec.hp),
         };
         registry.carried_configs.insert(player, cfg);
         registry.dirty = true;
@@ -1171,7 +1206,7 @@ fn handle_ew_mount_action(
             ) {
                 return;
             }
-            let (mode, freq, active) = take_carried_jammer_state(registry, player);
+            let (cfg, active) = take_carried_jammer_state(registry, player);
             deploy_vehicle_mounted_jammer(
                 registry,
                 vehicles,
@@ -1180,9 +1215,11 @@ fn handle_ew_mount_action(
                 TEAM_FRIENDLY,
                 hit,
                 look_dir_to_yaw(look),
-                mode,
-                freq,
+                cfg.mode,
+                cfg.center_freq_khz,
                 active,
+                cfg.battery_s,
+                cfg.hp,
             );
         }
         ACTION_PLACE_GROUND => {
@@ -1222,7 +1259,7 @@ fn handle_ew_mount_action(
             ) {
                 return;
             }
-            let (mode, freq, active) = take_carried_jammer_state(registry, player);
+            let (cfg, active) = take_carried_jammer_state(registry, player);
             deploy_ground_jammer(
                 registry,
                 player,
@@ -1231,9 +1268,11 @@ fn handle_ew_mount_action(
                 hit.pos,
                 look_dir_to_yaw(look),
                 hit.normal.normalize_or(Vec3::Y),
-                mode,
-                freq,
+                cfg.mode,
+                cfg.center_freq_khz,
                 active,
+                cfg.battery_s,
+                cfg.hp,
             );
         }
         ACTION_PICK_UP => {
@@ -1249,6 +1288,7 @@ fn handle_ew_mount_action(
                     j.jammer_id == msg.target_jammer_id
                         && j.placement != PlacementMode::Carried
                         && !j.just_destroyed
+                        && j.hp > 0.0
                         && j.obb_center().distance(eye).min(j.pos.distance(eye))
                             <= pickup_reach(j.placement)
                 })
@@ -1258,7 +1298,9 @@ fn handle_ew_mount_action(
                     .jammers
                     .iter()
                     .enumerate()
-                    .filter(|(_, j)| j.placement != PlacementMode::Carried && !j.just_destroyed)
+                    .filter(|(_, j)| {
+                        j.placement != PlacementMode::Carried && !j.just_destroyed && j.hp > 0.0
+                    })
                     .filter_map(|(idx, j)| {
                         ray_hit_jammer_obb(&j.obb(), eye, ray_dir, pickup_reach(j.placement))
                             .map(|(t, _)| (idx, t))
@@ -1302,12 +1344,14 @@ fn handle_ew_mount_action(
             {
                 v.ew_jammer_mounted = registry.vehicle_has_mounted_jammer(v.id);
             }
+            // Preserve remaining battery and HP across pickup to stop free recharge/repair exploits.
             registry.carried_configs.insert(
                 player,
                 CarriedConfig {
                     mode: removed.mode,
                     center_freq_khz: removed.center_freq_khz,
-                    battery_s: EW_CARRIED_BATTERY_S,
+                    battery_s: sanitize_battery_s(removed.battery_s, EW_CARRIED_BATTERY_S),
+                    hp: sanitize_hp(removed.hp),
                 },
             );
             registry.dirty = true;
@@ -1319,7 +1363,7 @@ fn handle_ew_mount_action(
 fn take_carried_jammer_state(
     registry: &mut EwJammerRegistry,
     player: Entity,
-) -> (EwJamMode, u32, bool) {
+) -> (CarriedConfig, bool) {
     if let Some(pos) = registry
         .jammers
         .iter()
@@ -1327,22 +1371,40 @@ fn take_carried_jammer_state(
     {
         let rec = registry.jammers.remove(pos);
         registry.dirty = true;
+        let taken = CarriedConfig {
+            mode: rec.mode,
+            center_freq_khz: rec.center_freq_khz,
+            battery_s: sanitize_battery_s(rec.battery_s, EW_CARRIED_BATTERY_S),
+            hp: sanitize_hp(rec.hp),
+        };
+        // Reset defaults to full battery/HP so any newly crafted/spawned jammer starts fresh.
         registry.carried_configs.insert(
             player,
             CarriedConfig {
                 mode: rec.mode,
                 center_freq_khz: rec.center_freq_khz,
                 battery_s: EW_CARRIED_BATTERY_S,
+                hp: EW_JAMMER_MAX_HP,
             },
         );
-        return (rec.mode, rec.center_freq_khz, rec.active);
+        return (taken, rec.active && taken.battery_s > 0.0);
     }
     let cfg = registry
         .carried_configs
         .get(&player)
         .copied()
         .unwrap_or_default();
-    (cfg.mode, cfg.center_freq_khz, false)
+    let taken = CarriedConfig {
+        mode: cfg.mode,
+        center_freq_khz: cfg.center_freq_khz,
+        battery_s: sanitize_battery_s(cfg.battery_s, EW_CARRIED_BATTERY_S),
+        hp: sanitize_hp(cfg.hp),
+    };
+    if let Some(stored) = registry.carried_configs.get_mut(&player) {
+        stored.battery_s = EW_CARRIED_BATTERY_S;
+        stored.hp = EW_JAMMER_MAX_HP;
+    }
+    (taken, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1357,10 +1419,14 @@ fn deploy_vehicle_mounted_jammer(
     mode: EwJamMode,
     center_freq_khz: u32,
     active: bool,
+    battery_s: f32,
+    hp: f32,
 ) {
     let using_generator = vehicles.get(hit.vehicle_entity).ok().is_some_and(|(_, v)| {
         (v.damage.state_flags() & (FLAG_ENGINE_DISABLED | FLAG_KNOCKED_OUT)) == 0
     });
+    let battery_s = sanitize_battery_s(battery_s, EW_VEHICLE_BACKUP_BATTERY_S);
+    let hp = sanitize_hp(hp);
     let id = registry.alloc_id();
     registry.jammers.push(EwJammerRecord {
         jammer_id: id,
@@ -1368,7 +1434,7 @@ fn deploy_vehicle_mounted_jammer(
         owner_entity_id,
         team_id,
         placement: PlacementMode::VehicleMounted,
-        active,
+        active: active && (using_generator || battery_s > 0.0),
         mode,
         center_freq_khz,
         pos: hit.world_pos,
@@ -1379,9 +1445,9 @@ fn deploy_vehicle_mounted_jammer(
         attach_bone: hit.bone_name,
         attach_local_pos: hit.local_pos,
         attach_local_normal: hit.local_normal,
-        battery_s: EW_VEHICLE_BACKUP_BATTERY_S,
+        battery_s,
         using_generator,
-        hp: EW_JAMMER_MAX_HP,
+        hp,
         just_destroyed: false,
         destroyed_sync_sent: false,
     });
@@ -1403,7 +1469,11 @@ fn deploy_ground_jammer(
     mode: EwJamMode,
     center_freq_khz: u32,
     active: bool,
+    battery_s: f32,
+    hp: f32,
 ) {
+    let battery_s = sanitize_battery_s(battery_s, EW_GROUND_BATTERY_S);
+    let hp = sanitize_hp(hp);
     let id = registry.alloc_id();
     registry.jammers.push(EwJammerRecord {
         jammer_id: id,
@@ -1411,7 +1481,7 @@ fn deploy_ground_jammer(
         owner_entity_id,
         team_id,
         placement: PlacementMode::GroundDeployed,
-        active,
+        active: active && battery_s > 0.0,
         mode,
         center_freq_khz,
         pos,
@@ -1422,9 +1492,9 @@ fn deploy_ground_jammer(
         attach_bone: String::new(),
         attach_local_pos: [0.0; 3],
         attach_local_normal: [0.0, 1.0, 0.0],
-        battery_s: EW_GROUND_BATTERY_S,
+        battery_s,
         using_generator: false,
-        hp: EW_JAMMER_MAX_HP,
+        hp,
         just_destroyed: false,
         destroyed_sync_sent: false,
     });
@@ -1536,7 +1606,7 @@ fn handle_throw_ew_jammer(
         .or_default()
         .insert(consume_slot, None);
 
-    let (mode, center_freq_khz, _) = take_carried_jammer_state(registry, player);
+    let (cfg, _) = take_carried_jammer_state(registry, player);
     let look = look_raw.normalize();
     let loft = 0.22 * (1.0 - look.y.abs()).max(0.0);
     let dir = (look + Vec3::Y * loft).normalize_or(look);
@@ -1549,9 +1619,11 @@ fn handle_throw_ew_jammer(
         pos: eye,
         vel: dir * EW_THROW_SPEED_MPS,
         yaw_rad: look_dir_to_yaw(look),
-        mode,
-        center_freq_khz,
-        active: true,
+        mode: cfg.mode,
+        center_freq_khz: cfg.center_freq_khz,
+        active: cfg.battery_s > 0.0,
+        battery_s: cfg.battery_s,
+        hp: cfg.hp,
         age_s: 0.0,
     });
 }
@@ -1640,6 +1712,8 @@ fn step_thrown_ew_jammers(
                         proj.mode,
                         proj.center_freq_khz,
                         proj.active,
+                        proj.battery_s,
+                        proj.hp,
                     );
                     true
                 } else if let Some(vhit) = voxel_hit {
@@ -1655,6 +1729,8 @@ fn step_thrown_ew_jammers(
                             proj.mode,
                             proj.center_freq_khz,
                             proj.active,
+                            proj.battery_s,
+                            proj.hp,
                         );
                         true
                     } else {
@@ -1715,10 +1791,12 @@ pub(crate) fn step_ew_jammers(
 
     // 3) Synchronize carried jammers against live player state (slot selection, Alive, unseated).
     let mut active_player_sessions = Vec::new();
+    let mut active_session_set = HashSet::new();
     let mut new_joiner = false;
     let mut live_players: HashMap<Entity, (u32, DVec3, f32, bool)> = HashMap::new();
     for (p_ent, owner, tf, occ, med, slots, selected, _) in &players {
         active_player_sessions.push(owner.0);
+        active_session_set.insert(owner.0);
         if known_sessions.insert(owner.0) {
             new_joiner = true;
         }
@@ -1737,7 +1815,10 @@ pub(crate) fn step_ew_jammers(
             ),
         );
     }
-    known_sessions.retain(|s| active_player_sessions.contains(s));
+    known_sessions.retain(|s| active_session_set.contains(s));
+    registry
+        .carried_configs
+        .retain(|owner, _| live_players.contains_key(owner));
 
     // Cache live vehicle bone transforms for mounted jammers.
     let mut vehicle_lookup: HashMap<u32, (Entity, VehicleBoneLookup)> = HashMap::new();
@@ -1786,6 +1867,7 @@ pub(crate) fn step_ew_jammers(
                             mode: j.mode,
                             center_freq_khz: j.center_freq_khz,
                             battery_s: j.battery_s,
+                            hp: sanitize_hp(j.hp),
                         }
                     };
                     registry.carried_configs.insert(owner, cfg);
@@ -1799,6 +1881,7 @@ pub(crate) fn step_ew_jammers(
                             mode: removed.mode,
                             center_freq_khz: removed.center_freq_khz,
                             battery_s: removed.battery_s,
+                            hp: sanitize_hp(removed.hp),
                         },
                     );
                     dirtied = true;
@@ -1996,5 +2079,106 @@ mod tests {
             held_equipment_in_tick(player, None, None, &q, &overlay),
             None
         );
+    }
+
+    #[test]
+    fn pickup_and_redeploy_preserves_depleted_battery_and_damaged_hp_while_fresh_starts_full() {
+        let mut reg = EwJammerRegistry::default();
+        let player = Entity::from_raw_u32(7).unwrap();
+
+        // 1) Fresh newly spawned jammer starts at full 300 s battery and 100% HP (60.0).
+        let (fresh_cfg, _) = take_carried_jammer_state(&mut reg, player);
+        assert_eq!(fresh_cfg.battery_s, EW_CARRIED_BATTERY_S);
+        assert_eq!(fresh_cfg.hp, EW_JAMMER_MAX_HP);
+        deploy_ground_jammer(
+            &mut reg,
+            player,
+            7,
+            TEAM_FRIENDLY,
+            DVec3::ZERO,
+            0.0,
+            Vec3::Y,
+            fresh_cfg.mode,
+            fresh_cfg.center_freq_khz,
+            true,
+            fresh_cfg.battery_s,
+            fresh_cfg.hp,
+        );
+        assert_eq!(reg.jammers.len(), 1);
+        assert_eq!(reg.jammers[0].battery_s, EW_GROUND_BATTERY_S);
+        assert_eq!(reg.jammers[0].hp, EW_JAMMER_MAX_HP);
+
+        // 2) Deplete battery to 95 s and damage HP to 24.0 (40% HP), then pick up into CarriedConfig.
+        let id = reg.jammers[0].jammer_id;
+        reg.jammers[0].battery_s = 95.0;
+        assert!(!reg.apply_damage(id, 36.0));
+        assert!((reg.jammers[0].hp - 24.0).abs() < 1e-4);
+
+        let removed = reg.jammers.remove(0);
+        reg.carried_configs.insert(
+            player,
+            CarriedConfig {
+                mode: removed.mode,
+                center_freq_khz: removed.center_freq_khz,
+                battery_s: sanitize_battery_s(removed.battery_s, EW_CARRIED_BATTERY_S),
+                hp: sanitize_hp(removed.hp),
+            },
+        );
+
+        // Holding it in hand loads the depleted battery & damaged HP (never auto-recharged/repaired).
+        {
+            let carried = reg.ensure_carried_mut(player, 7, DVec3::ZERO, 0.0);
+            assert!((carried.battery_s - 95.0).abs() < 1e-4);
+            assert!((carried.hp - 24.0).abs() < 1e-4);
+            carried.active = true;
+        }
+
+        // Re-deploying on the ground restores depleted 95 s battery and damaged 24 HP!
+        let (redeploy_cfg, was_active) = take_carried_jammer_state(&mut reg, player);
+        assert!(was_active);
+        assert!((redeploy_cfg.battery_s - 95.0).abs() < 1e-4);
+        assert!((redeploy_cfg.hp - 24.0).abs() < 1e-4);
+        deploy_ground_jammer(
+            &mut reg,
+            player,
+            7,
+            TEAM_FRIENDLY,
+            DVec3::new(2.0, 0.0, 0.0),
+            0.0,
+            Vec3::Y,
+            redeploy_cfg.mode,
+            redeploy_cfg.center_freq_khz,
+            was_active,
+            redeploy_cfg.battery_s,
+            redeploy_cfg.hp,
+        );
+        let redeployed = &reg.jammers[0];
+        assert!((redeployed.battery_s - 95.0).abs() < 1e-4);
+        assert!((redeployed.hp - 24.0).abs() < 1e-4);
+
+        // 3) After consuming that jammer, a subsequent brand-new jammer for the same player starts full!
+        let (next_fresh, _) = take_carried_jammer_state(&mut reg, player);
+        assert_eq!(next_fresh.battery_s, EW_CARRIED_BATTERY_S);
+        assert_eq!(next_fresh.hp, EW_JAMMER_MAX_HP);
+    }
+
+    #[test]
+    fn prune_offline_owners_removes_stale_carried_configs_and_records() {
+        let mut reg = EwJammerRegistry::default();
+        let online = Entity::from_raw_u32(10).unwrap();
+        let offline = Entity::from_raw_u32(11).unwrap();
+
+        let _ = reg.ensure_carried_mut(online, 10, DVec3::ZERO, 0.0);
+        let _ = reg.ensure_carried_mut(offline, 11, DVec3::ZERO, 0.0);
+        reg.carried_configs.insert(online, CarriedConfig::default());
+        reg.carried_configs.insert(offline, CarriedConfig::default());
+
+        let live: HashSet<Entity> = [online].into_iter().collect();
+        reg.prune_offline_owners(&live);
+
+        assert!(reg.carried_configs.contains_key(&online));
+        assert!(!reg.carried_configs.contains_key(&offline));
+        assert!(reg.jammers.iter().any(|j| j.owner_entity == online));
+        assert!(!reg.jammers.iter().any(|j| j.owner_entity == offline));
     }
 }

@@ -655,7 +655,7 @@ mod tests {
         for (i, s) in [(7, 1.), (10, -1.)] {
             let at = track.body[i].w_axis.truncate();
             assert!(
-                at.distance(lift.anchor + Vec3::X * (0.28 * s)) < 0.003,
+                at.distance(lift.anchor + Vec3::new(0.28 * s, 0.115, 0.)) < 0.003,
                 "{at:?}"
             );
         }

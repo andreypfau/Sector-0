@@ -1737,6 +1737,7 @@ fn apply_vehicle_ordnance_hit(
                     blast_dist_m,
                     impulse,
                     ballistic_wound: None,
+                    shrapnel_rng_unit: None,
                 });
             }
         }

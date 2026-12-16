@@ -19,7 +19,7 @@ use mcrs_minecraft_engine_item::Slots;
 use mcrs_minecraft_engine_player::{
     PoseSystems, TeleportState, player_network_id, process_movement,
 };
-use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
@@ -30,16 +30,20 @@ use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::{Count, CustomData};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
+use mcrs_minecraft_protocol_game::clientbound::ClientboundSystemChatPacket;
+use mcrs_minecraft_text::{RawText, Text};
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
+use mcrs_minecraft_volume::BlockVolume;
+use mcrs_voxel::{BlockPos, BlockStateId};
 use sector0_data::vehicle::WheelSide;
 use sector0_medical::armor_hook::evaluate_environmental_armor_mitigation;
 use sector0_medical::{
     ActiveSession, ActivityLevel, AnatomicalBatchHit, AnatomicalHit, ArmorLoadout,
-    BallisticWoundParams, BodyZone, CabContext, DamageCause, DismembermentKind, LifeState,
-    LimpMode, PlayerMedicalState, SessionRejectReason, TargetRef, TreatmentLedger,
-    apply_anatomical_damage, apply_anatomical_damage_batch, apply_anatomical_damage_with_params,
-    apply_blacked_leg_sprint_tick, apply_provision_portion, classify_unified_dismemberment,
-    recompute_pain, step_physiology,
+    BallisticWoundParams, BodyZone, CabContext, DISMEMBER_CALIBER_MM, DamageCause,
+    DismembermentKind, LifeState, LimpMode, MedicalDamageOutcome, PlayerMedicalState,
+    ProvisionKind, SessionRejectReason, TargetRef, TreatmentLedger, apply_anatomical_damage_batch,
+    apply_anatomical_damage_with_params, apply_blacked_leg_sprint_tick, apply_provision_portion,
+    classify_unified_dismemberment, recompute_pain, step_physiology,
 };
 use sector0_protocol::messages::{
     ArmorImpactEventMsg, BodyZone as ProtoBodyZone, CORPSE_HIT_ZONE_UNKNOWN, ClientMessage,
@@ -47,7 +51,7 @@ use sector0_protocol::messages::{
     DismembermentKind as ProtoDismember, LifeStateKind, MUTILATION_STAGE_CRUSHED,
     MUTILATION_STAGE_DESTROYED, MUTILATION_STAGE_PARTIAL, MedicalDetailedStateMsg,
     MedicalHoldSyncMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg,
-    NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
+    NpcPosture, PeerMedicalVisualSyncMsg, PlayerStanceSyncMsg, PlayerVocalEventMsg, ServerMessage,
     VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
     VOCAL_PAIN_STOMACH_NAUSEA, WeaponModsWire, WoundWireEntry, ZoneHealthEntry, mutilation_stage,
     raise_mutilation_stage, set_mutilation_quadrant, sync_destroyed_mask_from_mutilation,
@@ -56,9 +60,10 @@ use sector0_protocol::messages::{
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid};
 use crate::equipment_items::EquipmentRequestSource;
+use crate::interact_plugin::is_water_source_block;
 use crate::medical_items::{
-    consume_slot_charges, held_medical_item, med_item_id_from_kind, provision_kind_from_id,
-    read_slot_medical_item,
+    ITEM_ID_CANTEEN_WATER, consume_slot_charges, held_medical_item, med_item_id_from_kind,
+    provision_kind_from_id, read_slot_medical_item, refill_canteen_slot,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
@@ -187,13 +192,123 @@ impl LastVerticalVelocity {
     }
 }
 
+/// Voxel environment around a player's feet/body affecting fall accumulation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FallSurfaceContext {
+    pub in_water: bool,
+    pub on_climbable: bool,
+    pub on_stairs_or_slab: bool,
+}
+
+fn is_fall_reset_water_block(blocks: &Blocks, state_id: BlockStateId) -> bool {
+    if state_id == BlockStateId::AIR {
+        return false;
+    }
+    let Some(entry) = blocks.0.owner(state_id) else {
+        return false;
+    };
+    let path = entry.identifier.path();
+    path == "water"
+        || path == "bubble_column"
+        || entry
+            .value_of(state_id, "waterlogged")
+            .is_some_and(|v| v.renders_to("true"))
+}
+
+fn is_climbable_block_name(path: &str) -> bool {
+    matches!(
+        path,
+        "ladder"
+            | "vine"
+            | "weeping_vines"
+            | "weeping_vines_plant"
+            | "twisting_vines"
+            | "twisting_vines_plant"
+            | "cave_vines"
+            | "cave_vines_plant"
+            | "scaffolding"
+    )
+}
+
+fn is_stairs_or_slab_block_name(path: &str) -> bool {
+    path.ends_with("_stairs") || path.ends_with("_slab")
+}
+
+pub(crate) fn sample_fall_surface_context(
+    pos: DVec3,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &HashSet<[i32; 3]>,
+) -> FallSurfaceContext {
+    let (Some(dim_view), Some(blocks_ref)) = (view, blocks) else {
+        return FallSurfaceContext::default();
+    };
+    if !pos.is_finite() {
+        return FallSurfaceContext::default();
+    }
+    let bx = pos.x.floor() as i32;
+    let bz = pos.z.floor() as i32;
+    let feet_y = pos.y.floor() as i32;
+    let body_y = (pos.y + 0.9).floor() as i32;
+    let support_y = (pos.y - 0.15).floor() as i32;
+
+    let sample_state = |y: i32| -> Option<BlockStateId> {
+        if !tick_broken.is_empty() && tick_broken.contains(&[bx, y, bz]) {
+            return None;
+        }
+        dim_view.block(BlockPos::new(bx, y, bz)).ok()
+    };
+
+    let mut ctx = FallSurfaceContext::default();
+    for y in [feet_y, body_y] {
+        if let Some(st) = sample_state(y) {
+            if is_fall_reset_water_block(blocks_ref, st) {
+                ctx.in_water = true;
+            }
+            if let Some(entry) = blocks_ref.0.owner(st)
+                && is_climbable_block_name(entry.identifier.path())
+            {
+                ctx.on_climbable = true;
+            }
+        }
+    }
+    for y in [feet_y, support_y] {
+        if let Some(st) = sample_state(y)
+            && let Some(entry) = blocks_ref.0.owner(st)
+            && is_stairs_or_slab_block_name(entry.identifier.path())
+        {
+            ctx.on_stairs_or_slab = true;
+        }
+    }
+    ctx
+}
+
 /// Tracks continuous vertical descent in blocks and returns `Some(fall_blocks)` only upon landing
 /// from a drop of at least `5.0` blocks (immune to normal 1.25-block jumps and 1-tick TCP lulls).
-pub fn step_fall_impact_blocks(
+/// Resets fall distance when entering water, climbing ladders/vines/scaffolding, or stepping down
+/// stairs/slabs without an airborne fall.
+pub fn step_fall_impact_blocks_in_env(
     kin: &mut LastVerticalVelocity,
     dy: f64,
     horiz_dist: f64,
+    surface: FallSurfaceContext,
 ) -> Option<f32> {
+    if surface.in_water || surface.on_climbable {
+        kin.fall_distance_m = 0.0;
+        kin.steady_ground_ticks = 0;
+        return None;
+    }
+    // Small step-downs along stairs/slabs without an airborne drop must not accumulate fall distance.
+    if surface.on_stairs_or_slab
+        && dy.is_finite()
+        && dy >= -1.05
+        && dy <= 0.02
+        && kin.fall_distance_m < 1.25
+    {
+        kin.fall_distance_m = 0.0;
+        kin.steady_ground_ticks = 0;
+        return None;
+    }
     if !dy.is_finite()
         || !horiz_dist.is_finite()
         || horiz_dist > 3.5
@@ -223,6 +338,15 @@ pub fn step_fall_impact_blocks(
         return impact;
     }
     None
+}
+
+/// Convenience wrapper for `step_fall_impact_blocks_in_env` in open air / solid ground.
+pub fn step_fall_impact_blocks(
+    kin: &mut LastVerticalVelocity,
+    dy: f64,
+    horiz_dist: f64,
+) -> Option<f32> {
+    step_fall_impact_blocks_in_env(kin, dy, horiz_dist, FallSurfaceContext::default())
 }
 
 /// Independent resting corpse record tracked for `60 s` so tank tracks, large shells, and heavy
@@ -468,6 +592,7 @@ pub struct PlayerMedicalDamageEvent {
     pub blast_dist_m: f32,
     pub impulse: [f32; 3],
     pub ballistic_wound: Option<BallisticWoundParams>,
+    pub shrapnel_rng_unit: Option<f32>,
 }
 
 impl PlayerMedicalDamageEvent {
@@ -488,6 +613,7 @@ impl PlayerMedicalDamageEvent {
             blast_dist_m: 100.0,
             impulse,
             ballistic_wound: None,
+            shrapnel_rng_unit: None,
         }
     }
 }
@@ -1661,10 +1787,73 @@ fn publish_medical_holds(
     }
 }
 
+fn reset_stance_on_respawn(stance: &mut PlayerStanceServerState) {
+    stance.reset_on_vehicle_exit();
+    stance.stamina = sector0_weapons::PlayerStaminaState::new();
+    stance.steady_ground_ticks = 0;
+    stance.last_stamina_sync = None;
+}
+
+fn can_refill_canteen_from_player_view(
+    tf: Transform,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+) -> bool {
+    let (Some(dim_view), Some(blocks_ref)) = (view, blocks) else {
+        return false;
+    };
+    let pos = tf.translation;
+    if !pos.is_finite() {
+        return false;
+    }
+    let bx = pos.x.floor() as i32;
+    let bz = pos.z.floor() as i32;
+    let feet_y = pos.y.floor() as i32;
+    let body_y = (pos.y + 0.9).floor() as i32;
+    if [BlockPos::new(bx, feet_y, bz), BlockPos::new(bx, body_y, bz)]
+        .into_iter()
+        .any(|p| {
+            dim_view
+                .block(p)
+                .ok()
+                .is_some_and(|st| is_water_source_block(blocks_ref, st))
+        })
+    {
+        return true;
+    }
+    let yaw_deg = tf.rotation.yaw();
+    let pitch_deg = tf.rotation.pitch();
+    if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+        return false;
+    }
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    let cos_p = pitch.cos();
+    let dir = DVec3::new(-yaw.sin() * cos_p, -pitch.sin(), yaw.cos() * cos_p);
+    let eye = DVec3::new(pos.x, pos.y + 1.50, pos.z);
+    for step in 1..=18 {
+        let p = eye + dir * (f64::from(step) * 0.25);
+        let bp = BlockPos::new(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+        let Ok(st) = dim_view.block(bp) else {
+            continue;
+        };
+        if is_water_source_block(blocks_ref, st) {
+            return true;
+        }
+        if is_block_solid(dim_view, blocks_ref, None, bp.x, bp.y, bp.z) {
+            return false;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_medical_client_packets(
     mut runtime: ResMut<MedicalRuntimeState>,
     catalog: Res<VehicleCatalog>,
+    dimensions: Query<Entity, With<Dimension>>,
+    world: WorldView,
+    blocks: Option<Res<Blocks>>,
     mut inbound: MessageReader<Sector0ClientPacket>,
     mut players: PacketPlayerQuery<'_, '_>,
     mut stances: Query<&mut PlayerStanceServerState, With<Player>>,
@@ -1678,6 +1867,7 @@ fn process_medical_client_packets(
     if incoming.is_empty() {
         return;
     }
+    let dim_view = dimensions.iter().next().and_then(|dim| world.get(dim));
 
     let mut entity_by_net: HashMap<u32, Entity> = HashMap::new();
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
@@ -1994,8 +2184,50 @@ fn process_medical_client_packets(
                         };
                         if slot > 8
                             || inv.selected.get(sender_entity).map(|s| s.0).ok() != Some(slot)
-                            || !read_slot_medical_item(slots, u16::from(slot), &inv.custom_data)
-                                .is_some_and(|(id, count, _)| id == prov.item_id && count > 0)
+                        {
+                            continue;
+                        }
+                        // Refill empty/partial `canteen_water` when standing in or aiming at water;
+                        // already-full canteens fall through to normal drinking.
+                        if prov.action == 0
+                            && kind == ProvisionKind::CanteenWater
+                            && occ.is_none()
+                            && read_slot_medical_item(slots, u16::from(slot), &inv.custom_data)
+                                .is_some_and(|(id, charges, max_c)| {
+                                    id == ITEM_ID_CANTEEN_WATER && charges < max_c
+                                })
+                            && can_refill_canteen_from_player_view(
+                                *tf,
+                                dim_view.as_ref(),
+                                blocks.as_deref(),
+                            )
+                            && refill_canteen_slot(
+                                sender_entity,
+                                u16::from(slot),
+                                slots,
+                                gm,
+                                &inv.custom_data,
+                                inv.table.as_deref(),
+                                vanilla_present,
+                                fallback_src,
+                                &mut commands,
+                            )
+                        {
+                            if let Ok(content) =
+                                RawText::from_text::<mcrs_minecraft_text::ItemHover>(&Text::from("Canteen refilled (4/4)"))
+                            {
+                                packets.write(to(
+                                    sender_session,
+                                    PacketPayload::SystemChat(ClientboundSystemChatPacket {
+                                        content,
+                                        overlay: true,
+                                    }),
+                                ));
+                            }
+                            continue;
+                        }
+                        if !read_slot_medical_item(slots, u16::from(slot), &inv.custom_data)
+                            .is_some_and(|(id, count, _)| id == prov.item_id && count > 0)
                         {
                             continue;
                         }
@@ -2107,11 +2339,7 @@ fn process_medical_client_packets(
                 med.0 = PlayerMedicalState::new();
                 *posture = PlayerPostureState::Normal;
                 if let Ok(mut stance) = stances.get_mut(sender_entity) {
-                    stance.stamina = sector0_weapons::PlayerStaminaState::new();
-                    stance.movement_flags = 0;
-                    stance.tac_sprint_elapsed_s = 0.0;
-                    stance.steady_ground_ticks = 0;
-                    stance.last_stamina_sync = None;
+                    reset_stance_on_respawn(&mut stance);
                 }
                 kin.dead_elapsed_s = 0.0;
                 kin.fall_distance_m = 0.0;
@@ -2128,6 +2356,16 @@ fn process_medical_client_packets(
                     &mut packets,
                     all_sessions.iter().copied(),
                     &ServerMessage::MedicalState(build_medical_state_msg(sender_net_id, &med.0)),
+                );
+                broadcast_sector0(
+                    &mut packets,
+                    all_sessions.iter().copied(),
+                    &ServerMessage::PlayerStanceSync(PlayerStanceSyncMsg {
+                        entity_id: sender_net_id,
+                        stance: sector0_weapons::PlayerStance::Standing.wire_tag(),
+                        transition_ms: 0,
+                        crawling: false,
+                    }),
                 );
                 send_sector0_to_player(
                     &mut packets,
@@ -2435,6 +2673,476 @@ fn is_two_block_standing_clear(
     true
 }
 
+struct AppliedDamageGroup {
+    outcome: MedicalDamageOutcome,
+    total_damage: f32,
+    primary_hit: AnatomicalHit,
+    primary_caliber_mm: f32,
+    overpressure_kpa: f32,
+    blast_dist_m: f32,
+    armor_impact_mat: Option<(BodyZone, u8)>,
+}
+
+fn resolved_wound_rng_unit(ev: &PlayerMedicalDamageEvent) -> f32 {
+    if let Some(wp) = ev.ballistic_wound {
+        wp.rng_unit
+    } else {
+        ev.shrapnel_rng_unit
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.25)
+    }
+}
+
+fn dismember_rank(kind: DismembermentKind) -> u8 {
+    match kind {
+        DismembermentKind::IntactRagdoll => 0,
+        DismembermentKind::ZoneDestroyed(_) => 1,
+        DismembermentKind::Crushed => 2,
+        DismembermentKind::FullBlastScatter => 3,
+    }
+}
+
+/// Computes per-zone maximum finite `caliber_mm` across a grouped damage batch.
+fn batch_per_zone_max_caliber(group: &[PlayerMedicalDamageEvent]) -> [f32; 7] {
+    let mut per_zone = [0.0_f32; 7];
+    for e in group {
+        if e.caliber_mm.is_finite() && e.caliber_mm > per_zone[e.hit.zone as usize] {
+            per_zone[e.hit.zone as usize] = e.caliber_mm;
+        }
+    }
+    per_zone
+}
+
+/// Evaluates dismemberment across a grouped damage batch using each zone's own max `caliber_mm`
+/// and summed damage, so a high-caliber Head/Thorax hit in the same tick as a smaller-caliber limb
+/// hit never loses its `caliber_mm`.
+fn resolve_batch_per_zone_dismemberment(
+    state: &PlayerMedicalState,
+    group: &[PlayerMedicalDamageEvent],
+    batch_hits: &[AnatomicalBatchHit],
+    cause: DamageCause,
+    overpressure_kpa: f32,
+    blast_dist_m: f32,
+) -> (DismembermentKind, AnatomicalHit, f32) {
+    let zone_max_cal = batch_per_zone_max_caliber(group);
+    let mut zone_dmg = [0.0_f32; 7];
+    let mut zone_hit: [Option<AnatomicalHit>; 7] = [None; 7];
+    for (e, bh) in group.iter().zip(batch_hits.iter()) {
+        let idx = e.hit.zone as usize;
+        if bh.damage.is_finite() && bh.damage > 0.0 {
+            zone_dmg[idx] += bh.damage;
+            zone_hit[idx].get_or_insert(e.hit);
+        }
+    }
+    let fallback_hit = group
+        .first()
+        .map_or(AnatomicalHit::default_for(BodyZone::Thorax), |e| e.hit);
+    let mut worst_kind = DismembermentKind::IntactRagdoll;
+    let mut worst_rank = 0u8;
+    let mut worst_cal = 0.0_f32;
+    let mut worst_hit = fallback_hit;
+    let mut best_dmg_hit = fallback_hit;
+    let mut best_dmg = -1.0_f32;
+    let mut max_cal_hit = fallback_hit;
+    let mut max_cal = 0.0_f32;
+
+    for zone in BodyZone::ALL {
+        let idx = zone as usize;
+        let dmg = zone_dmg[idx];
+        let cal = zone_max_cal[idx];
+        let Some(hit) = zone_hit[idx] else {
+            continue;
+        };
+        if cal > max_cal {
+            max_cal = cal;
+            max_cal_hit = hit;
+        }
+        if dmg > best_dmg {
+            best_dmg = dmg;
+            best_dmg_hit = hit;
+        }
+        let base_hp = state.zone(zone).base_max_hp.max(1.0);
+        let kind = classify_unified_dismemberment(
+            zone,
+            dmg / base_hp,
+            cause,
+            cal,
+            overpressure_kpa,
+            blast_dist_m,
+        );
+        let rank = dismember_rank(kind);
+        if rank > worst_rank || (rank == worst_rank && rank > 0 && cal > worst_cal) {
+            worst_kind = kind;
+            worst_rank = rank;
+            worst_cal = cal;
+            worst_hit = hit;
+        }
+    }
+    let primary_hit = if worst_rank > 0 {
+        worst_hit
+    } else if max_cal > 0.0 {
+        max_cal_hit
+    } else {
+        best_dmg_hit
+    };
+    let primary_cal = if worst_rank > 0 {
+        worst_cal.max(zone_max_cal[primary_hit.zone as usize])
+    } else {
+        max_cal
+    };
+    (worst_kind, primary_hit, primary_cal)
+}
+
+fn apply_damage_group_to_state(
+    state: &mut PlayerMedicalState,
+    mut armor_opt: Option<&mut ArmorLoadout>,
+    group: &[PlayerMedicalDamageEvent],
+) -> AppliedDamageGroup {
+    let Some(&ev) = group.first() else {
+        return AppliedDamageGroup {
+            outcome: MedicalDamageOutcome {
+                life_state: state.life_state,
+                ragdoll: None,
+                spawn_blood_pool: false,
+            },
+            total_damage: 0.0,
+            primary_hit: AnatomicalHit::default_for(BodyZone::Thorax),
+            primary_caliber_mm: 0.0,
+            overpressure_kpa: 0.0,
+            blast_dist_m: 100.0,
+            armor_impact_mat: None,
+        };
+    };
+    let prev_life = state.life_state;
+    let is_env_armor_cause = ev.ballistic_wound.is_none()
+        && matches!(
+            ev.cause,
+            DamageCause::Blast
+                | DamageCause::Backblast
+                | DamageCause::BluntImpact
+                | DamageCause::Fire
+        );
+    let mut armor_impact_mat: Option<(BodyZone, u8)> = None;
+
+    if group.len() > 1 {
+        let batch_hits: Vec<AnatomicalBatchHit> = group
+            .iter()
+            .map(|e| {
+                let dmg = if is_env_armor_cause
+                    && let Some(armor) = armor_opt.as_deref_mut()
+                {
+                    let (mit, mat) = evaluate_environmental_armor_mitigation(
+                        armor,
+                        e.hit.zone,
+                        e.hit.surface_side,
+                        e.hit.surface_v,
+                        e.cause,
+                        e.damage,
+                    );
+                    if let Some(m) = mat
+                        && armor_impact_mat.is_none()
+                    {
+                        armor_impact_mat = Some((e.hit.zone, m.wire_tag()));
+                    }
+                    mit
+                } else {
+                    e.damage
+                };
+                AnatomicalBatchHit {
+                    hit: e.hit,
+                    damage: dmg,
+                    rng_unit: resolved_wound_rng_unit(e),
+                }
+            })
+            .collect();
+        let sum_dmg: f32 = batch_hits
+            .iter()
+            .filter(|e| e.damage.is_finite() && e.damage > 0.0)
+            .map(|e| e.damage)
+            .sum();
+        let group_op = group
+            .iter()
+            .filter(|e| e.overpressure_kpa.is_finite())
+            .map(|e| e.overpressure_kpa)
+            .fold(0.0_f32, f32::max);
+        let raw_min_dist = group
+            .iter()
+            .filter(|e| e.blast_dist_m.is_finite())
+            .map(|e| e.blast_dist_m)
+            .fold(f32::INFINITY, f32::min);
+        let group_dist = if raw_min_dist.is_finite() {
+            raw_min_dist
+        } else {
+            ev.blast_dist_m
+        };
+        let zone_max_cal = batch_per_zone_max_caliber(group);
+        let mut outcome =
+            apply_anatomical_damage_batch(state, &batch_hits, ev.cause, 0.0, group_op, group_dist);
+        let (per_zone_kind, primary_hit, primary_caliber_mm) = resolve_batch_per_zone_dismemberment(
+            state,
+            group,
+            &batch_hits,
+            ev.cause,
+            group_op,
+            group_dist,
+        );
+        if prev_life != LifeState::Dead
+            && state.life_state != LifeState::Dead
+            && state.zone(BodyZone::Head).hp <= 0.0
+            && zone_max_cal[BodyZone::Head as usize] >= DISMEMBER_CALIBER_MM
+        {
+            state.life_state = LifeState::Dead;
+            state.recompute_modifiers();
+            outcome.life_state = LifeState::Dead;
+            outcome.ragdoll = Some(per_zone_kind);
+            outcome.spawn_blood_pool = true;
+        } else if state.life_state == LifeState::Dead {
+            let cur_rank = outcome.ragdoll.map_or(0, dismember_rank);
+            let next_rank = dismember_rank(per_zone_kind);
+            if prev_life != LifeState::Dead {
+                if next_rank > cur_rank {
+                    outcome.ragdoll = Some(per_zone_kind);
+                }
+            } else if next_rank > cur_rank && per_zone_kind != DismembermentKind::IntactRagdoll {
+                outcome.ragdoll = Some(per_zone_kind);
+                outcome.spawn_blood_pool = true;
+            }
+        }
+        AppliedDamageGroup {
+            outcome,
+            total_damage: sum_dmg,
+            primary_hit,
+            primary_caliber_mm,
+            overpressure_kpa: group_op,
+            blast_dist_m: group_dist,
+            armor_impact_mat,
+        }
+    } else {
+        let eff_dmg = if is_env_armor_cause
+            && let Some(armor) = armor_opt.as_deref_mut()
+        {
+            let (mit, mat) = evaluate_environmental_armor_mitigation(
+                armor,
+                ev.hit.zone,
+                ev.hit.surface_side,
+                ev.hit.surface_v,
+                ev.cause,
+                ev.damage,
+            );
+            if let Some(m) = mat {
+                armor_impact_mat = Some((ev.hit.zone, m.wire_tag()));
+            }
+            mit
+        } else {
+            ev.damage
+        };
+        let outcome = apply_anatomical_damage_with_params(
+            state,
+            ev.hit,
+            eff_dmg,
+            ev.cause,
+            ev.caliber_mm,
+            ev.overpressure_kpa,
+            ev.blast_dist_m,
+            resolved_wound_rng_unit(&ev),
+            ev.ballistic_wound,
+        );
+        AppliedDamageGroup {
+            outcome,
+            total_damage: eff_dmg,
+            primary_hit: ev.hit,
+            primary_caliber_mm: ev.caliber_mm,
+            overpressure_kpa: ev.overpressure_kpa,
+            blast_dist_m: ev.blast_dist_m,
+            armor_impact_mat,
+        }
+    }
+}
+
+/// Applies fall impact across both legs in one anatomical batch so a single fall cannot
+/// double-transition `Alive -> Downed -> Dead` inside one simulation frame.
+pub(crate) fn apply_fall_damage_batch(
+    state: &mut PlayerMedicalState,
+    fall_blocks: f32,
+) -> (MedicalDamageOutcome, f32) {
+    let excess_m = (fall_blocks - FALL_DAMAGE_MIN_BLOCKS).clamp(0.0, 30.0);
+    let total_fall_dmg = 38.0 + excess_m * 11.0;
+    let half = total_fall_dmg * 0.5;
+    let hits = [
+        AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::LeftLeg),
+            damage: half,
+            rng_unit: 0.15,
+        },
+        AnatomicalBatchHit {
+            hit: AnatomicalHit::default_for(BodyZone::RightLeg),
+            damage: half,
+            rng_unit: 0.15,
+        },
+    ];
+    let outcome = apply_anatomical_damage_batch(state, &hits, DamageCause::Fall, 0.0, 0.0, 100.0);
+    recompute_pain(state);
+    (outcome, total_fall_dmg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cancel_sessions_on_player_death(
+    runtime: &mut MedicalRuntimeState,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    owner_session: PlayerSession,
+    session_by_net: &HashMap<u32, PlayerSession>,
+    net_id: u32,
+    entity: Entity,
+    dirty_visuals: &mut Vec<Entity>,
+) {
+    if let Some(h) = runtime.holds.get_mut(&net_id) {
+        h.released = true;
+    }
+    for cancelled_sid in runtime.ledger.release_medic(net_id) {
+        send_sector0_to_player(
+            packets,
+            owner_session,
+            &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                session_id: cancelled_sid,
+                status: ACK_CANCELLED,
+                required_steps: 0,
+                completed_steps: 0,
+            }),
+        );
+    }
+    for (cancelled_sid, medic_id) in runtime
+        .ledger
+        .cancel_sessions_for_target(TargetRef::SelfPlayer(net_id))
+        .into_iter()
+        .chain(
+            runtime
+                .ledger
+                .cancel_sessions_for_target(TargetRef::AllyPlayer(net_id)),
+        )
+    {
+        if let Some(&m_sess) = session_by_net.get(&medic_id) {
+            send_sector0_to_player(
+                packets,
+                m_sess,
+                &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                    session_id: cancelled_sid,
+                    status: ACK_CANCELLED,
+                    required_steps: 0,
+                    completed_steps: 0,
+                }),
+            );
+        }
+    }
+    if runtime.clear_peer_visual(net_id) && !dirty_visuals.contains(&entity) {
+        dirty_visuals.push(entity);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_player_step_death(
+    commands: &mut Commands,
+    catalog: &VehicleCatalog,
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    tick_broken: &HashSet<[i32; 3]>,
+    runtime: &mut MedicalRuntimeState,
+    vehicles: &mut Query<&mut Vehicle>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    net_ids: &HashMap<Entity, u32>,
+    session_by_net: &HashMap<u32, PlayerSession>,
+    entity: Entity,
+    owner_session: PlayerSession,
+    net_id: u32,
+    prev_life: LifeState,
+    occupant: Option<&VehicleOccupant>,
+    armor_opt: Option<&PlayerArmorLoadout>,
+    stance_opt: Option<&PlayerStanceServerState>,
+    transform: &mut Transform,
+    last_pos: &mut LastTrackedPos,
+    kin: &mut LastVerticalVelocity,
+    posture: &mut PlayerPostureState,
+    entry_velocity: glam::Vec3,
+    kind: DismembermentKind,
+    fatal_zone: BodyZone,
+    caliber_mm: f32,
+    impulse: [f32; 3],
+    allow_stagger: bool,
+    dirty_players: &mut Vec<Entity>,
+    dirty_visuals: &mut Vec<Entity>,
+) {
+    let ragdoll_pos = unseat_player(
+        commands,
+        catalog,
+        view,
+        blocks,
+        tick_broken,
+        vehicles,
+        packets,
+        sessions,
+        net_ids,
+        entity,
+        occupant,
+        transform,
+        last_pos,
+    );
+    last_pos.0 = Some(ragdoll_pos);
+    kin.prev_sim_pos = Some(ragdoll_pos);
+    kin.dead_elapsed_s = 0.0;
+    kin.fall_distance_m = 0.0;
+    kin.steady_ground_ticks = 0;
+    if *posture != PlayerPostureState::Normal && !dirty_visuals.contains(&entity) {
+        dirty_visuals.push(entity);
+    }
+    let was_immobilized = posture.is_immobilized();
+    let is_crouching = stance_opt
+        .is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Crouching);
+    let is_prone = prev_life != LifeState::Alive
+        || was_immobilized
+        || stance_opt.is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Prone);
+    let corpse_armor = armor_opt.map_or_else(ArmorLoadout::default, |a| a.0.clone());
+    *posture = PlayerPostureState::Normal;
+    spawn_player_corpse(
+        commands,
+        runtime,
+        packets,
+        sessions,
+        net_id,
+        (transform.rotation.yaw(), is_prone),
+        entry_velocity,
+        ragdoll_pos,
+        impulse,
+        kind,
+        true,
+        CorpseSpawnContext {
+            fatal_zone,
+            hit_surface_side: 0,
+            hit_height_rel: 1.1,
+            caliber_mm,
+            is_blast: false,
+            is_crouching,
+            allow_stagger: allow_stagger
+                && prev_life == LifeState::Alive
+                && !was_immobilized
+                && occupant.is_none(),
+            armor: corpse_armor,
+        },
+    );
+    cancel_sessions_on_player_death(
+        runtime,
+        packets,
+        owner_session,
+        session_by_net,
+        net_id,
+        entity,
+        dirty_visuals,
+    );
+    if !dirty_players.contains(&entity) {
+        dirty_players.push(entity);
+    }
+}
+
 type MedicalPlayerQuery<'w, 's> = Query<
     'w,
     's,
@@ -2576,92 +3284,14 @@ pub(crate) fn step_medical_simulation(
         let prev_frac_count: usize = med.0.zones.iter().filter(|z| z.fractured).count();
         let net_id = player_network_id(owner.0) as u32;
         let actor_pos = transform.translation;
-        let is_env_armor_cause = ev.ballistic_wound.is_none()
-            && matches!(
-                ev.cause,
-                DamageCause::Blast
-                    | DamageCause::Backblast
-                    | DamageCause::BluntImpact
-                    | DamageCause::Fire
-            );
-        let mut armor_impact_mat: Option<(BodyZone, u8)> = None;
-        let (outcome, total_damage) = if group.len() > 1 {
-            let batch_hits: Vec<AnatomicalBatchHit> = group
-                .iter()
-                .map(|e| {
-                    let dmg = if is_env_armor_cause && let Some(ref mut armor) = armor_opt {
-                        let (mit, mat) = evaluate_environmental_armor_mitigation(
-                            &mut armor.0,
-                            e.hit.zone,
-                            e.hit.surface_side,
-                            e.hit.surface_v,
-                            e.cause,
-                            e.damage,
-                        );
-                        if let Some(m) = mat
-                            && armor_impact_mat.is_none()
-                        {
-                            armor_impact_mat = Some((e.hit.zone, m.wire_tag()));
-                        }
-                        mit
-                    } else {
-                        e.damage
-                    };
-                    AnatomicalBatchHit {
-                        hit: e.hit,
-                        damage: dmg,
-                        rng_unit: 0.25,
-                    }
-                })
-                .collect();
-            let sum_dmg: f32 = batch_hits
-                .iter()
-                .filter(|e| e.damage.is_finite() && e.damage > 0.0)
-                .map(|e| e.damage)
-                .sum();
-            (
-                apply_anatomical_damage_batch(
-                    &mut med.0,
-                    &batch_hits,
-                    ev.cause,
-                    ev.caliber_mm,
-                    ev.overpressure_kpa,
-                    ev.blast_dist_m,
-                ),
-                sum_dmg,
-            )
-        } else {
-            let eff_dmg = if is_env_armor_cause && let Some(ref mut armor) = armor_opt {
-                let (mit, mat) = evaluate_environmental_armor_mitigation(
-                    &mut armor.0,
-                    ev.hit.zone,
-                    ev.hit.surface_side,
-                    ev.hit.surface_v,
-                    ev.cause,
-                    ev.damage,
-                );
-                if let Some(m) = mat {
-                    armor_impact_mat = Some((ev.hit.zone, m.wire_tag()));
-                }
-                mit
-            } else {
-                ev.damage
-            };
-            (
-                apply_anatomical_damage_with_params(
-                    &mut med.0,
-                    ev.hit,
-                    eff_dmg,
-                    ev.cause,
-                    ev.caliber_mm,
-                    ev.overpressure_kpa,
-                    ev.blast_dist_m,
-                    ev.ballistic_wound.map_or(0.25, |wp| wp.rng_unit),
-                    ev.ballistic_wound,
-                ),
-                eff_dmg,
-            )
-        };
+        let applied = apply_damage_group_to_state(
+            &mut med.0,
+            armor_opt.as_deref_mut().map(|a| &mut a.0),
+            group,
+        );
+        let outcome = applied.outcome;
+        let total_damage = applied.total_damage;
+        let armor_impact_mat = applied.armor_impact_mat;
         if let Some((hit_zone, mat_tag)) = armor_impact_mat
             && ev.cause != DamageCause::Fire
         {
@@ -2828,8 +3458,8 @@ pub(crate) fn step_medical_simulation(
                     || stance_opt.is_some_and(|s| {
                         s.controller.current == sector0_weapons::PlayerStance::Prone
                     });
-                let hit_height_rel = if ev.hit.zone == BodyZone::Thorax {
-                    1.02 + ev.hit.surface_v.clamp(0.0, 1.0) * 0.40
+                let hit_height_rel = if applied.primary_hit.zone == BodyZone::Thorax {
+                    1.02 + applied.primary_hit.surface_v.clamp(0.0, 1.0) * 0.40
                 } else {
                     1.1
                 };
@@ -2848,10 +3478,10 @@ pub(crate) fn step_medical_simulation(
                     kind,
                     outcome.spawn_blood_pool,
                     CorpseSpawnContext {
-                        fatal_zone: ev.hit.zone,
-                        hit_surface_side: ev.hit.surface_side,
+                        fatal_zone: applied.primary_hit.zone,
+                        hit_surface_side: applied.primary_hit.surface_side,
                         hit_height_rel,
-                        caliber_mm: ev.caliber_mm,
+                        caliber_mm: applied.primary_caliber_mm,
                         is_blast: matches!(
                             ev.cause,
                             DamageCause::Blast | DamageCause::Backblast | DamageCause::TrackCrush
@@ -2868,15 +3498,16 @@ pub(crate) fn step_medical_simulation(
                 );
                 pending_corpses.insert(net_id, corpse);
             } else if let Some(pending) = pending_corpses.get_mut(&net_id) {
-                let pm_overkill = total_damage / med.0.zone(ev.hit.zone).base_max_hp.max(1.0);
+                let pm_overkill =
+                    total_damage / med.0.zone(applied.primary_hit.zone).base_max_hp.max(1.0);
                 if let Some(upd) = apply_postmortem_corpse_damage(
                     pending,
-                    ev.hit.zone,
+                    applied.primary_hit.zone,
                     pm_overkill,
                     ev.cause,
-                    ev.caliber_mm,
-                    ev.overpressure_kpa,
-                    ev.blast_dist_m,
+                    applied.primary_caliber_mm,
+                    applied.overpressure_kpa,
+                    applied.blast_dist_m,
                     sanitize_impulse(ev.impulse),
                 ) {
                     broadcast_sector0(
@@ -2890,12 +3521,12 @@ pub(crate) fn step_medical_simulation(
                 .find(|(_, c)| c.owner_entity_id == net_id)
                 && let Some(upd) = apply_postmortem_corpse_damage(
                     &mut existing_corpse,
-                    ev.hit.zone,
-                    total_damage / med.0.zone(ev.hit.zone).base_max_hp.max(1.0),
+                    applied.primary_hit.zone,
+                    total_damage / med.0.zone(applied.primary_hit.zone).base_max_hp.max(1.0),
                     ev.cause,
-                    ev.caliber_mm,
-                    ev.overpressure_kpa,
-                    ev.blast_dist_m,
+                    applied.primary_caliber_mm,
+                    applied.overpressure_kpa,
+                    applied.blast_dist_m,
                     sanitize_impulse(ev.impulse),
                 )
             {
@@ -3026,6 +3657,17 @@ pub(crate) fn step_medical_simulation(
             continue;
         }
         let net_id = player_network_id(owner.0) as u32;
+        let life_before_kinematics = med.0.life_state;
+        if life_before_kinematics == LifeState::Dead {
+            kin.fall_distance_m = 0.0;
+            kin.steady_ground_ticks = 0;
+            kin.track_step(transform.translation);
+            if *posture != PlayerPostureState::Normal {
+                *posture = PlayerPostureState::Normal;
+            }
+            kin.dead_elapsed_s += dt;
+            continue;
+        }
 
         let entry_velocity = if occupant.is_none() {
             kin.entry_velocity(transform.translation)
@@ -3034,6 +3676,9 @@ pub(crate) fn step_medical_simulation(
         };
         // Track fall impact & horizontal sprint activity when unseated and alive.
         let mut activity = ActivityLevel::Idle;
+        let mut fatal_kinematic_death: Option<(DismembermentKind, BodyZone, f32, [f32; 3], bool)> =
+            None;
+        let mut downed_from_kinematics = false;
         if occupant.is_some() {
             kin.fall_distance_m = 0.0;
             kin.steady_ground_ticks = 0;
@@ -3047,32 +3692,34 @@ pub(crate) fn step_medical_simulation(
                 let dy = transform.translation.y - prev_pos.y;
                 let dz = transform.translation.z - prev_pos.z;
                 let horiz_dist = (dx * dx + dz * dz).sqrt();
-                if let Some(fall_blocks) = step_fall_impact_blocks(&mut kin, dy, horiz_dist) {
-                    let excess_m = (fall_blocks - FALL_DAMAGE_MIN_BLOCKS).clamp(0.0, 30.0);
-                    let total_fall_dmg = 38.0 + excess_m * 11.0;
-                    let half = total_fall_dmg * 0.5;
-                    let _ = apply_anatomical_damage(
-                        &mut med.0,
-                        AnatomicalHit::default_for(BodyZone::LeftLeg),
-                        half,
-                        DamageCause::Fall,
-                        0.0,
-                        0.0,
-                        100.0,
-                        0.15,
-                    );
-                    let _ = apply_anatomical_damage(
-                        &mut med.0,
-                        AnatomicalHit::default_for(BodyZone::RightLeg),
-                        half,
-                        DamageCause::Fall,
-                        0.0,
-                        0.0,
-                        100.0,
-                        0.15,
-                    );
-                    recompute_pain(&mut med.0);
-                    if med.0.life_state != LifeState::Dead {
+                let fall_surface = sample_fall_surface_context(
+                    transform.translation,
+                    view.as_ref(),
+                    blocks.as_deref(),
+                    &tick_broken.0,
+                );
+                if let Some(fall_blocks) =
+                    step_fall_impact_blocks_in_env(&mut kin, dy, horiz_dist, fall_surface)
+                {
+                    let (fall_outcome, total_fall_dmg) =
+                        apply_fall_damage_batch(&mut med.0, fall_blocks);
+                    if !dirty_players.contains(&entity) {
+                        dirty_players.push(entity);
+                    }
+                    if fall_outcome.life_state == LifeState::Dead {
+                        fatal_kinematic_death = Some((
+                            fall_outcome
+                                .ragdoll
+                                .unwrap_or(DismembermentKind::IntactRagdoll),
+                            BodyZone::LeftLeg,
+                            0.0,
+                            [0.0, 0.0, 0.0],
+                            false,
+                        ));
+                    } else {
+                        if matches!(fall_outcome.life_state, LifeState::Downed { .. }) {
+                            downed_from_kinematics = true;
+                        }
                         emit_player_vocal_within_range(
                             &mut runtime,
                             &mut packets,
@@ -3084,22 +3731,34 @@ pub(crate) fn step_medical_simulation(
                             1.20,
                         );
                     }
-                    if !dirty_players.contains(&entity) {
-                        dirty_players.push(entity);
-                    }
                 }
 
-                if horiz_dist <= 3.5 {
+                if med.0.life_state == LifeState::Alive && horiz_dist <= 3.5 {
                     let horiz_mps = horiz_dist / f64::from(dt);
                     if horiz_mps >= SPRINT_DETECT_SPEED_MPS {
                         activity = ActivityLevel::Sprint;
                         if let Some(h) = runtime.holds.get_mut(&net_id) {
                             h.released = true;
                         }
-                        if apply_blacked_leg_sprint_tick(&mut med.0, dt)
-                            && !dirty_players.contains(&entity)
-                        {
-                            dirty_players.push(entity);
+                        if apply_blacked_leg_sprint_tick(&mut med.0, dt) {
+                            if !dirty_players.contains(&entity) {
+                                dirty_players.push(entity);
+                            }
+                            match med.0.life_state {
+                                LifeState::Dead => {
+                                    fatal_kinematic_death = Some((
+                                        DismembermentKind::IntactRagdoll,
+                                        BodyZone::LeftLeg,
+                                        0.0,
+                                        [0.0, 0.5, 0.0],
+                                        true,
+                                    ));
+                                }
+                                LifeState::Downed { .. } => {
+                                    downed_from_kinematics = true;
+                                }
+                                LifeState::Alive => {}
+                            }
                         }
                     } else if horiz_mps >= WALK_DETECT_SPEED_MPS {
                         activity = ActivityLevel::Walk;
@@ -3110,6 +3769,63 @@ pub(crate) fn step_medical_simulation(
                 kin.steady_ground_ticks = 0;
             }
             kin.track_step(transform.translation);
+        }
+
+        if let Some((kind, fatal_zone, caliber_mm, impulse, allow_stagger)) = fatal_kinematic_death
+        {
+            finalize_player_step_death(
+                &mut commands,
+                &catalog,
+                view.as_ref(),
+                blocks.as_deref(),
+                &tick_broken.0,
+                &mut runtime,
+                &mut vehicles,
+                &mut packets,
+                &sessions,
+                &net_ids,
+                &session_by_net,
+                entity,
+                owner.0,
+                net_id,
+                life_before_kinematics,
+                occupant,
+                armor_opt.as_deref(),
+                stance_opt,
+                &mut transform,
+                &mut last_pos,
+                &mut kin,
+                &mut posture,
+                entry_velocity,
+                kind,
+                fatal_zone,
+                caliber_mm,
+                impulse,
+                allow_stagger,
+                &mut dirty_players,
+                &mut dirty_visuals,
+            );
+            continue;
+        }
+        if downed_from_kinematics {
+            if let Some(h) = runtime.holds.get_mut(&net_id) {
+                h.released = true;
+            }
+            for cancelled_sid in runtime.ledger.release_medic(net_id) {
+                send_sector0_to_player(
+                    &mut packets,
+                    owner.0,
+                    &ServerMessage::MedicalSessionAck(MedicalSessionAckMsg {
+                        session_id: cancelled_sid,
+                        status: ACK_CANCELLED,
+                        required_steps: 0,
+                        completed_steps: 0,
+                    }),
+                );
+            }
+            if runtime.clear_peer_visual(net_id) && !dirty_visuals.contains(&entity) {
+                dirty_visuals.push(entity);
+            }
         }
 
         // Advance KnockedDown -> GettingUp -> Normal posture state machine.
@@ -3229,66 +3945,38 @@ pub(crate) fn step_medical_simulation(
         if prev_life != LifeState::Dead
             && let Some(kind) = step_ev.died
         {
-            let ragdoll_pos = unseat_player(
+            finalize_player_step_death(
                 &mut commands,
                 &catalog,
                 view.as_ref(),
                 blocks.as_deref(),
                 &tick_broken.0,
+                &mut runtime,
                 &mut vehicles,
                 &mut packets,
                 &sessions,
                 &net_ids,
+                &session_by_net,
                 entity,
+                owner.0,
+                net_id,
+                prev_life,
                 occupant,
+                armor_opt.as_deref(),
+                stance_opt,
                 &mut transform,
                 &mut last_pos,
-            );
-            last_pos.0 = Some(ragdoll_pos);
-            kin.prev_sim_pos = Some(ragdoll_pos);
-            kin.dead_elapsed_s = 0.0;
-            if *posture != PlayerPostureState::Normal && !dirty_visuals.contains(&entity) {
-                dirty_visuals.push(entity);
-            }
-            let was_immobilized = posture.is_immobilized();
-            let is_crouching = stance_opt
-                .is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Crouching);
-            let is_prone = prev_life != LifeState::Alive
-                || was_immobilized
-                || stance_opt
-                    .is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Prone);
-            let corpse_armor = armor_opt
-                .as_deref()
-                .map_or_else(ArmorLoadout::default, |a| a.0.clone());
-            *posture = PlayerPostureState::Normal;
-            spawn_player_corpse(
-                &mut commands,
-                &mut runtime,
-                &mut packets,
-                &sessions,
-                net_id,
-                (transform.rotation.yaw(), is_prone),
+                &mut kin,
+                &mut posture,
                 entry_velocity,
-                ragdoll_pos,
-                [0.0, 0.5, 0.0],
                 kind,
+                BodyZone::Thorax,
+                9.0,
+                [0.0, 0.5, 0.0],
                 true,
-                CorpseSpawnContext {
-                    fatal_zone: BodyZone::Thorax,
-                    hit_surface_side: 0,
-                    hit_height_rel: 1.1,
-                    caliber_mm: 9.0,
-                    is_blast: false,
-                    is_crouching,
-                    allow_stagger: prev_life == LifeState::Alive
-                        && !was_immobilized
-                        && occupant.is_none(),
-                    armor: corpse_armor,
-                },
+                &mut dirty_players,
+                &mut dirty_visuals,
             );
-            if !dirty_players.contains(&entity) {
-                dirty_players.push(entity);
-            }
         } else if step_ev.entered_downed {
             let _ = unseat_player(
                 &mut commands,
@@ -3618,6 +4306,7 @@ fn override_downed_pose(
 #[cfg(test)]
 mod fall_threshold_tests {
     use super::*;
+    use sector0_medical::{WoundKind, apply_anatomical_damage};
 
     #[test]
     fn posture_updates_reach_the_peer_even_for_an_external_knockdown() {
@@ -3716,7 +4405,7 @@ mod fall_threshold_tests {
             ),
             corpse_zone_dmg: [0.0; 7],
             armor: ArmorLoadout::default(),
-            lifetime_s: 48.5,
+            lifetime_s: PLAYER_CORPSE_LIFETIME_S - 11.5,
             event_seq: 4,
             birth: Some(build_corpse_ragdoll_msg(
                 3,
@@ -3967,7 +4656,7 @@ mod fall_threshold_tests {
         let upd2 = apply_corpse_ballistic_damage(
             &mut bare,
             BodyZone::Head,
-            70.0,
+            150.0,
             7.62,
             false,
             false,
@@ -4060,5 +4749,488 @@ mod fall_threshold_tests {
         assert_eq!(launch_upd.mutilation_mask, 0);
         assert_eq!(launch_upd.destroyed_zones_mask, 0);
         assert!(blasted.velocity.x >= 5.5 && blasted.velocity.y >= 4.0);
+    }
+
+    fn decode_sector0_packets(app: &mut App) -> Vec<ServerMessage> {
+        use bevy_ecs::message::Messages;
+        use mcrs_minecraft_protocol::{Decode, VarInt, packets::common};
+
+        app.world_mut()
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .drain()
+            .filter_map(|pkt| {
+                let PacketPayload::OwnEntityState(bytes) = pkt.data else {
+                    return None;
+                };
+                let mut slice = bytes.as_ref();
+                let _ = VarInt::decode(&mut slice).ok()?;
+                let common::clientbound::Payload::Raw(raw) =
+                    common::clientbound::Payload::decode(&mut slice).ok()?
+                else {
+                    return None;
+                };
+                sector0_protocol::decode_server(raw.data.0.0).ok()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn per_zone_caliber_is_preserved_across_grouped_blast_events() {
+        let player = Entity::from_raw_u32(1).unwrap();
+        let group = [
+            PlayerMedicalDamageEvent {
+                player,
+                hit: AnatomicalHit::default_for(BodyZone::LeftLeg),
+                damage: 18.0,
+                cause: DamageCause::Blast,
+                caliber_mm: 5.45,
+                overpressure_kpa: 220.0,
+                blast_dist_m: 1.0,
+                impulse: [0.0; 3],
+                ballistic_wound: None,
+                shrapnel_rng_unit: None,
+            },
+            PlayerMedicalDamageEvent {
+                player,
+                hit: AnatomicalHit::default_for(BodyZone::Thorax),
+                damage: 95.0,
+                cause: DamageCause::Blast,
+                caliber_mm: 0.0,
+                overpressure_kpa: 220.0,
+                blast_dist_m: 1.0,
+                impulse: [0.0; 3],
+                ballistic_wound: None,
+                shrapnel_rng_unit: None,
+            },
+            PlayerMedicalDamageEvent {
+                player,
+                hit: AnatomicalHit::default_for(BodyZone::Head),
+                damage: 40.0,
+                cause: DamageCause::Blast,
+                caliber_mm: 30.0,
+                overpressure_kpa: 220.0,
+                blast_dist_m: 1.0,
+                impulse: [0.0; 3],
+                ballistic_wound: None,
+                shrapnel_rng_unit: None,
+            },
+        ];
+
+        let per_zone = batch_per_zone_max_caliber(&group);
+        assert_eq!(per_zone[BodyZone::LeftLeg as usize], 5.45);
+        assert_eq!(per_zone[BodyZone::Thorax as usize], 0.0);
+        assert_eq!(per_zone[BodyZone::Head as usize], 30.0);
+
+        let mut state = PlayerMedicalState::new();
+        let applied = apply_damage_group_to_state(&mut state, None, &group);
+        assert_eq!(applied.outcome.life_state, LifeState::Dead);
+        assert_eq!(
+            applied.outcome.ragdoll,
+            Some(DismembermentKind::ZoneDestroyed(BodyZone::Head))
+        );
+        assert_eq!(applied.primary_hit.zone, BodyZone::Head);
+        assert_eq!(applied.primary_caliber_mm, 30.0);
+
+        // Even when Thorax survives, a 30 mm Head hit after a 5.45 mm limb hit keeps its caliber.
+        let two_zone = [group[0], group[2]];
+        let mut state2 = PlayerMedicalState::new();
+        let applied2 = apply_damage_group_to_state(&mut state2, None, &two_zone);
+        assert_eq!(applied2.outcome.life_state, LifeState::Dead);
+        assert_eq!(
+            applied2.outcome.ragdoll,
+            Some(DismembermentKind::ZoneDestroyed(BodyZone::Head))
+        );
+        assert_eq!(applied2.primary_hit.zone, BodyZone::Head);
+        assert_eq!(applied2.primary_caliber_mm, 30.0);
+    }
+
+    #[test]
+    fn shrapnel_rng_unit_controls_lodgment_deterministically() {
+        let player = Entity::from_raw_u32(2).unwrap();
+        let make_ev = |rng: Option<f32>| PlayerMedicalDamageEvent {
+            player,
+            hit: AnatomicalHit::default_for(BodyZone::RightArm),
+            damage: 12.0,
+            cause: DamageCause::Shrapnel,
+            caliber_mm: 0.0,
+            overpressure_kpa: 0.0,
+            blast_dist_m: 5.0,
+            impulse: [0.0; 3],
+            ballistic_wound: None,
+            shrapnel_rng_unit: rng,
+        };
+        let has_lodged = |state: &PlayerMedicalState| {
+            state
+                .zone(BodyZone::RightArm)
+                .iter_wounds()
+                .any(|w| w.kind == WoundKind::LodgedShrapnel)
+        };
+
+        let mut lodged = PlayerMedicalState::new();
+        apply_damage_group_to_state(&mut lodged, None, &[make_ev(Some(0.10))]);
+        assert!(has_lodged(&lodged), "rng 0.10 < 0.72 must lodge shrapnel");
+
+        let mut clean = PlayerMedicalState::new();
+        apply_damage_group_to_state(&mut clean, None, &[make_ev(Some(0.90))]);
+        assert!(
+            !has_lodged(&clean),
+            "rng 0.90 >= 0.72 must NOT lodge shrapnel"
+        );
+
+        let mut default_rng = PlayerMedicalState::new();
+        apply_damage_group_to_state(&mut default_rng, None, &[make_ev(None)]);
+        assert!(
+            has_lodged(&default_rng),
+            "None must fall back to 0.25 (< 0.72)"
+        );
+
+        let mut nan_rng = PlayerMedicalState::new();
+        apply_damage_group_to_state(&mut nan_rng, None, &[make_ev(Some(f32::NAN))]);
+        assert!(
+            has_lodged(&nan_rng),
+            "NaN must fall back to 0.25 (< 0.72)"
+        );
+    }
+
+    #[test]
+    fn water_climbables_and_stairs_reset_fall_distance_while_airborne_drops_still_hurt() {
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::{LocalPos, SectionPos};
+
+        // 1) Water resets a 10-block fall to 0 damage.
+        let mut kin = LastVerticalVelocity::default();
+        for dy in [-1.5, -2.0, -2.0, -2.0, -2.5] {
+            assert_eq!(step_fall_impact_blocks(&mut kin, dy, 0.0), None);
+        }
+        assert!(kin.fall_distance_m >= 9.5);
+        assert_eq!(
+            step_fall_impact_blocks_in_env(
+                &mut kin,
+                -0.3,
+                0.0,
+                FallSurfaceContext {
+                    in_water: true,
+                    ..Default::default()
+                },
+            ),
+            None
+        );
+        assert_eq!(kin.fall_distance_m, 0.0);
+        assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
+        assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
+
+        // 2) Climbing down a 12-block ladder deals 0 fall damage.
+        let climb = FallSurfaceContext {
+            on_climbable: true,
+            ..Default::default()
+        };
+        for _ in 0..24 {
+            assert_eq!(step_fall_impact_blocks_in_env(&mut kin, -0.5, 0.0, climb), None);
+        }
+        assert_eq!(kin.fall_distance_m, 0.0);
+        assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
+        assert_eq!(step_fall_impact_blocks(&mut kin, 0.0, 0.0), None);
+
+        // 3) Walking down 16 stair steps deals 0 fall damage.
+        let stairs = FallSurfaceContext {
+            on_stairs_or_slab: true,
+            ..Default::default()
+        };
+        for _ in 0..16 {
+            assert_eq!(step_fall_impact_blocks_in_env(&mut kin, -0.5, 0.22, stairs), None);
+            assert_eq!(step_fall_impact_blocks_in_env(&mut kin, 0.0, 0.22, stairs), None);
+        }
+        assert_eq!(kin.fall_distance_m, 0.0);
+
+        // 4) Falling 8 blocks through open air and landing on stairs STILL triggers fall impact.
+        for dy in [-1.5, -2.0, -2.0, -2.5] {
+            assert_eq!(step_fall_impact_blocks(&mut kin, dy, 0.1), None);
+        }
+        assert_eq!(step_fall_impact_blocks_in_env(&mut kin, 0.0, 0.0, stairs), None);
+        let impact = step_fall_impact_blocks_in_env(&mut kin, 0.0, 0.0, stairs)
+            .expect("8-block airborne drop onto stairs must still trigger fall damage");
+        assert!((impact - 8.0).abs() < 1e-3);
+
+        // 5) Real voxel sampler detects water, ladder/vines/scaffolding, and stairs/slabs.
+        let (blocks, _) = test_corpus();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        states.set(
+            LocalPos::new(1, 2, 1),
+            blocks.default_state("minecraft:water").unwrap(),
+        );
+        states.set(
+            LocalPos::new(2, 2, 1),
+            blocks.default_state("minecraft:ladder").unwrap(),
+        );
+        states.set(
+            LocalPos::new(3, 2, 1),
+            blocks.default_state("minecraft:scaffolding").unwrap(),
+        );
+        states.set(
+            LocalPos::new(4, 2, 1),
+            blocks.default_state("minecraft:vine").unwrap(),
+        );
+        states.set(
+            LocalPos::new(5, 2, 1),
+            blocks.default_state("minecraft:weeping_vines").unwrap(),
+        );
+        states.set(
+            LocalPos::new(6, 2, 1),
+            blocks.default_state("minecraft:twisting_vines").unwrap(),
+        );
+        states.set(
+            LocalPos::new(7, 2, 1),
+            blocks.default_state("minecraft:oak_stairs").unwrap(),
+        );
+        states.set(
+            LocalPos::new(8, 2, 1),
+            blocks.default_state("minecraft:stone_slab").unwrap(),
+        );
+
+        let mut app = App::new();
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(states), None, false);
+        let dim = app
+            .world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        app.insert_resource(blocks.clone());
+        app.world_mut()
+            .run_system_once(move |world: WorldView, blocks: Res<Blocks>| {
+                let view = world.get(dim);
+                let broken = HashSet::new();
+                assert!(
+                    sample_fall_surface_context(
+                        DVec3::new(1.5, 2.0, 1.5),
+                        view.as_ref(),
+                        Some(&blocks),
+                        &broken,
+                    )
+                    .in_water
+                );
+                for x in [2.5, 3.5, 4.5, 5.5, 6.5] {
+                    assert!(
+                        sample_fall_surface_context(
+                            DVec3::new(x, 2.0, 1.5),
+                            view.as_ref(),
+                            Some(&blocks),
+                            &broken,
+                        )
+                        .on_climbable,
+                        "expected climbable at x={x}"
+                    );
+                }
+                for (x, y) in [(7.5, 3.0), (8.5, 2.5)] {
+                    assert!(
+                        sample_fall_surface_context(
+                            DVec3::new(x, y, 1.5),
+                            view.as_ref(),
+                            Some(&blocks),
+                            &broken,
+                        )
+                        .on_stairs_or_slab,
+                        "expected stairs/slab at ({x}, {y})"
+                    );
+                }
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn fall_batches_both_legs_and_lethal_fall_or_broken_leg_sprint_spawns_corpse() {
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+
+        // 1) Batched single fall onto surgery-capped legs transitions Alive -> Downed ONCE (not Dead).
+        let mut batched = PlayerMedicalState::new();
+        batched.zone_mut(BodyZone::LeftLeg).max_hp = 32.0;
+        batched.zone_mut(BodyZone::LeftLeg).hp = 32.0;
+        batched.zone_mut(BodyZone::RightLeg).max_hp = 32.0;
+        batched.zone_mut(BodyZone::RightLeg).hp = 32.0;
+        let (outcome, _) = apply_fall_damage_batch(&mut batched, 17.0);
+        assert!(
+            matches!(outcome.life_state, LifeState::Downed { .. }),
+            "single batched fall must enter Downed instead of double-hitting to Dead, got {:?}",
+            outcome.life_state
+        );
+
+        // 2) Lethal fall AND broken-leg sprint death in `step_medical_simulation` both spawn corpses.
+        let mut app = App::new();
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<TickBrokenBlocks>();
+        app.init_resource::<MedicalRuntimeState>();
+        app.add_message::<PlayerMedicalDamageEvent>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_systems(FixedUpdate, step_medical_simulation);
+        app.world_mut()
+            .spawn((Dimension, SectionIndex::new(), DimensionTypeConfig::new(0, 16)));
+
+        let fall_session = PlayerSession(21);
+        let fall_player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(fall_session),
+                PlayerGameMode(GameMode::Survival),
+                Transform::from_xyz(0.0, 2.0, 0.0),
+                LastTrackedPos(Some(DVec3::new(0.0, 2.0, 0.0))),
+                LastVerticalVelocity {
+                    prev_sim_pos: Some(DVec3::new(0.0, 2.0, 0.0)),
+                    last_step: glam::Vec3::ZERO,
+                    fall_distance_m: 34.0,
+                    steady_ground_ticks: 1,
+                    dead_elapsed_s: 0.0,
+                },
+                PlayerMedical::default(),
+                PlayerPostureState::Normal,
+            ))
+            .id();
+
+        let sprint_session = PlayerSession(22);
+        let mut sprint_med = PlayerMedical::default();
+        sprint_med.0.zone_mut(BodyZone::LeftLeg).hp = 0.0;
+        sprint_med.0.zone_mut(BodyZone::RightLeg).hp = 0.0;
+        sprint_med.0.zone_mut(BodyZone::Stomach).hp = 0.0;
+        sprint_med.0.zone_mut(BodyZone::LeftArm).hp = 0.0;
+        sprint_med.0.zone_mut(BodyZone::RightArm).hp = 0.0;
+        sprint_med.0.zone_mut(BodyZone::Head).hp = 1.0;
+        sprint_med.0.zone_mut(BodyZone::Thorax).hp = 0.01;
+        sprint_med.0.prior_knockout_zones_mask = BodyZone::Thorax.bit();
+        sprint_med.0.sprint_trauma_accum_s = 0.72;
+        let sprint_player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(sprint_session),
+                PlayerGameMode(GameMode::Survival),
+                Transform::from_xyz(0.35, 2.0, 0.0),
+                LastTrackedPos(Some(DVec3::new(0.0, 2.0, 0.0))),
+                LastVerticalVelocity {
+                    prev_sim_pos: Some(DVec3::new(0.0, 2.0, 0.0)),
+                    last_step: glam::Vec3::ZERO,
+                    fall_distance_m: 0.0,
+                    steady_ground_ticks: 2,
+                    dead_elapsed_s: 0.0,
+                },
+                sprint_med,
+                PlayerPostureState::Normal,
+            ))
+            .id();
+
+        app.world_mut().run_schedule(FixedUpdate);
+
+        assert_eq!(
+            app.world().get::<PlayerMedical>(fall_player).unwrap().0.life_state,
+            LifeState::Dead
+        );
+        assert_eq!(
+            app.world().get::<PlayerMedical>(sprint_player).unwrap().0.life_state,
+            LifeState::Dead
+        );
+
+        let fall_net = player_network_id(fall_session) as u32;
+        let sprint_net = player_network_id(sprint_session) as u32;
+        let mut corpse_q = app.world_mut().query::<&PlayerCorpseEntity>();
+        let corpse_owners: Vec<u32> = corpse_q
+            .iter(app.world())
+            .map(|c| c.owner_entity_id)
+            .collect();
+        assert!(
+            corpse_owners.contains(&fall_net),
+            "lethal fall must spawn a PlayerCorpseEntity"
+        );
+        assert!(
+            corpse_owners.contains(&sprint_net),
+            "broken-leg sprint death must spawn a PlayerCorpseEntity"
+        );
+
+        let msgs = decode_sector0_packets(&mut app);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, ServerMessage::CorpseRagdoll(c) if c.entity_id == fall_net)),
+            "lethal fall must broadcast CorpseRagdoll"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, ServerMessage::CorpseRagdoll(c) if c.entity_id == sprint_net)),
+            "broken-leg sprint death must broadcast CorpseRagdoll"
+        );
+    }
+
+    #[test]
+    fn respawn_resets_prone_and_crouch_stance_and_broadcasts_standing_sync() {
+        use sector0_weapons::PlayerStance;
+
+        for start_stance in [PlayerStance::Prone, PlayerStance::Crouching] {
+            let mut app = App::new();
+            app.insert_resource(VehicleCatalog::load_default());
+            app.init_resource::<MedicalRuntimeState>();
+            app.add_message::<Sector0ClientPacket>();
+            app.add_message::<OutboundPlayerPacket>();
+            app.add_systems(FixedUpdate, process_medical_client_packets);
+
+            let session = PlayerSession(33);
+            let mut med = PlayerMedical::default();
+            med.0.life_state = LifeState::Dead;
+            let mut stance = PlayerStanceServerState::default();
+            stance.controller.current = start_stance;
+            stance.controller.previous = start_stance;
+            stance.controller.crawling = start_stance == PlayerStance::Prone;
+            stance.controller.mounted = true;
+            stance.rolling_duration_s = 0.6;
+            stance.rolling_elapsed_s = 0.1;
+
+            let player = app
+                .world_mut()
+                .spawn((
+                    Player,
+                    Owner(session),
+                    PlayerGameMode(GameMode::Survival),
+                    Transform::from_xyz(12.0, 4.0, -8.0),
+                    LastTrackedPos(Some(DVec3::new(12.0, 4.0, -8.0))),
+                    LastVerticalVelocity::default(),
+                    med,
+                    PlayerPostureState::Normal,
+                    stance,
+                ))
+                .id();
+
+            app.world_mut().write_message(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::MedicalRespawnRequest,
+            });
+            app.world_mut().run_schedule(FixedUpdate);
+
+            assert_eq!(
+                app.world().get::<PlayerMedical>(player).unwrap().0.life_state,
+                LifeState::Alive
+            );
+            let after_stance = app.world().get::<PlayerStanceServerState>(player).unwrap();
+            assert_eq!(after_stance.controller.current, PlayerStance::Standing);
+            assert!(!after_stance.controller.crawling);
+            assert!(!after_stance.controller.mounted);
+            assert!(!after_stance.is_rolling());
+
+            let net_id = player_network_id(session) as u32;
+            let msgs = decode_sector0_packets(&mut app);
+            assert!(
+                msgs.iter().any(|m| matches!(
+                    m,
+                    ServerMessage::PlayerStanceSync(s)
+                        if s.entity_id == net_id
+                            && s.stance == PlayerStance::Standing.wire_tag()
+                            && !s.crawling
+                )),
+                "respawn from {start_stance:?} must send PlayerStanceSync(Standing)"
+            );
+        }
     }
 }

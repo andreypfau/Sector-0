@@ -18,7 +18,6 @@ use mcrs_minecraft_command_vanilla::{VanillaCommands, VanillaContext};
 use mcrs_minecraft_engine_item::Slots;
 use mcrs_minecraft_engine_player::player_network_id;
 use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
-use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
 use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
@@ -44,7 +43,9 @@ use sector0_radio::{STATION_88_KHZ, is_valid_freq_khz};
 
 use crate::ballistics_plugin::detach_vehicle_turret;
 
-use crate::destruct_plugin::{SectorRestoreJournalRes, TickBrokenBlocks, restore_sector_blocks};
+use crate::destruct_plugin::{
+    PendingSectorReset, SECTOR_RESET_BATCH_SIZE, SectorRestoreJournalRes, TickBrokenBlocks,
+};
 use crate::equipment_items::{
     ALL_EQUIPMENT_ITEM_IDS, EquipmentRequestSource, ITEM_ID_EW_JAMMER_DOME,
     ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_TACTICAL_RADIO,
@@ -962,7 +963,7 @@ struct S0World<'w, 's> {
     vehicles: Query<'w, 's, (Entity, &'static mut Vehicle)>,
     npcs: Query<'w, 's, (Entity, &'static mut RagdollNpc)>,
     players: S0PlayerQuery<'w, 's>,
-    sets: MessageWriter<'w, BlockSetRequest>,
+    pending_reset: ResMut<'w, PendingSectorReset>,
     med_damage: MessageWriter<'w, PlayerMedicalDamageEvent>,
     packets: MessageWriter<'w, OutboundPlayerPacket>,
 }
@@ -2140,18 +2141,15 @@ fn run_s0_command(
             Ok(i32::from(slot))
         }
         S0Branch::Reset => {
-            let Some(blocks) = world.blocks.as_deref() else {
+            if world.blocks.is_none() {
                 return Err(CommandFailure::failed());
-            };
+            }
             let pending = world.journal.0.pending_restore_count();
-            let restored = restore_sector_blocks(
-                dimension,
-                blocks,
-                &mut world.journal.0,
-                &mut world.tick_broken,
-                &mut world.sets,
-                pending.max(1),
-            );
+            if pending > 0 {
+                world.pending_reset.begin();
+            } else {
+                world.pending_reset.clear();
+            }
             for (npc_entity, npc) in &world.npcs {
                 commands.entity(npc_entity).despawn();
                 broadcast_sector0(
@@ -2166,16 +2164,23 @@ fn run_s0_command(
                 &mut world.packets,
                 &sessions,
             );
-            output.success(
-                &call.invocation,
+            let msg = if pending > 0 {
                 format!(
-                    "Восстановлено блоков: {restored}, возрождено тестовых бойцов: {}",
+                    "Запущено восстановление блоков: {pending} (до {SECTOR_RESET_BATCH_SIZE}/тик), возрождено тестовых бойцов: {}",
                     spawned_npcs.len()
                 )
-                .into_text(),
+            } else {
+                format!(
+                    "Восстановлено блоков: 0, возрождено тестовых бойцов: {}",
+                    spawned_npcs.len()
+                )
+            };
+            output.success(
+                &call.invocation,
+                msg.into_text(),
                 Feedback::SourceAndOperators,
             );
-            Ok(restored as i32)
+            Ok(pending as i32)
         }
         S0Branch::Hit | S0Branch::HitPreset { .. } => {
             let (target_name, damage_arg) = match call.branch {
@@ -2322,6 +2327,7 @@ fn run_s0_command(
                         blast_dist_m: 1.0,
                         impulse: [0.0, 5.0, 0.0],
                         ballistic_wound: None,
+                        shrapnel_rng_unit: None,
                     });
                 }
             }

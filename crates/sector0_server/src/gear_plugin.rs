@@ -41,6 +41,7 @@ use sector0_protocol::messages::{
     GEAR_FLAG_BACKPACK_OPEN, GEAR_FLAG_FRONT_FLAP_OPEN, GEAR_FLAG_NVG_ACTIVE, GearActionRequestMsg,
     MAX_BACKPACK_SLOTS, PlayerGearSyncMsg, ServerMessage,
 };
+pub use sector0_protocol::messages::{GEAR_FLAG_CREATIVE_CURSOR_ITEM, GEAR_PARAM_CURSOR_SLOT};
 
 use crate::add_dimension_scoped_plugin;
 use crate::equipment_items::{
@@ -69,8 +70,8 @@ use sector0_weapons::WeaponCatalog;
 const FIXED_TICK_DT_S: f32 = 0.05;
 const GEAR_BROADCAST_RANGE_M: f64 = 64.0;
 const MAIN_INV_SLOTS: usize = 36;
-pub const GEAR_PARAM_CURSOR_SLOT: u8 = 255;
-pub const GEAR_FLAG_CREATIVE_CURSOR_ITEM: u8 = 1;
+const MAX_CACHED_PLAYER_GEAR_ENTRIES: usize = 2048;
+const GEAR_REGISTRY_SWEEP_INTERVAL_TICKS: u32 = 600;
 
 pub fn creative_gear_id_from_index(idx: u8) -> Option<&'static str> {
     match idx {
@@ -174,6 +175,8 @@ pub struct BackpackStorageRegistry {
     pub packs: HashMap<u64, BackpackStoredContents>,
     /// Persisted worn gear per player UUID so armor/plates/backpack survive reconnects.
     pub player_gear_by_uuid: HashMap<u128, PlayerGearRuntime>,
+    touch_seq: u64,
+    player_gear_touch_seq: HashMap<u128, u64>,
 }
 
 impl Default for BackpackStorageRegistry {
@@ -183,11 +186,70 @@ impl Default for BackpackStorageRegistry {
             next_uid: rand::random::<u64>() & ((1_u64 << 60) - 1),
             packs: HashMap::new(),
             player_gear_by_uuid: HashMap::new(),
+            touch_seq: 0,
+            player_gear_touch_seq: HashMap::new(),
         }
     }
 }
 
 impl BackpackStorageRegistry {
+    pub fn record_player_gear(&mut self, uuid: u128, gear: PlayerGearRuntime) {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        self.player_gear_touch_seq.insert(uuid, self.touch_seq);
+        self.player_gear_by_uuid.insert(uuid, gear);
+    }
+
+    /// Evicts oldest offline player gear cache entries past `MAX_CACHED_PLAYER_GEAR_ENTRIES`
+    /// and sweeps orphaned empty backpacks without breaking reconnect persistence.
+    pub fn prune_stale(
+        &mut self,
+        online_uuids: &HashSet<u128>,
+        referenced_pack_uids: &HashSet<u64>,
+    ) {
+        let mut evicted_pack_uids: Vec<u64> = Vec::new();
+        if self.player_gear_by_uuid.len() > MAX_CACHED_PLAYER_GEAR_ENTRIES {
+            let excess = self.player_gear_by_uuid.len() - MAX_CACHED_PLAYER_GEAR_ENTRIES;
+            let mut offline: Vec<(u64, u128)> = self
+                .player_gear_by_uuid
+                .keys()
+                .copied()
+                .filter(|uuid| !online_uuids.contains(uuid))
+                .map(|uuid| {
+                    (
+                        self.player_gear_touch_seq.get(&uuid).copied().unwrap_or(0),
+                        uuid,
+                    )
+                })
+                .collect();
+            offline.sort_unstable_by_key(|&(seq, _)| seq);
+            for (_, uuid) in offline.into_iter().take(excess) {
+                if let Some(removed) = self.player_gear_by_uuid.remove(&uuid)
+                    && removed.backpack_uid != 0
+                {
+                    evicted_pack_uids.push(removed.backpack_uid);
+                }
+                self.player_gear_touch_seq.remove(&uuid);
+            }
+        }
+        self.player_gear_touch_seq
+            .retain(|uuid, _| self.player_gear_by_uuid.contains_key(uuid));
+
+        let mut keep_uids: HashSet<u64> = referenced_pack_uids.clone();
+        for gear in self.player_gear_by_uuid.values() {
+            if gear.backpack_uid != 0 {
+                keep_uids.insert(gear.backpack_uid);
+            }
+        }
+        for uid in evicted_pack_uids {
+            if !keep_uids.contains(&uid) {
+                self.packs.remove(&uid);
+            }
+        }
+        self.packs.retain(|uid, pack| {
+            keep_uids.contains(uid) || pack.slots.iter().any(Option::is_some)
+        });
+    }
+
     pub fn alloc_or_get(&mut self, uid: u64, backpack_id: &str, capacity: u8) -> u64 {
         let id = if uid == 0 {
             self.next_uid = self.next_uid.wrapping_add(1).max(1);
@@ -818,6 +880,9 @@ fn handle_gear_action_packets(
     let table_opt = inv.table.as_deref();
     let vanilla_present = inv.vanilla_requests.is_some();
     let fallback_src = inv.fallback_source.as_deref().map(|r| r.0);
+    // Guard against same-tick deferred Commands races (`replace_slot_stack` does not flush mid-tick).
+    let mut touched_inv_slots: HashSet<(Entity, u16)> = HashSet::new();
+    let mut touched_bp_slots: HashSet<(u64, u8)> = HashSet::new();
 
     for (session, req) in raw {
         let Some(&entity) = entity_by_session.get(&session) else {
@@ -833,7 +898,7 @@ fn handle_gear_action_packets(
             occ,
             slots,
             holders,
-            mut armor,
+            armor,
             mut stance,
             mut gear,
         )) = players.get_mut(entity)
@@ -847,6 +912,9 @@ fn handle_gear_action_packets(
         }
         let net_id = player_network_id(owner.0) as u32;
         let actor_pos = tf.translation;
+
+        // Capture fresh combat wear from PlayerArmorLoadout before mutating or syncing gear.
+        let _ = gear.sync_durability_from_armor(&armor.0);
 
         match req.action_kind {
             GEAR_ACTION_CANCEL => {
@@ -865,7 +933,11 @@ fn handle_gear_action_packets(
                 }
             }
             GEAR_ACTION_BACKPACK_MOVE => {
-                if !gear.backpack_open || gear.backpack_id.is_empty() || gear.backpack_uid == 0 {
+                if gear.active_action.is_some()
+                    || !gear.backpack_open
+                    || gear.backpack_id.is_empty()
+                    || gear.backpack_uid == 0
+                {
                     continue;
                 }
                 let Some(slots_ref) = slots else {
@@ -877,6 +949,11 @@ fn handle_gear_action_packets(
                 let inv_slot = usize::from(req.param_a);
                 let bp_slot = usize::from(req.param_b);
                 if inv_slot >= MAIN_INV_SLOTS || bp_slot >= MAX_BACKPACK_SLOTS {
+                    continue;
+                }
+                let inv_key = (entity, u16::from(req.param_a));
+                let bp_key = (gear.backpack_uid, req.param_b);
+                if touched_inv_slots.contains(&inv_key) || touched_bp_slots.contains(&bp_key) {
                     continue;
                 }
                 let catalog_opt = inv.weapon_registry.as_deref().map(|r| r.catalog());
@@ -922,7 +999,8 @@ fn handle_gear_action_packets(
                     if registry
                         .try_store_item(gear.backpack_uid, bp_slot, stored)
                         .is_ok()
-                        && !replace_slot_stack(
+                    {
+                        if replace_slot_stack(
                             entity,
                             inv_slot as u16,
                             None,
@@ -931,9 +1009,12 @@ fn handle_gear_action_packets(
                             vanilla_present,
                             fallback_src,
                             &mut commands,
-                        )
-                    {
-                        let _ = registry.take_item(gear.backpack_uid, bp_slot);
+                        ) {
+                            touched_inv_slots.insert(inv_key);
+                            touched_bp_slots.insert(bp_key);
+                        } else {
+                            let _ = registry.take_item(gear.backpack_uid, bp_slot);
+                        }
                     }
                 } else {
                     // Backpack -> Inventory (lossless NBT/charges/rounds reconstruction!)
@@ -959,7 +1040,10 @@ fn handle_gear_action_packets(
                     } else {
                         false
                     };
-                    if !restored_ok {
+                    if restored_ok {
+                        touched_inv_slots.insert(inv_key);
+                        touched_bp_slots.insert(bp_key);
+                    } else {
                         let _ = registry.try_store_item(gear.backpack_uid, bp_slot, taken);
                     }
                 }
@@ -973,6 +1057,23 @@ fn handle_gear_action_packets(
             }
             kind => {
                 if gear.active_action.is_some() {
+                    continue;
+                }
+                let src_slot_key = match kind {
+                    GEAR_ACTION_EQUIP_HELMET
+                    | GEAR_ACTION_EQUIP_VEST
+                    | GEAR_ACTION_SWAP_FRONT_PLATE
+                    | GEAR_ACTION_SWAP_BACK_PLATE
+                    | GEAR_ACTION_EQUIP_BACKPACK => Some(if req.param_a == GEAR_PARAM_CURSOR_SLOT {
+                        (entity, u16::MAX)
+                    } else {
+                        (entity, u16::from(req.param_a))
+                    }),
+                    _ => None,
+                };
+                if let Some(key) = src_slot_key
+                    && touched_inv_slots.contains(&key)
+                {
                     continue;
                 }
                 let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
@@ -1002,16 +1103,18 @@ fn handle_gear_action_packets(
                     elapsed_s: 0.0,
                     duration_s: dur_s,
                 });
+                if let Some(key) = src_slot_key {
+                    touched_inv_slots.insert(key);
+                }
             }
         }
 
-        // Immediate sync on action start / NVG toggle / backpack move
+        // Immediate sync on action start / NVG toggle / backpack move (do not clobber armor.0)
         let inv_mass = slots.map_or(0.0, |s| {
             estimate_inventory_gear_mass_kg(s, &inv.custom_data, &inv.counts)
         });
         gear.total_gear_kg = gear.compute_worn_mass_kg(&registry) + inv_mass;
         stance.external_gear_kg = gear.total_gear_kg;
-        armor.0 = gear.build_armor_loadout();
         let sync = gear.build_sync_msg(net_id);
         gear.last_sync = Some(sync.clone());
         broadcast_gear_within_range(
@@ -1775,9 +1878,15 @@ fn tick_gear_runtime(
     mut packets: MessageWriter<OutboundPlayerPacket>,
 ) {
     *tick_counter = tick_counter.wrapping_add(1);
+    let sweep_registry = tick_counter.is_multiple_of(GEAR_REGISTRY_SWEEP_INTERVAL_TICKS);
     if players.is_empty() {
         if !synced_pairs.is_empty() {
             synced_pairs.clear();
+        }
+        if sweep_registry {
+            let empty_uuids = HashSet::new();
+            let empty_packs = HashSet::new();
+            registry.prune_stale(&empty_uuids, &empty_packs);
         }
         return;
     }
@@ -1786,12 +1895,44 @@ fn tick_gear_runtime(
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
     let mut online_ids: HashSet<u32> = HashSet::new();
     let mut pos_by_id: HashMap<u32, DVec3> = HashMap::new();
-    for (_, owner, _, tf, _, _, _, _, _, _, _, _) in &players {
+    let mut online_uuids: HashSet<u128> = HashSet::new();
+    let mut referenced_pack_uids: HashSet<u64> = HashSet::new();
+    for (ent, owner, _, tf, _, _, _, slots_opt, holders_opt, _, _, gear_ref) in &players {
         let pid = player_network_id(owner.0) as u32;
         online_ids.insert(pid);
         pos_by_id.insert(pid, tf.translation);
         peer_list.push((pid, owner.0, tf.translation));
         peer_positions.push((owner.0, tf.translation));
+        if sweep_registry {
+            if let Ok(profile) = uuids.get(ent) {
+                online_uuids.insert(profile.id.as_u128());
+            }
+            if gear_ref.backpack_uid != 0 {
+                referenced_pack_uids.insert(gear_ref.backpack_uid);
+            }
+            if let Some(s) = slots_opt {
+                for i in 0..MAIN_INV_SLOTS.min(s.len()) {
+                    if let Some(st) = s.get(i)
+                        && let Ok(cd) = inv.custom_data.get(st)
+                    {
+                        let uid = read_nbt_u64(cd, NBT_BACKPACK_UID);
+                        if uid != 0 {
+                            referenced_pack_uids.insert(uid);
+                        }
+                    }
+                }
+            }
+            if let Some(h) = holders_opt
+                && let Ok(cs) = inv.holder_slots.get(h.cursor)
+                && let Some(st) = cs.get(0)
+                && let Ok(cd) = inv.custom_data.get(st)
+            {
+                let uid = read_nbt_u64(cd, NBT_BACKPACK_UID);
+                if uid != 0 {
+                    referenced_pack_uids.insert(uid);
+                }
+            }
+        }
     }
     // Hysteresis eviction: drop pairs for disconnected players or peers that wandered beyond 72 m
     let evict_sq = (GEAR_BROADCAST_RANGE_M + 8.0) * (GEAR_BROADCAST_RANGE_M + 8.0);
@@ -1926,7 +2067,10 @@ fn tick_gear_runtime(
             }
         }
 
-        // 3) Advance active timed gear action & commit cleanly on completion.
+        // 3) Capture post-hit durability from PlayerArmorLoadout BEFORE committing any timed action
+        // so outgoing armor returns to inventory with real wear and incoming pieces are never clobbered.
+        let dur_changed = gear.sync_durability_from_armor(&armor.0);
+
         let mut send_bp_sync = false;
         if let Some(mut act) = gear.active_action {
             act.elapsed_s += FIXED_TICK_DT_S;
@@ -1959,8 +2103,7 @@ fn tick_gear_runtime(
             }
         }
 
-        // 4) Reconcile post-hit durability from PlayerArmorLoadout & rebuild loadout + encumbrance mass.
-        let dur_changed = gear.sync_durability_from_armor(&armor.0);
+        // 4) Rebuild PlayerArmorLoadout from updated gear + encumbrance mass.
         let next_armor = gear.build_armor_loadout();
         if dur_changed || armor.0 != next_armor {
             armor.0 = next_armor;
@@ -1990,9 +2133,7 @@ fn tick_gear_runtime(
         if changed {
             gear.last_sync = Some(sync.clone());
             if let Ok(profile) = uuids.get(entity) {
-                registry
-                    .player_gear_by_uuid
-                    .insert(profile.id.as_u128(), gear.clone());
+                registry.record_player_gear(profile.id.as_u128(), gear.clone());
             }
             broadcast_gear_within_range(
                 &mut packets,
@@ -2024,6 +2165,10 @@ fn tick_gear_runtime(
                 &ServerMessage::BackpackContentsSync(build_backpack_contents_msg(&gear, &registry)),
             );
         }
+    }
+
+    if sweep_registry {
+        registry.prune_stale(&online_uuids, &referenced_pack_uids);
     }
 }
 
@@ -2319,5 +2464,468 @@ mod tests {
                 ));
             },
         );
+    }
+
+    fn setup_gear_test_app(initial_gear: PlayerGearRuntime) -> (App, Entity, PlayerSession) {
+        use bevy_app::Update;
+        use mcrs_minecraft_engine_item::{ItemAppExt, ItemPlugin};
+        use mcrs_minecraft_engine_registries::test_item_table;
+        use mcrs_minecraft_engine_world::entity::physics::Rotation;
+
+        let mut app = App::new();
+        app.add_plugins(ItemPlugin::default().in_schedule(Update));
+        let source = app
+            .allocate_request_source()
+            .expect("allocate request source");
+        app.insert_resource(EquipmentRequestSource(source));
+        app.insert_resource(test_item_table());
+        app.init_resource::<BackpackStorageRegistry>();
+        app.add_message::<Sector0ClientPacket>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.finish();
+        app.cleanup();
+
+        let session = PlayerSession(42);
+        let initial_armor = PlayerArmorLoadout(initial_gear.build_armor_loadout());
+        let player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(session),
+                PlayerGameMode(GameMode::Survival),
+                Transform {
+                    translation: DVec3::new(0.5, 0.0, 0.5),
+                    rotation: Rotation::new(180.0, 0.0),
+                },
+                PlayerMedical::default(),
+                PlayerPostureState::default(),
+                Slots::new(MAIN_INV_SLOTS),
+                initial_armor,
+                PlayerStanceServerState::default(),
+                initial_gear,
+            ))
+            .id();
+        (app, player, session)
+    }
+
+    #[test]
+    fn plate_swap_preserves_durability_in_both_directions_and_non_equip_keeps_combat_wear() {
+        use bevy_ecs::message::Messages;
+        use bevy_ecs::system::RunSystemOnce;
+
+        // Start with 6B45 vest + OPS-CORE FAST helmet + broken 0/50 UHMWPE front plate.
+        let initial_gear = PlayerGearRuntime {
+            helmet_id: GEAR_ID_HELMET_OPSCORE_FAST.to_owned(),
+            helmet_dur: 40.0,
+            helmet_max_dur: 40.0,
+            vest_id: GEAR_ID_VEST_6B45.to_owned(),
+            vest_dur: 55.0,
+            vest_max_dur: 55.0,
+            front_plate_id: GEAR_ID_PLATE_UHMWPE_3.to_owned(),
+            front_plate_dur: 0.0,
+            front_plate_max_dur: 50.0,
+            ..PlayerGearRuntime::default()
+        };
+        let (mut app, player, session) = setup_gear_test_app(initial_gear);
+
+        // Place a fresh 80/80 BR5 steel plate in inventory slot 0.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>,
+                      q: Query<&PlayerGameMode>| {
+                    let gm = q.get(player).ok();
+                    let stack = build_gear_stack_for_table(
+                        GEAR_ID_PLATE_STEEL_5,
+                        Some(80.0),
+                        None,
+                        None,
+                        0,
+                        &table,
+                    )
+                    .expect("steel plate stack");
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // 1) Swap broken 0/50 UHMWPE plate for fresh 80/80 Steel plate.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::GearActionRequest(GearActionRequestMsg {
+                    action_kind: GEAR_ACTION_SWAP_FRONT_PLATE,
+                    param_a: 0,
+                    param_b: 0,
+                    flags: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(handle_gear_action_packets)
+            .unwrap();
+        for _ in 0..46 {
+            app.world_mut()
+                .run_system_cached(tick_gear_runtime)
+                .unwrap();
+        }
+        app.update();
+
+        let gear_after = app.world().get::<PlayerGearRuntime>(player).unwrap();
+        let armor_after = app.world().get::<PlayerArmorLoadout>(player).unwrap();
+        assert_eq!(gear_after.front_plate_id, GEAR_ID_PLATE_STEEL_5);
+        assert!((gear_after.front_plate_dur - 80.0).abs() < 0.01);
+        assert!(
+            (armor_after.0.front_plate.expect("front plate").durability - 80.0).abs() < 0.01,
+            "fresh 80/80 plate must not be zeroed by outgoing 0/50 plate"
+        );
+        let (ret_id, ret_dur) = app
+            .world_mut()
+            .run_system_once(move |slots_q: Query<&Slots>, cd_q: Query<&CustomData>| {
+                let st = slots_q.get(player).unwrap().get(0).expect("returned plate");
+                let cd = cd_q.get(st).unwrap();
+                (
+                    cd.0.get_string(SECTOR0_ITEM_TAG_KEY).unwrap().to_owned(),
+                    read_nbt_f32(cd, NBT_GEAR_DUR, -1.0),
+                )
+            })
+            .unwrap();
+        assert_eq!(ret_id, GEAR_ID_PLATE_UHMWPE_3);
+        assert!(
+            ret_dur.abs() < 0.01,
+            "outgoing broken plate must return to inventory at 0/50, got {ret_dur}"
+        );
+
+        // 2) Combat wear in armor.0 must survive TOGGLE_NVG and CANCEL without free repair.
+        app.world_mut()
+            .get_mut::<PlayerArmorLoadout>(player)
+            .unwrap()
+            .0
+            .front_plate
+            .as_mut()
+            .unwrap()
+            .durability = 37.5;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::GearActionRequest(GearActionRequestMsg {
+                    action_kind: GEAR_ACTION_TOGGLE_NVG,
+                    param_a: 1,
+                    param_b: 0,
+                    flags: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(handle_gear_action_packets)
+            .unwrap();
+        assert!(app.world().get::<PlayerGearRuntime>(player).unwrap().nvg_active);
+        assert!(
+            (app.world()
+                .get::<PlayerArmorLoadout>(player)
+                .unwrap()
+                .0
+                .front_plate
+                .unwrap()
+                .durability
+                - 37.5)
+                .abs()
+                < 0.01
+        );
+        assert!(
+            (app.world()
+                .get::<PlayerGearRuntime>(player)
+                .unwrap()
+                .front_plate_dur
+                - 37.5)
+                .abs()
+                < 0.01
+        );
+
+        app.world_mut()
+            .get_mut::<PlayerArmorLoadout>(player)
+            .unwrap()
+            .0
+            .front_plate
+            .as_mut()
+            .unwrap()
+            .durability = 24.0;
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::GearActionRequest(GearActionRequestMsg {
+                    action_kind: GEAR_ACTION_CANCEL,
+                    param_a: 0,
+                    param_b: 0,
+                    flags: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(handle_gear_action_packets)
+            .unwrap();
+        assert!(
+            (app.world()
+                .get::<PlayerArmorLoadout>(player)
+                .unwrap()
+                .0
+                .front_plate
+                .unwrap()
+                .durability
+                - 24.0)
+                .abs()
+                < 0.01
+        );
+
+        // 3) Reverse swap (24/80 worn steel -> broken 0/50 UHMWPE in slot 0) must NOT repair 0/50
+        //    and must return the steel plate with its real 24/80 combat durability!
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::GearActionRequest(GearActionRequestMsg {
+                    action_kind: GEAR_ACTION_SWAP_FRONT_PLATE,
+                    param_a: 0,
+                    param_b: 0,
+                    flags: 0,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(handle_gear_action_packets)
+            .unwrap();
+        for _ in 0..46 {
+            app.world_mut()
+                .run_system_cached(tick_gear_runtime)
+                .unwrap();
+        }
+        app.update();
+
+        let gear_rev = app.world().get::<PlayerGearRuntime>(player).unwrap();
+        let armor_rev = app.world().get::<PlayerArmorLoadout>(player).unwrap();
+        assert_eq!(gear_rev.front_plate_id, GEAR_ID_PLATE_UHMWPE_3);
+        assert!(
+            gear_rev.front_plate_dur.abs() < 0.01
+                && armor_rev.0.front_plate.unwrap().durability.abs() < 0.01,
+            "reverse swap must keep broken plate at 0/50 (no free repair)"
+        );
+        let (steel_id, steel_dur) = app
+            .world_mut()
+            .run_system_once(move |slots_q: Query<&Slots>, cd_q: Query<&CustomData>| {
+                let st = slots_q.get(player).unwrap().get(0).expect("returned steel");
+                let cd = cd_q.get(st).unwrap();
+                (
+                    cd.0.get_string(SECTOR0_ITEM_TAG_KEY).unwrap().to_owned(),
+                    read_nbt_f32(cd, NBT_GEAR_DUR, -1.0),
+                )
+            })
+            .unwrap();
+        assert_eq!(steel_id, GEAR_ID_PLATE_STEEL_5);
+        assert!(
+            (steel_dur - 24.0).abs() < 0.01,
+            "outgoing steel plate must preserve 24.0 combat wear, got {steel_dur}"
+        );
+    }
+
+    #[test]
+    fn same_tick_backpack_moves_block_inv_cloning_and_slot_collision() {
+        use bevy_ecs::message::Messages;
+        use bevy_ecs::system::RunSystemOnce;
+
+        let initial_gear = PlayerGearRuntime {
+            backpack_id: GEAR_ID_BACKPACK_RAID_LARGE.to_owned(),
+            backpack_uid: 77,
+            backpack_open: true,
+            ..PlayerGearRuntime::default()
+        };
+        let (mut app, player, session) = setup_gear_test_app(initial_gear);
+        let uid = app
+            .world_mut()
+            .resource_mut::<BackpackStorageRegistry>()
+            .alloc_or_get(77, GEAR_ID_BACKPACK_RAID_LARGE, 30);
+
+        // Place 1 steel plate in inv slot 0.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>,
+                      q: Query<&PlayerGameMode>| {
+                    let gm = q.get(player).ok();
+                    let stack = build_gear_stack_for_table(
+                        GEAR_ID_PLATE_STEEL_5,
+                        Some(80.0),
+                        None,
+                        None,
+                        0,
+                        &table,
+                    )
+                    .expect("steel plate");
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // 1) Queue 3 same-tick Inv->BP moves from the same inv slot 0 into bp slots 0, 1, 2.
+        {
+            let mut msgs = app
+                .world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>();
+            for bp_slot in 0..3u8 {
+                msgs.write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::GearActionRequest(GearActionRequestMsg {
+                        action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                        param_a: 0,
+                        param_b: bp_slot,
+                        flags: 0,
+                    }),
+                });
+            }
+        }
+        app.world_mut()
+            .run_system_cached(handle_gear_action_packets)
+            .unwrap();
+        app.update();
+
+        {
+            let reg = app.world().resource::<BackpackStorageRegistry>();
+            let pack = &reg.packs[&uid];
+            assert_eq!(
+                pack.slots.iter().flatten().count(),
+                1,
+                "same-tick Inv->BP spam must move item once, never clone it"
+            );
+            assert!(pack.slots[0].is_some());
+            assert!(pack.slots[1].is_none());
+            assert!(pack.slots[2].is_none());
+        }
+        assert!(app.world().get::<Slots>(player).unwrap().get(0).is_none());
+
+        // 2) Store a second plate in bp slot 1, then queue two same-tick BP->Inv moves into inv slot 0.
+        app.world_mut()
+            .resource_mut::<BackpackStorageRegistry>()
+            .try_store_item(
+                uid,
+                1,
+                StoredBackpackItem {
+                    item_id: GEAR_ID_PLATE_CERAMIC_4.to_owned(),
+                    display_name: "BR4".to_owned(),
+                    count: 1,
+                    durability: 60.0,
+                    max_durability: 60.0,
+                    mass_kg: 2.65,
+                    front_plate_id: String::new(),
+                    front_plate_dur: 0.0,
+                    back_plate_id: String::new(),
+                    back_plate_dur: 0.0,
+                    saved_custom_data: None,
+                },
+            )
+            .unwrap();
+        {
+            let mut msgs = app
+                .world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>();
+            for bp_slot in 0..2u8 {
+                msgs.write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::GearActionRequest(GearActionRequestMsg {
+                        action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                        param_a: 0,
+                        param_b: bp_slot,
+                        flags: 1,
+                    }),
+                });
+            }
+        }
+        app.world_mut()
+            .run_system_cached(handle_gear_action_packets)
+            .unwrap();
+        app.update();
+
+        let reg = app.world().resource::<BackpackStorageRegistry>();
+        let pack = &reg.packs[&uid];
+        assert!(pack.slots[0].is_none(), "first BP->Inv move should succeed");
+        assert_eq!(
+            pack.slots[1].as_ref().map(|i| i.item_id.as_str()),
+            Some(GEAR_ID_PLATE_CERAMIC_4),
+            "second colliding same-tick BP->Inv move must be rejected without destroying item"
+        );
+        assert!(app.world().get::<Slots>(player).unwrap().get(0).is_some());
+    }
+
+    #[test]
+    fn registry_prune_stale_caps_offline_entries_and_sweeps_orphaned_empty_packs() {
+        let mut reg = BackpackStorageRegistry::default();
+        let online_uuid: u128 = 1;
+        let online_uid = reg.alloc_or_get(0, GEAR_ID_BACKPACK_ASSAULT_SMALL, 12);
+        reg.record_player_gear(
+            online_uuid,
+            PlayerGearRuntime {
+                backpack_uid: online_uid,
+                ..PlayerGearRuntime::default()
+            },
+        );
+        for i in 2..=(MAX_CACHED_PLAYER_GEAR_ENTRIES as u128 + 10) {
+            reg.record_player_gear(i, PlayerGearRuntime::default());
+        }
+        let empty_orphan = reg.alloc_or_get(0, GEAR_ID_BACKPACK_ASSAULT_SMALL, 12);
+        let filled_orphan = reg.alloc_or_get(0, GEAR_ID_BACKPACK_ASSAULT_SMALL, 12);
+        reg.try_store_item(
+            filled_orphan,
+            0,
+            StoredBackpackItem {
+                item_id: GEAR_ID_PLATE_STEEL_5.to_owned(),
+                display_name: "BR5".to_owned(),
+                count: 1,
+                durability: 80.0,
+                max_durability: 80.0,
+                mass_kg: 3.85,
+                front_plate_id: String::new(),
+                front_plate_dur: 0.0,
+                back_plate_id: String::new(),
+                back_plate_dur: 0.0,
+                saved_custom_data: None,
+            },
+        )
+        .unwrap();
+
+        let online_set: HashSet<u128> = [online_uuid].into_iter().collect();
+        let ref_packs: HashSet<u64> = [online_uid].into_iter().collect();
+        reg.prune_stale(&online_set, &ref_packs);
+
+        assert_eq!(reg.player_gear_by_uuid.len(), MAX_CACHED_PLAYER_GEAR_ENTRIES);
+        assert!(reg.player_gear_by_uuid.contains_key(&online_uuid));
+        assert!(!reg.player_gear_by_uuid.contains_key(&2));
+        assert!(reg.packs.contains_key(&online_uid));
+        assert!(!reg.packs.contains_key(&empty_orphan));
+        assert!(reg.packs.contains_key(&filled_orphan));
     }
 }

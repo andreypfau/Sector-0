@@ -17,8 +17,8 @@
     "vision_range_m": 42.0,
     "fov_unalerted_cos": 0.40,
     "fov_alerted_cos": -0.30,
-    "reaction_min_s": 0.24,
-    "reaction_max_s": 0.36,
+    "reaction_min_s": 0.36,
+    "reaction_max_s": 0.52,
     "has_nvg": false,
     "hearing_mult": 1.05,
     "memory_s": 16.0
@@ -30,7 +30,8 @@
     "burst_pause_min_s": 0.35,
     "burst_pause_max_s": 0.70,
     "suppressed_weapon": false,
-    "target_lead_skill": 0.55
+    "target_lead_skill": 0.55,
+    "aim_settle_s": 0.24
   },
   "medkit": {
     "bandages": 1,
@@ -50,6 +51,7 @@
     {
       "armor": "medium",
       "weapon": "ak12",
+      "ammo": "545_t",
       "sidearm": "deagle",
       "role": "assault",
       "weight": 50
@@ -57,6 +59,7 @@
     {
       "armor": "light",
       "weapon": "m4a1",
+      "ammo": "556_m856",
       "sidearm": "glock17",
       "role": "flanker",
       "weight": 30
@@ -64,6 +67,7 @@
     {
       "armor": "heavy",
       "weapon": "ak12",
+      "ammo": "545_t",
       "sidearm": "deagle",
       "role": "assault",
       "weight": 20

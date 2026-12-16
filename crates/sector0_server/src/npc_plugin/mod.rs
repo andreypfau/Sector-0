@@ -47,8 +47,8 @@ use crate::interact_plugin::is_openable_door_block;
 use crate::net_bridge::broadcast_sector0;
 use crate::vehicle_plugin::{
     BARREL_COLLISION_RADIUS_M, BARREL_ENTITY_HALF_Y_M, BarrelSweepSegment, McrsWorldVoxelQuery,
-    NextIds, Vehicle, VehicleCatalog, closest_point_on_segment_xz, vehicle_barrel_sweep_segment,
-    vehicle_hull_half_extents_m,
+    NextIds, StrategicCameraView, Vehicle, VehicleCatalog, closest_point_on_segment_xz,
+    vehicle_barrel_sweep_segment, vehicle_hull_half_extents_m,
 };
 
 pub mod brain;
@@ -67,15 +67,17 @@ pub use brain::{
 };
 #[allow(unused_imports)]
 pub(crate) use brain::{
-    can_npc_perceive_target, compute_npc_effective_spread_rad, evaluate_flashlight_blind_on_npc,
-    fire_npc_bullet, is_visible_flashlight_flags, npc_los_acquisition_mult, sample_npc_shot_dir,
-    step_npc_flashlight_adaptation, step_npc_los_track,
+    NPC_AIM_HEIGHTS_CROUCHING, NPC_AIM_HEIGHTS_STANDING, can_npc_perceive_target,
+    compute_npc_effective_spread_rad, evaluate_flashlight_blind_on_npc, fire_npc_bullet,
+    is_visible_flashlight_flags, npc_los_acquisition_mult, sample_npc_shot_dir,
+    select_npc_ammo_def, step_npc_flashlight_adaptation, step_npc_los_track,
 };
 pub use cover::{ActiveCoverSlot, CoverPeekKind, CoverQueryBudget};
 pub use lod::{AiLodTier, NpcAiMetrics, NpcSpatialIndex};
 pub use nav::{NavEdgeKind, NavPath, NavWaypoint, NpcNavBudget};
 pub use perception::{
-    AiAcousticBus, AiSoundEvent, AiSoundKind, BeliefMap, BulletWhizSegment, ThreatTargetId,
+    AiAcousticBus, AiSoundEvent, AiSoundKind, BeliefMap, BulletWhizSegment,
+    GLASS_BREAK_BASE_CONFIDENCE, GLASS_BREAK_BASE_RANGE_M, ThreatTargetId,
 };
 pub use profile::{MAX_WORLD_NPCS, NpcBrainProfile, NpcProfileRegistry};
 
@@ -94,6 +96,8 @@ const HIGH_SPEED_RAM_LETHAL_MPS: f32 = 9.0;
 const KNOCKDOWN_GET_UP_DELAY_S: f32 = 4.0;
 const GET_UP_DURATION_S: f32 = 1.1;
 const CORPSE_LIFETIME_S: f32 = 600.0;
+const NPC_HEARTBEAT_CULL_DIST_M: f64 = 320.0;
+const NPC_HEARTBEAT_CULL_DIST_SQ: f64 = NPC_HEARTBEAT_CULL_DIST_M * NPC_HEARTBEAT_CULL_DIST_M;
 const TRACK_CRUSH_MIN_SPEED_MPS: f32 = 0.35;
 const HEAD_OFFSET_ALONG_LEAN_M: f32 = 0.72;
 const TORSO_OFFSET_ALONG_LEAN_M: f32 = 0.10;
@@ -283,13 +287,13 @@ impl NpcWeaponPreset {
 
     pub fn base_spread_rad(self) -> f32 {
         match self {
-            Self::None => 0.032,
-            Self::Ak12 => 0.024,
-            Self::M4a1 => 0.021,
-            Self::Awm => 0.010,
-            Self::Svds => 0.014,
-            Self::Glock17 => 0.032,
-            Self::Deagle => 0.028,
+            Self::None => 0.038,
+            Self::Ak12 => 0.030,
+            Self::M4a1 => 0.027,
+            Self::Awm => 0.013,
+            Self::Svds => 0.018,
+            Self::Glock17 => 0.038,
+            Self::Deagle => 0.034,
         }
     }
 
@@ -621,6 +625,8 @@ impl RagdollNpc {
             NpcWeaponPreset::Svds | NpcWeaponPreset::Awm => 6.4,
         };
         stamina.total_gear_kg = armor_kg + weapon_kg;
+        let medical = PlayerMedicalState::new();
+        let initial_hp = medical.total_hp();
         Self {
             npc_id,
             team_id: TEAM_ENEMY,
@@ -645,7 +651,7 @@ impl RagdollNpc {
             last_hit_caliber_mm: 0.0,
             was_crouching_on_hit: false,
             pre_fall_speed_mps: 0.0,
-            medical: PlayerMedicalState::new(),
+            medical,
             armor,
             helmet_visual_id,
             vest_visual_id,
@@ -664,7 +670,10 @@ impl RagdollNpc {
                 primary_preset: weapon_preset,
                 ..utility_actions::NpcUtilityState::default()
             },
-            brain: brain::NpcBrainState::default(),
+            brain: brain::NpcBrainState {
+                last_hp_for_vocal: Some(initial_hp),
+                ..brain::NpcBrainState::default()
+            },
             los_track_s: 0.0,
             stamina,
             get_up_timer_s: 0.0,
@@ -986,6 +995,8 @@ impl RagdollNpc {
             self.last_hit_caliber_mm = 0.0;
             self.was_crouching_on_hit = false;
             self.ai_flags &= !NPC_AI_FLAG_DOWNED;
+            self.brain.death_vocal_emitted = false;
+            self.brain.last_hp_for_vocal = Some(self.medical.total_hp());
         } else {
             self.ai.actively_steering = false;
             self.ai_flags = self.downed_flag();
@@ -3149,6 +3160,25 @@ pub(crate) fn compute_steering_velocity(
     chosen_dir * speed_mps
 }
 
+pub(crate) fn is_npc_within_heartbeat_range(
+    npc_pos: glam::DVec3,
+    player_pos: glam::DVec3,
+    strategic_cam_pos: Option<glam::DVec3>,
+) -> bool {
+    if !npc_pos.is_finite() {
+        return false;
+    }
+    let within_xz = |origin: glam::DVec3| -> bool {
+        if !origin.is_finite() {
+            return false;
+        }
+        let dx = npc_pos.x - origin.x;
+        let dz = npc_pos.z - origin.z;
+        dx * dx + dz * dz <= NPC_HEARTBEAT_CULL_DIST_SQ
+    };
+    within_xz(player_pos) || strategic_cam_pos.is_some_and(within_xz)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn step_ragdoll_npcs(
     dimension: Single<Entity, With<Dimension>>,
@@ -3158,7 +3188,7 @@ pub fn step_ragdoll_npcs(
     tick_broken: Res<TickBrokenBlocks>,
     // Strictly immutable Vehicle query enforces one-way mass coupling: NPCs NEVER alter tank physics.
     vehicles: Query<&Vehicle>,
-    players: Query<(&Owner, Option<&Transform>), With<Player>>,
+    players: Query<(&Owner, Option<&Transform>, Option<&StrategicCameraView>), With<Player>>,
     joined: Query<&Owner, (With<Owner>, Added<Player>)>,
     spatial: Option<Res<NpcSpatialIndex>>,
     mut npcs: Query<(Entity, &mut RagdollNpc)>,
@@ -3223,16 +3253,22 @@ pub fn step_ragdoll_npcs(
         }
     };
 
-    let player_list: Vec<(PlayerSession, Option<glam::DVec3>)> = players
+    let player_list: Vec<(PlayerSession, Option<glam::DVec3>, Option<glam::DVec3>)> = players
         .iter()
-        .map(|(o, tf)| {
-            (
-                o.0,
-                tf.map(|t| glam::DVec3::new(t.translation.x, t.translation.y, t.translation.z)),
-            )
+        .map(|(o, tf, strat_cam)| {
+            let ppos =
+                tf.map(|t| glam::DVec3::new(t.translation.x, t.translation.y, t.translation.z));
+            let cam_pos = strat_cam.map(|cam| {
+                glam::DVec3::new(
+                    f64::from(cam.center.x) * 16.0 + 8.0,
+                    0.0,
+                    f64::from(cam.center.z) * 16.0 + 8.0,
+                )
+            });
+            (o.0, ppos, cam_pos)
         })
         .collect();
-    let sessions: Vec<PlayerSession> = player_list.iter().map(|&(s, _)| s).collect();
+    let sessions: Vec<PlayerSession> = player_list.iter().map(|&(s, _, _)| s).collect();
     let joined_sessions: HashSet<PlayerSession> = joined.iter().map(|o| o.0).collect();
     let mut despawned_ids: Vec<u32> = Vec::new();
     let mut active_entries: Vec<RagdollNpcEntry> = Vec::new();
@@ -3834,24 +3870,48 @@ pub fn step_ragdoll_npcs(
         let changed = h != *last_batch_hash;
         let heartbeat_due = tick_seq.is_multiple_of(20);
         // A join (including re-entering this dimension) gets the full post-step snapshot once;
-        // distant bots drop cadence per-player WITHOUT ever emitting RagdollNpcDespawn!
+        // distant bots drop cadence per-player and cull beyond 320 m unless within strategic/UAV
+        // camera range WITHOUT ever emitting RagdollNpcDespawn!
         if changed || heartbeat_due || !joined_sessions.is_empty() {
             *last_batch_hash = h;
             let mut per_player: Vec<RagdollNpcEntry> = Vec::with_capacity(active_entries.len());
-            for &(session, maybe_ppos) in &player_list {
-                let send_all = joined_sessions.contains(&session) || maybe_ppos.is_none();
+            for &(session, maybe_ppos, maybe_cam_pos) in &player_list {
+                let is_join = joined_sessions.contains(&session);
+                let send_all = maybe_ppos.is_none();
                 per_player.clear();
                 if send_all {
                     per_player.extend_from_slice(&active_entries);
                 } else if let Some(ppos) = maybe_ppos {
                     for e in &active_entries {
-                        if lod::should_send_npc_to_player(
-                            glam::DVec3::from_array(e.pos),
-                            ppos,
-                            *tick_seq,
-                            e.npc_id,
-                            event_changed_ids.contains(&e.npc_id) || heartbeat_due,
-                        ) {
+                        let npc_pos = glam::DVec3::from_array(e.pos);
+                        let event_changed = event_changed_ids.contains(&e.npc_id);
+                        if !is_join
+                            && !event_changed
+                            && !is_npc_within_heartbeat_range(npc_pos, ppos, maybe_cam_pos)
+                        {
+                            continue;
+                        }
+                        let ref_pos = match maybe_cam_pos {
+                            Some(cpos)
+                                if cpos.is_finite()
+                                    && ((npc_pos.x - cpos.x).powi(2)
+                                        + (npc_pos.z - cpos.z).powi(2))
+                                        < ((npc_pos.x - ppos.x).powi(2)
+                                            + (npc_pos.z - ppos.z).powi(2)) =>
+                            {
+                                cpos
+                            }
+                            _ => ppos,
+                        };
+                        if is_join
+                            || lod::should_send_npc_to_player(
+                                npc_pos,
+                                ref_pos,
+                                *tick_seq,
+                                e.npc_id,
+                                event_changed || heartbeat_due,
+                            )
+                        {
                             per_player.push(*e);
                         }
                     }
@@ -4733,11 +4793,12 @@ mod tests {
             Some(NpcAiRole::Assault),
             true,
         );
-        bot.los_track_s = 1.5;
+        bot.los_track_s = 1.8;
 
-        // Verify LOS acquisition curve: 1.85x at 0 s -> 1.0x at >= 1.35 s, plus LOS track decay.
-        assert!((npc_los_acquisition_mult(0.0) - 1.85).abs() < 1e-5);
-        assert!((npc_los_acquisition_mult(1.5) - 1.0).abs() < 1e-5);
+        // Verify LOS acquisition curve: 2.05x at 0 s -> 1.0x at >= 1.75 s, plus LOS track decay.
+        assert!((npc_los_acquisition_mult(0.0) - 2.05).abs() < 1e-5);
+        assert!((npc_los_acquisition_mult(0.875) - 1.525).abs() < 1e-5);
+        assert!((npc_los_acquisition_mult(1.75) - 1.0).abs() < 1e-5);
         let built = step_npc_los_track(0.0, true, false, 1.5);
         assert!((built - 1.5).abs() < 1e-5);
         let decayed = step_npc_los_track(built, false, false, 0.5);
@@ -4757,10 +4818,10 @@ mod tests {
         penalized.ai.blinded_s = 1.0;
         assert!(compute_npc_effective_spread_rad(&penalized, false) <= 0.24 + 1e-6);
 
-        // Simulate 20 deterministic Ak12 rounds at a standing target 20 m away (lower-chest aim 1.08 m).
+        // Simulate 20 deterministic Ak12 rounds at a standing target 20 m away (center-mass chest aim 1.22 m).
         let muzzle = glam::DVec3::new(0.12, 1.50, 0.45);
         let target_foot = glam::DVec3::new(0.0, 0.0, 20.0);
-        let aim_target = target_foot + glam::DVec3::new(0.0, 1.08, 0.0);
+        let aim_target = target_foot + glam::DVec3::new(0.0, NPC_AIM_HEIGHTS_STANDING[0], 0.0);
         let mut torso_hits = 0_u32;
         let mut head_hits = 0_u32;
         for shot in 0..20_u8 {
@@ -5207,5 +5268,133 @@ mod tests {
             !nudges.contains_key(&3),
             "bot on another floor (+3 m Y) must not receive separation push"
         );
+    }
+
+    #[test]
+    fn heartbeat_distance_culling_skips_beyond_320m_unless_strategic_camera_in_range() {
+        use bevy_ecs::message::Messages;
+        use mcrs_voxel::SectionPos;
+
+        let npc_pos = glam::DVec3::new(0.0, 1.0, 0.0);
+        let near_player = glam::DVec3::new(310.0, 1.0, 0.0);
+        let far_player = glam::DVec3::new(450.0, 1.0, 0.0);
+        let near_cam = glam::DVec3::new(100.0, 0.0, 0.0);
+        let far_cam = glam::DVec3::new(600.0, 0.0, 0.0);
+
+        assert!(is_npc_within_heartbeat_range(npc_pos, near_player, None));
+        assert!(!is_npc_within_heartbeat_range(npc_pos, far_player, None));
+        assert!(!is_npc_within_heartbeat_range(npc_pos, far_player, Some(far_cam)));
+        assert!(is_npc_within_heartbeat_range(npc_pos, far_player, Some(near_cam)));
+
+        // End-to-end 1 Hz heartbeat tick (tick 20) via step_ragdoll_npcs:
+        let mut app = App::new();
+        app.add_message::<OutboundPlayerPacket>();
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<TickBrokenBlocks>();
+        app.world_mut().spawn(Dimension);
+        app.world_mut().spawn(RagdollNpc::new(700, npc_pos, 0.0));
+        // Player 1: 100 m away -> receives heartbeat.
+        app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(1)),
+            Transform::from_xyz(100.0, 1.0, 0.0),
+        ));
+        // Player 2: 500 m away, no strategic camera -> culled on heartbeat.
+        app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(2)),
+            Transform::from_xyz(500.0, 1.0, 0.0),
+        ));
+        // Player 3: 500 m away, strategic/UAV camera centered at chunk (1, 0) (~24 m from NPC) -> receives heartbeat.
+        app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(3)),
+            Transform::from_xyz(500.0, 1.0, 0.0),
+            StrategicCameraView {
+                center: SectionPos::new(1, 0, 0),
+                radius: 16,
+            },
+        ));
+        app.add_systems(bevy_app::Update, step_ragdoll_npcs);
+
+        // Tick 1 is join (sends to all); drain ticks 1..19 then inspect tick 20 (1 Hz heartbeat).
+        for _ in 1..20 {
+            app.update();
+            app.world_mut()
+                .resource_mut::<Messages<OutboundPlayerPacket>>()
+                .drain()
+                .for_each(drop);
+        }
+        app.update();
+        let heartbeat_recipients: Vec<PlayerSession> = app
+            .world_mut()
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .drain()
+            .filter_map(|pkt| match pkt.target {
+                mcrs_minecraft_engine_shared::PacketTarget::SinglePlayer(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert!(heartbeat_recipients.contains(&PlayerSession(1)));
+        assert!(
+            !heartbeat_recipients.contains(&PlayerSession(2)),
+            "player > 320 m away without strategic camera must not receive 1 Hz NPC heartbeat"
+        );
+        assert!(
+            heartbeat_recipients.contains(&PlayerSession(3)),
+            "player with strategic/UAV camera within 320 m must still receive 1 Hz NPC heartbeat"
+        );
+    }
+
+    #[test]
+    fn combat_balance_tuning_spreads_aim_heights_reactions_and_profile_ammo() {
+        use crate::weapon_plugin::WeaponServerRegistry;
+
+        assert_eq!(NPC_AIM_HEIGHTS_STANDING, [1.22, 1.30, 1.56]);
+        assert_eq!(NPC_AIM_HEIGHTS_CROUCHING, [0.92, 1.00, 1.22]);
+
+        assert!((NpcWeaponPreset::Ak12.base_spread_rad() - 0.030).abs() < 1e-6);
+        assert!((NpcWeaponPreset::M4a1.base_spread_rad() - 0.027).abs() < 1e-6);
+        assert!((NpcWeaponPreset::Svds.base_spread_rad() - 0.018).abs() < 1e-6);
+        assert!((NpcWeaponPreset::Awm.base_spread_rad() - 0.013).abs() < 1e-6);
+        assert!((NpcWeaponPreset::Deagle.base_spread_rad() - 0.034).abs() < 1e-6);
+        assert!((NpcWeaponPreset::Glock17.base_spread_rad() - 0.038).abs() < 1e-6);
+
+        let weapon_reg = WeaponServerRegistry::load_default();
+        let catalog = weapon_reg.catalog();
+        let profiles = NpcProfileRegistry::load_default();
+
+        // Army/bandit/rusher fire standard/tracer 545_t and 556_m856 instead of AP.
+        for pid in ["army", "bandit", "rusher"] {
+            let prof = profiles.get(pid).expect("profile exists");
+            let mut ak_bot = RagdollNpc::new(1, glam::DVec3::ZERO, 0.0);
+            prof.apply_to_npc(&mut ak_bot, None);
+            ak_bot.weapon_preset = NpcWeaponPreset::Ak12;
+            ak_bot.brain.primary_ammo_id = None;
+            let ak_def = catalog.weapon("ak12_2023").expect("ak12 def");
+            let ak_ammo = select_npc_ammo_def(catalog, &ak_bot, ak_def).expect("ak12 ammo");
+            assert_eq!(ak_ammo.id, "545_t", "{pid} Ak12 must use 545_t tracer");
+
+            let mut m4_bot = ak_bot.clone();
+            m4_bot.weapon_preset = NpcWeaponPreset::M4a1;
+            let m4_def = catalog.weapon("m4a1_block2").expect("m4a1 def");
+            let m4_ammo = select_npc_ammo_def(catalog, &m4_bot, m4_def).expect("m4a1 ammo");
+            assert_eq!(m4_ammo.id, "556_m856", "{pid} M4a1 must use 556_m856 tracer");
+        }
+
+        // Specops retains AP rounds (556_m995 / 338_ap).
+        let specops = profiles.get("specops").expect("specops profile");
+        let mut spec_bot = RagdollNpc::new(2, glam::DVec3::ZERO, 0.0);
+        specops.apply_to_npc(&mut spec_bot, None);
+        let m4_def = catalog.weapon("m4a1_block2").expect("m4a1 def");
+        spec_bot.weapon_preset = NpcWeaponPreset::M4a1;
+        spec_bot.brain.primary_ammo_id = Some("556_m995".to_owned());
+        let spec_m4 = select_npc_ammo_def(catalog, &spec_bot, m4_def).expect("specops m4 ammo");
+        assert_eq!(spec_m4.id, "556_m995");
+        let awm_def = catalog.weapon("awm_338").expect("awm def");
+        spec_bot.weapon_preset = NpcWeaponPreset::Awm;
+        spec_bot.brain.primary_ammo_id = Some("338_ap".to_owned());
+        let spec_awm = select_npc_ammo_def(catalog, &spec_bot, awm_def).expect("specops awm ammo");
+        assert_eq!(spec_awm.id, "338_ap");
     }
 }

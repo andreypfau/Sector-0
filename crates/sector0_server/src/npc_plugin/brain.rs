@@ -32,13 +32,15 @@ use sector0_protocol::messages::{
     NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_FIRING,
     NPC_AI_FLAG_FLASHLIGHT, NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING, NPC_AI_FLAG_SPRINTING,
     NpcPosture, PlayerCombatFlinchMsg, PlayerVocalEventMsg, ServerMessage, VOCAL_COMBAT_CONTACT,
-    VOCAL_COMBAT_FLANKING, VOCAL_COMBAT_GRENADE_OUT, VOCAL_COMBAT_HEALING, VOCAL_COMBAT_MAN_DOWN,
-    VOCAL_COMBAT_RELOADING, VOCAL_COMBAT_SMOKE_OUT, VOCAL_COMBAT_SUPPRESSING,
+    VOCAL_COMBAT_DEATH, VOCAL_COMBAT_FLANKING, VOCAL_COMBAT_GRENADE_INCOMING,
+    VOCAL_COMBAT_GRENADE_OUT, VOCAL_COMBAT_HEALING, VOCAL_COMBAT_HEARD_SOLO,
+    VOCAL_COMBAT_HEARD_SQUAD, VOCAL_COMBAT_HURT, VOCAL_COMBAT_MAN_DOWN, VOCAL_COMBAT_RELOADING,
+    VOCAL_COMBAT_SEARCHING, VOCAL_COMBAT_SMOKE_OUT, VOCAL_COMBAT_SUPPRESSING,
     WeaponShotBroadcastMsg,
 };
 use sector0_weapons::{
-    BulletFlightState, PlayerStance, StaminaStepInput, TacticalMode, sample_pellet_directions,
-    shotgun_barrel_spread_mult,
+    AmmoDef, BulletFlightState, PlayerStance, StaminaStepInput, TacticalMode, WeaponCatalog,
+    WeaponDef, sample_pellet_directions, shotgun_barrel_spread_mult,
 };
 
 use crate::destruct_plugin::{
@@ -94,8 +96,18 @@ const GRENADE_EVADE_RADIUS_M: f64 = 7.5;
 const GRENADE_THROW_DURATION_S: f32 = 0.85;
 const GRENADE_THROW_RELEASE_FRAC: f32 = 0.65;
 const VOCAL_BROADCAST_RANGE_M: f64 = 24.0;
+const VOCAL_SOLO_MUTTER_RANGE_M: f64 = 16.0;
+const VOCAL_ALLY_NEARBY_RANGE_M: f64 = 20.0;
+const VOCAL_HEARD_SQUAD_CD_S: f32 = 7.0;
+const VOCAL_GRENADE_INCOMING_CD_S: f32 = 4.0;
+const VOCAL_SEARCHING_CD_S: f32 = 6.0;
+const VOCAL_HURT_CD_S: f32 = 2.5;
 const MAX_CANDIDATE_VISION_CHECKS_PER_BOT: usize = 6;
 const PARALLEL_PHASE1_MIN_ACTIVE_BOTS: usize = 8;
+
+/// Center-of-mass aim heights for standing and crouching targets (chest/upper-chest focus).
+pub(crate) const NPC_AIM_HEIGHTS_STANDING: [f64; 3] = [1.22, 1.30, 1.56];
+pub(crate) const NPC_AIM_HEIGHTS_CROUCHING: [f64; 3] = [0.92, 1.00, 1.22];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(usize)]
@@ -142,10 +154,15 @@ pub struct NpcBrainState {
     pub last_in_dark_env: bool,
     pub last_attacker_team_id: Option<u8>,
     pub vocal_cooldown_s: f32,
+    pub hurt_vocal_cooldown_s: f32,
+    pub death_vocal_emitted: bool,
+    pub was_alive_for_vocal: bool,
+    pub last_hp_for_vocal: Option<f32>,
     pub last_announced_state: Option<TacticalState>,
     pub search_waypoints: Vec<glam::DVec3>,
     pub reload_duration_s: f32,
     pub squad_grenade_lockout_s: f32,
+    pub primary_ammo_id: Option<String>,
 }
 
 /// Pure utility scorer inputs decoupled from ECS so 10-state transitions, hysteresis,
@@ -396,14 +413,14 @@ pub fn phase1_worker_thread_count(active_count: usize) -> usize {
 }
 
 /// Acquisition multiplier from sustained LOS tracking (`0..3 s`):
-/// opens at `1.85x` warning fire and converges to `1.0x` after `1.35 s` exposed in the open.
+/// opens at `2.05x` warning fire and converges smoothly to `1.0x` after `1.75 s` exposed in the open.
 pub(crate) fn npc_los_acquisition_mult(los_track_s: f32) -> f32 {
     let t = if los_track_s.is_finite() {
-        (los_track_s / 1.35).clamp(0.0, 1.0)
+        (los_track_s / 1.75).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    1.0 + 0.85 * (1.0 - t)
+    1.0 + 1.05 * (1.0 - t)
 }
 
 /// Advances `los_track_s` (`0.0..=3.0`): builds at `+dt` while maintaining LOS on the same target
@@ -527,8 +544,59 @@ fn sample_npc_shot_dir_scaled(
     let aim_right = base_dir.cross(up_ref).normalize_or(glam::DVec3::X);
     let aim_up = aim_right.cross(base_dir).normalize_or(glam::DVec3::Y);
     let sh = f64::from(npc.ai.next_gaussian_clamped(2.2)) * sigma;
-    let sv = f64::from(npc.ai.next_gaussian_clamped(2.2).min(1.15)) * sigma * 0.72;
+    let sv = f64::from(npc.ai.next_gaussian_clamped(2.2).min(1.15)) * sigma * 0.85;
     Some((base_dir + aim_right * sh + aim_up * sv).normalize_or(base_dir))
+}
+
+/// Resolves the ammo definition fired by an NPC: uses explicit profile loadout `primary_ammo_id`
+/// on the primary weapon, otherwise standard/tracer rounds for rank-and-file bots and AP for `specops`.
+pub(crate) fn select_npc_ammo_def<'a>(
+    catalog: &'a WeaponCatalog,
+    npc: &RagdollNpc,
+    weapon_def: &WeaponDef,
+) -> Option<&'a AmmoDef> {
+    if !npc.utility.using_sidearm
+        && let Some(ammo_id) = npc.brain.primary_ammo_id.as_deref()
+        && let Some(found) = catalog
+            .ammo
+            .iter()
+            .find(|a| a.id == ammo_id && a.caliber == weapon_def.caliber)
+    {
+        return Some(found);
+    }
+    let preferred_id = if npc.profile_id.eq_ignore_ascii_case("specops") {
+        match weapon_def.caliber.as_str() {
+            "5.56x45" => Some("556_m995"),
+            "5.45x39" => Some("545_bs"),
+            "8.6x70" => Some("338_ap"),
+            "7.62x54" => Some("762x54_snb"),
+            "9x19" => Some("9x19_ap63"),
+            "12.7x33" => Some("50ae_fmj"),
+            _ => None,
+        }
+    } else {
+        match weapon_def.caliber.as_str() {
+            "5.45x39" => Some("545_t"),
+            "5.56x45" => Some("556_m856"),
+            "7.62x54" => Some("762x54_lps"),
+            "8.6x70" => Some("338_fmj"),
+            "9x19" => Some("9x19_pst"),
+            "12.7x33" => Some("50ae_jhp"),
+            _ => None,
+        }
+    };
+    if let Some(id) = preferred_id
+        && let Some(found) = catalog
+            .ammo
+            .iter()
+            .find(|a| a.id == id && a.caliber == weapon_def.caliber)
+    {
+        return Some(found);
+    }
+    catalog
+        .ammo
+        .iter()
+        .find(|a| a.caliber == weapon_def.caliber)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -554,11 +622,7 @@ pub(crate) fn fire_npc_bullet(
     let Some(weapon_def) = catalog.weapon(weapon_id) else {
         return false;
     };
-    let Some(ammo_def) = catalog
-        .ammo
-        .iter()
-        .find(|a| a.caliber == weapon_def.caliber)
-    else {
+    let Some(ammo_def) = select_npc_ammo_def(catalog, npc, weapon_def) else {
         return false;
     };
 
@@ -582,12 +646,12 @@ pub(crate) fn fire_npc_bullet(
     };
     let muzzle_right = 0.12 * (muzzle_fwd / 0.45);
     let mut muzzle = eye + fwd * muzzle_fwd + right * muzzle_right;
-    // Prefer center-mass chest (`1.08 m` / `1.24 m` standing; `0.76 m` / `0.94 m` crouching);
-    // only escalate to shoulder/head if low cover/half-slabs occlude both chest points.
+    // Prefer center-mass chest (`1.22 m` / `1.30 m` standing; `0.92 m` / `1.00 m` crouching);
+    // only escalate to upper shoulder/head if low cover/half-slabs occlude both chest points.
     let aim_heights: &[f64] = if npc.ai.target_crouching {
-        &[0.76, 0.94, 1.14]
+        &NPC_AIM_HEIGHTS_CROUCHING
     } else {
-        &[1.08, 1.24, 1.48, 1.58]
+        &NPC_AIM_HEIGHTS_STANDING
     };
     let mut aim_target = target_world + glam::DVec3::new(0.0, aim_heights[0], 0.0);
     if let Some(q) = voxel_query {
@@ -1104,7 +1168,29 @@ pub struct NpcAiWorldParams<'w, 's> {
     vehicles: Query<'w, 's, &'static Vehicle>,
 }
 
-/// Bundled NPC AI state, budgets, optional cross-plugin writers, and tick locals (14 fields `<= 16`).
+#[derive(Default)]
+struct SquadVocalCooldowns {
+    heard_squad_cd: HashMap<u8, f32>,
+    grenade_incoming_cd: HashMap<u8, f32>,
+    searching_cd: HashMap<u8, f32>,
+}
+
+impl SquadVocalCooldowns {
+    fn tick_down(&mut self, dt: f32) {
+        for map in [
+            &mut self.heard_squad_cd,
+            &mut self.grenade_incoming_cd,
+            &mut self.searching_cd,
+        ] {
+            map.retain(|_, cd| {
+                *cd = (*cd - dt).max(0.0);
+                *cd > 0.0
+            });
+        }
+    }
+}
+
+/// Bundled NPC AI state, budgets, optional cross-plugin writers, and tick locals (15 fields `<= 16`).
 #[derive(SystemParam)]
 pub struct NpcAiStateParams<'w, 's> {
     profiles: Option<Res<'w, NpcProfileRegistry>>,
@@ -1121,6 +1207,7 @@ pub struct NpcAiStateParams<'w, 's> {
     prev_player_fire_seq: Local<'s, HashMap<PlayerSession, u16>>,
     player_muzzle_flash_s: Local<'s, HashMap<PlayerSession, f32>>,
     squad_grenade_cd: Local<'s, HashMap<u8, f32>>,
+    squad_vocal_cds: Local<'s, SquadVocalCooldowns>,
 }
 
 #[derive(Clone, Copy)]
@@ -1254,6 +1341,8 @@ struct NpcTickDecision {
     drop_alert: bool,
     strafe_sign: f32,
     rng_state: u32,
+    nearby_allies_count: u8,
+    heard_sound_kind: Option<AiSoundKind>,
 }
 
 #[derive(Clone, Copy)]
@@ -1435,8 +1524,8 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         }
     }
 
-    // 2) Acoustic hearing across sounds (gunshots, reloads, doors, explosions, bounces, footsteps).
-    let mut best_sound: Option<(glam::DVec3, f32, Option<Entity>, u8)> = None;
+    // 2) Acoustic hearing across sounds (gunshots, reloads, doors, explosions, bounces, footsteps, glass breaks).
+    let mut best_sound: Option<(glam::DVec3, f32, Option<Entity>, u8, AiSoundKind)> = None;
     for sound in ctx.sounds {
         let is_explosion = matches!(sound.kind, AiSoundKind::Explosion { .. });
         if !is_explosion
@@ -1447,17 +1536,19 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         }
         if let Some((approx_pos, conf)) =
             evaluate_acoustic_hearing(&ctx.vision, input.pos, input.team_id, profile, sound)
-            && best_sound.is_none_or(|(_, bc, _, _)| conf > bc)
+            && best_sound.is_none_or(|(_, bc, _, _, _)| conf > bc)
         {
             best_sound = Some((
                 approx_pos,
                 conf,
                 sound.source_entity,
                 sound.source_team_id.unwrap_or(TEAM_FRIENDLY),
+                sound.kind,
             ));
         }
     }
-    if let Some((approx_pos, conf, src_entity, src_team)) = best_sound {
+    let heard_sound_kind = best_sound.map(|(_, _, _, _, kind)| kind);
+    if let Some((approx_pos, conf, src_entity, src_team, _)) = best_sound {
         let target_id = match src_entity {
             Some(ent) if ctx.players.iter().any(|p| p.entity == ent) => ThreatTargetId::Player(ent),
             Some(ent) => ThreatTargetId::Npc(ent),
@@ -1492,6 +1583,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     let mut ally_positions: Vec<glam::DVec3> = Vec::with_capacity(12);
     let mut same_floor_neighbors: Vec<glam::DVec3> = Vec::with_capacity(8);
     let mut nearby_combat_allies: u32 = 0;
+    let mut nearby_allies_count: u8 = 0;
     let mut nearby_hostiles: u32 = 0;
     for other in &nearby_buf {
         if !other.alive || other.npc_id == input.npc_id {
@@ -1518,6 +1610,11 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         }
         if other.team_id == input.team_id {
             ally_positions.push(other.pos);
+            if (other.pos - input.pos).length_squared()
+                <= VOCAL_ALLY_NEARBY_RANGE_M * VOCAL_ALLY_NEARBY_RANGE_M
+            {
+                nearby_allies_count = nearby_allies_count.saturating_add(1);
+            }
             if f64::from(d) <= 24.0 && (other.alerted || f64::from(d) <= 12.0) {
                 nearby_combat_allies += 1;
             }
@@ -2439,6 +2536,8 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         drop_alert,
         strafe_sign,
         rng_state: rng,
+        nearby_allies_count,
+        heard_sound_kind,
     }
 }
 
@@ -2494,6 +2593,45 @@ fn run_phase1_parallel(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn broadcast_npc_vocal_event(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, glam::DVec3)],
+    npc: &RagdollNpc,
+    vocal_kind: u8,
+    intensity_q: u8,
+    range_m: f64,
+) -> bool {
+    if peer_positions.is_empty() {
+        return false;
+    }
+    let msg = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+        entity_id: tagged_npc_net_id(npc.npc_id),
+        vocal_kind,
+        intensity_q,
+        pos: [npc.pos.x, npc.pos.y + 1.55, npc.pos.z],
+    });
+    broadcast_within_range(packets, npc.pos, range_m, peer_positions, &msg);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_npc_combat_vocal_in_range(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, glam::DVec3)],
+    npc: &mut RagdollNpc,
+    vocal_kind: u8,
+    cooldown_s: f32,
+    intensity_q: u8,
+    range_m: f64,
+) -> bool {
+    if npc.brain.vocal_cooldown_s > 0.0 || peer_positions.is_empty() {
+        return false;
+    }
+    npc.brain.vocal_cooldown_s = cooldown_s;
+    broadcast_npc_vocal_event(packets, peer_positions, npc, vocal_kind, intensity_q, range_m)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_npc_combat_vocal(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     peer_positions: &[(PlayerSession, glam::DVec3)],
@@ -2501,18 +2639,16 @@ fn emit_npc_combat_vocal(
     vocal_kind: u8,
     cooldown_s: f32,
     intensity_q: u8,
-) {
-    if npc.brain.vocal_cooldown_s > 0.0 || peer_positions.is_empty() {
-        return;
-    }
-    npc.brain.vocal_cooldown_s = cooldown_s;
-    let msg = ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
-        entity_id: tagged_npc_net_id(npc.npc_id),
+) -> bool {
+    emit_npc_combat_vocal_in_range(
+        packets,
+        peer_positions,
+        npc,
         vocal_kind,
+        cooldown_s,
         intensity_q,
-        pos: [npc.pos.x, npc.pos.y + 1.55, npc.pos.z],
-    });
-    broadcast_within_range(packets, npc.pos, VOCAL_BROADCAST_RANGE_M, peer_positions, &msg);
+        VOCAL_BROADCAST_RANGE_M,
+    )
 }
 
 /// Two-phase parallel tactical military AI (Phase 1 read-only across Xeon cores → Phase 2 main-thread apply):
@@ -2568,11 +2704,12 @@ pub fn step_npc_tactical_ai(
         None => default_profile_registry(),
     };
 
-    // Tick down squad grenade lockouts & player muzzle flash timers.
+    // Tick down squad grenade/vocal lockouts & player muzzle flash timers.
     ai_params.squad_grenade_cd.retain(|_, cd| {
         *cd = (*cd - dt).max(0.0);
         *cd > 0.0
     });
+    ai_params.squad_vocal_cds.tick_down(dt);
     ai_params.player_muzzle_flash_s.retain(|_, rem| {
         *rem = (*rem - dt).max(0.0);
         *rem > 0.0
@@ -2878,6 +3015,46 @@ pub fn step_npc_tactical_ai(
         npc.lod_tier = lod_tier;
         tier_counts[lod_tier.index()] += 1;
 
+        // Hurt (2.5 s per-NPC cooldown) and one-shot Death vocals cover all damage sources (bullets, blasts, melee, bleedout).
+        npc.brain.hurt_vocal_cooldown_s = (npc.brain.hurt_vocal_cooldown_s - dt).max(0.0);
+        if npc.is_dead() {
+            if !npc.brain.death_vocal_emitted
+                && npc.corpse_age_s < 0.15
+                && (npc.brain.was_alive_for_vocal || npc.ai.enabled)
+            {
+                npc.brain.death_vocal_emitted = true;
+                broadcast_npc_vocal_event(
+                    &mut packets,
+                    &peer_positions,
+                    &npc,
+                    VOCAL_COMBAT_DEATH,
+                    240,
+                    VOCAL_BROADCAST_RANGE_M,
+                );
+            }
+        } else {
+            npc.brain.was_alive_for_vocal = true;
+            npc.brain.death_vocal_emitted = false;
+            let cur_hp = npc.medical.total_hp();
+            let hp_dropped = npc
+                .brain
+                .last_hp_for_vocal
+                .is_some_and(|prev_hp| cur_hp + 0.5 < prev_hp);
+            npc.brain.last_hp_for_vocal = Some(cur_hp);
+            let hurt_signal = npc.ai.hurt_recently_s >= 5.42 || hp_dropped;
+            if hurt_signal && npc.brain.hurt_vocal_cooldown_s <= 0.0 {
+                npc.brain.hurt_vocal_cooldown_s = VOCAL_HURT_CD_S;
+                broadcast_npc_vocal_event(
+                    &mut packets,
+                    &peer_positions,
+                    &npc,
+                    VOCAL_COMBAT_HURT,
+                    225,
+                    VOCAL_BROADCAST_RANGE_M,
+                );
+            }
+        }
+
         if !npc.ai.enabled || !npc.can_steer() {
             if npc.is_dead() && npc.corpse_age_s < 0.15 {
                 newly_dead_positions.push((npc.team_id, npc.pos));
@@ -3134,7 +3311,11 @@ pub fn step_npc_tactical_ai(
                 npc.cover.slot = None;
                 npc.cover.peek_active = false;
                 npc.ai.burst_remaining = 0;
+                npc.brain.last_announced_state = None;
             }
+        }
+        if dec.state == TacticalState::EngageFromCover && dec.has_direct_los {
+            npc.brain.last_announced_state = None;
         }
         npc.ai.cover_pos = npc.cover.slot.map(|s| s.stand_pos);
 
@@ -3321,6 +3502,7 @@ pub fn step_npc_tactical_ai(
                             blast_dist_m: 100.0,
                             impulse: (bash_dir * 3.0 + glam::Vec3::Y * 0.35).to_array(),
                             ballistic_wound: None,
+                            shrapnel_rng_unit: None,
                         });
                     }
                     if let Some(&victim_session) = player_sessions_by_entity.get(&p_ent) {
@@ -3491,7 +3673,8 @@ pub fn step_npc_tactical_ai(
             flags &= !NPC_AI_FLAG_SPRINTING;
             npc.ai.aim_settle_s = (npc.ai.aim_settle_s - dt).max(0.0);
         } else {
-            let fresh_settle = npc.ai.range_f32(0.10, 0.22);
+            let base_settle = profile.marksmanship.aim_settle_s.clamp(0.05, 1.5);
+            let fresh_settle = npc.ai.range_f32(base_settle * 0.85, base_settle * 1.15);
             npc.ai.aim_settle_s = npc.ai.aim_settle_s.max(fresh_settle);
         }
 
@@ -3622,8 +3805,42 @@ pub fn step_npc_tactical_ai(
             }
         }
 
-        // State-transition & ally-down combat vocals (rate-limited per bot).
-        if !prev_alerted && npc.ai.alerted && dec.has_direct_los {
+        // State-transition, unseen-sound, grenade-incoming & ally-down combat vocals (rate-limited per bot/team).
+        let near_enemy_grenade = world_params.active_grenades.as_deref().is_some_and(|grens| {
+            grens.0.iter().any(|g| {
+                !g.is_smoke
+                    && g.team_id != npc.team_id
+                    && g.pos.is_finite()
+                    && g.pos.distance_squared(npc.pos)
+                        < GRENADE_EVADE_RADIUS_M * GRENADE_EVADE_RADIUS_M
+            })
+        });
+        let grenade_alert = (dec.state == TacticalState::EvadeHazard && near_enemy_grenade)
+            || dec.heard_sound_kind == Some(AiSoundKind::GrenadeBounce);
+        if grenade_alert
+            && ai_params
+                .squad_vocal_cds
+                .grenade_incoming_cd
+                .get(&npc.team_id)
+                .copied()
+                .unwrap_or(0.0)
+                <= 0.0
+        {
+            if broadcast_npc_vocal_event(
+                &mut packets,
+                &peer_positions,
+                &npc,
+                VOCAL_COMBAT_GRENADE_INCOMING,
+                245,
+                VOCAL_BROADCAST_RANGE_M,
+            ) {
+                npc.brain.vocal_cooldown_s = npc.brain.vocal_cooldown_s.max(2.5);
+                ai_params
+                    .squad_vocal_cds
+                    .grenade_incoming_cd
+                    .insert(npc.team_id, VOCAL_GRENADE_INCOMING_CD_S);
+            }
+        } else if !prev_alerted && npc.ai.alerted && dec.has_direct_los {
             emit_npc_combat_vocal(
                 &mut packets,
                 &peer_positions,
@@ -3632,6 +3849,45 @@ pub fn step_npc_tactical_ai(
                 5.5,
                 220,
             );
+        } else if !prev_alerted
+            && npc.ai.alerted
+            && !dec.has_direct_los
+            && dec.heard_sound_kind.is_some()
+        {
+            if dec.nearby_allies_count >= 1 {
+                if ai_params
+                    .squad_vocal_cds
+                    .heard_squad_cd
+                    .get(&npc.team_id)
+                    .copied()
+                    .unwrap_or(0.0)
+                    <= 0.0
+                    && emit_npc_combat_vocal(
+                        &mut packets,
+                        &peer_positions,
+                        &mut npc,
+                        VOCAL_COMBAT_HEARD_SQUAD,
+                        6.0,
+                        210,
+                    )
+                {
+                    npc.brain.last_announced_state = Some(dec.state);
+                    ai_params
+                        .squad_vocal_cds
+                        .heard_squad_cd
+                        .insert(npc.team_id, VOCAL_HEARD_SQUAD_CD_S);
+                }
+            } else if emit_npc_combat_vocal_in_range(
+                &mut packets,
+                &peer_positions,
+                &mut npc,
+                VOCAL_COMBAT_HEARD_SOLO,
+                6.0,
+                155,
+                VOCAL_SOLO_MUTTER_RANGE_M,
+            ) {
+                npc.brain.last_announced_state = Some(dec.state);
+            }
         } else if dec.state != prev_state && npc.brain.last_announced_state != Some(dec.state) {
             match dec.state {
                 TacticalState::FlankReposition => {
@@ -3655,6 +3911,30 @@ pub fn step_npc_tactical_ai(
                         6.0,
                         215,
                     );
+                }
+                TacticalState::Investigate | TacticalState::SearchLkp if !dec.has_direct_los => {
+                    if ai_params
+                        .squad_vocal_cds
+                        .searching_cd
+                        .get(&npc.team_id)
+                        .copied()
+                        .unwrap_or(0.0)
+                        <= 0.0
+                        && emit_npc_combat_vocal(
+                            &mut packets,
+                            &peer_positions,
+                            &mut npc,
+                            VOCAL_COMBAT_SEARCHING,
+                            6.5,
+                            195,
+                        )
+                    {
+                        npc.brain.last_announced_state = Some(dec.state);
+                        ai_params
+                            .squad_vocal_cds
+                            .searching_cd
+                            .insert(npc.team_id, VOCAL_SEARCHING_CD_S);
+                    }
                 }
                 _ => {}
             }
@@ -5182,5 +5462,386 @@ mod tests {
             TacticalState::EngageFromCover,
             "non-pusher overwatch bot holds cover while pushers breach"
         );
+    }
+
+    fn drain_vocal_packets(app: &mut bevy_app::App) -> Vec<(PlayerSession, PlayerVocalEventMsg)> {
+        use mcrs_minecraft_engine_shared::{PacketPayload, PacketTarget};
+        use mcrs_minecraft_protocol::{Decode, VarInt, packets::common};
+        app.world_mut()
+            .resource_mut::<Messages<OutboundPlayerPacket>>()
+            .drain()
+            .filter_map(|pkt| {
+                let PacketTarget::SinglePlayer(session) = pkt.target else {
+                    return None;
+                };
+                let PacketPayload::OwnEntityState(bytes) = pkt.data else {
+                    return None;
+                };
+                let mut slice = bytes.as_ref();
+                let _ = VarInt::decode(&mut slice).ok()?;
+                let common::clientbound::Payload::Raw(raw) =
+                    common::clientbound::Payload::decode(&mut slice).ok()?
+                else {
+                    return None;
+                };
+                match sector0_protocol::decode_server(raw.data.0.0).ok()? {
+                    ServerMessage::PlayerVocalEvent(ev) => Some((session, ev)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn build_walled_vocal_test_app() -> (bevy_app::App, Entity) {
+        use bevy_app::{App, Update};
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+            for y in 1..=3 {
+                states.set(LocalPos::new(x, y, 6), stone);
+            }
+        }
+        let mut app = App::new();
+        app.add_message::<OutboundPlayerPacket>();
+        app.insert_resource(blocks.clone());
+        app.init_resource::<AiAcousticBus>();
+        app.init_resource::<ActiveGrenades>();
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(states), None, false);
+        app.world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)));
+        let listener = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(PlayerSession(1)),
+                Transform::from_xyz(5.5, 1.0, 8.0),
+                PlayerGameMode(GameMode::Survival),
+                PlayerMedical::default(),
+            ))
+            .id();
+        app.add_systems(Update, step_npc_tactical_ai);
+        (app, listener)
+    }
+
+    #[test]
+    fn stalker_vocals_squad_vs_solo_unseen_sound_respects_7s_team_cd_and_16m_solo_range() {
+        use super::super::perception::GLASS_BREAK_BASE_RANGE_M;
+
+        // 1) Squad of 3 TEAM_ENEMY bots behind a wall hearing GlassBreak -> exactly 1 VOCAL_COMBAT_HEARD_SQUAD per 7 s.
+        let (mut app, player_ent) = build_walled_vocal_test_app();
+        let mut squad_ents = Vec::new();
+        for (idx, x) in [(1_u32, 4.5_f64), (2, 5.5), (3, 6.5)] {
+            let bot = RagdollNpc::with_loadout(
+                idx,
+                glam::DVec3::new(x, 1.0, 4.0),
+                0.0,
+                crate::npc_plugin::NpcArmorPreset::Light,
+                NpcWeaponPreset::Ak12,
+                Some(NpcAiRole::Assault),
+                true,
+            );
+            squad_ents.push(app.world_mut().spawn(bot).id());
+        }
+
+        let push_glass = |app: &mut bevy_app::App| {
+            app.world_mut()
+                .resource_mut::<AiAcousticBus>()
+                .push_sound(AiSoundEvent {
+                    pos: glam::DVec3::new(5.5, 1.5, 8.0),
+                    kind: AiSoundKind::GlassBreak,
+                    source_team_id: Some(TEAM_FRIENDLY),
+                    source_entity: Some(player_ent),
+                    base_range_m: GLASS_BREAK_BASE_RANGE_M,
+                });
+        };
+
+        push_glass(&mut app);
+        app.update();
+        let vocals1 = drain_vocal_packets(&mut app);
+        let squad_heard_1 = vocals1
+            .iter()
+            .filter(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_HEARD_SQUAD)
+            .count();
+        assert_eq!(
+            squad_heard_1, 1,
+            "3-bot squad hearing unseen noise must gate to exactly 1 VOCAL_COMBAT_HEARD_SQUAD speaker"
+        );
+        assert!(
+            vocals1
+                .iter()
+                .all(|(_, ev)| ev.vocal_kind != VOCAL_COMBAT_HEARD_SOLO),
+            "squad bots must not emit solo mutter"
+        );
+
+        // Immediately re-triggering within 7.0 s must be suppressed by shared squad cooldown.
+        if let Some(mut bot) = app.world_mut().get_mut::<RagdollNpc>(squad_ents[1]) {
+            bot.ai.alerted = false;
+            bot.perception.beliefs.clear();
+            bot.brain.vocal_cooldown_s = 0.0;
+        }
+        push_glass(&mut app);
+        app.update();
+        let vocals_cd = drain_vocal_packets(&mut app);
+        assert!(
+            vocals_cd
+                .iter()
+                .all(|(_, ev)| ev.vocal_kind != VOCAL_COMBAT_HEARD_SQUAD),
+            "shared 7.0 s squad cooldown must block second HEARD_SQUAD speaker"
+        );
+
+        // Advance > 7.0 s (142 ticks * 0.05 s = 7.1 s), reset one bot to unalerted, re-trigger -> fires again.
+        for _ in 0..142 {
+            app.update();
+            let _ = drain_vocal_packets(&mut app);
+        }
+        if let Some(mut bot) = app.world_mut().get_mut::<RagdollNpc>(squad_ents[2]) {
+            bot.ai.alerted = false;
+            bot.perception.beliefs.clear();
+            bot.brain.vocal_cooldown_s = 0.0;
+        }
+        push_glass(&mut app);
+        app.update();
+        let vocals_after = drain_vocal_packets(&mut app);
+        assert!(
+            vocals_after
+                .iter()
+                .any(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_HEARD_SQUAD),
+            "HEARD_SQUAD must fire again once 7.0 s squad cooldown expires"
+        );
+
+        // 2) Solo bot (no allies within 20 m) emits VOCAL_COMBAT_HEARD_SOLO at tighter 16.0 m range.
+        let (mut solo_app, solo_player) = build_walled_vocal_test_app();
+        // Far Creative listener at 18 m (> 16 m solo mutter range, < 24 m normal range).
+        solo_app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(2)),
+            Transform::from_xyz(5.5, 1.0, 22.0),
+            PlayerGameMode(GameMode::Creative),
+            PlayerMedical::default(),
+        ));
+        let solo_bot = RagdollNpc::with_loadout(
+            9,
+            glam::DVec3::new(5.5, 1.0, 4.0),
+            0.0,
+            crate::npc_plugin::NpcArmorPreset::Light,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        solo_app.world_mut().spawn(solo_bot);
+        solo_app
+            .world_mut()
+            .resource_mut::<AiAcousticBus>()
+            .push_sound(AiSoundEvent {
+                pos: glam::DVec3::new(5.5, 1.5, 8.0),
+                kind: AiSoundKind::GlassBreak,
+                source_team_id: Some(TEAM_FRIENDLY),
+                source_entity: Some(solo_player),
+                base_range_m: GLASS_BREAK_BASE_RANGE_M,
+            });
+        solo_app.update();
+        let solo_vocals = drain_vocal_packets(&mut solo_app);
+        assert!(
+            solo_vocals
+                .iter()
+                .any(|(sess, ev)| *sess == PlayerSession(1) && ev.vocal_kind == VOCAL_COMBAT_HEARD_SOLO),
+            "near player (4 m <= 16 m) must hear solo bot VOCAL_COMBAT_HEARD_SOLO mutter"
+        );
+        assert!(
+            !solo_vocals
+                .iter()
+                .any(|(sess, ev)| *sess == PlayerSession(2) && ev.vocal_kind == VOCAL_COMBAT_HEARD_SOLO),
+            "far player (18 m > 16 m) must NOT hear quiet 16 m solo mutter"
+        );
+    }
+
+    #[test]
+    fn stalker_vocals_grenade_incoming_searching_hurt_2_5s_cd_and_death_once() {
+        use crate::grenade_plugin::ActiveGrenade;
+
+        let (mut app, player_ent) = build_walled_vocal_test_app();
+        let mut bot = RagdollNpc::with_loadout(
+            42,
+            glam::DVec3::new(5.5, 1.0, 4.0),
+            0.0,
+            crate::npc_plugin::NpcArmorPreset::Light,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        bot.utility.frag_count = 0;
+        bot.utility.smoke_count = 0;
+        bot.ai.alerted = true;
+        bot.brain.state = TacticalState::EngageFromCover;
+        bot.brain.state_commit_s = 0.0;
+        bot.perception.beliefs.upsert(ThreatBelief {
+            id: ThreatTargetId::Player(player_ent),
+            team_id: TEAM_FRIENDLY,
+            last_pos: glam::DVec3::new(5.5, 1.0, 8.0),
+            velocity_est: glam::Vec3::ZERO,
+            age_s: 7.0,
+            confidence: 0.65,
+            direct_los: false,
+            last_visual_age_s: 7.0,
+            crouching: false,
+            speed_mps: 0.0,
+            target_session: Some(PlayerSession(1)),
+        });
+        let bot_ent = app.world_mut().spawn(bot).id();
+
+        // 1) Transition into SearchLkp without direct LOS -> VOCAL_COMBAT_SEARCHING (18).
+        app.update();
+        let v_search = drain_vocal_packets(&mut app);
+        assert!(
+            v_search
+                .iter()
+                .any(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_SEARCHING),
+            "transitioning into SearchLkp without LOS must emit VOCAL_COMBAT_SEARCHING"
+        );
+
+        // 2) Live enemy grenade nearby -> EvadeHazard + VOCAL_COMBAT_GRENADE_INCOMING (17), gated by 4 s cd.
+        app.world_mut()
+            .resource_mut::<ActiveGrenades>()
+            .0
+            .push(ActiveGrenade {
+                id: 1,
+                thrower_entity: Some(player_ent),
+                thrower_net_id: 1,
+                team_id: TEAM_FRIENDLY,
+                grenade_id: "f1_frag_grenade".to_owned(),
+                is_smoke: false,
+                pos: glam::DVec3::new(5.5, 1.2, 5.0),
+                vel: glam::Vec3::ZERO,
+                remaining_fuze_s: 2.0,
+                last_surface_normal: glam::Vec3::Y,
+                resting: true,
+                in_water: false,
+                bounce_count: 1,
+            });
+        app.update();
+        let v_gren1 = drain_vocal_packets(&mut app);
+        assert!(
+            v_gren1
+                .iter()
+                .any(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_GRENADE_INCOMING),
+            "nearby live enemy grenade must emit VOCAL_COMBAT_GRENADE_INCOMING"
+        );
+        app.update();
+        let v_gren2 = drain_vocal_packets(&mut app);
+        assert!(
+            v_gren2
+                .iter()
+                .all(|(_, ev)| ev.vocal_kind != VOCAL_COMBAT_GRENADE_INCOMING),
+            "grenade incoming squad cooldown must prevent repeat spam"
+        );
+        app.world_mut().resource_mut::<ActiveGrenades>().0.clear();
+
+        // 3) Taking non-lethal damage emits VOCAL_COMBAT_HURT (19) with 2.5 s per-NPC cooldown.
+        if let Some(mut npc) = app.world_mut().get_mut::<RagdollNpc>(bot_ent) {
+            let _ = apply_anatomical_damage(
+                &mut npc.medical,
+                AnatomicalHit::default_for(BodyZone::LeftArm),
+                15.0,
+                DamageCause::Ballistic,
+                5.45,
+                0.0,
+                100.0,
+                0.9,
+            );
+        }
+        app.update();
+        let v_hurt1 = drain_vocal_packets(&mut app);
+        assert!(
+            v_hurt1.iter().any(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_HURT),
+            "non-lethal damage must emit VOCAL_COMBAT_HURT"
+        );
+        if let Some(mut npc) = app.world_mut().get_mut::<RagdollNpc>(bot_ent) {
+            let _ = apply_anatomical_damage(
+                &mut npc.medical,
+                AnatomicalHit::default_for(BodyZone::RightArm),
+                10.0,
+                DamageCause::Ballistic,
+                5.45,
+                0.0,
+                100.0,
+                0.9,
+            );
+        }
+        app.update();
+        let v_hurt_cd = drain_vocal_packets(&mut app);
+        assert!(
+            v_hurt_cd
+                .iter()
+                .all(|(_, ev)| ev.vocal_kind != VOCAL_COMBAT_HURT),
+            "2.5 s per-NPC cooldown must suppress back-to-back VOCAL_COMBAT_HURT"
+        );
+        for _ in 0..52 {
+            app.update();
+            let _ = drain_vocal_packets(&mut app);
+        }
+        if let Some(mut npc) = app.world_mut().get_mut::<RagdollNpc>(bot_ent) {
+            let _ = apply_anatomical_damage(
+                &mut npc.medical,
+                AnatomicalHit::default_for(BodyZone::LeftLeg),
+                10.0,
+                DamageCause::Ballistic,
+                5.45,
+                0.0,
+                100.0,
+                0.9,
+            );
+        }
+        app.update();
+        let v_hurt2 = drain_vocal_packets(&mut app);
+        assert!(
+            v_hurt2.iter().any(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_HURT),
+            "VOCAL_COMBAT_HURT must emit again after 2.5 s cooldown expires"
+        );
+
+        // 4) Transitioning to Dead emits VOCAL_COMBAT_DEATH (20) exactly once (not HURT).
+        if let Some(mut npc) = app.world_mut().get_mut::<RagdollNpc>(bot_ent) {
+            npc.medical.life_state = LifeState::Dead;
+            npc.sync_posture_from_medical();
+        }
+        app.update();
+        let v_death1 = drain_vocal_packets(&mut app);
+        assert_eq!(
+            v_death1
+                .iter()
+                .filter(|(_, ev)| ev.vocal_kind == VOCAL_COMBAT_DEATH)
+                .count(),
+            1,
+            "dying NPC must emit VOCAL_COMBAT_DEATH once"
+        );
+        assert!(
+            v_death1
+                .iter()
+                .all(|(_, ev)| ev.vocal_kind != VOCAL_COMBAT_HURT),
+            "fatal transition must emit DEATH rather than HURT"
+        );
+        for _ in 0..3 {
+            app.update();
+            let v_after = drain_vocal_packets(&mut app);
+            assert!(
+                v_after
+                    .iter()
+                    .all(|(_, ev)| ev.vocal_kind != VOCAL_COMBAT_DEATH),
+                "VOCAL_COMBAT_DEATH must never repeat on subsequent ticks"
+            );
+        }
     }
 }

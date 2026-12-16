@@ -7466,6 +7466,7 @@ pub fn step_vehicles(
                             0.0,
                         ],
                         ballistic_wound: None,
+                        shrapnel_rng_unit: None,
                     });
                 }
             }
@@ -7744,6 +7745,7 @@ pub fn step_vehicles(
                                             + glam::Vec3::Y * 1.2)
                                             .to_array(),
                                         ballistic_wound: None,
+                                        shrapnel_rng_unit: None,
                                     });
                                 }
                             }
@@ -7936,6 +7938,7 @@ pub fn step_vehicles(
                                 blast_dist_m: 0.0,
                                 impulse: crush_impulse,
                                 ballistic_wound: None,
+                                shrapnel_rng_unit: None,
                             });
                             continue;
                         }
@@ -7987,6 +7990,7 @@ pub fn step_vehicles(
                                     impulse: (horiz_n * closing.min(12.0) + glam::Vec3::Y * 2.5)
                                         .to_array(),
                                     ballistic_wound: None,
+                                    shrapnel_rng_unit: None,
                                 });
                             }
                         }

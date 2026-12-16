@@ -623,3 +623,140 @@ pub fn give_full_medkit(
     }
     granted
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::equipment_items::EquipmentRequestSource;
+    use bevy_app::{App, Update};
+    use bevy_ecs::prelude::Res;
+    use bevy_ecs::system::RunSystemOnce;
+    use mcrs_minecraft_engine_item::{ItemAppExt, ItemPlugin};
+    use mcrs_minecraft_engine_registries::test_item_table;
+    use mcrs_minecraft_game_mode::GameMode;
+
+    #[test]
+    fn refill_canteen_slot_refills_empty_and_partial_canteen_to_full() {
+        let mut app = App::new();
+        app.add_plugins(ItemPlugin::default().in_schedule(Update));
+        let source = app
+            .allocate_request_source()
+            .expect("allocate request source");
+        app.insert_resource(EquipmentRequestSource(source));
+        app.insert_resource(test_item_table());
+        app.finish();
+        app.cleanup();
+
+        let player = app
+            .world_mut()
+            .spawn((Slots::new(36), PlayerGameMode(GameMode::Survival)))
+            .id();
+
+        // Place an empty 0/4 canteen in slot 0 and a partially empty water_bottle in slot 1.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).unwrap();
+                    let empty_canteen =
+                        build_medical_or_provision_stack(ITEM_ID_CANTEEN_WATER, 0, &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((empty_canteen, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                    let bottle =
+                        build_medical_or_provision_stack(ITEM_ID_WATER_BOTTLE, 1, &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        1,
+                        Some((bottle, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        // Refilling empty 0/4 canteen returns true and restores 4/4 charges.
+        let refilled = app
+            .world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<(&Slots, Option<&PlayerGameMode>)>,
+                      cd: Query<&CustomData>,
+                      table: Option<Res<ItemTable>>,
+                      eq_src: Option<Res<EquipmentRequestSource>>| {
+                    let (slots, gm) = players.get(player).unwrap();
+                    assert_eq!(
+                        read_slot_medical_item(slots, 0, &cd),
+                        Some((ITEM_ID_CANTEEN_WATER, 0, 4))
+                    );
+                    refill_canteen_slot(
+                        player,
+                        0,
+                        slots,
+                        gm,
+                        &cd,
+                        table.as_deref(),
+                        false,
+                        eq_src.map(|s| s.0),
+                        &mut commands,
+                    )
+                },
+            )
+            .unwrap();
+        assert!(refilled);
+        app.update();
+
+        // Already-full 4/4 canteen and non-canteen water_bottle both return false.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<(&Slots, Option<&PlayerGameMode>)>,
+                      cd: Query<&CustomData>,
+                      table: Option<Res<ItemTable>>,
+                      eq_src: Option<Res<EquipmentRequestSource>>| {
+                    let (slots, gm) = players.get(player).unwrap();
+                    assert_eq!(
+                        read_slot_medical_item(slots, 0, &cd),
+                        Some((ITEM_ID_CANTEEN_WATER, 4, 4))
+                    );
+                    assert!(!refill_canteen_slot(
+                        player,
+                        0,
+                        slots,
+                        gm,
+                        &cd,
+                        table.as_deref(),
+                        false,
+                        eq_src.as_deref().map(|s| s.0),
+                        &mut commands,
+                    ));
+                    assert!(!refill_canteen_slot(
+                        player,
+                        1,
+                        slots,
+                        gm,
+                        &cd,
+                        table.as_deref(),
+                        false,
+                        eq_src.as_deref().map(|s| s.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+    }
+}

@@ -38,7 +38,7 @@ use sector0_protocol::messages::{
 };
 
 use crate::add_dimension_scoped_plugin;
-use crate::ballistics_plugin::detach_vehicle_turret;
+use crate::ballistics_plugin::{detach_vehicle_turret, is_shatterable_glass_state};
 use crate::intel_plugin::TacticalIntelState;
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
@@ -47,13 +47,37 @@ use crate::medical_plugin::{
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    RagdollNpc, ZONE_BIT_OBLITERATED, apply_blast_splash_to_npc_with_tnt,
-    compute_blast_overpressure_kpa,
+    AiAcousticBus, AiSoundEvent, AiSoundKind, RagdollNpc, ZONE_BIT_OBLITERATED,
+    apply_blast_splash_to_npc_with_tnt, compute_blast_overpressure_kpa,
 };
 use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
 
 #[derive(Resource, Default)]
 pub struct SectorRestoreJournalRes(pub SectorRestoreJournal);
+
+/// Max blocks restored per `FixedUpdate` tick during an incremental `/s0 reset`.
+pub const SECTOR_RESET_BATCH_SIZE: usize = 384;
+const EXPLOSION_GLASS_BREAK_SOUND_RANGE_M: f32 = 22.0;
+
+/// Tracks an incremental `/s0 reset` draining `SectorRestoreJournal` at
+/// `SECTOR_RESET_BATCH_SIZE` (`384`) blocks per tick to avoid single-tick server stalls.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingSectorReset {
+    pub active: bool,
+    pub restored_total: usize,
+}
+
+impl PendingSectorReset {
+    pub fn begin(&mut self) {
+        self.active = true;
+        self.restored_total = 0;
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.restored_total = 0;
+    }
+}
 
 /// Blocks destroyed earlier inside the current FixedUpdate tick before `TickSet::WorldWrite`
 /// flushes `BlockSetRequest`, ensuring physics and rays treat them as Air immediately.
@@ -181,6 +205,7 @@ impl Plugin for Sector0DestructPlugin {
     fn build(&self, app: &mut App) {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
             sub_app.init_resource::<SectorRestoreJournalRes>();
+            sub_app.init_resource::<PendingSectorReset>();
             sub_app.init_resource::<TickBrokenBlocks>();
             sub_app.init_resource::<ActiveFuelFirePatches>();
             sub_app.add_message::<ExplosionRequest>();
@@ -191,12 +216,16 @@ impl Plugin for Sector0DestructPlugin {
                 (
                     process_explosions
                         .in_set(TickSet::Simulate)
-                        .after(crate::ballistics_plugin::step_projectiles),
+                        .after(crate::ballistics_plugin::process_backblasts),
                     step_fuel_fire_patches
                         .in_set(TickSet::Simulate)
                         .after(process_explosions)
+                        .after(crate::ballistics_plugin::apply_explosion_jammer_damage)
                         .before(crate::medical_plugin::step_medical_simulation)
                         .before(crate::npc_plugin::step_ragdoll_npcs),
+                    step_pending_sector_reset
+                        .in_set(TickSet::Simulate)
+                        .after(step_fuel_fire_patches),
                 ),
             );
         });
@@ -862,6 +891,7 @@ pub(crate) struct ExplosionAuxParams<'w, 's> {
     fuel_fires: ResMut<'w, ActiveFuelFirePatches>,
     smoke_clouds: Option<ResMut<'w, crate::vehicle_plugin::SmokeClouds>>,
     door_integrity: Option<ResMut<'w, crate::interact_plugin::DoorIntegrityMap>>,
+    acoustic_bus: Option<ResMut<'w, AiAcousticBus>>,
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
 }
 
@@ -1140,9 +1170,22 @@ pub(crate) fn process_explosions(
             },
         );
         let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
+        let mut glass_break_pos: Option<glam::DVec3> = None;
         for pos in res.broken_blocks {
             tick_broken.0.insert(pos);
             let bpos = BlockPos::new(pos[0], pos[1], pos[2]);
+            if glass_break_pos.is_none()
+                && view
+                    .block(bpos)
+                    .ok()
+                    .is_some_and(|st| is_shatterable_glass_state(&blocks, st))
+            {
+                glass_break_pos = Some(glam::DVec3::new(
+                    f64::from(pos[0]) + 0.5,
+                    f64::from(pos[1]) + 0.5,
+                    f64::from(pos[2]) + 0.5,
+                ));
+            }
             if let Some(integrity) = aux.door_integrity.as_deref_mut() {
                 integrity.0.remove(&bpos);
                 integrity
@@ -1164,6 +1207,15 @@ pub(crate) fn process_explosions(
                 new_state: BlockStateId::AIR,
                 flags: BlockUpdateFlags::CLIENTS,
                 recursion_left: 0,
+            });
+        }
+        if let (Some(gpos), Some(bus)) = (glass_break_pos, aux.acoustic_bus.as_deref_mut()) {
+            bus.push_sound(AiSoundEvent {
+                pos: gpos,
+                kind: AiSoundKind::GlassBreak,
+                source_team_id: None,
+                source_entity: None,
+                base_range_m: EXPLOSION_GLASS_BREAK_SOUND_RANGE_M,
             });
         }
         for rep in res.replaced_blocks {
@@ -1361,6 +1413,7 @@ pub(crate) fn process_explosions(
                         blast_dist_m: dist as f32,
                         impulse,
                         ballistic_wound: None,
+                        shrapnel_rng_unit: None,
                     });
                 }
             }
@@ -1687,6 +1740,7 @@ pub(crate) fn process_explosions(
                                     blast_dist_m,
                                     impulse,
                                     ballistic_wound: None,
+                                    shrapnel_rng_unit: None,
                                 });
                             }
                         }
@@ -1906,9 +1960,30 @@ pub fn restore_sector_blocks(
     sets: &mut MessageWriter<BlockSetRequest>,
     max_blocks: usize,
 ) -> usize {
+    restore_sector_blocks_inner(
+        dimension,
+        blocks,
+        journal,
+        tick_broken,
+        None,
+        sets,
+        max_blocks,
+    )
+}
+
+fn restore_sector_blocks_inner(
+    dimension: Entity,
+    blocks: &Blocks,
+    journal: &mut SectorRestoreJournal,
+    tick_broken: &mut TickBrokenBlocks,
+    map_atlas: Option<&mut MapSurfaceAtlas>,
+    sets: &mut MessageWriter<BlockSetRequest>,
+    max_blocks: usize,
+) -> usize {
     let state_count = blocks.0.state_count();
-    let batch = journal.drain_restore_batch(max_blocks);
+    let batch = journal.drain_batch(max_blocks);
     let count = batch.len();
+    let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
     for (pos, raw_id) in batch {
         let Ok(num) = u16::try_from(raw_id) else {
             continue;
@@ -1917,6 +1992,15 @@ pub fn restore_sector_blocks(
             continue;
         };
         tick_broken.0.remove(&pos);
+        dirty_bounds = Some(match dirty_bounds {
+            Some((lo_x, lo_z, hi_x, hi_z)) => (
+                lo_x.min(pos[0]),
+                lo_z.min(pos[2]),
+                hi_x.max(pos[0]),
+                hi_z.max(pos[2]),
+            ),
+            None => (pos[0], pos[2], pos[0], pos[2]),
+        });
         sets.write(BlockSetRequest {
             dimension,
             pos: BlockPos::new(pos[0], pos[1], pos[2]),
@@ -1925,7 +2009,44 @@ pub fn restore_sector_blocks(
             recursion_left: 0,
         });
     }
+    if let (Some(atlas), Some((lo_x, lo_z, hi_x, hi_z))) = (map_atlas, dirty_bounds) {
+        atlas.mark_dirty_rect(lo_x, lo_z, hi_x, hi_z);
+    }
     count
+}
+
+pub(crate) fn step_pending_sector_reset(
+    dimension: Single<Entity, With<Dimension>>,
+    blocks: Option<Res<Blocks>>,
+    mut pending: ResMut<PendingSectorReset>,
+    mut journal: ResMut<SectorRestoreJournalRes>,
+    mut tick_broken: ResMut<TickBrokenBlocks>,
+    mut map_atlas: Option<ResMut<MapSurfaceAtlas>>,
+    mut sets: MessageWriter<BlockSetRequest>,
+) {
+    if !pending.active {
+        return;
+    }
+    if journal.0.is_empty() {
+        pending.active = false;
+        return;
+    }
+    let Some(blocks) = blocks.as_deref() else {
+        return;
+    };
+    let restored = restore_sector_blocks_inner(
+        *dimension,
+        blocks,
+        &mut journal.0,
+        &mut tick_broken,
+        map_atlas.as_deref_mut(),
+        &mut sets,
+        SECTOR_RESET_BATCH_SIZE,
+    );
+    pending.restored_total = pending.restored_total.saturating_add(restored);
+    if journal.0.is_empty() || restored == 0 {
+        pending.active = false;
+    }
 }
 
 #[cfg(test)]
@@ -2319,6 +2440,181 @@ mod tests {
             himars_lobes.len(),
             5,
             "23.0 kg HIMARS GMLRS must emit 5 blast-smoke lobes with dual mushroom caps"
+        );
+    }
+
+    #[test]
+    fn batched_sector_reset_restores_across_multiple_ticks_without_single_tick_drain() {
+        use bevy_ecs::message::Messages;
+        use mcrs_minecraft_engine_registries::test_corpus;
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+
+        let mut app = App::new();
+        app.world_mut().spawn(Dimension);
+        app.insert_resource(blocks.clone());
+        app.init_resource::<PendingSectorReset>();
+        app.init_resource::<SectorRestoreJournalRes>();
+        app.init_resource::<TickBrokenBlocks>();
+        app.add_message::<BlockSetRequest>();
+        app.add_systems(FixedUpdate, step_pending_sector_reset);
+
+        const TOTAL_BLOCKS: usize = SECTOR_RESET_BATCH_SIZE * 2 + 132; // 900 > 384
+        {
+            let mut journal = app.world_mut().resource_mut::<SectorRestoreJournalRes>();
+            for i in 0..TOTAL_BLOCKS {
+                let pos = [(i % 30) as i32, 1 + (i / 30) as i32, 0];
+                journal.0.record_block(pos, u32::from(stone.number()));
+            }
+        }
+        {
+            let mut broken = app.world_mut().resource_mut::<TickBrokenBlocks>();
+            for i in 0..TOTAL_BLOCKS {
+                let pos = [(i % 30) as i32, 1 + (i / 30) as i32, 0];
+                broken.0.insert(pos);
+            }
+        }
+
+        // Inactive reset must not drain anything.
+        app.world_mut().run_schedule(FixedUpdate);
+        assert_eq!(
+            app.world().resource::<SectorRestoreJournalRes>().0.pending_restore_count(),
+            TOTAL_BLOCKS
+        );
+
+        // Trigger batched reset -> drains strictly <= 384 blocks/tick across 3 ticks.
+        app.world_mut().resource_mut::<PendingSectorReset>().begin();
+
+        app.world_mut().run_schedule(FixedUpdate);
+        let b1: Vec<BlockSetRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<BlockSetRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(b1.len(), SECTOR_RESET_BATCH_SIZE);
+        assert!(app.world().resource::<PendingSectorReset>().active);
+        assert_eq!(
+            app.world().resource::<SectorRestoreJournalRes>().0.pending_restore_count(),
+            TOTAL_BLOCKS - SECTOR_RESET_BATCH_SIZE
+        );
+
+        app.world_mut().run_schedule(FixedUpdate);
+        let b2: Vec<BlockSetRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<BlockSetRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(b2.len(), SECTOR_RESET_BATCH_SIZE);
+        assert!(app.world().resource::<PendingSectorReset>().active);
+        assert_eq!(
+            app.world().resource::<SectorRestoreJournalRes>().0.pending_restore_count(),
+            132
+        );
+
+        app.world_mut().run_schedule(FixedUpdate);
+        let b3: Vec<BlockSetRequest> = app
+            .world_mut()
+            .resource_mut::<Messages<BlockSetRequest>>()
+            .drain()
+            .collect();
+        assert_eq!(b3.len(), 132);
+        assert!(!app.world().resource::<PendingSectorReset>().active);
+        assert_eq!(
+            app.world().resource::<PendingSectorReset>().restored_total,
+            TOTAL_BLOCKS
+        );
+        assert!(app.world().resource::<SectorRestoreJournalRes>().0.is_empty());
+        assert!(app.world().resource::<TickBrokenBlocks>().0.is_empty());
+
+        // Triggering reset on an empty journal clears immediately.
+        app.world_mut().resource_mut::<PendingSectorReset>().begin();
+        app.world_mut().run_schedule(FixedUpdate);
+        assert!(!app.world().resource::<PendingSectorReset>().active);
+    }
+
+    #[test]
+    fn explosion_and_ballistics_schedule_orders_explosions_before_first_shrapnel_step() {
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_minecraft_engine_world::world::sub_app::DimensionLabel;
+        use mcrs_voxel::LocalPos;
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let fence = blocks.default_state("minecraft:oak_fence").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+        }
+        for y in 1..=3 {
+            for z in 0..16 {
+                states.set(LocalPos::new(5, y, z), fence);
+            }
+        }
+
+        let mut app = App::new();
+        let spos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(spos, section);
+        index.land(spos, section, ChunkBlocks::new(states), None, false);
+        let dim = app
+            .world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        app.insert_resource(DimensionLabel(dim));
+        app.insert_resource(blocks.clone());
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<crate::vehicle_plugin::NextIds>();
+        app.add_message::<crate::net_bridge::Sector0ClientPacket>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.add_message::<BlockSetRequest>();
+        app.add_message::<PlayerMedicalDamageEvent>();
+        app.add_plugins((
+            crate::grenade_plugin::Sector0GrenadePlugin,
+            crate::ballistics_plugin::Sector0BallisticsPlugin,
+            Sector0DestructPlugin,
+        ));
+
+        app.world_mut()
+            .resource_mut::<crate::grenade_plugin::ActiveGrenades>()
+            .0
+            .push(crate::grenade_plugin::ActiveGrenade {
+                id: 1,
+                thrower_entity: None,
+                thrower_net_id: 1,
+                team_id: crate::intel_plugin::TEAM_FRIENDLY,
+                grenade_id: crate::equipment_items::ITEM_ID_M67_FRAG_GRENADE.to_owned(),
+                is_smoke: false,
+                pos: glam::DVec3::new(4.2, 1.062, 5.5),
+                vel: glam::Vec3::ZERO,
+                remaining_fuze_s: 0.01,
+                last_surface_normal: glam::Vec3::Y,
+                resting: true,
+                in_water: false,
+                bounce_count: 1,
+            });
+
+        // Single FixedUpdate tick: step_grenades -> spawn_fragment_bursts -> process_explosions
+        // breaks the oak_fence BEFORE step_projectiles takes the 1st shrapnel step!
+        app.world_mut().run_schedule(FixedUpdate);
+
+        let broken = &app.world().resource::<TickBrokenBlocks>().0;
+        assert!(
+            broken.contains(&[5, 1, 5]),
+            "process_explosions must break the oak_fence on the detonation tick"
+        );
+        let active_frags = &app.world().resource::<crate::ballistics_plugin::ActiveProjectiles>().0;
+        assert!(
+            active_frags
+                .iter()
+                .any(|p| p.is_fragment && p.state.pos.x > 6.0 && p.state.vel.normalize().y < 0.46),
+            "freshly spawned low-belt grenade shrapnel must pass through the explosion-broken oak_fence on step 1"
         );
     }
 }

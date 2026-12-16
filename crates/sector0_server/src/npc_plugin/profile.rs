@@ -52,13 +52,19 @@ impl Default for PerceptionProfile {
             vision_range_m: 44.0,
             fov_unalerted_cos: 0.42,
             fov_alerted_cos: -0.25,
-            reaction_min_s: 0.28,
-            reaction_max_s: 0.44,
+            reaction_min_s: 0.42,
+            reaction_max_s: 0.62,
             has_nvg: false,
             hearing_mult: 1.0,
             memory_s: 16.0,
         }
     }
+}
+
+const DEFAULT_AIM_SETTLE_S: f32 = 0.28;
+
+fn default_aim_settle_s() -> f32 {
+    DEFAULT_AIM_SETTLE_S
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +76,8 @@ pub struct MarksmanshipProfile {
     pub burst_pause_max_s: f32,
     pub suppressed_weapon: bool,
     pub target_lead_skill: f32,
+    #[serde(default = "default_aim_settle_s")]
+    pub aim_settle_s: f32,
 }
 
 impl Default for MarksmanshipProfile {
@@ -82,6 +90,7 @@ impl Default for MarksmanshipProfile {
             burst_pause_max_s: 1.05,
             suppressed_weapon: false,
             target_lead_skill: 0.5,
+            aim_settle_s: DEFAULT_AIM_SETTLE_S,
         }
     }
 }
@@ -123,6 +132,8 @@ impl Default for NpcGrenadeKitSpec {
 pub struct NpcLoadoutEntry {
     pub armor: String,
     pub weapon: String,
+    #[serde(default)]
+    pub ammo: Option<String>,
     pub sidearm: Option<String>,
     pub role: Option<String>,
     pub weight: u32,
@@ -242,12 +253,12 @@ impl NpcBrainProfile {
         self.perception.fov_alerted_cos =
             clamp_finite_f32(self.perception.fov_alerted_cos, -1.0, 1.0, -0.25);
         self.perception.reaction_min_s =
-            clamp_finite_f32(self.perception.reaction_min_s, 0.05, 2.0, 0.28);
+            clamp_finite_f32(self.perception.reaction_min_s, 0.05, 2.0, 0.42);
         self.perception.reaction_max_s = clamp_finite_f32(
             self.perception.reaction_max_s,
             self.perception.reaction_min_s,
             3.0,
-            0.44_f32.max(self.perception.reaction_min_s),
+            0.62_f32.max(self.perception.reaction_min_s),
         );
         self.perception.hearing_mult =
             clamp_finite_f32(self.perception.hearing_mult, 0.1, 3.0, 1.0);
@@ -270,6 +281,8 @@ impl NpcBrainProfile {
         );
         self.marksmanship.target_lead_skill =
             clamp_finite_f32(self.marksmanship.target_lead_skill, 0.0, 1.0, 0.5);
+        self.marksmanship.aim_settle_s =
+            clamp_finite_f32(self.marksmanship.aim_settle_s, 0.05, 1.5, DEFAULT_AIM_SETTLE_S);
 
         self.grenades.throw_cooldown_s =
             clamp_finite_f32(self.grenades.throw_cooldown_s, 2.0, 60.0, 14.0);
@@ -317,6 +330,7 @@ impl NpcBrainProfile {
                 npc.weapon_visual_id = weapon.visual_id();
                 npc.ai.mag_rounds = weapon.mag_capacity();
             }
+            npc.brain.primary_ammo_id = entry.ammo.clone();
             npc.utility.sidearm_preset = entry
                 .sidearm
                 .as_deref()
@@ -324,8 +338,11 @@ impl NpcBrainProfile {
                 .filter(|&w| w != NpcWeaponPreset::None);
             chosen_role = entry.role.as_deref().and_then(NpcAiRole::parse);
         } else {
+            npc.brain.primary_ammo_id = None;
             npc.utility.sidearm_preset = None;
         }
+        npc.ai.aim_settle_s =
+            clamp_finite_f32(self.marksmanship.aim_settle_s, 0.05, 1.5, DEFAULT_AIM_SETTLE_S);
 
         npc.utility.primary_preset = npc.weapon_preset;
         npc.utility.using_sidearm = false;
@@ -586,6 +603,7 @@ fn default_army_profile() -> NpcBrainProfile {
             NpcLoadoutEntry {
                 armor: "medium".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("assault".to_owned()),
                 weight: 40,
@@ -593,6 +611,7 @@ fn default_army_profile() -> NpcBrainProfile {
             NpcLoadoutEntry {
                 armor: "medium".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("suppressor".to_owned()),
                 weight: 30,
@@ -600,6 +619,7 @@ fn default_army_profile() -> NpcBrainProfile {
             NpcLoadoutEntry {
                 armor: "light".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("flanker".to_owned()),
                 weight: 15,
@@ -607,6 +627,7 @@ fn default_army_profile() -> NpcBrainProfile {
             NpcLoadoutEntry {
                 armor: "medium".to_owned(),
                 weapon: "svds".to_owned(),
+                ammo: Some("762x54_lps".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("marksman".to_owned()),
                 weight: 15,
@@ -634,12 +655,13 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
         sprint_speed_mps: 4.80,
         perception: PerceptionProfile {
             vision_range_m: 38.0,
-            reaction_min_s: 0.40,
-            reaction_max_s: 0.62,
+            reaction_min_s: 0.55,
+            reaction_max_s: 0.82,
             ..PerceptionProfile::default()
         },
         marksmanship: MarksmanshipProfile {
             spread_mult: 1.28,
+            aim_settle_s: 0.32,
             ..MarksmanshipProfile::default()
         },
         medkit: NpcMedKitSpec {
@@ -651,6 +673,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "none".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("assault".to_owned()),
                 weight: 45,
@@ -658,6 +681,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "light".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("flanker".to_owned()),
                 weight: 30,
@@ -665,6 +689,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "helmet".to_owned(),
                 weapon: "glock17".to_owned(),
+                ammo: Some("9x19_pst".to_owned()),
                 sidearm: None,
                 role: Some("assault".to_owned()),
                 weight: 15,
@@ -672,6 +697,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "none".to_owned(),
                 weapon: "svds".to_owned(),
+                ammo: Some("762x54_lps".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("marksman".to_owned()),
                 weight: 10,
@@ -695,8 +721,8 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
         sprint_speed_mps: 5.25,
         perception: PerceptionProfile {
             vision_range_m: 54.0,
-            reaction_min_s: 0.22,
-            reaction_max_s: 0.34,
+            reaction_min_s: 0.32,
+            reaction_max_s: 0.48,
             has_nvg: true,
             hearing_mult: 1.15,
             memory_s: 22.0,
@@ -706,6 +732,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             spread_mult: 0.82,
             suppressed_weapon: true,
             target_lead_skill: 0.85,
+            aim_settle_s: 0.20,
             ..MarksmanshipProfile::default()
         },
         medkit: NpcMedKitSpec {
@@ -726,6 +753,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "heavy".to_owned(),
                 weapon: "m4a1".to_owned(),
+                ammo: Some("556_m995".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("flanker".to_owned()),
                 weight: 45,
@@ -733,6 +761,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "heavy".to_owned(),
                 weapon: "m4a1".to_owned(),
+                ammo: Some("556_m995".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("assault".to_owned()),
                 weight: 25,
@@ -740,6 +769,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "medium".to_owned(),
                 weapon: "m4a1".to_owned(),
+                ammo: Some("556_m995".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("suppressor".to_owned()),
                 weight: 15,
@@ -747,6 +777,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "medium".to_owned(),
                 weapon: "awm".to_owned(),
+                ammo: Some("338_ap".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("marksman".to_owned()),
                 weight: 15,
@@ -770,14 +801,15 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
         sprint_speed_mps: 5.45,
         perception: PerceptionProfile {
             vision_range_m: 42.0,
-            reaction_min_s: 0.25,
-            reaction_max_s: 0.38,
+            reaction_min_s: 0.36,
+            reaction_max_s: 0.52,
             ..PerceptionProfile::default()
         },
         marksmanship: MarksmanshipProfile {
             spread_mult: 1.08,
             burst_min: 4,
             burst_max: 7,
+            aim_settle_s: 0.24,
             ..MarksmanshipProfile::default()
         },
         medkit: NpcMedKitSpec {
@@ -798,6 +830,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "medium".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("deagle".to_owned()),
                 role: Some("assault".to_owned()),
                 weight: 50,
@@ -805,6 +838,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "light".to_owned(),
                 weapon: "m4a1".to_owned(),
+                ammo: Some("556_m856".to_owned()),
                 sidearm: Some("glock17".to_owned()),
                 role: Some("flanker".to_owned()),
                 weight: 30,
@@ -812,6 +846,7 @@ fn builtin_profiles() -> Vec<NpcBrainProfile> {
             NpcLoadoutEntry {
                 armor: "heavy".to_owned(),
                 weapon: "ak12".to_owned(),
+                ammo: Some("545_t".to_owned()),
                 sidearm: Some("deagle".to_owned()),
                 role: Some("assault".to_owned()),
                 weight: 20,
@@ -1098,5 +1133,36 @@ mod tests {
             overlaid.get("CUSTOM_BOSS").expect("case-insensitive custom").id,
             "custom_boss"
         );
+    }
+
+    #[test]
+    fn combat_balance_profiles_define_tuned_reactions_aim_settle_and_ammo_tiers() {
+        let reg = NpcProfileRegistry::load_from_dir(&assets_profiles_dir());
+        let expected: &[(&str, f32, f32, f32)] = &[
+            ("specops", 0.32, 0.48, 0.20),
+            ("rusher", 0.36, 0.52, 0.24),
+            ("army", 0.42, 0.62, 0.28),
+            ("bandit", 0.55, 0.82, 0.32),
+        ];
+        for &(id, r_min, r_max, settle) in expected {
+            let p = reg.get(id).expect("profile exists");
+            assert!((p.perception.reaction_min_s - r_min).abs() < 1e-4, "{id} reaction_min_s");
+            assert!((p.perception.reaction_max_s - r_max).abs() < 1e-4, "{id} reaction_max_s");
+            assert!((p.marksmanship.aim_settle_s - settle).abs() < 1e-4, "{id} aim_settle_s");
+            for l in &p.loadouts {
+                let ammo = l.ammo.as_deref().expect("loadout ammo configured");
+                if id == "specops" {
+                    assert!(
+                        matches!(ammo, "556_m995" | "338_ap" | "545_bs" | "762x54_snb"),
+                        "specops must keep AP ammo, got {ammo}"
+                    );
+                } else {
+                    assert!(
+                        matches!(ammo, "545_t" | "556_m856" | "762x54_lps" | "9x19_pst"),
+                        "{id} rank-and-file must use standard/tracer ammo, got {ammo}"
+                    );
+                }
+            }
+        }
     }
 }

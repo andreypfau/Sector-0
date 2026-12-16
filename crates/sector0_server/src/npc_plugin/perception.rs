@@ -19,6 +19,8 @@ pub const MAX_OPTICAL_RAYS_PER_TICK: u32 = 320;
 pub const MAX_BELIEFS_PER_NPC: usize = 6;
 pub const MAX_BULLET_SEGMENTS_PER_TICK: usize = 128;
 pub const MAX_DDA_STEPS: usize = 256;
+pub const GLASS_BREAK_BASE_RANGE_M: f32 = 22.0;
+pub const GLASS_BREAK_BASE_CONFIDENCE: f32 = 0.72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThreatTargetId {
@@ -34,6 +36,7 @@ pub enum AiSoundKind {
     Explosion { radius_m: f32 },
     GrenadeBounce,
     Footstep { sprinting: bool },
+    GlassBreak,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -797,7 +800,10 @@ pub fn evaluate_acoustic_hearing(
     }
 
     let ratio = (1.0 - dist / eff_range).clamp(0.0, 1.0);
-    let confidence = (0.25 + 0.65 * ratio).clamp(0.15, 0.90);
+    let confidence = match sound.kind {
+        AiSoundKind::GlassBreak => GLASS_BREAK_BASE_CONFIDENCE,
+        _ => (0.25 + 0.65 * ratio).clamp(0.15, 0.90),
+    };
 
     let jitter_m = if dist <= 3.0 && walls == 0 {
         0.0
@@ -1540,5 +1546,53 @@ mod tests {
             .unwrap()
             .last_visual_age_s;
         assert!((vis_age - 0.75).abs() < 1e-4, "expected 0.75, got {vis_age}");
+    }
+
+    #[test]
+    fn glass_break_sound_heard_within_22m_with_072_confidence() {
+        let reg = NpcProfileRegistry::default();
+        let army = reg.get_or_default("army");
+        let npc_pos = glam::DVec3::ZERO;
+        let clear_ctx = VisionContext::default();
+
+        let glass_near = AiSoundEvent {
+            pos: glam::DVec3::new(15.0, 1.0, 0.0),
+            kind: AiSoundKind::GlassBreak,
+            source_team_id: Some(TEAM_FRIENDLY),
+            source_entity: Some(test_entity(12)),
+            base_range_m: GLASS_BREAK_BASE_RANGE_M,
+        };
+        let (_, conf_near) = evaluate_acoustic_hearing(&clear_ctx, npc_pos, TEAM_ENEMY, army, &glass_near)
+            .expect("GlassBreak within 22 m must be heard");
+        assert!((conf_near - 0.72).abs() < 1e-5, "expected 0.72 confidence, got {conf_near}");
+
+        let glass_edge = AiSoundEvent {
+            pos: glam::DVec3::new(22.0, 0.0, 0.0),
+            ..glass_near
+        };
+        let (_, conf_edge) = evaluate_acoustic_hearing(&clear_ctx, npc_pos, TEAM_ENEMY, army, &glass_edge)
+            .expect("GlassBreak at exact 22 m must be heard");
+        assert!((conf_edge - 0.72).abs() < 1e-5);
+
+        let glass_far = AiSoundEvent {
+            pos: glam::DVec3::new(23.0, 0.0, 0.0),
+            ..glass_near
+        };
+        assert!(
+            evaluate_acoustic_hearing(&clear_ctx, npc_pos, TEAM_ENEMY, army, &glass_far).is_none(),
+            "GlassBreak beyond 22 m must not be heard"
+        );
+
+        // Same-team glass break is ignored; unattributed (None) glass break is heard as suspicious.
+        let friendly_glass = AiSoundEvent {
+            source_team_id: Some(TEAM_ENEMY),
+            ..glass_near
+        };
+        assert!(evaluate_acoustic_hearing(&clear_ctx, npc_pos, TEAM_ENEMY, army, &friendly_glass).is_none());
+        let unattributed_glass = AiSoundEvent {
+            source_team_id: None,
+            ..glass_near
+        };
+        assert!(evaluate_acoustic_hearing(&clear_ctx, npc_pos, TEAM_ENEMY, army, &unattributed_glass).is_some());
     }
 }

@@ -51,12 +51,12 @@ impl Save {
             && [m.energy, m.hydration]
                 .into_iter()
                 .all(|v| (0.0..=100.).contains(&v))
+            && (0.0..=1.5).contains(&m.toxicity_01)
             && [
                 self.pain_shock_01,
                 m.pain_01,
                 m.effective_pain_01,
                 m.painkiller_strength,
-                m.toxicity_01,
                 m.nausea_01,
             ]
             .into_iter()
@@ -268,5 +268,31 @@ mod tests {
             world.get::<PlayerMedical>(player).unwrap().0,
             PlayerMedical::default().0
         );
+    }
+
+    #[test]
+    fn toxicity_range_accepts_overdose_cap_and_rejects_out_of_bounds_or_nan() {
+        let mut saved = super::Save::from(&PlayerMedical::default().0);
+        for ok in [0.0_f32, 1.0, 1.5] {
+            saved.meta.toxicity_01 = ok;
+            assert!(saved.valid(), "toxicity_01={ok} must pass Save::valid()");
+        }
+        for bad in [-0.01_f32, 1.51, 1.6, f32::NAN, f32::INFINITY] {
+            saved.meta.toxicity_01 = bad;
+            assert!(!saved.valid(), "toxicity_01={bad} must fail Save::valid()");
+        }
+
+        let registry = registry();
+        let mut world = World::new();
+        let mut med = PlayerMedical::default();
+        med.0.meta.toxicity_01 = 1.5;
+        med.0.recompute_modifiers();
+        let player = world.spawn(med.clone()).id();
+        let snapshot = registry
+            .capture_file(&world, player, CaptureCause::Autosave)
+            .unwrap();
+        let restored = world.spawn_empty().id();
+        registry.apply(&mut world, restored, &snapshot).unwrap();
+        assert_eq!(world.get::<PlayerMedical>(restored).unwrap().0.meta.toxicity_01, 1.5);
     }
 }

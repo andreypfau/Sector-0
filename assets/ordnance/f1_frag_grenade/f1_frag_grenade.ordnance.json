@@ -19,8 +19,8 @@
   "mass_kg": 0.60,
   "max_drops_per_sortie": 1,
   "fragments": {
-    "ground_count": 72,
-    "airburst_count": 72,
+    "ground_count": 110,
+    "airburst_count": 110,
     "speed_min_mps": 850.0,
     "speed_max_mps": 1150.0,
     "drag_min_inv_m": 0.014,

@@ -35,7 +35,7 @@ use sector0_protocol::messages::{
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{CustomFragmentBurst, PendingFragmentBursts};
 use crate::destruct_plugin::{
-    ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks, raycast_voxels,
+    ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks, VoxelRayHit, raycast_voxels,
 };
 use crate::equipment_items::{
     ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_M67_FRAG_GRENADE, OFFHAND_SLOT,
@@ -50,6 +50,7 @@ use crate::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, Vehicle, VehicleCatalog, VehicleOccupant,
     compute_vehicle_bones,
 };
+use crate::weapon_plugin::PlayerStanceServerState;
 
 pub const GRENADE_ACTION_START_PIN_PULL: u8 = 0;
 pub const GRENADE_ACTION_START_COOK: u8 = 1;
@@ -90,10 +91,12 @@ pub const SMOKE_GRENADE_CLOUD_RADIUS_M: f32 = 6.5;
 pub const SMOKE_GRENADE_CLOUD_DURATION_S: f32 = 18.0;
 pub const SMOKE_GRENADE_BLOCKS_THERMAL: bool = true;
 const GRENADE_BOUNCE_ACOUSTIC_RANGE_M: f32 = 14.0;
+const GRENADE_GLASS_BREAK_ACOUSTIC_RANGE_M: f32 = 22.0;
 const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 0.65;
 const GRENADE_FLOOR_SETTLE_VY_MPS: f32 = 0.55;
 const GRENADE_ROLL_STOP_SPEED_MPS: f32 = 0.12;
 const GRENADE_EYE_TOLERANCE_M: f64 = 2.5;
+const GRENADE_WALL_CLAMP_MARGIN_M: f64 = GRENADE_RADIUS_M + 0.04;
 const GRENADE_HIGH_THROW_LOFT_RAD: f32 = 7.0_f32.to_radians();
 const GRENADE_UNDERHAND_THROW_LOFT_RAD: f32 = 2.5_f32.to_radians();
 const FUZE_DETONATE_EPS_S: f32 = 1e-4;
@@ -259,7 +262,8 @@ impl Plugin for Sector0GrenadePlugin {
                     .chain()
                     .in_set(TickSet::Simulate)
                     .after(crate::vehicle_plugin::step_vehicles)
-                    .before(crate::ballistics_plugin::spawn_fragment_bursts),
+                    .before(crate::ballistics_plugin::spawn_fragment_bursts)
+                    .before(crate::destruct_plugin::process_explosions),
             );
             sub_app.add_systems(
                 FixedUpdate,
@@ -284,12 +288,17 @@ type GrenadePlayerQuery<'w, 's> = Query<
         Option<&'static PlayerMedical>,
         Option<&'static Slots>,
         Option<&'static Selected>,
+        Option<&'static PlayerStanceServerState>,
     ),
     With<Player>,
 >;
 
 #[derive(SystemParam)]
 struct GrenadePacketContext<'w, 's> {
+    dimensions: Query<'w, 's, Entity, With<Dimension>>,
+    world_view: WorldView<'w, 's>,
+    blocks: Option<Res<'w, Blocks>>,
+    tick_broken: Option<Res<'w, TickBrokenBlocks>>,
     ordnance: Res<'w, OrdnanceCatalog>,
     vehicle_catalog: Res<'w, VehicleCatalog>,
     vehicles: Query<'w, 's, &'static Vehicle>,
@@ -336,8 +345,59 @@ fn player_hand_drop_pos(tf: &Transform) -> DVec3 {
     DVec3::new(tf.translation.x, tf.translation.y + 1.15, tf.translation.z)
 }
 
-fn player_eye_pos(tf: &Transform) -> DVec3 {
-    DVec3::new(tf.translation.x, tf.translation.y + 1.62, tf.translation.z)
+fn player_eye_pos_for_stance(tf: &Transform, stance: Option<&PlayerStanceServerState>) -> DVec3 {
+    let eye_h = stance.map_or(1.62_f64, |s| f64::from(s.controller.current.eye_height_m()));
+    DVec3::new(tf.translation.x, tf.translation.y + eye_h, tf.translation.z)
+}
+
+/// Clamps a client-requested grenade eye/spawn position strictly before any solid voxel
+/// blocking `server_eye -> requested_eye` so players cannot throw grenades through walls.
+fn clamp_throw_eye_pos(
+    server_eye: DVec3,
+    requested_eye: DVec3,
+    ray_hit: impl FnOnce(DVec3, DVec3, f64) -> Option<VoxelRayHit>,
+) -> DVec3 {
+    if !server_eye.is_finite() {
+        return requested_eye;
+    }
+    if !requested_eye.is_finite() {
+        return server_eye;
+    }
+    let delta = requested_eye - server_eye;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1e-4 {
+        return server_eye;
+    }
+    let dir = delta / dist;
+    let Some(hit) = ray_hit(server_eye, dir, dist + GRENADE_RADIUS_M) else {
+        return requested_eye;
+    };
+    if !hit.dist.is_finite() || hit.dist <= 1e-4 {
+        return server_eye;
+    }
+    let safe_dist = (hit.dist - GRENADE_WALL_CLAMP_MARGIN_M).clamp(0.0, dist);
+    server_eye + dir * safe_dist
+}
+
+/// Resolves the fragmentation hemisphere normal on detonation.
+/// Resting or ground-adjacent grenades always use an upward ground normal (`Vec3::Y` fallback),
+/// never a horizontal wall collision normal that would drive half the shrapnel into the floor.
+fn resolve_detonation_surface_normal(
+    resting: bool,
+    airborne: bool,
+    last_surface_normal: Vec3,
+) -> Vec3 {
+    if resting || !airborne {
+        if last_surface_normal.is_finite() && last_surface_normal.y > 0.5 {
+            last_surface_normal.normalize()
+        } else {
+            Vec3::Y
+        }
+    } else if last_surface_normal.is_finite() && last_surface_normal.length_squared() > 1e-8 {
+        last_surface_normal.normalize()
+    } else {
+        Vec3::Y
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -588,7 +648,7 @@ fn handle_throw_grenade_packet(
     else {
         return;
     };
-    let Ok((_, owner, tf, kin, occ, med, slots, selected)) = players.get(player) else {
+    let Ok((_, owner, tf, kin, occ, med, slots, selected, stance_opt)) = players.get(player) else {
         return;
     };
     if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
@@ -603,19 +663,38 @@ fn handle_throw_grenade_packet(
         return;
     };
 
-    let eye = DVec3::from_array(msg.eye_pos);
+    let requested_eye = DVec3::from_array(msg.eye_pos);
     let throw_raw = Vec3::from_array(msg.throw_dir);
-    if !eye.is_finite() || !throw_raw.is_finite() {
+    if !requested_eye.is_finite() || !throw_raw.is_finite() {
         return;
     }
-    let server_eye = player_eye_pos(tf);
-    let eye_ok = eye.distance(server_eye) <= GRENADE_EYE_TOLERANCE_M
-        || occ
-            .and_then(|o| ctx.vehicles.get(o.vehicle_entity).ok())
-            .is_some_and(|v| eye.distance(v.chassis.pos) <= 4.5);
-    if !eye_ok {
+    let server_eye = player_eye_pos_for_stance(tf, stance_opt);
+    let near_server_eye = requested_eye.distance(server_eye) <= GRENADE_EYE_TOLERANCE_M;
+    let veh_anchor = occ
+        .and_then(|o| ctx.vehicles.get(o.vehicle_entity).ok())
+        .filter(|v| requested_eye.distance(v.chassis.pos) <= 4.5)
+        .map(|v| v.chassis.pos + DVec3::new(0.0, 1.5, 0.0));
+    if !near_server_eye && veh_anchor.is_none() {
         return;
     }
+    let anchor_eye = if near_server_eye {
+        server_eye
+    } else {
+        veh_anchor.unwrap_or(server_eye)
+    };
+    let dim_view = ctx
+        .dimensions
+        .iter()
+        .next()
+        .and_then(|dim| ctx.world_view.get(dim));
+    let tick_broken_ref = ctx.tick_broken.as_deref().map(|tb| &tb.0);
+    let eye = if let (Some(dv), Some(blocks_ref)) = (dim_view.as_ref(), ctx.blocks.as_deref()) {
+        clamp_throw_eye_pos(anchor_eye, requested_eye, |origin, dir, max_dist| {
+            raycast_voxels(dv, blocks_ref, tick_broken_ref, origin, dir, max_dist)
+        })
+    } else {
+        requested_eye
+    };
 
     let net_id = player_network_id(owner.0) as u32;
     let full_fuze = grenade_fuze_s(spec);
@@ -1058,11 +1137,7 @@ fn detonate_grenade(
     fragment_bursts: &mut PendingFragmentBursts,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let norm = if surface_normal.is_finite() && surface_normal.length_squared() > 1e-8 {
-        surface_normal.normalize()
-    } else {
-        Vec3::Y
-    };
+    let norm = resolve_detonation_surface_normal(!airborne, airborne, surface_normal);
     emit_grenade_event(
         packets,
         sessions,
@@ -1319,6 +1394,8 @@ fn step_grenades(
             &mut sim.packets,
             acoustic_bus.as_deref_mut(),
         );
+        let g_team = active.0[idx].team_id;
+        let g_thrower = active.0[idx].thrower_entity;
         for gpos in shattered_glass {
             if let (Some(dv), Some(j)) = (view.as_ref(), sim.restore_journal.as_deref_mut())
                 && let Ok(old_state) = dv.block(BlockPos::new(gpos[0], gpos[1], gpos[2]))
@@ -1332,6 +1409,19 @@ fn step_grenades(
                 flags: BlockUpdateFlags::CLIENTS,
                 recursion_left: 0,
             });
+            if let Some(bus) = acoustic_bus.as_deref_mut() {
+                bus.push_sound(AiSoundEvent {
+                    pos: DVec3::new(
+                        f64::from(gpos[0]) + 0.5,
+                        f64::from(gpos[1]) + 0.5,
+                        f64::from(gpos[2]) + 0.5,
+                    ),
+                    kind: AiSoundKind::GlassBreak,
+                    source_team_id: Some(g_team),
+                    source_entity: g_thrower,
+                    base_range_m: GRENADE_GLASS_BREAK_ACOUSTIC_RANGE_M,
+                });
+            }
         }
 
         active.0[idx].remaining_fuze_s -= dt;
@@ -1358,6 +1448,8 @@ fn step_grenades(
                     sim.blocks.as_deref(),
                     &sim.tick_broken.0,
                 );
+                let det_normal =
+                    resolve_detonation_surface_normal(g.resting, airborne, g.last_surface_normal);
                 detonate_grenade(
                     g.id,
                     g.thrower_entity,
@@ -1366,7 +1458,7 @@ fn step_grenades(
                     &g.grenade_id,
                     g.pos,
                     g.vel,
-                    g.last_surface_normal,
+                    det_normal,
                     airborne,
                     spec,
                     &sessions,
@@ -1942,6 +2034,7 @@ fn step_active_grenade_kinematics_core(
             .sweep_surface(g.pos, DVec3::NEG_Y, 0.08)
             .filter(|h| h.normal.y > 0.5);
         if let Some(support) = support_hit {
+            g.last_surface_normal = support.normal;
             let (next_vel, stopped_now) =
                 step_grenade_rolling_velocity(g.vel, support.material, dt);
             g.vel = next_vel;
@@ -2033,12 +2126,12 @@ fn step_active_grenade_kinematics_core(
                 g.id,
             );
             g.bounce_count = g.bounce_count.saturating_add(1);
-            g.last_surface_normal = hit.normal;
 
             let settled_now = hit.normal.y > 0.7 && g.vel.y.abs() < GRENADE_FLOOR_SETTLE_VY_MPS;
             let mut stopped_now = false;
             if settled_now {
                 g.resting = true;
+                g.last_surface_normal = hit.normal;
                 g.vel.y = 0.0;
                 if g.vel.x.hypot(g.vel.z) <= GRENADE_ROLL_STOP_SPEED_MPS {
                     g.vel = Vec3::ZERO;
@@ -2047,9 +2140,16 @@ fn step_active_grenade_kinematics_core(
             } else if g.resting {
                 if g.vel.y > GRENADE_FLOOR_SETTLE_VY_MPS {
                     g.resting = false;
+                    g.last_surface_normal = hit.normal;
                 } else {
                     g.vel.y = 0.0;
+                    // Preserve upward ground support normal when rolling into a vertical wall.
+                    if g.last_surface_normal.y <= 0.5 {
+                        g.last_surface_normal = Vec3::Y;
+                    }
                 }
+            } else {
+                g.last_surface_normal = hit.normal;
             }
 
             let emit_bounce = impact_vn > GRENADE_BOUNCE_EVENT_MIN_VN_MPS;
@@ -2223,13 +2323,15 @@ mod tests {
         let cat = OrdnanceCatalog::load_default();
         let m67 = cat.get(ITEM_ID_M67_FRAG_GRENADE).expect("M67 loaded");
         assert_eq!(m67.fuze_time_s, Some(4.2));
-        assert_eq!(m67.fragments.as_ref().map(|f| f.ground_count), Some(55));
+        assert_eq!(m67.fragments.as_ref().map(|f| f.ground_count), Some(88));
+        assert_eq!(m67.fragments.as_ref().map(|f| f.airburst_count), Some(88));
         assert!((m67.throw_speed_high_mps - 30.8).abs() < 1e-4);
         assert!((m67.throw_speed_underhand_mps - 13.8).abs() < 1e-4);
 
         let f1 = cat.get(ITEM_ID_F1_FRAG_GRENADE).expect("F-1 loaded");
         assert_eq!(f1.fuze_time_s, Some(3.8));
-        assert_eq!(f1.fragments.as_ref().map(|f| f.ground_count), Some(72));
+        assert_eq!(f1.fragments.as_ref().map(|f| f.ground_count), Some(110));
+        assert_eq!(f1.fragments.as_ref().map(|f| f.airburst_count), Some(110));
         assert!(!f1.is_smoke);
         assert!((f1.throw_speed_high_mps - 27.0).abs() < 1e-4);
         assert!((f1.throw_speed_underhand_mps - 13.8).abs() < 1e-4);
@@ -2724,5 +2826,291 @@ mod tests {
         .expect("should hit lower half of slab");
         assert!((hit.0 - (1.0 - GRENADE_RADIUS_M)).abs() < 1e-5);
         assert_eq!(hit.1, Vec3::NEG_X);
+    }
+
+    #[test]
+    fn frag_grenade_counts_and_combat_belt_distribution() {
+        let cat = OrdnanceCatalog::load_default();
+        let mut ids = NextIds::default();
+        for (grenade_id, expected_count) in [
+            (ITEM_ID_F1_FRAG_GRENADE, 110_usize),
+            (ITEM_ID_M67_FRAG_GRENADE, 88_usize),
+        ] {
+            let spec = cat.get(grenade_id).expect("frag grenade loaded");
+            let profile = spec.fragments.as_ref().expect("fragment profile");
+            assert_eq!(usize::from(profile.ground_count), expected_count);
+            assert_eq!(usize::from(profile.airburst_count), expected_count);
+
+            let shell = crate::ballistics_plugin::default_fragment_shell(profile);
+            let mut frags = Vec::new();
+            crate::ballistics_plugin::spawn_fragment_burst_entries(
+                &mut ids,
+                &shell,
+                profile,
+                0,
+                TEAM_FRIENDLY,
+                DVec3::new(0.0, 1.0, 0.0),
+                Vec3::Y,
+                false,
+                None,
+                0xC0DE_1234,
+                &mut frags,
+            );
+            assert_eq!(frags.len(), expected_count, "{grenade_id} fragment count");
+
+            let in_belt = frags
+                .iter()
+                .filter(|f| {
+                    let dir = f.state.vel.normalize();
+                    let elev_deg = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
+                    (0.0..=27.05).contains(&elev_deg)
+                })
+                .count();
+            let frac = in_belt as f64 / expected_count as f64;
+            assert!(
+                (0.80..=0.88).contains(&frac),
+                "{grenade_id}: expected ~84% fragments in 0..=27° combat belt, got {in_belt}/{expected_count} ({:.1}%)",
+                frac * 100.0
+            );
+        }
+    }
+
+    struct FloorAndWallTestWorld {
+        floor_min: DVec3,
+        floor_max: DVec3,
+        wall_min: DVec3,
+        wall_max: DVec3,
+    }
+
+    impl GrenadeWorldQuery for FloorAndWallTestWorld {
+        fn is_water(&self, _pos: DVec3) -> bool {
+            false
+        }
+
+        fn sweep_surface(
+            &self,
+            origin: DVec3,
+            dir: DVec3,
+            max_dist: f64,
+        ) -> Option<BounceSurfaceHit> {
+            let r = DVec3::splat(GRENADE_RADIUS_M);
+            let mut best: Option<BounceSurfaceHit> = None;
+            for (bmin, bmax) in [
+                (self.floor_min - r, self.floor_max + r),
+                (self.wall_min - r, self.wall_max + r),
+            ] {
+                if let Some((dist, normal)) =
+                    ray_aabb_hit_with_normal(origin, dir, bmin, bmax, max_dist)
+                    && best.as_ref().is_none_or(|b| dist < b.dist)
+                {
+                    best = Some(BounceSurfaceHit {
+                        dist,
+                        normal,
+                        material: GrenadeSurfaceMaterial::HARD,
+                        voxel: None,
+                    });
+                }
+            }
+            best
+        }
+
+        fn try_shatter_glass(&mut self, _voxel: [i32; 3], _speed_mps: f32) -> Option<f32> {
+            None
+        }
+    }
+
+    #[test]
+    fn wall_adjacent_resting_grenade_uses_upward_normal_and_wall_blocks_fragments() {
+        use bevy_ecs::system::RunSystemOnce;
+        use bevy_ecs::world::World;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::{Dimension, DimensionTypeConfig};
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::{LocalPos, SectionPos};
+
+        // 1) Rolling along the floor into a vertical wall must keep an upward ground normal,
+        // never a horizontal wall collision normal.
+        let mut wall_world = FloorAndWallTestWorld {
+            floor_min: DVec3::new(-10.0, -1.0, -10.0),
+            floor_max: DVec3::new(10.0, 0.0, 10.0),
+            wall_min: DVec3::new(2.0, 0.0, -10.0),
+            wall_max: DVec3::new(3.0, 4.0, 10.0),
+        };
+        let mut g = make_test_grenade(DVec3::new(1.5, 0.062, 0.0), Vec3::new(4.0, 0.0, 0.0), true);
+        let mut events = Vec::new();
+        for _ in 0..40 {
+            step_active_grenade_kinematics_core(&mut g, 0.05, 0.0048, &mut wall_world, &mut events);
+        }
+        assert!(g.bounce_count > 1, "grenade must collide with the vertical wall");
+        assert!(
+            g.last_surface_normal.y > 0.7,
+            "resting grenade against wall must keep upward ground normal, got {:?}",
+            g.last_surface_normal
+        );
+        assert_eq!(
+            resolve_detonation_surface_normal(true, false, Vec3::NEG_X),
+            Vec3::Y
+        );
+        assert_eq!(
+            resolve_detonation_surface_normal(false, false, Vec3::X),
+            Vec3::Y
+        );
+
+        // 2) Fragments spawned next to a solid wall with upward ground normal Vec3::Y must be
+        // blocked by the solid wall (never passing through to x >= 6.0).
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+        }
+        for y in 1..8 {
+            for z in 0..16 {
+                states.set(LocalPos::new(5, y, z), stone);
+            }
+        }
+        let mut world = World::new();
+        let spos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = world.spawn_empty().id();
+        index.insert(spos, section);
+        index.land(spos, section, ChunkBlocks::new(states), None, false);
+        let dim = world
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        world.insert_resource(blocks.clone());
+
+        let cat = OrdnanceCatalog::load_default();
+        let f1 = cat.get(ITEM_ID_F1_FRAG_GRENADE).expect("F-1 loaded");
+        let profile = f1.fragments.as_ref().expect("F-1 profile");
+        let shell = crate::ballistics_plugin::default_fragment_shell(profile);
+        let mut ids = NextIds::default();
+        let mut frags = Vec::new();
+        let det_normal = resolve_detonation_surface_normal(true, false, Vec3::NEG_X);
+        assert_eq!(det_normal, Vec3::Y);
+        crate::ballistics_plugin::spawn_fragment_burst_entries(
+            &mut ids,
+            &shell,
+            profile,
+            0,
+            TEAM_FRIENDLY,
+            DVec3::new(4.93, 1.062, 5.5),
+            det_normal,
+            false,
+            None,
+            0x5151_5151,
+            &mut frags,
+        );
+        assert_eq!(frags.len(), 110);
+
+        let (wall_blocked, leaked_through, open_room_passed) = world
+            .run_system_once(move |wv: WorldView, blocks: Res<Blocks>| {
+                let view = wv.get(dim).unwrap();
+                let mut blocked = 0_usize;
+                let mut leaked = 0_usize;
+                let mut open_ok = 0_usize;
+                for frag in &frags {
+                    let seg = frag.state.vel * 0.05;
+                    let seg_len = seg.length();
+                    let dir = seg / seg_len;
+                    let hit = crate::destruct_plugin::raycast_voxels_ballistic(
+                        &view,
+                        &blocks,
+                        None,
+                        frag.state.pos,
+                        dir,
+                        seg_len,
+                    );
+                    if dir.x > 0.05 {
+                        if let Some(vh) = hit
+                            && vh.voxel[0] == 5
+                        {
+                            blocked += 1;
+                        } else if (frag.state.pos + seg).x >= 6.0 {
+                            leaked += 1;
+                        }
+                    } else if dir.x < -0.05 && hit.is_none_or(|vh| vh.dist > 1.0) {
+                        open_ok += 1;
+                    }
+                }
+                (blocked, leaked, open_ok)
+            })
+            .unwrap();
+        assert_eq!(
+            leaked_through, 0,
+            "fragments next to a solid wall must NEVER pass through the wall"
+        );
+        assert!(wall_blocked > 30, "wall-facing fragments must impact x=5 wall");
+        assert!(
+            open_room_passed > 30,
+            "room-facing fragments must travel freely away from the wall"
+        );
+    }
+
+    #[test]
+    fn anti_through_wall_grenade_throw_clamps_before_solid_wall() {
+        use bevy_ecs::system::RunSystemOnce;
+        use bevy_ecs::world::World;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::{Dimension, DimensionTypeConfig};
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::{LocalPos, SectionPos};
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for y in 0..6 {
+            for z in 0..16 {
+                states.set(LocalPos::new(5, y, z), stone);
+                states.set(LocalPos::new(6, y, z), stone);
+            }
+        }
+        let mut world = World::new();
+        let spos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = world.spawn_empty().id();
+        index.insert(spos, section);
+        index.land(spos, section, ChunkBlocks::new(states), None, false);
+        let dim = world
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        world.insert_resource(blocks.clone());
+
+        let (clamped_1blk, clamped_2blk, open_eye) = world
+            .run_system_once(move |wv: WorldView, blocks: Res<Blocks>| {
+                let view = wv.get(dim).unwrap();
+                let server_eye = DVec3::new(4.4, 2.62, 5.5);
+                let through_1 = DVec3::new(6.3, 2.62, 5.5);
+                let through_2 = DVec3::new(6.8, 2.62, 5.5);
+                let clear_req = DVec3::new(3.8, 2.62, 5.5);
+                let c1 = clamp_throw_eye_pos(server_eye, through_1, |o, d, m| {
+                    raycast_voxels(&view, &blocks, None, o, d, m)
+                });
+                let c2 = clamp_throw_eye_pos(server_eye, through_2, |o, d, m| {
+                    raycast_voxels(&view, &blocks, None, o, d, m)
+                });
+                let open = clamp_throw_eye_pos(server_eye, clear_req, |o, d, m| {
+                    raycast_voxels(&view, &blocks, None, o, d, m)
+                });
+                (c1, c2, open)
+            })
+            .unwrap();
+
+        assert!(
+            clamped_1blk.x < 5.0 - GRENADE_RADIUS_M && clamped_1blk.x >= 4.4,
+            "through-wall throw must clamp strictly before x=5 wall, got {clamped_1blk:?}"
+        );
+        assert!(
+            clamped_2blk.x < 5.0 - GRENADE_RADIUS_M && clamped_2blk.x >= 4.4,
+            "2-block through-wall throw must clamp strictly before x=5 wall, got {clamped_2blk:?}"
+        );
+        assert!(
+            (open_eye - DVec3::new(3.8, 2.62, 5.5)).length() < 1e-6,
+            "unobstructed throw eye position must be preserved, got {open_eye:?}"
+        );
     }
 }
