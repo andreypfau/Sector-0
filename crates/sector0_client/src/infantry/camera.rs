@@ -85,9 +85,8 @@ pub(super) fn step(s: &InfantryControlState) -> (f32, f32, f32) {
         * (1. + 0.58 * s.smooth_eye_offset_m).clamp(0., 1.);
     let run = s.sprint_blend_01;
     let p = s.walk_bob_phase;
-    let mut dy = -(2. * p).cos() * (0.011 + 0.013 * run) * strength;
-    let mut pitch = (2. * p - 0.25).sin() * (0.11 + 0.18 * run) * strength;
-    let mut roll = p.sin() * (0.30 + 0.44 * run) * strength;
+    let (mut dy, mut pitch, mut roll) =
+        sector0_medical::body_pose::gait::stride_view(p, strength, run);
 
     if s.med_limp_mode > 0 && !s.med_pk_suppressed && strength > 0.02 {
         let limp_damp = 1.0 - s.ads_progress_01.clamp(0.0, 1.0) * 0.45;

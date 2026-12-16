@@ -181,17 +181,25 @@ fn reach(p: BaseMotion) -> f32 {
         // Release as the hips clear the lip, not at a fixed time in a clip.
         // A low obstacle can come back to sole height on landing. End
         // contact at the first push-off, even for a slow horizontal step.
-        let band = 0.16 + 0.26 * ease((p.progress - 0.41) / 0.30);
-        let release = ease((p.progress - 0.22) / 0.30) * ease(1. - at.y / band);
         // A one-block vault can clear the lip in the first three ticks.
         // Set the hands during takeoff, keep them through the push, and
         // retain the longer reach-in when approaching a higher obstacle.
-        let takeoff = 0.067 + 0.073 * ease((at.y - 1.) / 0.28);
-        ease(p.progress / takeoff)
-            * ease((1. - p.progress) / 0.22)
-            * ease((at.y + 0.25) / 0.22)
-            * ease((0.16 - at.z) / 0.32)
-            * (1. - release)
+        let takeoff = match p.parkour_kind {
+            1 => 0.181,
+            2 => 0.159,
+            3 => 0.17,
+            _ => 0.067 + 0.073 * ease((at.y - 1.) / 0.28),
+        };
+        let clearance = if matches!(p.parkour_kind, 1..=3) {
+            let release = ease((p.progress - 0.28) / 0.33) * ease((0.15 - at.y) / 0.37);
+            let follow = ease((p.progress - 0.35) / 0.30) * ease((0.15 - at.y) / 0.15);
+            ease((at.y + 0.36) / 0.49) * ease((0.22 - at.z) / 0.54) * (1. - release) * (1. - follow)
+        } else {
+            let band = 0.16 + 0.26 * ease((p.progress - 0.41) / 0.30);
+            let release = ease((p.progress - 0.22) / 0.30) * ease(1. - at.y / band);
+            ease((at.y + 0.25) / 0.22) * ease((0.16 - at.z) / 0.32) * (1. - release)
+        };
+        ease(p.progress / takeoff) * ease((1. - p.progress) / 0.22) * clearance
     } else {
         0.
     }
@@ -257,11 +265,19 @@ pub fn supported_limb(root: Vec3, target: Vec3, pole: Vec3, joint_floor: f32) ->
 
 /// Plant the palms on the shared lip in local model space, before yaw.
 pub fn plant_palms(body: &mut Frames, motion: BaseMotion, palm_side: Option<Vec3>) {
-    let Some(edge) = motion.ledge.filter(|at| at.is_finite()) else {
+    if super::locomotion::over_lip(body, motion, palm_side, None) {
         return;
-    };
+    }
+    // A peer may stop receiving an anchor after clearing the rim. Finish
+    // the follow-through on its original clock even after contact ends.
+    let edge = motion.ledge.filter(|at| at.is_finite()).unwrap_or_default();
     let w = reach(motion);
-    if w <= 0. {
+    let recover = if motion.climbing && matches!(motion.parkour_kind, 1..=3) {
+        ease((motion.progress - 0.16) / 0.13) * ease((1. - motion.progress) / 0.34)
+    } else {
+        0.
+    };
+    if w <= 0. && recover <= 0. {
         return;
     }
     let span = palm_side
@@ -280,13 +296,19 @@ pub fn plant_palms(body: &mut Frames, motion: BaseMotion, palm_side: Option<Vec3
             neck + Vec3::X * side * if motion.slim { 0.344 } else { 0.375 },
             w,
         );
-        let hand = c.w_axis.truncate().lerp(target, w);
+        let lateral = if motion.parkour_kind == 2 {
+            0.08
+        } else {
+            -0.02
+        };
+        let follow = shoulder + Vec3::new(side * 0.025 + lateral, -0.43 + 0.045 * side, -0.41);
+        let hand = c.w_axis.truncate().lerp(follow, recover).lerp(target, w);
         // Lead the palm outwards, so that meeting the top of the block
         // does not snap the elbow from behind the torso to its side.
-        let pole = b
-            .w_axis
-            .truncate()
-            .lerp(shoulder + Vec3::new(side * 0.76, 0.37, 0.31), w);
+        let pole = b.w_axis.truncate().lerp(
+            shoulder + Vec3::new(side * 0.76, 0.37, 0.31),
+            w + 0.6 * recover * (1. - w),
+        );
         // A high lip may be above the shoulder. Keep the elbow as high
         // as the joint circle permits without breaking a reachable grip.
         let line = (hand - shoulder).clamp_length_max(EXTENSION);
@@ -321,14 +343,33 @@ fn body_pose(p: BaseMotion) -> Frames {
     } else {
         0.
     };
-    let rise = ease((p.progress - 0.22) / 0.56);
+    let t = p.progress;
+    let rise = match p.parkour_kind {
+        1 => ease((t - 0.29) / 0.36),
+        2 => ease((t - 0.36) / 0.35),
+        3 => ease((t - 0.47) / 0.35),
+        _ => ease((t - 0.22) / 0.56),
+    };
+    // Lead with the left shoulder on the high pull, bringing the right knee
+    // through as weight transfers back across the rim. On a speed vault the
+    // shoulders unload early and the feet trail the hips.
+    let pull = if p.parkour_kind == 3 {
+        ease((t - 0.08) / 0.19) * ease((0.6 - t) / 0.26)
+    } else {
+        0.
+    };
+    let drive = ease((t - 0.21) / 0.30) * ease((0.86 - t) / 0.27);
     let pitch = p.pitch.clamp(-1.25, 1.25);
     let air = p.airborne.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace);
     let land = p.landing_01.clamp(0.0, 1.0) * (1.0 - prone) * (1.0 - brace);
     let crouch_room = 1.0 - 0.45 * crouch;
     let fall_w = ((-p.vy_mps - 1.5) / 10.5).clamp(0.0, 1.0) * air;
     let jump_w = ((p.vy_mps + 1.0) / 7.5).clamp(0.0, 1.0) * air;
-    let vault_lat = if p.parkour_kind == 2 { brace } else { 0.0 };
+    let vault_lat = if p.parkour_kind == 2 {
+        brace * (1. - ease((t - 0.46) / 0.34))
+    } else {
+        0.
+    };
     let lean = mix(
         -0.09 - 0.18 * crouch - 0.19 * run - (0.28 + 0.18 * rise) * brace - 0.14 * jump_w
             + 0.08 * fall_w,
@@ -339,9 +380,9 @@ fn body_pose(p: BaseMotion) -> Frames {
     // then counter-roll the shoulders on every footfall.
     let upright = (1. - prone) * (1. - crouch) * (1. - brace) * (1. - ads) * (1. - air);
     let travel = moving * upright;
-    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.24 * vault_lat;
+    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.34 * vault_lat;
     let twist = (0.049 + 0.019 * run) * phase.sin();
-    let roll = 0.046 * transfer + 0.055 * stride * prone + 0.36 * vault_lat;
+    let roll = 0.046 * transfer + 0.055 * stride * prone + 0.42 * vault_lat;
     let peek = peek_lean(p, brace);
     let spine_roll = if peek != 0.0 {
         mix(roll, 0.005 * phase.cos(), travel) - 0.30 * peek
@@ -357,8 +398,7 @@ fn body_pose(p: BaseMotion) -> Frames {
     let mut pelvis = Vec3::new(
         (0.032 + prone * 0.032) * transfer - 0.08 * vault_lat,
         mix(
-            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.12 * brace
-                + 0.04 * jump_w,
+            0.757 - 0.20 * crouch - (0.052 + 0.036 * run) * bounce - 0.12 * brace + 0.04 * jump_w,
             0.185 + 0.017 * crawl * phase.sin().powi(2),
             prone,
         ),
@@ -377,23 +417,36 @@ fn body_pose(p: BaseMotion) -> Frames {
         let comp = land * crouch_room;
         pelvis.y = (pelvis.y - 0.23 * comp).max(0.42);
         pelvis.z += 0.075 * comp;
-        spine = spine * Quat::from_rotation_x(-0.30 * comp);
+        spine *= Quat::from_rotation_x(-0.30 * comp);
     }
     if let Some(edge) = p.ledge {
         // Move the torso over the hands before solving the arms. Keeping the
         // shoulders upright here used to force IK to stop short of the block.
         let weight = reach(p);
         let high = ease((edge.y - 0.10) / 0.93);
-        let tilt = if p.parkour_kind == 2 {
-            // Lateral speed-vault: pitch forward smoothly with edge height so pelvis stays
-            // well above the block while rolling athletically over the vault hand.
-            Quat::from_euler(EulerRot::YXZ, 0.24, mix(-1.04, -0.44, high), 0.38)
-        } else {
-            Quat::from_rotation_x(mix(-1.14, -0.36, high))
+        let (tilt, shift) = match p.parkour_kind {
+            1 => (
+                Quat::from_euler(EulerRot::YXZ, -0.08, mix(-1.14, -0.36, high), 0.06),
+                -0.016,
+            ),
+            2 => (
+                Quat::from_euler(EulerRot::YXZ, 0.24, mix(-1.04, -0.44, high), 0.38),
+                -0.06,
+            ),
+            3 => (
+                Quat::from_euler(
+                    EulerRot::YXZ,
+                    -0.18 * pull + 0.1 * drive,
+                    mix(-1.09, -0.30, high) + 0.08 * pull,
+                    0.12 * pull - 0.075 * drive,
+                ),
+                -0.066 * pull + 0.03 * drive,
+            ),
+            _ => (Quat::from_rotation_x(mix(-1.14, -0.36, high)), 0.),
         };
         let neck = Vec3::new(
-            edge.x * 0.78 - if p.parkour_kind == 2 { 0.06 } else { 0.0 },
-            (edge.y + 0.62).clamp(0.62, 1.43),
+            edge.x * 0.78 + shift,
+            (edge.y + 0.62 - 0.076 * pull).clamp(0.62, 1.43),
             edge.z + mix(0.02, 0.245, high),
         );
         let mut target_pelvis = neck - tilt * Vec3::Y * 0.75;
@@ -413,9 +466,16 @@ fn body_pose(p: BaseMotion) -> Frames {
             // separated and well below hip height so shins never fold into thighs.
             let max_lift = (pelvis.y - 0.34).clamp(0.04, 0.28);
             Vec3::new(
-                (0.14 + side * 0.04) * brace,
+                (0.14 + side * 0.04 + 0.092 * drive) * vault_lat,
                 (max_lift * (0.65 + 0.35 * lead)) * brace,
-                (0.18 - 0.24 * lead) * brace,
+                (0.19 - 0.32 * lead + 0.07 * drive) * brace,
+            )
+        } else if p.parkour_kind == 3 {
+            let lift = (pelvis.y - 0.35).clamp(0.04, 0.30);
+            Vec3::new(
+                side * 0.055 * pull,
+                (0.035 + lift * lead * (0.48 + 0.52 * drive)) * brace,
+                (0.31 - 0.45 * lead + 0.13 * pull) * brace,
             )
         } else {
             let max_lift = (pelvis.y - 0.36).clamp(0.04, 0.24);
@@ -426,9 +486,17 @@ fn body_pose(p: BaseMotion) -> Frames {
             )
         };
         let air_leg = if side > 0. {
-            Vec3::new(0.03 * air, 0.22 * jump_w + 0.14 * fall_w, -0.18 * jump_w - 0.06 * fall_w)
+            Vec3::new(
+                0.03 * air,
+                0.22 * jump_w + 0.14 * fall_w,
+                -0.18 * jump_w - 0.06 * fall_w,
+            )
         } else {
-            Vec3::new(-0.04 * air, 0.06 * jump_w + 0.24 * fall_w, 0.20 * jump_w + 0.12 * fall_w)
+            Vec3::new(
+                -0.04 * air,
+                0.06 * jump_w + 0.24 * fall_w,
+                0.20 * jump_w + 0.12 * fall_w,
+            )
         };
         let mut foot = (step + vault_leg + air_leg).lerp(
             Vec3::new(
@@ -507,7 +575,9 @@ fn body_pose(p: BaseMotion) -> Frames {
         -0.011 * lag.cos() * travel,
     );
     let head_yaw = p.head_yaw_rel.clamp(-1.15, 1.15);
-    let head_pitch = pitch * mix(0.74, 0.36, prone) + 0.22 * prone - 0.12 * fall_w;
+    let head_pitch =
+        pitch * mix(0.74, 0.36, prone) + 0.22 * prone - 0.12 * fall_w - 0.14 * brace * (1. - rise)
+            + 0.09 * pull;
     let head_roll = if peek != 0.0 { -0.24 * peek } else { 0.0 };
     let head_rot = follow * Quat::from_euler(EulerRot::YXZ, head_yaw, head_pitch, head_roll);
     // Keep the neck-to-head base solidly seated on the collar in standing, crouch, and prone
@@ -548,10 +618,13 @@ fn body_pose(p: BaseMotion) -> Frames {
         // Pivot on the heel or toe while the boot rolls. Only hand
         // rotation over to the shin once the whole sole has lifted.
         use super::gait::HALF_SOLE;
-        let height = 0.109 - 0.026 * p.sprint * (1. - p.crouch);
+        let height = super::gait::toe_lift(p.sprint * (1. - p.crouch));
         let ankle = (stride.y.clamp(0., height) / HALF_SOLE).asin();
         let toe = Quat::from_rotation_x(-ankle * (stride.z / 0.115).clamp(-1., 1.) * travel);
-        let flex = prone.max(brace).max(air).max(ease((stride.y - height) / 0.040));
+        let flex = prone
+            .max(brace)
+            .max(air)
+            .max(ease((stride.y - height) / 0.040));
         c = frame(leg.tip, toe.slerp(Quat::from_mat4(&c), flex));
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&[a, b, c]);
@@ -574,21 +647,24 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
     } else {
         0.
     };
-    // Follow the step clock rather than the longitudinal position of a
-    // planted boot. Add smooth lateral stride contribution when curving without any mid-stance sign jump.
-    let planted = ease(0.5 + 1.65 * p.phase.cos());
-    let horiz = |v: Vec3| v.z + 0.35 * v.x.abs() * (v.z / 0.08).clamp(-1., 1.);
-    let contact = mix(-horiz(p.steps[1]), horiz(p.steps[0]), planted);
-    let wave = p.phase.sin().abs();
-    // The loaded foot travels linearly across mid-stance. Its direction
-    // determines the sign of the arm swing, its speed sets the slope.
-    let cadence = super::gait::radians_per_block(p.sprint);
-    let stride = p.moving * (contact * cadence).clamp(-wave, wave);
+    // Both feet carry direction through the change of support. A soft
+    // envelope replaces the hard cut at the toe-off velocity and lets a
+    // reversal pass through neutral without flipping the hands.
+    let [right, left] = p.steps;
+    let span = right - left;
+    let along = span.z + 0.35 * span.x.abs() * span.z / span.z.hypot(0.16);
+    let drive = along * 0.5 * super::gait::radians_per_block(p.sprint);
+    let wave = p.phase.sin();
+    let stride = p.moving * drive * ((0.20 + wave * wave) / (0.20 + drive * drive)).sqrt();
     let air_arm = p.airborne.clamp(0.0, 1.0) * (1. - p.prone) * (1. - reach(p));
     let land_arm = p.landing_01.clamp(0.0, 1.0) * (1. - p.prone) * (1. - reach(p));
     let fall_arm = ((-p.vy_mps - 1.2) / 10.0).clamp(0.0, 1.0) * air_arm;
-    let loose =
-        p.moving * (1. - p.prone) * (1. - p.crouch) * (1. - p.ads) * (1. - reach(p)) * (1. - air_arm);
+    let loose = p.moving
+        * (1. - p.prone)
+        * (1. - p.crouch)
+        * (1. - p.ads)
+        * (1. - reach(p))
+        * (1. - air_arm);
     let run = p.sprint;
     let brace = if p.climbing {
         ease(p.progress / 0.18) * ease((1. - p.progress) / 0.24)
@@ -617,10 +693,13 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         let pitch = (0.50 + 0.21 * run) * reach_z - bend * 0.40
             + (0.48 + 0.92 * fall_arm) * air_arm
             + 0.24 * land_arm;
-        // A relaxed backswing opens the elbow. The forearm folds forward
-        // on recovery without passing through the side of the shirt.
-        let upper = mix(-0.085 + 0.30 * swing, -0.48 + 0.525 * swing, run) + 0.22 * land_arm;
-        let lower = mix(0.145 + 0.34 * swing, 0.695 + 0.64 * swing, run) + 0.40 * land_arm;
+        // The elbow leads on the return. The trailing forearm catches up
+        // as the shoulder reverses, leaving a small bend on the backswing.
+        let trail = p.phase.cos() * wave * swing;
+        let upper = mix(-0.085 + 0.30 * swing, -0.44 + 0.52 * swing, run) + 0.22 * land_arm;
+        let lower = mix(0.145 + 0.32 * swing, 0.75 + 0.595 * swing, run)
+            - (0.09 + 0.13 * run) * trail
+            + 0.40 * land_arm;
         let air_flare = ((0.28 + 0.48 * fall_arm) * air_arm + 0.20 * land_arm) * (1. - presented);
         let peek_arm_roll = if peek != 0.0 {
             Quat::from_rotation_z(-0.24 * peek)
@@ -634,8 +713,11 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
                 * Vec3::NEG_Y
                 * SEGMENT
         };
-        let elbow = shoulder + segment(mix(pitch, upper, swing_arm), 0.058);
-        let hand = elbow + segment(mix(pitch + bend, lower, swing_arm), -0.017);
+        // Let the sleeve pass outside the hip on the backswing. Otherwise
+        // the clearance solver has to kick it sideways for one frame.
+        let open = ease(-swing);
+        let elbow = shoulder + segment(mix(pitch, upper, swing_arm), 0.058 + 0.042 * open);
+        let hand = elbow + segment(mix(pitch + bend, lower, swing_arm), -0.017 + 0.042 * open);
         let pull = p.phase.cos() * p.moving * side;
         let hand = hand.lerp(
             Vec3::new(
@@ -658,7 +740,16 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
                 && let Some(b) = to.try_normalize()
             {
                 let turn = Quat::IDENTITY.slerp(Quat::from_rotation_arc(a, b), amount);
-                shoulder + turn * a * mix(from.length(), to.length(), amount)
+                // Ease into the reach limit before IK straightens the
+                // elbow. Sharp stops were visible with a vest or on turns.
+                let d = to.length();
+                let excess = (d - 0.710).max(0.);
+                let reach = if p.free_hand_force_raise {
+                    d
+                } else {
+                    d.min(0.710) + 0.026 * excess / (0.026 + excess)
+                };
+                shoulder + turn * a * mix(from.length(), reach, amount)
             } else {
                 hand
             }
@@ -1768,7 +1859,10 @@ mod tests {
         }
         .solve(None);
         // Collar (index 1) / neck must stay closely attached to upper chest (index 2).
-        let neck_to_head = prone[1].w_axis.truncate().distance(prone[2].w_axis.truncate());
+        let neck_to_head = prone[1]
+            .w_axis
+            .truncate()
+            .distance(prone[2].w_axis.truncate());
         assert!(
             neck_to_head < 0.28,
             "prone head detached from neck: {neck_to_head}"

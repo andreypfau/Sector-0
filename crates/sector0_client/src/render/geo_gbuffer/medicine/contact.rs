@@ -30,26 +30,16 @@ impl Action {
         };
         let hand = body[if right { 7 } else { 10 }].w_axis.truncate();
         let side = if right { 1. } else { -1. };
-        let grip = Quat::from_rotation_y(side * 0.34) * Quat::from_rotation_x(0.52);
-        let top = hand + Vec3::new(-side * 0.062, 0.12, -0.032);
         let (part, point) = match m.item {
             AnalginBlister | CharcoalBlister => {
-                return Mat4::from_rotation_translation(grip, top);
+                let t = m.progress;
+                let push = ((t - 0.18) / 0.12).clamp(0., 1.) * ((0.44 - t) / 0.10).clamp(0., 1.);
+                let angle = Quat::from_rotation_x(0.46 - 0.17 * push)
+                    * Quat::from_rotation_z(side * (0.065 + 0.26 * push));
+                let center = hand + Vec3::new(-side * 0.106, 0.093, -0.036);
+                return Mat4::from_rotation_translation(angle, center);
             }
-            CmsKit | IfakMedkit => {
-                // Both hinges belong on the far edge. The pouch is stored
-                // upright in the asset, the case is already lying flat.
-                let base = grip * Quat::from_rotation_y(std::f32::consts::PI);
-                let center = hand + Vec3::new(-side * 0.095, 0.062, -0.062);
-                if m.item == CmsKit {
-                    return Mat4::from_rotation_translation(base, center);
-                }
-                let flat = base * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-                return Mat4::from_rotation_translation(
-                    flat,
-                    center - flat * Vec3::Y * (3.2 / 24.),
-                );
-            }
+            CmsKit | IfakMedkit => return self.kit_pose(body),
             AdrenalineSyringe => ("needle", Vec3::new(0., 0.7, -2.88)),
             MorphineSyringe => ("needle", Vec3::new(0., 0.75, -2.88)),
             FieldPlaster => ("pad_body", Vec3::new(0., 0.11, 0.)),
@@ -72,6 +62,38 @@ impl Action {
             prop.w_axis += (seat - center).extend(0.);
         }
         let press = m.contact();
+        if matches!(m.item, AluSplint | TourniquetCat | FieldPlaster) && limb {
+            let j = match m.zone {
+                BodyZone::LeftArm => 9,
+                BodyZone::RightArm => 6,
+                BodyZone::LeftLeg => 15,
+                _ => 12,
+            };
+            let axis = (body[j + 1].w_axis - body[j].w_axis)
+                .truncate()
+                .normalize_or(Vec3::NEG_Y);
+            let face = if m.presents_leg() && matches!(m.item, AluSplint | TourniquetCat) {
+                let x = (body[j].x_axis + body[j + 1].x_axis).truncate();
+                x.cross(axis).normalize_or(Vec3::NEG_Z)
+            } else {
+                m.working_normal(axis)
+            };
+            let basis = Mat3::from_cols(face.cross(axis), face, axis);
+            let hold = Quat::from_mat3(&basis) * Quat::from_rotation_y(side * 0.27 * (1. - press));
+            let seat = hand - face * 0.120;
+            prop = Mat4::from_rotation_translation(hold, seat);
+            if m.item == FieldPlaster && m.presents_arm() {
+                let a = ((m.progress - 0.305) / 0.234).clamp(0., 1.);
+                let u = a * a * (3. - 2. * a);
+                let view = Quat::from_rotation_x(0.80) * Quat::from_rotation_z(-0.08 * side);
+                let support = body[if right { 7 } else { 10 }].y_axis.truncate();
+                let approach = (1. - ((m.progress - 0.155) / 0.07).clamp(0., 1.)) + u;
+                let thumb = hand
+                    + Vec3::new(-side * 0.106, -0.010, 0.017)
+                    + support * (0.008 + 0.026 * approach);
+                prop = Mat4::from_rotation_translation(view.slerp(hold, u), thumb.lerp(seat, u));
+            }
+        }
         if !limb || press <= 0. {
             return prop;
         }
@@ -98,7 +120,11 @@ impl Action {
         if basis.determinant().abs() < 0.001 {
             return prop;
         }
-        let normal = m.working_normal(axis);
+        let normal = if m.presents_leg() && matches!(m.item, AluSplint | TourniquetCat) {
+            x.cross(axis).normalize_or(Vec3::NEG_Z)
+        } else {
+            m.working_normal(axis)
+        };
         let q = basis.inverse() * normal;
         let width = if slim && m.presents_arm() { 1.75 } else { 2.25 };
         let extent = (q.x.abs() / width).max(q.z.abs() / 2.25) * 16.;
@@ -110,10 +136,17 @@ impl Action {
         let needle = matches!(m.item, AdrenalineSyringe | MorphineSyringe);
         let face = if needle {
             normal
-        } else if q.x.abs() / width > q.z.abs() / 2.25 {
-            axis.cross(z).normalize_or(normal) * q.x.signum() * basis.determinant().signum()
         } else {
-            x.cross(axis).normalize_or(normal) * q.z.signum() * basis.determinant().signum()
+            // Keep the contact on the square cross-section. Blend only the
+            // orientation through the corner instead of switching face in
+            // one frame as the knee turns into the first-person view.
+            let nx = axis.cross(z).normalize_or(normal) * q.x.signum();
+            let nz = x.cross(axis).normalize_or(normal) * q.z.signum();
+            let dx = q.x.abs() / width;
+            let dz = q.z.abs() / 2.25;
+            let u = (0.5 + (dx - dz) / (dx + dz)).clamp(0., 1.);
+            let w = u * u * (3. - 2. * u);
+            (nz.lerp(nx, w) * basis.determinant().signum()).normalize_or(normal)
         };
         let target = if needle {
             Mat3::from_cols(axis.cross(face), axis, face)

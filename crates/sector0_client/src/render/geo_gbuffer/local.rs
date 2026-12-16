@@ -1,5 +1,7 @@
 //! LocalPlayerBody is a frame-posed host entity. Its network id is a sentinel,
 //! and its current position has already been interpolated by the camera.
+#[path = "gear_gesture.rs"]
+pub(super) mod gear_gesture;
 use super::peer::{Footwork, Pose, Skin, approach};
 use super::peer_draw::PeerDraw;
 use super::{
@@ -21,6 +23,7 @@ use mcrs_minecraft_entity_render::{
 };
 use mcrs_minecraft_entity_visual::{CameraMode, Equipment, SyncedData};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
+use mcrs_minecraft_protocol_game::entity::EquipmentSlot;
 use sector0_protocol::messages::{
     BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_NONE,
     BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_EMPTY_START,
@@ -37,6 +40,7 @@ pub(crate) struct Body {
     yaw: f32,
     yaw_state: sector0_medical::body_pose::footwork::BodyYawState,
     vest: f32,
+    gear_clock: gear_gesture::Clock,
     pose: Pose,
     local_steps: [Vec3; 2],
     local_sprint: f32,
@@ -59,8 +63,9 @@ impl Body {
         Some((skin.key.clone(), std::sync::Arc::clone(&skin.pixels), skin.slim))
     }
 
-    pub(crate) fn is_treating(&self) -> bool {
-        self.active.is_some() && self.pose.treatment.is_some()
+    pub(crate) fn owns_action_arms(&self) -> bool {
+        self.active.is_some()
+            && (self.pose.treatment.is_some() || self.pose.gear_gesture.is_some())
     }
 
     /// Computes live 1P torso shoulder sockets (`[right, left]`) projected into camera view space,
@@ -197,13 +202,33 @@ pub(super) fn animate(
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
+    let active_gear = gear
+        .as_deref()
+        .and_then(|ui| active_local_gear(&world, ui, Some(id)))
+        .or_else(|| world.player_gear.get(&id));
+    // A synchronized helmet can also occupy the vanilla head slot. Treat
+    // only matching armor slots as mirrors, keeping all other native items.
+    let wearable = |device: crate::tactical::presentation::Device| {
+        device.folder() == "gear" && !device.id().starts_with("plate_")
+    };
+    let native_equipment = equipment.is_some_and(|e| {
+        EquipmentSlot::ALL.into_iter().any(|slot| {
+            e.get(slot).is_some()
+                && !active_gear.is_some_and(|g| match slot {
+                    EquipmentSlot::MainHand => device.is_some_and(wearable),
+                    EquipmentSlot::Head => !g.helmet_id.is_empty(),
+                    EquipmentSlot::Chest => !g.vest_id.is_empty(),
+                    _ => false,
+                })
+        })
+    });
     // Only fall back to mcrs's native body in 3P when holding vanilla Minecraft items;
     // in 1P keep the player's real hand/arm active so vanilla items & block interactions still show & swing the hand!
     let native_item = !swallow_active
         && !first_person
         && !impaired
         && treatment.is_none()
-        && equipment.is_some_and(|e| *e != Default::default())
+        && native_equipment
         && held.is_none()
         && device.is_none()
         && inf.using.is_none();
@@ -273,11 +298,7 @@ pub(super) fn animate(
     body.pose.airborne = inf.air_blend_01;
     body.pose.vy_mps = inf.vy_mps;
     body.pose.landing_01 = inf.landing_body_comp_01.max(inf.landing_pulse_01);
-    let has_vest = gear
-        .as_deref()
-        .and_then(|ui| active_local_gear(&world, ui, Some(id)))
-        .or_else(|| world.player_gear.get(&id))
-        .is_some_and(|g| !g.vest_id.is_empty());
+    let has_vest = active_gear.is_some_and(|g| !g.vest_id.is_empty());
     approach(&mut body.vest, f32::from(has_vest), dt, 18.);
     let p = &mut body.pose;
     approach(
@@ -397,6 +418,46 @@ pub(super) fn animate(
         .motion_pose(id, treatment_ns)
         .filter(|_| !impaired && inf.preview_speed().is_none() && inf.qa.force_stance.is_none());
     p.playback(sample, body.pos, body.yaw, true);
+    // Observe the state after playback has resolved both local prediction
+    // and authoritative actions. No gear animation owns input or movement.
+    let idle = !swallow_active
+        && !impaired
+        && held.is_none()
+        && device.is_none_or(wearable)
+        && !native_equipment
+        && p.operator.held.is_none_or(wearable)
+        && p.treatment.is_none()
+        && p.item.is_none()
+        && p.roll.is_none()
+        && p.ledge.is_none()
+        && p.action == BODY_ACTION_NONE
+        && inf.using.is_none()
+        && inf.roll.is_none()
+        && inf.parkour.is_none()
+        && inf.punch_swing_s <= 0.
+        && !uav.as_deref().is_some_and(UavControlState::is_live_feed)
+        && p.prone < 0.02
+        && p.crouch < 0.02
+        && p.moving < 0.1
+        && p.sprint < 0.1
+        && p.airborne < 0.05
+        && inf.walk_bob_strength < 0.1;
+    let panel = gear
+        .as_deref()
+        .is_some_and(|ui| ui.active_panel == crate::tactical::gear_ui::GearPanelKind::Backpack);
+    let ids = active_gear.map(|g| {
+        [
+            g.helmet_id.as_str(),
+            g.vest_id.as_str(),
+            g.backpack_id.as_str(),
+        ]
+    });
+    p.gear_gesture = body.gear_clock.tick(ids, panel, idle, dt);
+    if p.gear_gesture.is_some() {
+        // A confirmed swap can leave the old wearable in the selected slot.
+        // Restore its usual held display as soon as the gesture releases.
+        p.operator.held = None;
+    }
     body.stumble.advance(
         balance,
         *p,
@@ -442,7 +503,7 @@ pub(super) fn extract(
         && !main
             .get_resource::<crate::tactical::artillery::ArtilleryMapState>()
             .is_some_and(|map| map.open);
-    let pose = body.pose;
+    let mut pose = body.pose;
     let mut attachments = Default::default();
     let mut length = 0.;
     let weapon = if let Some(action) = pose.treatment {
@@ -482,6 +543,9 @@ pub(super) fn extract(
         .or_else(|| world.player_gear.get(&id))
         .map(gear_keys)
         .unwrap_or_default();
+    if !weapon.is_empty() || (first && owns_arms) {
+        pose.gear_gesture = None;
+    }
     let (block, sky) = super::sample_voxel_light(main.get_resource(), body.pos.to_array());
     let bodies = main.get_resource::<super::fall::Bodies>();
     let flinch = bodies.and_then(|b| b.flinch(id));
@@ -522,6 +586,7 @@ pub(super) fn extract(
         draw.pose.treatment = None;
         draw.pose.operator = Default::default();
         draw.pose.item = None;
+        draw.pose.gear_gesture = None;
         draw.pose.dressings = [0; 7];
         if let Some(local) = &mut draw.local {
             local.gear = Default::default();
@@ -555,8 +620,19 @@ pub(super) fn extract(
                 arms: !owns_arms || pose.treatment.is_some(),
             };
             let [helmet, _, pack] = &mut local.gear;
-            helmet.clear();
-            pack.clear();
+            let slot = pose.gear_gesture.map(gear_gesture::Playback::slot);
+            if slot != Some(0) {
+                helmet.clear();
+            }
+            if slot != Some(2) {
+                pack.clear();
+            }
+        }
+        if pose.gear_gesture.is_some() {
+            // Gesture::sample already moves the body and gear as a group.
+            draw.skin.key.push_str(":arms");
+            out.push(draw);
+            return;
         }
         if let Some(action) = pose.treatment {
             // The same mesh and prop are visible to the observer. Only omit
@@ -596,7 +672,7 @@ pub(super) fn extract(
         // Keep the near plane ahead of the chest as the shoulders roll forward.
         // Move only the visible skin, never the camera or the collision box.
         let mut rear = 0.39 + 0.14 * pose.sprint + 0.36 * pose.prone + 0.065 * body.vest;
-        if free {
+        if !owns_arms {
             // As the shoulders settle on the floor the near plane clears
             // the chest earlier. Bring the full skin forward together, so
             // the extended hand is visible without lengthening either arm.
@@ -609,16 +685,6 @@ pub(super) fn extract(
             let eye = main
                 .get_resource::<InfantryControlState>()
                 .map_or(1.62, |inf| 1.62 + inf.smooth_eye_offset_m);
-            let swing = pose.moving * pose.phase.sin();
-            let lift = pose.moving * (2. * pose.phase).cos();
-            let rest = Vec3::new(
-                0.285 + 0.028 * swing,
-                -0.212 + 0.022 * lift + 0.014 * swing,
-                -0.372 - 0.030 * swing,
-            );
-            // The hand comes forward and inward on the leading step. Let
-            // the elbow trail it, with a small lag in the vertical arc.
-            let lead = pose.moving * (pose.phase - 0.32).sin();
             let (punch, air_hand, swinging) = main
                 .get_resource::<InfantryControlState>()
                 .map_or((Vec3::ZERO, Vec3::ZERO, false), |inf| {
@@ -636,15 +702,11 @@ pub(super) fn extract(
                     );
                     (p, a, inf.punch_swing_s > 0.0)
                 });
-            #[allow(clippy::approx_constant)]
-            let rest = rest.lerp(
-                Vec3::new(
-                    0.314 - 0.036 * swing,
-                    -0.210 + 0.048 * lead + 0.010 * lift,
-                    -0.506 - 0.040 * swing + 0.022 * body.vest,
-                ),
-                run,
-            ) + punch + air_hand;
+            let rest =
+                sector0_medical::body_pose::gait::free_wrist_offset(pose.phase, pose.moving, run)
+                    + Vec3::Z * (0.022 * run * body.vest)
+                    + punch
+                    + air_hand;
             let hand_pitch = if swinging {
                 pose.pitch.clamp(-1.05, 1.05)
             } else {
@@ -654,6 +716,11 @@ pub(super) fn extract(
                 Vec3::new(0., eye, -rear) + Quat::from_rotation_x(hand_pitch) * rest,
             );
             draw.pose.free_hand_force_raise = swinging;
+            if !free {
+                // eye_motion moves only the body behind the near plane.
+                // Preserve world-space contacts in the avatar's own frame.
+                rear = 0.;
+            }
         }
         draw.pos =
             (body.pos + (Quat::from_rotation_y(body.yaw) * Vec3::Z * rear).as_dvec3()).to_array();

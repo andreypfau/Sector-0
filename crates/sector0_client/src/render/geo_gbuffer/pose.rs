@@ -449,6 +449,8 @@ pub(super) fn solve(
     }
     let mut fx_held = fx_held;
     if let Some(roll) = p.roll {
+        // Preserve pre-roll rifle grip before roll_pose fits unarmed brace segments.
+        let armed_arms = [body[5], body[6], body[7], body[8], body[9], body[10]];
         let turn = roll_pose(&mut body, roll.turn(), slim);
         let t = roll.progress();
         let tuck = ease(t / 0.24) * ease((1. - t) / 0.24);
@@ -465,7 +467,7 @@ pub(super) fn solve(
         held = Mat4::from_scale_rotation_translation(Vec3::splat(scale), q, at - q * mid * scale);
         // Keep both wrists attached throughout the transition, including
         // the frames where the player is upside down.
-        for (start, side, grip) in [(5, 1., r), (8, -1., l)] {
+        for (arm_i, (start, side, grip)) in [(5, 1., r), (8, -1., l)].into_iter().enumerate() {
             let arm = &mut body[start..start + 3];
             let root = arm[0].w_axis.truncate();
             let tip = held.transform_point3(grip)
@@ -474,10 +476,11 @@ pub(super) fn solve(
             let elbow = solve_two_bone_ik(root, tip, pole, 0.375, 0.375);
             let posed = limb(root, elbow, tip);
             let blend = ease(t / 0.12) * ease((1. - t) / 0.12);
-            for (bone, next) in arm.iter_mut().zip(posed) {
+            for (j, (bone, next)) in arm.iter_mut().zip(posed).enumerate() {
+                let base = turn * armed_arms[arm_i * 3 + j];
                 *bone = frame(
-                    bone.w_axis.truncate().lerp(next.w_axis.truncate(), blend),
-                    Quat::from_mat4(bone).slerp(Quat::from_mat4(&next), blend),
+                    base.w_axis.truncate().lerp(next.w_axis.truncate(), blend),
+                    Quat::from_mat4(&base).slerp(Quat::from_mat4(&next), blend),
                 );
             }
         }

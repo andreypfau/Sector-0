@@ -889,9 +889,9 @@ pub(super) fn extract_viewmodel_state(
     if let Some(fov) = main.get_resource::<FovOptions>() {
         ex.base_world_fov_deg = f32::from(fov.fov).clamp(30.0, 110.0);
     }
-    let body_treating = main
+    let body_owns_arms = main
         .get_resource::<super::geo_gbuffer::local::Body>()
-        .is_some_and(super::geo_gbuffer::local::Body::is_treating);
+        .is_some_and(super::geo_gbuffer::local::Body::owns_action_arms);
     let swallow_active = main
         .get_resource::<super::geo_gbuffer::swallow::demo::SwallowDemoState>()
         .is_some_and(super::geo_gbuffer::swallow::demo::SwallowDemoState::is_active);
@@ -1008,7 +1008,8 @@ pub(super) fn extract_viewmodel_state(
         .get_resource::<CameraMode>()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
     let spectator = mode.single().is_ok_and(|m| m.0 == GameMode::Spectator);
-    if seated || tactical_cam_active || !first_person || spectator || body_treating || swallow_active {
+    if seated || tactical_cam_active || !first_person || spectator || body_owns_arms || swallow_active
+    {
         *stow = None;
         *carry = Default::default();
         out.0 = ex;
@@ -1052,7 +1053,7 @@ pub(super) fn extract_viewmodel_state(
     carry.grenade_cook_t = inf.grenade_cook_elapsed_s;
     carry.advance_grenade_blends(frame_dt);
     if let Some(device) = carry.held
-        && inf.using.is_none()
+        && inf.using.is_none_or(|u| !u.accepted)
         && inf.parkour.is_none()
     {
         *stow = None;
@@ -3050,9 +3051,10 @@ fn draw_viewmodel_1p(
         let arm_w = if player_slim == Some(true) { 0.052 } else { 0.058 } * prop_arm_scale;
         // One-handed items (radio, grenades at rest, small medical/provisions/attachments)
         // only draw the right arm — left hand joins smoothly for two-handed items or grenade pin-pull/cook.
-        let show_left = extracted.0.display.map_or(true, |(d, _, _, carry)| {
-            !d.is_one_handed() || (d.is_grenade() && carry.show_grenade_left_hand())
-        });
+        let show_left = item.is_some()
+            || extracted.0.display.is_none_or(|(d, _, _, carry)| {
+                !d.is_one_handed() || (d.is_grenade() && carry.show_grenade_left_hand())
+            });
         for (side, hand, shoulder) in [(1., right, r_sh), (-1., left, l_sh)] {
             if side < 0. && !show_left {
                 continue;

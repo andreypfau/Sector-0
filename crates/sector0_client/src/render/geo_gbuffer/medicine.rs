@@ -1,6 +1,7 @@
 pub(super) mod assist;
 mod contact;
 mod front;
+mod props;
 pub(super) mod wrap;
 use super::{avatar, peer::Pose, pose};
 use crate::infantry::anim::{
@@ -298,7 +299,14 @@ impl Action {
         let w = self.motion.sample(p.crouch, p.prone, slim).blend * (1. - p.prone);
         let pivot = body[index].w_axis.truncate();
         let rot = Quat::from_rotation_x(0.65 * w) * Quat::from_rotation_z(0.33 * w * side);
-        let shift = Vec3::new(-side * 0.095, -0.05, 0.12) * w;
+        let shift = if matches!(
+            self.motion.item,
+            MedItemKind::TourniquetCat | MedItemKind::AluSplint
+        ) {
+            Vec3::new(-side * 0.095, 0.125, -0.022)
+        } else {
+            Vec3::new(-side * 0.095, -0.05, 0.12)
+        } * w;
         let local = Mat4::from_rotation_translation(rot, pivot + shift - rot * pivot);
         *prop = local * *prop;
         for frame in body.iter_mut() {
@@ -351,7 +359,7 @@ impl Action {
         let (key, seconds) = match self.motion.item {
             FieldPlaster if t < 0.55 => ("animation.field_plaster.peel_open", t),
             FieldPlaster => ("animation.field_plaster.press_apply", (t - 0.55).min(0.65)),
-            AsepticBandage if t < 0.65 => ("animation.aseptic_bandage.tear_pouch", t),
+            // Draw the bare roll in its rest pose. Keep the existing 13-tick lead-in.
             AsepticBandage => ("animation.aseptic_bandage.unwrap_step", repeat(0.65, 0.6)),
             TourniquetCat if t < 0.6 => ("animation.tourniquet_cat.deploy_loop", t),
             TourniquetCat if t < total - 0.45 => {
@@ -396,7 +404,10 @@ impl Action {
                 if st < 1. {
                     ("animation.adrenaline_syringe.dial_dose", st)
                 } else {
-                    ("animation.adrenaline_syringe.uncap_inject", (st - 1.).min(1.9))
+                    (
+                        "animation.adrenaline_syringe.uncap_inject",
+                        (st - 1.).min(1.9),
+                    )
                 }
             }
             MorphineSyringe => {
@@ -404,7 +415,10 @@ impl Action {
                 if st < 1. {
                     ("animation.morphine_syringe.dial_dose", st)
                 } else {
-                    ("animation.morphine_syringe.uncap_inject", (st - 1.).min(1.9))
+                    (
+                        "animation.morphine_syringe.uncap_inject",
+                        (st - 1.).min(1.9),
+                    )
                 }
             }
         };
@@ -429,7 +443,8 @@ impl Action {
         let working = if self.motion.item.is_blister() {
             Vec3::new(0., -0.18, -0.23)
         } else if self.raised_wrap() {
-            Vec3::new(0., -0.14, -0.305) - self.motion.sleeve_offset(p.prone, p.treatment_wall)
+            Vec3::new(0., -0.14, if self.own_wrap() { -0.102 } else { -0.305 })
+                - self.motion.sleeve_offset(p.prone, p.treatment_wall)
         } else {
             Vec3::Z * 0.045
         };
@@ -445,6 +460,7 @@ impl Action {
         }
         let w = self.motion.sample(p.crouch, p.prone, false).blend;
         let sleeve = self.motion.sleeve_offset(p.prone, p.treatment_wall);
+        self.blister_eye(body, w * (1. - p.prone));
         let old_pelvis_z = body[4].w_axis.z;
         for ring in &mut body[2..5] {
             // Account for the rotated outer skin (plus vest bulk margin), not just its centre.
@@ -469,8 +485,24 @@ impl Action {
             let original = body[i].w_axis.truncate();
             let diff = (0.051 + sleeve.z - original.z).max(0.) * w;
             let root = original + Vec3::new(0., -0.09 * diff, diff);
-            let wrist = body[i + 2].w_axis.truncate();
             let side = if i == 5 { 1. } else { -1. };
+            let mut wrist = body[i + 2].w_axis.truncate();
+            if matches!(
+                self.motion.item,
+                MedItemKind::TourniquetCat | MedItemKind::AluSplint
+            ) && self.motion.presents_leg()
+                && (i == 5) == (self.motion.zone == BodyZone::LeftLeg)
+            {
+                // In the knee close-up, the inner edge of the palm can mask
+                // the entire small prop. Expose that edge before solving IK.
+                let pull = if self.motion.item == MedItemKind::AluSplint {
+                    0.062
+                } else {
+                    0.041
+                };
+                wrist += Vec3::new(side * pull, -0.024, 0.022)
+                    * (w * (1. - p.prone) * (1. - p.treatment_wall));
+            }
             let pole = root
                 + if self.motion.presents_leg() {
                     Vec3::new(side * 1.52, -0.36, -0.38)
@@ -479,7 +511,23 @@ impl Action {
                 };
             let mid =
                 crate::render::viewmodel_pass::solve_two_bone_ik(root, wrist, pole, 0.375, 0.375);
-            let mid = body[i + 1].w_axis.truncate().lerp(mid, w);
+            // Keep the presented arm in its winding plane. The working
+            // elbow opens toward the nearest side of the image, so that
+            // the square shoulder cap exits below the near field.
+            let wrap = self.own_wrap() && self.raised_wrap();
+            let original_mid = body[i + 1].w_axis.truncate();
+            let mid = if wrap {
+                if (i == 5) == (self.motion.zone == BodyZone::LeftArm) {
+                    let toward = Vec3::new(side * 0.91, -0.26, 0.87).normalize();
+                    let plane = original_mid - wrist;
+                    let ray = plane.normalize_or(toward).lerp(toward, w * 0.73);
+                    wrist + ray.normalize_or(toward) * 0.375
+                } else {
+                    original_mid
+                }
+            } else {
+                original_mid.lerp(mid, w)
+            };
             if p.aid.is_some() {
                 // In the close-up the shoulder can be more than two bone
                 // lengths from the patient. Fit from the fixed wrist back
@@ -502,15 +550,23 @@ impl Action {
             // The first-person shoulder must leave the image through its
             // lower edge. Pivot the upper arm around the solved elbow,
             // keeping both the hand contact and rigid segment length.
+            // Screen-space offsets can put the wrist outside the reach of
+            // the fitted root. Reconstruct from the contact backwards so
+            // neither interpolation nor the IK reach cap scales a forearm.
+            let mid = wrist + (mid - wrist).normalize_or(Vec3::Y) * 0.375;
             let root = if self.raised_wrap() || self.motion.item.is_blister() {
                 let outward = if i == 5 { 1. } else { -1. };
-                let toward = Vec3::new(outward * 0.32, -0.56, 0.86);
+                let toward = if wrap {
+                    Vec3::new(outward * 0.10, -0.51, 1.0)
+                } else {
+                    Vec3::new(outward * 0.32, -0.56, 0.86)
+                };
                 let direction = (root - mid)
                     .normalize_or(Vec3::Y)
                     .lerp(toward.normalize(), w);
                 mid + direction.normalize_or(Vec3::Z) * 0.375
             } else {
-                root
+                mid + (root - mid).normalize_or(Vec3::Y) * 0.375
             };
             body[i..i + 3].copy_from_slice(&avatar::limb(root, mid, wrist));
         }
@@ -523,6 +579,7 @@ impl Action {
         let tool_right = self
             .motion
             .apply_to(&mut body, p.crouch, p.prone, slim, p.treatment_wall);
+        self.work_hands(&mut body, p, slim);
         if let Some(face) = p.aid {
             self.motion.reach_moving_patient(
                 &mut body,
@@ -534,8 +591,10 @@ impl Action {
         space.constrain(&mut body, p.prone);
         let pass = self.grip_fraction(tool_right);
         let direction = 2. * pass - 1.;
-        let rotation = Quat::from_rotation_y(direction * 0.94)
-            * Quat::from_rotation_x(-0.2 + 0.2 * (self.motion.progress * 12.).sin());
+        let accent = self.motion.gesture() * self.motion.weight.clamp(0., 1.);
+        let rotation = Quat::from_rotation_y(direction * (0.94 + 0.15 * accent))
+            * Quat::from_rotation_x(-0.2 + 0.18 * accent)
+            * Quat::from_rotation_z(direction * 0.16 * accent);
         let prop = if self.motion.item == MedItemKind::AsepticBandage {
             let grip = |i: usize| {
                 let wrist = body[i].w_axis.truncate();
@@ -582,6 +641,12 @@ pub(super) fn visit_layers(p: Pose, mut show: impl FnMut(usize, &'static str, f3
     if let Some(action) = p.treatment {
         let motion = action.motion;
         let zone = usize::from(motion.zone.wire_index());
+        if let Some((flag, key, w)) = action.transfer_layer()
+            && w > 0.001
+            && p.dressings.get(zone).is_some_and(|mask| mask & flag == 0)
+        {
+            show(zone, key, w);
+        }
         if !motion.other
             && motion.item == MedItemKind::AsepticBandage
             && p.dressings
@@ -649,6 +714,70 @@ pub(super) fn layer_frame(
         1.
     };
     let depth = if zone == 0 { 1.97 } else { 1. };
+    if matches!(key, STRAP | SPLINT | PATCH) && zone >= 3 {
+        // The overlay follows the same square skin frame as the moving item.
+        let side = if zone == 3 || zone == 5 { 1. } else { -1. };
+        let aim = if zone >= 5 {
+            Vec3::new(side * 0.52, 0., -1.)
+        } else {
+            Vec3::new(side, 0.92, 0.57)
+        };
+        let normal = (aim - segment * aim.dot(segment)).normalize_or(Vec3::NEG_Z);
+        let x = (body[a].x_axis + body[b].x_axis).truncate();
+        let x = (x - segment * x.dot(segment)).normalize_or(Vec3::X);
+        let z = segment.cross(x).normalize_or(Vec3::Z);
+        let face = if zone >= 5 {
+            -z
+        } else if normal.dot(x).abs() > normal.dot(z).abs() {
+            x * normal.dot(x).signum()
+        } else {
+            z * normal.dot(z).signum()
+        };
+        let at = start.lerp(
+            end,
+            if key == STRAP {
+                0.25
+            } else if key == SPLINT {
+                0.48
+            } else {
+                0.52
+            },
+        );
+        let radial = if (zone == 3 || zone == 4) && slim && face.dot(x).abs() > 0.7 {
+            0.112
+        } else {
+            0.143
+        };
+        let turn = |x: Vec3, y: Vec3, z: Vec3| Quat::from_mat3(&glam::Mat3::from_cols(x, y, z));
+        let height = w.clamp(0., 1.);
+        if key == STRAP {
+            let rot = turn(segment.cross(face), -segment, -face);
+            let span = if face.dot(x).abs() > 0.7 {
+                Vec3::new(1.055, height, width * 1.055)
+            } else {
+                Vec3::new(width * 1.055, height, 1.055)
+            };
+            return Mat4::from_scale_rotation_translation(
+                span,
+                rot,
+                at + segment * 0.0375 * height,
+            );
+        }
+        if key == SPLINT {
+            let rot = turn(face, -segment, segment.cross(face));
+            return Mat4::from_scale_rotation_translation(
+                Vec3::new(0.94, 0.84 * height, 0.91),
+                rot,
+                at + face * (radial + 0.019) + segment * 0.19687 * height,
+            );
+        }
+        let rot = turn(face.cross(segment), face, segment);
+        return Mat4::from_scale_rotation_translation(
+            Vec3::new(height, 1., height),
+            rot,
+            at + face * (radial + 0.002),
+        );
+    }
     let (scale, offset, rotation) = match key {
         BODY_WRAP => (
             Vec3::new(width, 0.87 * w, depth),
@@ -683,6 +812,229 @@ pub(super) fn layer_frame(
 mod tests {
     use super::*;
     #[test]
+    fn deployed_layers_replace_one_prop_and_cancel_cleanly() {
+        for (item, zone, flag, key) in [
+            (
+                MedItemKind::TourniquetCat,
+                BodyZone::RightLeg,
+                DRESS_TOURNIQUET,
+                STRAP,
+            ),
+            (
+                MedItemKind::AluSplint,
+                BodyZone::LeftLeg,
+                DRESS_SPLINT,
+                SPLINT,
+            ),
+            (
+                MedItemKind::FieldPlaster,
+                BodyZone::RightArm,
+                DRESS_PLASTER,
+                PATCH,
+            ),
+        ] {
+            let (mesh, set) = material(item);
+            let mut action = Action {
+                motion: TreatmentMotion {
+                    item,
+                    zone,
+                    progress: 0.93,
+                    weight: 1.,
+                    other: false,
+                },
+                duration: 3.,
+                steps: 3,
+            };
+            let mut pose = Pose {
+                treatment: Some(action),
+                ..Default::default()
+            };
+            let mut found = Vec::new();
+            visit_layers(pose, |z, k, w| found.push((z, k, w)));
+            let z = zone.wire_index() as usize;
+            assert_eq!(found, vec![(z, key, 1.)]);
+            pose.dressings[z] = flag;
+            found.clear();
+            visit_layers(pose, |z, k, w| found.push((z, k, w)));
+            assert_eq!(found, vec![(z, key, 1.)]);
+            let (body, prop) = action.solve(pose, false);
+            let mut bones =
+                crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, action.clip());
+            let grip = action.held_prop(&body, false, prop, &mesh, &bones);
+            action.held_detail(&body, grip, &mesh, &mut bones);
+            assert!(mesh.vertices.iter().all(|v| {
+                bones[v.bone_idx as usize]
+                    .transform_point3(v.pos.into())
+                    .length()
+                    < 0.0001
+            }));
+            action.motion.weight = 0.;
+            pose.treatment = Some(action);
+            pose.dressings[z] = 0;
+            visit_layers(pose, |_, _, _| {
+                panic!("interrupted preview must release the layer")
+            });
+        }
+    }
+
+    #[test]
+    fn small_parts_touch_the_palm_during_the_close_up() {
+        for (item, zone, name, phases) in [
+            (
+                MedItemKind::CmsKit,
+                BodyZone::Stomach,
+                "forceps_l",
+                [0.385, 0.41, 0.435],
+            ),
+            (
+                MedItemKind::CmsKit,
+                BodyZone::Stomach,
+                "stapler_body",
+                [0.62, 0.65, 0.70],
+            ),
+            (
+                MedItemKind::FieldPlaster,
+                BodyZone::RightArm,
+                "pad_body",
+                [0.13, 0.26, 0.32],
+            ),
+            (
+                MedItemKind::IfakMedkit,
+                BodyZone::Stomach,
+                "gauze_pad",
+                [0.48, 0.54, 0.65],
+            ),
+        ] {
+            let (mesh, set) = material(item);
+            let idx = mesh.bone_by_name[name];
+            for progress in phases {
+                let a = Action {
+                    motion: TreatmentMotion {
+                        item,
+                        zone,
+                        progress,
+                        weight: 1.,
+                        other: false,
+                    },
+                    duration: if item == MedItemKind::FieldPlaster {
+                        1.20
+                    } else {
+                        2.55
+                    },
+                    steps: 6,
+                };
+                for first in [true, false] {
+                    let p = Pose::default();
+                    let (mut body, root) = a.solve(p, false);
+                    if first {
+                        a.fit_to_eye(&mut body, p);
+                    }
+                    let mut bones =
+                        crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, a.clip());
+                    let prop = a.held_prop(&body, false, root, &mesh, &bones);
+                    a.held_detail(&body, prop, &mesh, &mut bones);
+                    let local = body[10].inverse() * prop * bones[idx];
+                    // Test the visible part against the square palm end, not a
+                    // sphere centred on the wrist (which can miss a floating tool).
+                    let gap = mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| v.bone_idx as usize == idx)
+                        .map(|v| {
+                            let q = local.transform_point3(v.pos.into());
+                            q.distance(q.clamp(
+                                Vec3::new(-0.129, -0.008, -0.129),
+                                Vec3::new(0.129, 0.13, 0.129),
+                            ))
+                        })
+                        .fold(f32::MAX, f32::min);
+                    assert!(
+                        gap < 0.010,
+                        "{item:?} {name} progress={progress} first={first} gap={gap}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kits_only_move_the_part_in_the_free_hand() {
+        for (item, progress, carried, rest) in [
+            (MedItemKind::IfakMedkit, 0.56, "gauze_pad", "pouch_base"),
+            (MedItemKind::CmsKit, 0.41, "forceps_l", "stapler_body"),
+            (MedItemKind::CmsKit, 0.65, "stapler_body", "forceps_r"),
+        ] {
+            let (mesh, set) = material(item);
+            let action = Action {
+                motion: TreatmentMotion {
+                    item,
+                    zone: BodyZone::Stomach,
+                    progress,
+                    weight: 1.,
+                    other: false,
+                },
+                duration: 2.55,
+                steps: 6,
+            };
+            for first in [false, true] {
+                let pose = Pose::default();
+                let (mut body, prop) = action.solve(pose, false);
+                if first {
+                    action.fit_to_eye(&mut body, pose);
+                }
+                let mut bones =
+                    crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, action.clip());
+                let grip = action.held_prop(&body, false, prop, &mesh, &bones);
+                action.held_detail(&body, grip, &mesh, &mut bones);
+                let idx = mesh.bone_by_name[carried];
+                let axis = grip * bones[idx];
+                let wrist = body[10].w_axis.truncate();
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .filter(|v| v.bone_idx as usize == idx)
+                        .any(|v| axis.transform_point3(v.pos.into()).distance(wrist) < 0.135)
+                );
+                assert!(bones[mesh.bone_by_name[rest]].abs_diff_eq(Mat4::IDENTITY, 0.0001));
+            }
+        }
+    }
+
+    #[test]
+    fn blister_card_does_not_follow_the_free_hand_or_reseal() {
+        for item in [MedItemKind::AnalginBlister, MedItemKind::CharcoalBlister] {
+            let (mesh, set) = material(item);
+            for t in [0., 0.6, 0.78] {
+                let action = Action {
+                    motion: TreatmentMotion {
+                        item,
+                        zone: BodyZone::Head,
+                        progress: t,
+                        weight: 1.,
+                        other: false,
+                    },
+                    duration: 1.75,
+                    steps: 1,
+                };
+                let pose = Pose::default();
+                let (mut body, prop) = action.solve(pose, false);
+                action.fit_to_eye(&mut body, pose);
+                let mut bones =
+                    crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, action.clip());
+                let grip = action.held_prop(&body, false, prop, &mesh, &bones);
+                action.held_detail(&body, grip, &mesh, &mut bones);
+                assert!(bones[mesh.bone_by_name["foil_card"]].abs_diff_eq(Mat4::IDENTITY, 0.001));
+                let foil = bones[mesh.bone_by_name["foil_tear_1"]];
+                assert_eq!(foil.abs_diff_eq(Mat4::IDENTITY, 0.001), t == 0.);
+                if t == 0.6 {
+                    let hand = body[10].w_axis.truncate() + action.eye_offset(pose, false);
+                    assert!(hand.distance(Vec3::Y * 1.62) < 0.44);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wall_probe_respects_facing_and_ignores_the_floor() {
         let wall = |z: f64, yaw| {
             front_obstruction(glam::DVec3::new(0.5, -60., z), yaw, |_, y, z| {
@@ -695,6 +1047,126 @@ mod tests {
         assert_eq!(wall(24.62, toward / 2.), 0.);
         assert!((0.2..0.8).contains(&wall(24.2, toward)));
         assert_eq!(wall(23.8, toward), 0.);
+    }
+
+    #[test]
+    fn eye_pass_preserves_forearms_across_entry_contact_and_cancel() {
+        for slim in [false, true] {
+            for item in KINDS {
+                for zone in [BodyZone::LeftArm, BodyZone::RightLeg, BodyZone::Stomach] {
+                    for step in 0..=96 {
+                        for weight in [1., 0.42] {
+                            let action = Action {
+                                motion: TreatmentMotion {
+                                    item,
+                                    zone,
+                                    progress: step as f32 / 96.,
+                                    weight,
+                                    other: false,
+                                },
+                                duration: 3.,
+                                steps: 3,
+                            };
+                            let p = Pose::default();
+                            let (mut body, mut prop) = action.solve(p, slim);
+                            action.fit_to_eye(&mut body, p);
+                            action.present_knee(&mut body, &mut prop, p, slim);
+                            for j in [5, 6, 8, 9] {
+                                let len = body[j].w_axis.distance(body[j + 1].w_axis);
+                                assert!(
+                                    (len - 0.375).abs() < 0.001,
+                                    "{item:?} {zone:?} {step} {j} {len}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closeup_does_not_snap_between_block_faces() {
+        use MedItemKind::*;
+        for (item, zone, steps, duration) in [
+            (AluSplint, BodyZone::LeftLeg, 3, 2.25),
+            (TourniquetCat, BodyZone::RightLeg, 4, 3.),
+        ] {
+            let (mesh, set) = material(item);
+            let mut last = None::<Quat>;
+            for step in 0..=240 {
+                let action = Action {
+                    motion: TreatmentMotion {
+                        item,
+                        zone,
+                        progress: step as f32 / 240.,
+                        weight: 1.,
+                        other: false,
+                    },
+                    duration,
+                    steps,
+                };
+                let p = Pose::default();
+                let (mut body, mut prop) = action.solve(p, false);
+                action.fit_to_eye(&mut body, p);
+                action.present_knee(&mut body, &mut prop, p, false);
+                let bones =
+                    crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, action.clip());
+                let current = Quat::from_mat4(&action.held_prop(&body, false, prop, &mesh, &bones));
+                if let Some(q) = last {
+                    let step_deg = q.angle_between(current).to_degrees();
+                    assert!(step_deg < 15., "{item:?} step {step}, jump {step_deg}");
+                }
+                last = Some(current);
+            }
+        }
+    }
+
+    #[test]
+    fn knee_closeup_keeps_the_small_prop_visible_past_the_sleeve() {
+        let item = MedItemKind::TourniquetCat;
+        let (mesh, set) = material(item);
+        for slim in [false, true] {
+            for zone in [BodyZone::LeftLeg, BodyZone::RightLeg] {
+                for progress in [0.30, 0.46, 0.59, 0.72] {
+                    let a = Action {
+                        motion: TreatmentMotion {
+                            zone,
+                            item,
+                            progress,
+                            weight: 1.,
+                            other: false,
+                        },
+                        duration: 3.,
+                        steps: 4,
+                    };
+                    let p = Pose::default();
+                    let (mut body, mut prop) = a.solve(p, slim);
+                    a.fit_to_eye(&mut body, p);
+                    a.present_knee(&mut body, &mut prop, p, slim);
+                    let bones = crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, a.clip());
+                    let prop = a.held_prop(&body, slim, prop, &mesh, &bones);
+                    // The player's own head is omitted from the eye pass.
+                    body[0].w_axis.y += 10.;
+                    body[1].w_axis.y += 10.;
+                    let eye = Vec3::Y * 1.34 - a.eye_offset(p, slim);
+                    let visible = mesh
+                        .vertices
+                        .iter()
+                        .filter(|v| {
+                            let point =
+                                (prop * bones[v.bone_idx as usize]).transform_point3(v.pos.into());
+                            sector0_medical::body_pose::skin_contact(&body, slim, eye, point)
+                                .is_none()
+                        })
+                        .count();
+                    assert!(
+                        visible * 20 > mesh.vertices.len(),
+                        "{zone:?} at {progress}: {visible} clear rays"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1050,6 +1522,42 @@ mod tests {
             crate::geo_mesh::bake_geo_model(&geometry, 24.),
             load_clips(&dir, id),
         )
+    }
+
+    #[test]
+    fn bandage_is_unboxed_in_the_hand_and_stays_anchored_during_draw() {
+        let item = MedItemKind::AsepticBandage;
+        let (mesh, set) = material(item);
+        let roll = mesh.bone_by_name["roll_core"];
+        let tail = mesh.bone_by_name["tail_strip"];
+        let visible = |id: usize| mesh.vertices.iter().any(|v| v.bone_idx as usize == id);
+        assert!(visible(roll) && visible(tail));
+        for part in ["pouch_body", "pouch_top"] {
+            assert!(
+                !visible(mesh.bone_by_name[part]),
+                "visible packaging: {part}"
+            );
+        }
+        for frame in 0..=39 {
+            let a = Action {
+                motion: TreatmentMotion {
+                    item,
+                    zone: BodyZone::LeftArm,
+                    progress: frame as f32 / 219.,
+                    weight: 1.,
+                    other: false,
+                },
+                duration: 3.65,
+                steps: 5,
+            };
+            let bones = crate::infantry::anim::evaluate_weapon_bones(&mesh, &set, a.clip());
+            for i in [roll, tail] {
+                assert!(
+                    bones[i].abs_diff_eq(Mat4::IDENTITY, 0.0001),
+                    "frame {frame}"
+                );
+            }
+        }
     }
 
     #[test]

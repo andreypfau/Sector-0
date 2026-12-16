@@ -78,37 +78,25 @@ impl Roll {
         )
     }
 
-    pub fn rotation(self) -> Quat {
-        self.turn().rotation
-    }
     pub fn arch(self) -> f32 {
         (std::f32::consts::PI * self.progress()).sin()
     }
     pub fn camera(self, crouching: bool) -> (Quat, f32) {
-        let arch = self.arch();
-        let tilt = if self.lateral() {
-            Quat::from_rotation_x(-arch * if self.prone { 0.096 } else { 0.244 })
-        } else {
-            Quat::from_rotation_z(arch * if self.side < 0. { 0.384 } else { -0.384 })
-        };
+        let (pitch, bank, dip) = sector0_medical::body_pose::locomotion::roll_view(
+            self.progress(),
+            self.prone,
+            crouching,
+            self.lateral(),
+            self.side < 0.,
+        );
         (
-            self.rotation() * tilt,
-            arch * if self.prone {
-                0.09
-            } else if crouching {
-                -0.56
-            } else {
-                -0.84
-            },
+            Quat::from_rotation_x(pitch) * Quat::from_rotation_z(bank),
+            dip,
         )
     }
     pub fn velocity(self) -> Option<Vec3> {
-        let t = self.elapsed / 0.34;
-        if t >= 1. {
-            return None;
-        }
-        let speed = if self.prone { 4.5 } else { 5.4 };
-        Some(self.world * (speed / 20.) * (0.35 + 0.65 * (t * std::f32::consts::PI).sin()))
+        let speed = sector0_medical::body_pose::locomotion::roll_speed(self.elapsed, self.prone)?;
+        Some(self.world * (speed / 20.))
     }
 }
 

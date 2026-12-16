@@ -74,6 +74,7 @@ impl Skin {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Pose {
+    pub gear_gesture: Option<super::local::gear_gesture::Playback>,
     pub stamp: Option<super::movement::Stamp>,
     pub cab: Option<super::cab::Rider>,
     pub operator: crate::tactical::presentation::Operator,
@@ -588,6 +589,24 @@ impl Rig {
         });
         if sample.is_some() && p.treatment.is_none() {
             (p.treatment_wall, p.space) = super::medicine::body_space(at, turn, terrain, false);
+        }
+        // A rig can be created after the visual event, e.g. while its skin loads.
+        // Recover the exact item only for a matching, active provision timeline.
+        if sample.is_some_and(|s| {
+            matches!(
+                s.packet.action,
+                sector0_protocol::motion::MEAL | sector0_protocol::motion::WATER
+            )
+        }) && let Some(view) = world.peer_medical_visuals.get(&self.eid)
+            && view.anim_kind == 5
+            && let Some(kind) = crate::infantry::item_use::Kind::from_id(&view.held_item_id)
+            && kind != crate::infantry::item_use::Kind::Syringe
+            && sample.is_some_and(|s| {
+                (s.packet.action == sector0_protocol::motion::WATER) == kind.drink()
+            })
+            && p.item.is_none_or(|u| u.kind != kind)
+        {
+            p.item = Some(crate::infantry::item_use::Use::new(kind, 0));
         }
         p.playback(sample, at, turn, false);
     }

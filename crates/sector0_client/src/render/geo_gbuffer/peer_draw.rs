@@ -228,6 +228,19 @@ impl PeerDraw {
             return None;
         }
         let operator = self.pose.operator;
+        let wearable = self.pose.gear_gesture.and_then(|play| {
+            if self.fallen.is_some() || !self.weapon.is_empty() || self.pose.treatment.is_some() {
+                return None;
+            }
+            let local = self.local.as_deref()?;
+            let key = local.gear.get(play.slot())?;
+            reg.assets.get(key)?.as_ref()?;
+            play.sample(
+                &local.gear,
+                pose::base_motion(self.pose, self.skin.slim),
+                matches!(view, local::View::First { arms: true }),
+            )
+        });
         let mut equipment = |body: &avatar::Palette, roll: Option<(usize, Vec3, f32)>| {
             super::medicine::visit_layers(self.pose, |zone, key, w| {
                 if matches!(view, local::View::First { .. })
@@ -278,7 +291,23 @@ impl PeerDraw {
                     if idx >= 1 && torso_torn {
                         continue;
                     }
-                    if !key.is_empty() {
+                    if let Some((slot, display)) = &wearable
+                        && *slot == idx
+                    {
+                        // The animated item replaces the normal socket. Do
+                        // not draw a second copy, even while the helmet hides.
+                        if display.show {
+                            let mut bones = Vec::new();
+                            if idx == 2
+                                && let Some(asset) = reg.assets.get(key).and_then(Option::as_ref)
+                            {
+                                bones.extend(
+                                    asset.baked.bones.iter().map(|b| display.bone(&b.name)),
+                                );
+                            }
+                            push(key, id, root * display.root, &bones);
+                        }
+                    } else if !key.is_empty() {
                         push(key, id, root * anchor, &[]);
                     }
                 }
@@ -307,6 +336,11 @@ impl PeerDraw {
             push(&self.skin.key, skin_id, root, &crushed_bones);
             return None;
         }
+        if let Some((_, display)) = &wearable {
+            equipment(&display.body, None);
+            push(&self.skin.key, 0x8100_0000, root, &display.body);
+            return None;
+        }
         if let Some(action) = self.pose.treatment {
             let (mut body, mut prop) = action.solve(self.pose, self.skin.slim);
             if matches!(view, local::View::First { .. }) {
@@ -317,7 +351,7 @@ impl PeerDraw {
             equipment(&body, action.roll(prop));
             push(&self.skin.key, 0x8100_0000, root, &body);
             if let Some(asset) = reg.assets.get(&self.weapon).and_then(Option::as_ref) {
-                let bones = crate::infantry::anim::evaluate_weapon_bones(
+                let mut bones = crate::infantry::anim::evaluate_weapon_bones(
                     &asset.baked,
                     &asset.clips,
                     action.clip(),
@@ -327,12 +361,25 @@ impl PeerDraw {
                 } else {
                     action.held_prop(&body, self.skin.slim, prop, &asset.baked, &bones)
                 };
+                action.held_detail(&body, prop, &asset.baked, &mut bones);
                 push(&self.weapon, 0x8200_0000, root * prop, &bones);
             }
             return None;
         }
         if self.weapon.is_empty() {
-            let body = pose::unarmed(self.pose, self.skin.slim);
+            let body = if matches!(view, local::View::First { arms: true })
+                && (self.pose.ledge.is_some() || self.pose.roll.is_some())
+            {
+                let vest = self.local.as_ref().is_some_and(|l| !l.gear[1].is_empty());
+                sector0_medical::body_pose::locomotion::eye_motion(
+                    pose::base_motion(self.pose, self.skin.slim),
+                    self.pose.roll.map(crate::infantry::roll::Roll::turn),
+                    self.pose.palm_side,
+                    vest,
+                )
+            } else {
+                pose::unarmed(self.pose, self.skin.slim)
+            };
             equipment(&body, None);
             push(
                 &self.skin.key,

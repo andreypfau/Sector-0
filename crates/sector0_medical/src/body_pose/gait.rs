@@ -1,5 +1,5 @@
 //! Shared stride timing for the view, body pose, footsteps and snow contacts.
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use std::f32::consts::{PI, TAU};
 
 // Distances between opposite contacts. A 0.75-block leg cannot cover
@@ -22,6 +22,12 @@ pub fn touchdown(sprint: f32) -> f32 {
     PI * (0.50 - 0.17 * sprint.clamp(0., 1.))
 }
 
+/// Vertical distance travelled by the centre of the sole around its toe
+/// pivot. Keep a little extra knee clearance while blending into a run.
+pub(super) fn toe_lift(sprint: f32) -> f32 {
+    0.112 - 0.029 * sprint.clamp(0., 1.).powi(2)
+}
+
 /// Motion intensity for the shared rig and the predicted first-person camera.
 /// A player at full crawl speed still transfers weight between both arms.
 pub fn strength(speed: f32, prone: f32) -> f32 {
@@ -41,6 +47,41 @@ pub fn stride_rate(speed: f32, prone: f32) -> f32 {
     let upright = (speed * radians_per_block(sprint)).min(RUN_PHASE);
     let weight = prone.clamp(0., 1.);
     upright * (1. - weight) + (speed * 2.5).min(CRAWL_PHASE) * weight
+}
+
+/// Vertical eye travel in blocks and orientation in degrees, on the same
+/// continuous stride phase as the player's feet.
+pub fn stride_view(phase: f32, moving: f32, run: f32) -> (f32, f32, f32) {
+    if !phase.is_finite() || !moving.is_finite() || !run.is_finite() {
+        return (0., 0., 0.);
+    }
+    let dy = -(2. * phase).cos() * (0.011 + 0.013 * run) * moving;
+    let pitch = (2. * phase - 0.25).sin() * (0.11 + 0.18 * run) * moving;
+    let roll = phase.sin() * (0.30 + 0.44 * run) * moving;
+    (dy, pitch, roll)
+}
+
+/// Empty right hand in the first-person torso frame. The shoulder travels
+/// with the body. The forearm follows most of the eye dip instead of rising
+/// against it and doubling the impact on screen. Retreat before the elbow
+/// reaches full extension, leaving room for a turn or a landing.
+pub fn free_wrist_offset(phase: f32, moving: f32, run: f32) -> Vec3 {
+    let rest = Vec3::new(0.285, -0.212, -0.350);
+    if !phase.is_finite() || !moving.is_finite() || !run.is_finite() {
+        return rest;
+    }
+    let moving = moving.clamp(0., 1.);
+    let run = run.clamp(0., 1.);
+    let drive = (phase - 0.10).sin() * moving;
+    let recovery = (phase - 0.46).sin() * moving;
+    let (dip, _, _) = stride_view(phase - 0.08, moving, run);
+    let walk = rest + Vec3::new(0.008 * recovery, 0.010 * recovery, -0.013 * drive);
+    let sprint = Vec3::new(
+        0.321 - 0.009 * recovery,
+        -0.226 + 0.023 * recovery,
+        -0.499 - 0.027 * drive,
+    );
+    walk.lerp(sprint, run) + Vec3::Y * (0.73 * dip)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +188,90 @@ pub fn sole_height(x: f32, z: f32, boxes: impl IntoIterator<Item = ([f32; 3], [f
 mod tests {
     use super::*;
     use glam::DVec3;
+
+    #[test]
+    fn free_wrist_stays_readable_without_double_bob_or_elbow_snap() {
+        use crate::body_pose::{BaseMotion, footwork::stride_at, locomotion::articulate};
+        use glam::{Quat, Vec2};
+        for slim in [false, true] {
+            for run in [0., 0.5, 1.] {
+                let rear = 0.39 + 0.07 * run;
+                let mut lo = Vec2::splat(f32::INFINITY);
+                let mut hi = -lo;
+                let mut elbow = Vec3::ZERO;
+                let mut velocity = Vec3::ZERO;
+                let mut spike = 0_f32;
+                for i in 0..=122 {
+                    let phase = i as f32 * TAU / 120.;
+                    let pose = BaseMotion {
+                        slim,
+                        moving: 1.,
+                        sprint: run,
+                        phase,
+                        steps: stride_at(phase, run, Vec3::NEG_Z),
+                        free_hand: Some(
+                            Vec3::new(0., 1.62, -rear) + free_wrist_offset(phase, 1., run),
+                        ),
+                        ..Default::default()
+                    };
+                    let bones = articulate(pose, None, None);
+                    let (dy, pitch, roll) = stride_view(phase, 1., run);
+                    let eye = Quat::from_rotation_x(-pitch.to_radians())
+                        * Quat::from_rotation_z(roll.to_radians());
+                    let wrist = eye.inverse()
+                        * (bones[7].w_axis.truncate() - Vec3::new(0., 1.62 + dy, -rear));
+                    assert!(wrist.z < -0.26);
+                    let screen = wrist.truncate() / (-wrist.z * 35_f32.to_radians().tan());
+                    lo = lo.min(screen);
+                    hi = hi.max(screen);
+                    let arm = bones[6].w_axis.truncate();
+                    if i >= 2 {
+                        spike = spike.max((arm - elbow - velocity).length());
+                    }
+                    velocity = arm - elbow;
+                    elbow = arm;
+                }
+                let span = hi - lo;
+                assert!(
+                    span.y > 0.035 && span.max_element() < 0.24,
+                    "run={run} {span}"
+                );
+                if run == 0. {
+                    assert!(span.x < 0.05, "walk sway {span}");
+                }
+                assert!(spike < 0.005, "run={run} elbow {spike}");
+            }
+        }
+    }
+
+    #[test]
+    fn observer_wrist_eases_across_the_change_of_support() {
+        use crate::body_pose::{BaseMotion, footwork::stride_at};
+        for run in [0., 0.5, 1.] {
+            for dir in [Vec3::NEG_Z, Vec3::Z] {
+                let mut last = Vec3::ZERO;
+                let mut velocity = Vec3::ZERO;
+                let mut peak = 0_f32;
+                for i in 0..=122 {
+                    let phase = i as f32 * TAU / 120.;
+                    let pose = BaseMotion {
+                        moving: 1.,
+                        sprint: run,
+                        phase,
+                        steps: stride_at(phase, run, dir),
+                        ..Default::default()
+                    };
+                    let wrist = pose.solve(None)[7].w_axis.truncate();
+                    if i >= 2 {
+                        peak = peak.max((wrist - last - velocity).length());
+                    }
+                    velocity = wrist - last;
+                    last = wrist;
+                }
+                assert!(peak < 0.0045, "run={run} {dir} spike={peak}");
+            }
+        }
+    }
 
     #[test]
     fn exact_sole_rejects_empty_half_and_selects_the_tread_below_it() {

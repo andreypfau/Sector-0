@@ -93,8 +93,9 @@ impl Pose {
             wire::MANTLE | wire::VAULT | wire::CLIMB => {
                 let inv = Quat::from_rotation_y(-yaw);
                 let lip = inv * (Vec3::from_array(m.anchor) + delta.as_vec3());
+                // Keep the anchor through the push-off and landing, even behind the hips.
                 self.ledge =
-                    (lip.y > -0.30 && lip.z < 0.28 && lip.length_squared() < 8.).then_some(lip);
+                    (lip.y > -0.30 && lip.z < 2.45 && lip.length_squared() < 8.).then_some(lip);
                 self.palm_side = Some(inv * (Quat::from_rotation_y(m.heading) * Vec3::X));
                 self.item = None;
                 self.roll = None;
@@ -104,9 +105,13 @@ impl Pose {
                 self.native_body = false;
             }
             wire::MEAL | wire::WATER | wire::SYRINGE => {
+                // The motion stream carries a family, PeerMedicalVisualSync carries the exact id.
+                let current = self.item.map(|u| u.kind);
                 let kind = match m.action {
-                    wire::MEAL => Kind::Meal,
-                    wire::WATER => Kind::Water,
+                    wire::MEAL => current
+                        .filter(|k| !k.drink() && *k != Kind::Syringe)
+                        .unwrap_or(Kind::Meal),
+                    wire::WATER => current.filter(|k| k.drink()).unwrap_or(Kind::Water),
                     _ => Kind::Syringe,
                 };
                 // Local cancellation has priority over packets still in flight.
@@ -145,6 +150,39 @@ impl Pose {
 mod tests {
     use super::*;
     use sector0_medical::{BodyZone, MedItemKind, body_pose::TreatmentMotion};
+
+    #[test]
+    fn a_family_sample_keeps_the_exact_provision_in_both_views() {
+        for (kind, action) in [
+            (Kind::Meal, wire::MEAL),
+            (Kind::Bar, wire::MEAL),
+            (Kind::Can, wire::MEAL),
+            (Kind::Water, wire::WATER),
+            (Kind::Bottle, wire::WATER),
+            (Kind::Drink, wire::WATER),
+        ] {
+            for local in [true, false] {
+                let mut p = Pose {
+                    item: Some(Use::new(kind, 2)),
+                    ..Default::default()
+                };
+                let sample = Sample {
+                    packet: wire::Motion {
+                        action,
+                        progress: 0.53,
+                        ..Default::default()
+                    },
+                    from: 6,
+                    travel: Vec3::ZERO,
+                    blend: 1.,
+                };
+                p.playback(Some(sample), DVec3::ZERO, 0., local);
+                let shown = p.item.unwrap();
+                assert_eq!(shown.kind, kind);
+                assert!((shown.elapsed - 0.53 * kind.duration()).abs() < 0.0001);
+            }
+        }
+    }
 
     #[test]
     fn forced_pose_discards_the_entire_previous_action_including_its_clock() {

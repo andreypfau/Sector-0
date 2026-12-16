@@ -228,7 +228,14 @@ impl TreatmentMotion {
             } else {
                 0.208
             };
-            let target = face.transform_point3(Vec3::new(x, -0.062, -0.091 - 0.09 * (1. - t)));
+            // The free hand settles first and yields slightly under load.
+            // Keep the working palm pinned to the same moving surface.
+            let brace = if side < 0. { self.gesture() } else { 0. };
+            let target = face.transform_point3(Vec3::new(
+                x,
+                -0.062 + 0.043 * brace,
+                -0.091 - 0.09 * (1. - t) - 0.013 * brace,
+            ));
             let hand = shoulder + step.wrist(target - shoulder);
             let pole = shoulder + Vec3::new(side * 0.68, -0.92, 0.25);
             let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
@@ -247,6 +254,28 @@ impl TreatmentMotion {
 mod tests {
     use super::*;
     use crate::{BodyZone, body_pose::BaseMotion};
+
+    #[test]
+    fn helper_steadies_the_surface_independently_of_the_active_hand() {
+        let face = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::PI),
+            Vec3::new(0., 1.1, -0.57),
+        );
+        let at = |progress| {
+            let m = TreatmentMotion {
+                zone: BodyZone::Thorax,
+                item: MedItemKind::FieldPlaster,
+                progress,
+                weight: 1.,
+                other: true,
+            };
+            BaseMotion::default().solve_with_patient(Some(m), Some(face))
+        };
+        let a = at(0.56);
+        let b = at(0.76);
+        assert!(a[7].w_axis.distance(b[7].w_axis) < 0.001);
+        assert!(a[10].w_axis.distance(b[10].w_axis) > 0.015);
+    }
 
     // Recorded lateral step, ticks 17 and 18 of an assisted bandage.
     // The wrist leaves the reachable sphere part way through this tick.

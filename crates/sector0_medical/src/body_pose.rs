@@ -3,6 +3,7 @@ pub mod balance;
 pub mod fall;
 pub mod footwork;
 pub mod gait;
+pub mod gesture;
 pub mod locomotion;
 pub mod prop;
 mod rig;
@@ -53,6 +54,10 @@ fn unit(s: f32) -> f32 {
 fn ease(s: f32) -> f32 {
     let v = unit(s);
     v * v * (3. - 2. * v)
+}
+
+fn beat(t: f32, start: f32, peak: f32, end: f32) -> f32 {
+    ease((t - start) / (peak - start)) * ease((end - t) / (end - peak))
 }
 
 // Pin the goal to the reachable sphere *before* finding the elbow or knee.
@@ -134,6 +139,52 @@ impl Limb {
 }
 
 impl TreatmentMotion {
+    /// Signed gesture on the action clock. The supported side responds to
+    /// the change of load, while the other wrist carries the prop. No wall
+    /// clock offsets: release, replay and the observer use the same pose.
+    pub fn gesture(self) -> f32 {
+        use MedItemKind::*;
+        let t = unit(self.progress);
+        let b = |a, p, z| beat(t, a, p, z);
+        match self.item {
+            FieldPlaster => {
+                b(0.10, 0.32, 0.52) - 0.85 * b(0.46, 0.62, 0.79) + 0.43 * b(0.73, 0.83, 0.95)
+            }
+            AsepticBandage => {
+                b(0.08, 0.21, 0.38) - 0.64 * b(0.30, 0.46, 0.60) + 0.70 * b(0.55, 0.69, 0.80)
+                    - 0.50 * b(0.76, 0.84, 0.96)
+            }
+            TourniquetCat => {
+                b(0.13, 0.28, 0.42) - 0.76 * b(0.32, 0.45, 0.54) + b(0.48, 0.62, 0.72)
+                    - 0.88 * b(0.68, 0.80, 0.91)
+            }
+            AluSplint => {
+                b(0.08, 0.25, 0.40) - b(0.32, 0.43, 0.54) + 0.58 * b(0.48, 0.59, 0.69)
+                    - b(0.65, 0.78, 0.90)
+            }
+            IfakMedkit => {
+                b(0.05, 0.22, 0.33) - 0.72 * b(0.26, 0.39, 0.49) + 0.90 * b(0.43, 0.57, 0.68)
+                    - b(0.62, 0.76, 0.91)
+            }
+            CmsKit => {
+                -0.5 * b(0.08, 0.23, 0.35) + b(0.28, 0.42, 0.55) - 0.78 * b(0.51, 0.61, 0.68)
+                    + b(0.63, 0.77, 0.92)
+            }
+            AnalginBlister => {
+                b(0.10, 0.26, 0.41) - b(0.35, 0.56, 0.77) + 0.36 * b(0.71, 0.81, 0.94)
+            }
+            CharcoalBlister => {
+                -b(0.09, 0.22, 0.36) + b(0.30, 0.47, 0.64) - 0.62 * b(0.59, 0.74, 0.89)
+            }
+            AdrenalineSyringe => {
+                b(0.10, 0.25, 0.40) - b(0.34, 0.49, 0.66) + 0.56 * b(0.58, 0.74, 0.88)
+            }
+            MorphineSyringe => {
+                -0.57 * b(0.08, 0.31, 0.45) + b(0.36, 0.50, 0.65) - 0.74 * b(0.55, 0.69, 0.90)
+            }
+        }
+    }
+
     /// Timing of the working hand. Zero presents the item, one establishes
     /// contact. Most actions include a short pause against the selected limb.
     pub fn contact(self) -> f32 {
@@ -275,7 +326,13 @@ impl TreatmentMotion {
         use BodyZone::*;
         use MedItemKind::*;
         let t = unit(self.progress);
-        let blend = unit(self.weight) * ease(t / 0.18) * ease((1. - t) / 0.16);
+        let (enter, exit) = match self.item {
+            FieldPlaster => (0.285, 0.225),
+            AnalginBlister | CharcoalBlister => (0.24, 0.21),
+            AsepticBandage => (0.216, 0.16),
+            _ => (0.22, 0.19),
+        };
+        let blend = unit(self.weight) * ease(t / enter) * ease((1. - t) / exit);
         let crouch = unit(crouching);
         let prone = unit(prone);
         let left_side = matches!(self.zone, LeftArm | LeftLeg);
@@ -315,6 +372,9 @@ impl TreatmentMotion {
             0.11 * crouch + 0.12 * lower,
         );
         let tuck = unit(wall);
+        let free = (1. - prone) * (1. - tuck);
+        let accent = self.gesture();
+        let response = if self.other { 0. } else { accent * free };
         let folded = if legs {
             Vec3::new(hip.x, 0.45 - 0.04 * crouch, 0.39)
         } else {
@@ -331,15 +391,18 @@ impl TreatmentMotion {
             0.
         };
         let tilt = -side * knee_bend * (1. - tuck) * (1. - prone);
-        let spine = Quat::from_rotation_z(tilt)
-            * Quat::from_rotation_x(lean + (-1.47 - lean) * prone)
+        // The small counter-turn is centred at the pelvis. Boots stay planted
+        // and the planted posture still takes precedence beside a wall.
+        let spine = Quat::from_rotation_z(tilt + side * response * 0.023)
+            * Quat::from_rotation_x(lean + (-1.47 - lean) * prone + response * 0.033)
             * Quat::from_rotation_y(reach);
         let neck = pelvis + spine * Vec3::Y * 0.75;
-        let look = Quat::from_rotation_x(if arms {
-            -0.03 - 0.72 * prone
-        } else {
-            -0.2 - (0.6 - 0.32 * tuck) * lower - 0.55 * prone
-        });
+        let look = Quat::from_rotation_y(-side * response * 0.065)
+            * Quat::from_rotation_x(if arms {
+                -0.03 - 0.72 * prone + 0.045 * response
+            } else {
+                -0.2 - (0.6 - 0.32 * tuck) * lower - 0.55 * prone + 0.055 * response
+            });
         let foot = |x: f32| {
             let forward = if x == side && legs { 0.29 } else { 0. };
             // Step the supporting foot back and turn its knee out before
@@ -365,31 +428,44 @@ impl TreatmentMotion {
         let working = neck + self.sleeve_offset(prone, tuck);
         let shoulder_of = |x: f32| working + spine * Vec3::X * (x * span);
         let path = Winding::at(self.zone, Winding::progress(t));
+        // The presented palm points across the chest. Draw its elbow
+        // forward so the free forearm can work around the fingertip end.
+        let present = if arms && winding { free } else { 0. };
+        let presented_pole =
+            Vec3::new(side * 0.16, -1., 0.).lerp(Vec3::new(side * 0.045, -2.48, -2.12), present);
         let sleeve = if arms {
-            // Present the forearm diagonally across the chest so the working
-            // wrist can reach the far side without stretching the shoulder.
             let shoulder = shoulder_of(side);
-            let mut wrist = working + Vec3::new(-side * 0.056, -0.25, -0.465);
+            let mut wrist = working
+                + Vec3::new(-side * 0.056, -0.25, -0.465)
+                    .lerp(Vec3::new(-side * 0.081, -0.239, -0.317), present)
+                + Vec3::new(side * 0.028, 0.026, -0.014) * response;
             wrist.z = wrist.z.max(-0.98 + 0.9 * tuck);
-            Some(bend(shoulder, wrist, Vec3::new(side * 0.16, -1., 0.)))
+            Some(bend(shoulder, wrist, presented_pole))
         } else {
             None
         };
         let hand = |x: f32| {
             let shoulder = shoulder_of(x);
             let held_side = x == side;
+            let mut sweep = Vec3::ZERO;
             let goal = if self.other {
                 neck + Vec3::new(0.15 * x, -0.22 + 0.04 * s * x, -0.57 - 0.04 * c * x)
             } else if tablets {
-                let raise = ease((t - 0.29) / 0.24) * ease((0.79 - t) / 0.17);
+                let raise = if self.item == AnalginBlister {
+                    ease((t - 0.29) / 0.24) * ease((0.79 - t) / 0.17)
+                } else {
+                    ease((t - 0.35) / 0.22) * ease((0.83 - t) / 0.19)
+                };
+                let gather = beat(t, 0.10, 0.28, 0.44);
                 if !held_side {
                     neck + Vec3::new(
-                        x * (0.14 - 0.065 * raise),
-                        -0.26 + 0.39 * raise,
-                        -0.46 + 0.19 * raise,
+                        x * (0.14 - 0.065 * raise - 0.037 * gather),
+                        -0.26 + 0.39 * raise + 0.038 * gather,
+                        -0.46 + 0.19 * raise - 0.057 * (4. * raise * (1. - raise)),
                     )
                 } else {
                     neck + Vec3::new(x * (0.18 + 0.07 * raise), -0.29 - 0.05 * raise, -0.47)
+                        + Vec3::new(x * 0.028, 0.036, -0.027) * response
                 }
             } else if self.central_dressing() {
                 self.applying_hand(neck, spine, look, x)
@@ -408,13 +484,30 @@ impl TreatmentMotion {
                     };
                     let anchor = raised.mid.lerp(raised.tip, self.contact_along());
                     let lift = 1. - self.contact_phase();
-                    anchor + normal * (reach + 0.115 * lift) + axis * 0.083 * lift
+                    anchor
+                        + normal * (reach + 0.115 * lift)
+                        + axis * ((0.083 + 0.042 * response) * lift)
+                        + normal.cross(axis) * (x * 0.037 * response)
                 } else {
                     let [_, elbow, wrist] = raised.rotations();
-                    let around = (elbow * path.corner).lerp(wrist * path.corner, path.along);
+                    // The fabric follows each straight face. The hand
+                    // rounds the corner in a continuous arc instead of
+                    // accelerating in the middle of every square edge.
+                    let angle = Winding::progress(t) * 2. * std::f32::consts::TAU
+                        - std::f32::consts::FRAC_PI_4;
+                    let (sz, cx) = angle.sin_cos();
+                    let arc = Vec3::new(x * cx, 0., sz);
+                    let around = (elbow * arc).lerp(wrist * arc, path.along);
                     let axis = (raised.tip - raised.mid).normalize_or(Vec3::NEG_Y);
                     let radial = (around - axis * around.dot(axis)).normalize_or(Vec3::X * x);
-                    raised.mid.lerp(raised.tip, path.along) + radial * 0.25
+                    sweep = radial;
+                    // Leave a cuff-width of clearance beyond the hand.
+                    // The flexible leader reaches back to the laid strip.
+                    let along =
+                        path.along + (1.445 - 0.022 * Winding::progress(t) - path.along) * present;
+                    let clearance = 0.25
+                        + present * (0.054 - 0.075 * ease(radial.z * 1.5) * ease(radial.y * 1.45));
+                    raised.mid.lerp(raised.tip, along) + radial * clearance
                 }
             } else if winding && legs {
                 let shin = if left_side { left_leg } else { right_leg };
@@ -432,10 +525,29 @@ impl TreatmentMotion {
                 let axis = (shin.tip - shin.mid).normalize_or(Vec3::NEG_Y);
                 let anchor = shin.mid.lerp(shin.tip, self.contact_along());
                 if held_side {
-                    anchor + Vec3::new(0.215 * x, 0.03, -0.048)
+                    anchor + Vec3::new(0.215 * x, 0.03, -0.048) - axis * (response * 0.048)
                 } else {
                     anchor
                         + self.working_normal(axis) * (0.27 + 0.075 * (1. - self.contact_phase()))
+                        + axis * (response * 0.032)
+                }
+            } else if matches!(self.item, IfakMedkit | CmsKit) {
+                let open = ease((t - 0.10) / 0.23) * ease((0.93 - t) / 0.20);
+                let high = if self.zone == Head { 0.08 } else { 0. };
+                // Stagger the carrying and free hands. The latter clears the
+                // lid on opening, dips inwards, then peels away on closing.
+                if x > 0. {
+                    neck + Vec3::new(
+                        0.22 - 0.07 * open + 0.020 * response,
+                        -0.46 + high + 0.10 * open + 0.028 * response,
+                        -0.33 - 0.095 * open - 0.025 * response,
+                    )
+                } else {
+                    neck + Vec3::new(
+                        -0.31 + 0.19 * open - 0.049 * response,
+                        -0.33 + high + 0.115 * open + 0.070 * response,
+                        -0.36 - 0.033 * open + 0.060 * response,
+                    )
                 }
             } else {
                 let lift = match self.zone {
@@ -451,13 +563,14 @@ impl TreatmentMotion {
             let low = neck
                 + Vec3::new(
                     0.16 * x,
-                    -0.028 + 0.023 * s * x * side,
-                    -0.48 - 0.09 * c * x * side,
+                    -0.028 + 0.023 * s * x * side + 0.021 * accent,
+                    -0.48 - 0.09 * c * x * side + 0.036 * accent * x * side,
                 );
             let pole = if sleeve.is_some() && held_side {
-                Vec3::new(x * 0.16, -1., 0.).lerp(Vec3::X * x, prone)
+                presented_pole.lerp(Vec3::X * x, prone)
             } else {
                 Vec3::new(x * 0.52, -1. + prone, 0.22)
+                    .lerp(Vec3::new(x * 1.82, -0.67, 0.21) + sweep * 0.2, present)
             };
             bend(
                 shoulder,
@@ -524,6 +637,68 @@ mod tests {
             progress: t,
             weight: 1.0,
             other: false,
+        }
+    }
+
+    #[test]
+    fn held_items_keep_an_active_hand_through_the_middle_of_the_clip() {
+        use MedItemKind::*;
+        for (item, zone) in [
+            (FieldPlaster, BodyZone::RightArm),
+            (AsepticBandage, BodyZone::LeftArm),
+            (TourniquetCat, BodyZone::LeftLeg),
+            (AluSplint, BodyZone::RightLeg),
+            (IfakMedkit, BodyZone::Stomach),
+            (CmsKit, BodyZone::LeftArm),
+            (AnalginBlister, BodyZone::Head),
+            (CharcoalBlister, BodyZone::Head),
+            (AdrenalineSyringe, BodyZone::LeftArm),
+            (MorphineSyringe, BodyZone::LeftArm),
+        ] {
+            let at = |t| {
+                TreatmentMotion {
+                    item,
+                    ..action(zone, t)
+                }
+                .sample(0., 0., false)
+            };
+            for start in [0.26, 0.46, 0.61] {
+                let a = at(start);
+                let mut travel = 0_f32;
+                for step in 1..=16 {
+                    let b = at(start + step as f32 * 0.01);
+                    travel = travel
+                        .max(a.right.tip.distance(b.right.tip))
+                        .max(a.left.tip.distance(b.left.tip));
+                }
+                assert!(travel > 0.009, "{item:?} froze at {start}: {travel}");
+            }
+        }
+    }
+
+    #[test]
+    fn similar_props_have_different_hand_paths() {
+        use MedItemKind::*;
+        for (a, b, zone) in [
+            (AnalginBlister, CharcoalBlister, BodyZone::Head),
+            (AdrenalineSyringe, MorphineSyringe, BodyZone::LeftArm),
+            (CmsKit, IfakMedkit, BodyZone::LeftArm),
+        ] {
+            let mut gap = 0_f32;
+            for i in 1..=40 {
+                let sample = |item| {
+                    TreatmentMotion {
+                        item,
+                        ..action(zone, i as f32 / 40.)
+                    }
+                    .sample(0., 0., false)
+                };
+                let (p, q) = (sample(a), sample(b));
+                gap = gap
+                    .max(p.left.tip.distance(q.left.tip))
+                    .max(p.right.tip.distance(q.right.tip));
+            }
+            assert!(gap > 0.045, "{a:?} and {b:?} share their path: {gap}");
         }
     }
     #[test]
@@ -656,6 +831,31 @@ mod tests {
                     (angle.abs() - std::f32::consts::TAU * 2.).abs() < 0.2,
                     "angle {angle}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn winding_arm_keeps_the_working_sleeve_outside_the_presented_forearm() {
+        for slim in [false, true] {
+            for zone in [BodyZone::LeftArm, BodyZone::RightArm] {
+                for step in 0..=124 {
+                    let p = action(zone, 0.22 + step as f32 * 0.005).sample(0., 0., slim);
+                    let (arm, hand) = if zone == BodyZone::LeftArm {
+                        (p.left, p.right)
+                    } else {
+                        (p.right, p.left)
+                    };
+                    assert!((arm.tip.x - arm.mid.x).abs() > 0.28);
+                    for i in 0..=10 {
+                        let point = hand.mid.lerp(hand.tip, i as f32 / 10.);
+                        let axis = arm.tip - arm.mid;
+                        let t = (point - arm.mid).dot(axis) / axis.length_squared();
+                        let near = arm.mid + axis * t.clamp(0., 1.);
+                        let gap = near.distance(point);
+                        assert!(gap >= 0.247, "{slim} {zone:?} step {step}, gap {gap}");
+                    }
+                }
             }
         }
     }

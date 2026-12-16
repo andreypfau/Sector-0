@@ -19,7 +19,10 @@ impl MedicalRuntimeState {
         {
             return false;
         }
-        self.set_peer_visual(id, ANIM_SELF_EAT_DRINK, name, 0, id, Some(3.));
+        // Preserve the single three-second confirmation window below. The
+        // second spoonful is presentation only, after consumption is committed.
+        let visual = Provision::from_id(name).map_or(3., |p| (p.duration() + 0.20).max(3.));
+        self.set_peer_visual(id, ANIM_SELF_EAT_DRINK, name, 0, id, Some(visual));
         if let Some(view) = self.peer_visuals.get_mut(&id) {
             view.portion = Some(Portion {
                 slot,

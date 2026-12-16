@@ -1628,12 +1628,12 @@ pub fn poll_infantry_controls(
         && inf.using.is_none()
         && (direct || shortcut)
         && let Some((_, stack, name)) = item
-        && let Some(k @ (Kind::Meal | Kind::Water)) = Kind::from_id(name)
+        && let Some(k) = Kind::from_id(name).filter(|k| *k != Kind::Syringe)
         && data
             .and_then(|v| v.0.get_int("sector0_med_charges"))
             .is_some_and(|n| n > 0)
         && (direct
-            || (k == Kind::Water)
+            || k.drink()
                 == (keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)))
         && let Some(mut conn) = world.connections.iter_mut().next()
     {
@@ -5166,20 +5166,23 @@ pub fn apply_infantry_camera_effects(
         let (turn, dip) = inf.roll.map_or((glam::Quat::IDENTITY, 0.), |r| {
             r.camera(inf.stance == PlayerStance::Crouching)
         });
-        let brace = inf.parkour.as_ref().map_or(0., |action| {
-            let t = action.progress_01();
-            let b = (t * 5.).min((1. - t) * 2.1).clamp(0., 1.);
-            b * b * (3. - 2. * b)
-        });
-        // Lean with the bracing torso. Keep the eye above the contact plane
-        // when starting below a high ledge and respect a manual downward look.
-        let drop =
+        let (aim, drop) =
             inf.parkour
                 .as_ref()
                 .zip(origin_res.as_deref())
-                .map_or(0., |(action, origin)| {
+                .map_or((0., 0.), |(action, origin)| {
                     let y = f64::from(origin.section.y) * 16. + f64::from(origin.offset.y);
-                    ((y - action.palms[0].y) as f32 - 0.68).clamp(0., 0.74)
+                    let lip = (action.palms[0].y - y) as f32 + mcrs_eye;
+                    let kind = match action.kind {
+                        ParkourActionKind::Mantle1B => 1,
+                        ParkourActionKind::Vault1B => 2,
+                        ParkourActionKind::Climb2B => 3,
+                    };
+                    sector0_medical::body_pose::locomotion::ledge_view(
+                        kind,
+                        action.progress_01(),
+                        lip,
+                    )
                 });
         let (step_y, step_pitch, step_roll) = super::camera::step(&inf);
         // Visual offset only. Never feed an item's look offset back into the player's orientation.
@@ -5232,7 +5235,7 @@ pub fn apply_infantry_camera_effects(
             + inf.smooth_eye_offset_m
             + inf.landing_dip_m * (1.0 - 0.38 * ads_t)
             + dip
-            - drop * brace
+            - drop
             + step_y
             - treat_drop
             + cheek_offset.y
@@ -5272,7 +5275,7 @@ pub fn apply_infantry_camera_effects(
             + inf.cam_pitch_kick_deg * (1.0 - 0.45 * ads_t)
             + inf.reload_cam_rot_deg.x * reload_cam_scale
             + step_pitch
-            + (25. - pitch).clamp(0., 25.) * brace
+            + aim.signum() * (aim.abs() - (pitch * aim.signum()).max(0.)).max(0.)
             + treat_pitch
             - eye_shock_pitch;
         let downed_roll_deg = joined

@@ -99,7 +99,10 @@ pub(in crate::render::geo_gbuffer) fn draw_frames(
         let reach = delta.length();
         // Let the strip fall away as a cancelled action unravels. Never
         // draw a long ribbon across the player on the way back to rest.
-        let tension = weight * ((0.49 - reach) / 0.11).clamp(0., 1.);
+        // A hand circling past the fingertips feeds a longer lead
+        // than two hands passing the roll around a leg.
+        let release = if matches!(zone, 3 | 4) { 0.76 } else { 0.49 };
+        let tension = weight * ((release - reach) / 0.11).clamp(0., 1.);
         if tension <= 0. || reach <= 0.032 {
             return Some(draw);
         }

@@ -24,13 +24,15 @@ impl Tread {
         // Hold the sole flat through the centre. Either edge can be the
         // pivot: moving the centre in an arc keeps that edge stationary.
         let t = ((q - 0.22) / (reach - 0.22)).clamp(0., 1.);
-        let y = (0.109 - 0.026 * sprint) * t * t * (3. - 2. * t);
+        let y = super::gait::toe_lift(sprint) * t * t * (3. - 2. * t);
         let shift = HALF_SOLE - (HALF_SOLE * HALF_SOLE - y * y).sqrt();
         // Leave the ground at the velocity of the plant, decelerate
         // briefly, then recover with continuous velocity at phase wrap.
         let u = (a.abs() - limit).max(0.) / (PI - limit);
         let recovery = u * u * (3. - 2. * u);
-        let stop = (PI - limit) / rate * u * (1. - u).powi(6);
+        // Brake the lifted foot before it pulls the hips, shoulders and
+        // elbows down to the length limit of the trailing leg.
+        let stop = (PI - limit) / rate * u * (1. - u).powi(9);
         let offset = (q - shift) * (u * PI * 0.5).cos() + stop;
         let lift = y
             + (0.044 + 0.103 * sprint) * recovery

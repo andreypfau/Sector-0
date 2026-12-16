@@ -48,6 +48,7 @@ struct Input {
     progress: f32,
     anchor: Vec3,
     heading: f32,
+    provision: Option<Provision>,
     space: BodySpace,
 }
 
@@ -121,12 +122,19 @@ impl Track {
             14.,
         );
         smooth(&mut m.sprint, f32::from(self.running), 12.);
-        m.climbing = matches!(p.action, wire::MANTLE | wire::VAULT | wire::CLIMB);
+        m.parkour_kind = match p.action {
+            wire::MANTLE => 1,
+            wire::VAULT => 2,
+            wire::CLIMB => 3,
+            _ => 0,
+        };
+        m.climbing = m.parkour_kind != 0;
         m.progress = p.progress;
         let local = Quat::from_rotation_y(-p.yaw);
         let forward = Quat::from_rotation_y(p.heading);
         let edge = local * p.anchor;
-        m.ledge = (m.climbing && edge.y > -0.30 && edge.z < 0.28 && edge.length_squared() < 8.)
+        // Keep the anchor through the push-off and landing, even behind the hips.
+        m.ledge = (m.climbing && edge.y > -0.30 && edge.z < 2.45 && edge.length_squared() < 8.)
             .then_some(edge);
         let span = m.ledge.map(|_| local * (forward * Vec3::X));
         let turn = match p.action {
@@ -142,12 +150,12 @@ impl Track {
             _ => None,
         };
         self.feet.step(m, p.pos, p.yaw, speed.min(12.), 0.05, None);
-        let prop = match p.action {
+        let prop = p.provision.or(match p.action {
             wire::MEAL => Some(Provision::Meal),
             wire::WATER => Some(Provision::Water),
             wire::SYRINGE => Some(Provision::Syringe),
             _ => None,
-        };
+        });
         self.body = if let Some(item) = prop {
             item.solve(item.duration() * p.progress, *m).0
         } else {
@@ -227,6 +235,7 @@ impl Input {
         state: Option<&PlayerWeaponRuntime>,
         item: Option<(Provision, f32)>,
     ) {
+        self.provision = None;
         if let Some(s) = stance {
             self.prone = s.controller.current == PlayerStance::Prone;
             self.crouch = s.controller.current == PlayerStance::Crouching;
@@ -261,9 +270,10 @@ impl Input {
         if let Some((item, time)) = item
             && time < item.duration()
         {
+            self.provision = Some(item);
             self.action = match item {
-                Provision::Meal => wire::MEAL,
-                Provision::Water => wire::WATER,
+                Provision::Meal | Provision::Can | Provision::Bar => wire::MEAL,
+                Provision::Water | Provision::Bottle | Provision::Drink => wire::WATER,
                 Provision::Syringe => wire::SYRINGE,
             };
             self.progress = (time / item.duration()).clamp(0., 1.);
