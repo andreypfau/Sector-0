@@ -72,6 +72,43 @@ impl ActiveParkourAction {
         (self.elapsed_s / self.duration_s.max(0.05)).clamp(0.0, 1.0)
     }
 
+    /// Advances playback, gently catching up once the real collision box has crossed
+    /// the lip and is walking/sprinting ahead so the visual body never lags and snaps.
+    pub fn advance(&mut self, feet: Option<glam::DVec3>, dt: f32) -> bool {
+        let mut step = dt;
+        if let Some(feet) = feet {
+            let mid = (self.palms[0] + self.palms[1]) * 0.5;
+            let fwd = Vec3::Y
+                .cross((self.palms[0] - self.palms[1]).as_vec3())
+                .with_y(0.)
+                .normalize_or_zero();
+            if fwd.length_squared() > 0.5 {
+                let past = ((feet.x - mid.x) * f64::from(fwd.x)
+                    + (feet.z - mid.z) * f64::from(fwd.z)) as f32;
+                let target_t = match self.kind {
+                    ParkourActionKind::Climb2B if feet.y >= mid.y - 0.12 && past > 0.0 => {
+                        Some((0.76 + (past / 0.44) * 0.24).clamp(0.0, 1.0))
+                    }
+                    ParkourActionKind::Mantle1B if feet.y >= mid.y - 0.12 && past > 0.05 => {
+                        Some((0.74 + ((past - 0.05) / 0.36) * 0.26).clamp(0.0, 1.0))
+                    }
+                    ParkourActionKind::Vault1B if past > 0.25 => {
+                        Some((0.54 + ((past - 0.25) / 1.43) * 0.46).clamp(0.0, 1.0))
+                    }
+                    _ => None,
+                };
+                if let Some(target_t) = target_t {
+                    let needed = target_t * self.duration_s - self.elapsed_s;
+                    if needed > step {
+                        step = needed.min(dt * 3.0);
+                    }
+                }
+            }
+        }
+        self.elapsed_s += step;
+        self.elapsed_s < self.duration_s
+    }
+
     /// Procedural camera `(pitch_deg, roll_deg)` matching `ParkourController.java`.
     pub fn camera_angles_deg(&self) -> (f32, f32) {
         let p = self.progress_01();
@@ -3498,5 +3535,40 @@ mod tests {
         assert!(inf.customize_orbit_pitch_deg.abs() < 0.05);
         assert!(inf.customize_cursor_parallax.x > 2.2);
         assert_eq!(inf.customize_kick_01, 0.0);
+    }
+
+    #[test]
+    fn parkour_advance_paces_climb_and_vault_when_feet_cross_past_lip() {
+        let mid = glam::DVec3::new(0.5, 2.0, -13.15);
+        let span = glam::DVec3::new(0.28, 0.0, 0.0); // facing -Z
+        let mut climb = ActiveParkourAction {
+            kind: ParkourActionKind::Climb2B,
+            elapsed_s: 0.50,
+            duration_s: ParkourActionKind::Climb2B.duration_s(),
+            ledge: None,
+            palms: [mid + span, mid - span],
+            confirmed: true,
+        };
+        // Still climbing below the lip -> normal 1x step.
+        assert!(climb.advance(Some(glam::DVec3::new(0.5, 1.5, -12.7)), 0.05));
+        assert!((climb.elapsed_s - 0.55).abs() < 1e-4);
+        // On top and already walking across the roof -> smoothly accelerates (<= 3x) to finish.
+        assert!(climb.advance(Some(glam::DVec3::new(0.5, 2.0, -13.65)), 0.05));
+        assert!((climb.elapsed_s - 0.70).abs() < 1e-4);
+
+        let mut vault = ActiveParkourAction {
+            kind: ParkourActionKind::Vault1B,
+            elapsed_s: 0.35,
+            duration_s: ParkourActionKind::Vault1B.duration_s(),
+            ledge: None,
+            palms: [
+                glam::DVec3::new(0.78, 1.0, -13.15),
+                glam::DVec3::new(0.22, 1.0, -13.15),
+            ],
+            confirmed: false,
+        };
+        // Sprinting well past the 1B barrier -> smoothly accelerates to catch up.
+        assert!(vault.advance(Some(glam::DVec3::new(0.5, 0.0, -14.80)), 0.05));
+        assert!((vault.elapsed_s - 0.50).abs() < 1e-4);
     }
 }

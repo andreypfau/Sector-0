@@ -222,12 +222,24 @@ pub(super) fn animate(
                 })
         })
     });
+    let gear_panel_open = gear
+        .as_deref()
+        .is_some_and(|ui| ui.active_panel == crate::tactical::gear_ui::GearPanelKind::Backpack);
+    let gear_ids = active_gear.map(|g| {
+        [
+            g.helmet_id.as_str(),
+            g.vest_id.as_str(),
+            g.backpack_id.as_str(),
+        ]
+    });
     // Only fall back to mcrs's native body in 3P when holding vanilla Minecraft items;
     // in 1P keep the player's real hand/arm active so vanilla items & block interactions still show & swing the hand!
+    // Keep our articulated body active when a gear equip/backpack gesture is playing or starting.
     let native_item = !swallow_active
         && !first_person
         && !impaired
         && treatment.is_none()
+        && !body.gear_clock.wants_body(gear_ids, gear_panel_open)
         && native_equipment
         && held.is_none()
         && device.is_none()
@@ -260,13 +272,20 @@ pub(super) fn animate(
         .as_deref()
         .filter(|d| d.is_active())
         .map_or(model_slim, |d| d.effective_slim(model_slim));
-    if body.active != Some(id)
-        || body
-            .skin
-            .as_ref()
-            .is_none_or(|(entity, _, _)| *entity != host)
-    {
-        *body = Body::default();
+    let same_host = body
+        .skin
+        .as_ref()
+        .is_some_and(|(entity, _, _)| *entity == host);
+    if body.active != Some(id) || !same_host {
+        let gear_clock = if same_host {
+            std::mem::take(&mut body.gear_clock)
+        } else {
+            Default::default()
+        };
+        *body = Body {
+            gear_clock,
+            ..Body::default()
+        };
     }
     if body.skin.as_ref().is_none_or(|(_, generation, current)| {
         *generation != assets.generation || slim != current.slim
@@ -419,43 +438,45 @@ pub(super) fn animate(
         .filter(|_| !impaired && inf.preview_speed().is_none() && inf.qa.force_stance.is_none());
     p.playback(sample, body.pos, body.yaw, true);
     // Observe the state after playback has resolved both local prediction
-    // and authoritative actions. No gear animation owns input or movement.
+    // and authoritative actions. Allow gear gestures while holding an idle weapon,
+    // radio, or block, crouched, walking, or hovering in Creative; cancel on
+    // active combat, sprint, prone, roll, parkour, medical, or swallow.
+    let weapon_busy = held.is_some()
+        && (inf.ads_held
+            || inf.ads_progress_01 >= 0.05
+            || inf.fire_anim_s < 0.36
+            || matches!(
+                vm.anim.clip,
+                ActiveWeaponClip::ReloadTactical
+                    | ActiveWeaponClip::ReloadEmpty
+                    | ActiveWeaponClip::ReloadStart
+                    | ActiveWeaponClip::ReloadEmptyStart
+                    | ActiveWeaponClip::ReloadLoop
+                    | ActiveWeaponClip::ReloadEnd
+                    | ActiveWeaponClip::ReloadCancel
+                    | ActiveWeaponClip::Inspect
+            ));
+    let combat_busy = weapon_busy
+        || inf.punch_swing_s > 0.
+        || inf.grenade_pin_pulled
+        || inf.grenade_cooking
+        || inf.grenade_throw_anim_s > 0.;
     let idle = !swallow_active
         && !impaired
-        && held.is_none()
-        && device.is_none_or(wearable)
-        && !native_equipment
-        && p.operator.held.is_none_or(wearable)
+        && !combat_busy
         && p.treatment.is_none()
         && p.item.is_none()
         && p.roll.is_none()
         && p.ledge.is_none()
-        && p.action == BODY_ACTION_NONE
         && inf.using.is_none()
         && inf.roll.is_none()
         && inf.parkour.is_none()
-        && inf.punch_swing_s <= 0.
         && !uav.as_deref().is_some_and(UavControlState::is_live_feed)
-        && p.prone < 0.02
-        && p.crouch < 0.02
-        && p.moving < 0.1
-        && p.sprint < 0.1
-        && p.airborne < 0.05
-        && inf.walk_bob_strength < 0.1;
-    let panel = gear
-        .as_deref()
-        .is_some_and(|ui| ui.active_panel == crate::tactical::gear_ui::GearPanelKind::Backpack);
-    let ids = active_gear.map(|g| {
-        [
-            g.helmet_id.as_str(),
-            g.vest_id.as_str(),
-            g.backpack_id.as_str(),
-        ]
-    });
-    p.gear_gesture = body.gear_clock.tick(ids, panel, idle, dt);
+        && p.prone < 0.15
+        && p.sprint < 0.25;
+    p.gear_gesture = body.gear_clock.tick(gear_ids, gear_panel_open, idle, dt);
     if p.gear_gesture.is_some() {
-        // A confirmed swap can leave the old wearable in the selected slot.
-        // Restore its usual held display as soon as the gesture releases.
+        // Temporarily stow any held prop while both hands handle the gear item.
         p.operator.held = None;
     }
     body.stumble.advance(
@@ -510,6 +531,8 @@ pub(super) fn extract(
         format!("medicine:{}", action.id())
     } else if let Some(item) = pose.item {
         format!("item:{}", item.kind.id())
+    } else if pose.gear_gesture.is_some() {
+        String::new()
     } else if let Some(device) = pose.operator.held {
         format!("{}:{}", device.geo_prefix(), device.id())
     } else if let Some(inf) = main.get_resource::<InfantryControlState>()
@@ -1202,5 +1225,26 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn active_gear_gesture_stows_carried_firearm_in_both_1p_and_f5() {
+        let mut world = world_with_body();
+        world.insert_resource(ClientWeaponCatalog::load_from_assets(
+            &crate::vehicle::catalog::default_assets_root(),
+        ));
+        let mut clock = gear_gesture::Clock::default();
+        let pack = ["", "", "backpack_assault_small"];
+        clock.tick(Some(pack), false, true, 0.);
+        let play = clock.tick(Some(pack), true, true, 0.016).unwrap();
+        world.resource_mut::<Body>().pose.gear_gesture = Some(play);
+        let state = equipped_state();
+        for mode in [CameraMode::FirstPerson, CameraMode::ThirdPersonBack] {
+            world.insert_resource(mode);
+            let mut out = vec![];
+            extract(&world, &state, 23, false, &mut out);
+            assert!(out.iter().all(|d| d.weapon.is_empty()));
+            assert!(out.iter().all(|d| d.pose.gear_gesture.is_some()));
+        }
     }
 }

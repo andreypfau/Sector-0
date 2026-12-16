@@ -48,6 +48,12 @@ impl Pose {
         {
             return;
         }
+        // Local parkour already has exact zero-latency progress and world-space palms
+        // from `inf.parkour`; never let the delayed server sample rewind it or replay
+        // it after local parkour finishes.
+        if local && matches!(m.action, wire::MANTLE | wire::VAULT | wire::CLIMB) {
+            return;
+        }
         let delta = DVec3::from_array(m.feet) - pos;
         if delta.length_squared() > 4. || !delta.is_finite() {
             return;

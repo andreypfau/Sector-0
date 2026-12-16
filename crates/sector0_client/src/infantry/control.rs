@@ -1130,8 +1130,12 @@ pub fn poll_infantry_controls(
         toast.remaining_s > 0.0
     });
     if let Some(ref mut pk) = inf.parkour {
-        pk.elapsed_s += dt;
-        if pk.elapsed_s >= pk.duration_s {
+        let feet = world
+            .player_q
+            .iter()
+            .next()
+            .map(|(ptf, _)| DVec3::from_array(ptf.translation.to_array()));
+        if !pk.advance(feet, dt) {
             inf.parkour = None;
         }
     }

@@ -522,7 +522,13 @@ pub(super) fn over_lip(
         .normalize_or(Vec3::X);
     let axis = Quat::from_rotation_arc(Vec3::X, span);
     let [_, h, advance, lean, right_y, right_d, left_y, left_d] = ledge_key(kind, t);
-    let w = action_weight(kind, t);
+    let mut w = action_weight(kind, t) * ease((3.0 - edge.length()) / 0.75);
+    if eye.is_none() {
+        let edge_local = axis.inverse() * edge;
+        let crossed = ease(edge_local.z / 0.35);
+        let drift = (0.57 + edge_local.z - advance).max(0.);
+        w *= 1. - crossed * ease((drift - 0.35) / 0.75);
+    }
     let top = if kind == 3 { 2. } else { 1. };
     let place = |x, y, d| edge + axis * Vec3::new(x, y - top, 0.57 - d);
     let vault = if kind == 2 {
@@ -834,6 +840,49 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn third_person_over_lip_blends_smoothly_to_body_when_walking_past_ledge() {
+        for kind in 1..=3 {
+            let mut prev_z: Option<f32> = None;
+            for step in 0..=40 {
+                let past = step as f32 * 0.08;
+                let p = BaseMotion {
+                    climbing: true,
+                    parkour_kind: kind,
+                    progress: 0.72,
+                    ledge: Some(Vec3::new(0., 0., -0.4 + past)),
+                    ..Default::default()
+                };
+                let body = articulate(p, None, Some(Vec3::X));
+                let z = body[2].w_axis.z;
+                assert!(z.is_finite());
+                if let Some(last) = prev_z {
+                    assert!(
+                        (z - last).abs() < 0.16,
+                        "kind={kind} step={step} past={past} jumped from {last} to {z}"
+                    );
+                }
+                prev_z = Some(z);
+            }
+            // Once well past the lip, the rendered torso matches the normal standing root.
+            let steady = BaseMotion::default().solve(None);
+            let far = BaseMotion {
+                climbing: true,
+                parkour_kind: kind,
+                progress: 0.72,
+                ledge: Some(Vec3::new(0., 0., 2.4)),
+                ..Default::default()
+            };
+            let body = articulate(far, None, Some(Vec3::X));
+            assert!(
+                (body[2].w_axis.z - steady[2].w_axis.z).abs() < 0.001,
+                "kind={kind} far torso z={} steady={}",
+                body[2].w_axis.z,
+                steady[2].w_axis.z
+            );
         }
     }
 }

@@ -61,6 +61,23 @@ impl Playback {
 }
 
 impl Clock {
+    pub(crate) fn wants_body(&self, snapshot: Option<[&str; 3]>, panel: bool) -> bool {
+        if self.current.is_some() {
+            return true;
+        }
+        let Some(ids) = snapshot else {
+            return false;
+        };
+        if self.panel != panel && !ids[2].is_empty() {
+            return true;
+        }
+        self.last.as_ref().is_some_and(|prev| {
+            prev.iter()
+                .zip(ids)
+                .any(|(old, id)| old.as_str() != id && !id.is_empty())
+        })
+    }
+
     pub(crate) fn tick(
         &mut self,
         snapshot: Option<[&str; 3]>,
@@ -262,5 +279,23 @@ mod tests {
             clock.tick(Some(c), false, true, 0.).unwrap().action,
             Gesture::PackWear
         );
+    }
+
+    #[test]
+    fn wants_body_detects_active_panel_toggle_and_equip_edge() {
+        let mut clock = Clock::default();
+        let bare = ["", "", ""];
+        let worn = ["", "", "backpack_assault_small"];
+        assert!(!clock.wants_body(Some(bare), false));
+        clock.tick(Some(bare), false, true, 0.);
+        assert!(!clock.wants_body(Some(bare), false));
+        assert!(clock.wants_body(Some(worn), false));
+        assert!(clock.tick(Some(worn), false, true, 0.).is_some());
+        assert!(clock.wants_body(Some(worn), false));
+        for _ in 0..30 {
+            clock.tick(Some(worn), false, true, 0.1);
+        }
+        assert!(!clock.wants_body(Some(worn), false));
+        assert!(clock.wants_body(Some(worn), true));
     }
 }
