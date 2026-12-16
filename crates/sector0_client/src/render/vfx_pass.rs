@@ -13,7 +13,8 @@ use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::clock_sync::ClientGameTime;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
-use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_client_world::joined_game::{CurrentDimension, JoinedGame};
+use mcrs_minecraft_client_world::neighbourhood::Neighbourhood;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_mesh::pack::{
     FACE_SPRITE, FACE_TINT, QUAD_FACE, QUAD_FACE_BASE, QUAD_X, QUAD_Y, QUAD_Z,
@@ -23,7 +24,7 @@ use mcrs_minecraft_render::{
     CameraOrigin, DEPTH_COMPARE, FrameView, Placement, Terrain, Upload, Uploads, WorldPass,
 };
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
-use mcrs_voxel::BlockPos;
+use mcrs_voxel::{BlockPos, ColumnPos, LocalPos};
 use sector0_data::ModuleKind;
 use sector0_data::vehicle::{EngineKind, WeaponRole};
 use sector0_protocol::ServerMessage;
@@ -31,10 +32,12 @@ use sector0_protocol::messages::{
     BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST,
     BLAST_SOURCE_RATO_LAUNCH, BLAST_SOURCE_SHAHED_DETONATION, FLAG_BLOWOUT_VENTING,
     FLAG_ENGINE_DISABLED, FLAG_ESS_ACTIVE, FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT,
-    FLAG_TURRET_DETACHED, ImpactKind, VehicleCueKind,
+    FLAG_TURRET_DETACHED, ImpactKind, UAV_FLAG_ENGINE_DAMAGED, UAV_FLAG_FUEL_LEAK,
+    UAV_FLAG_ON_FIRE, UavFlightPhase, VehicleCueKind,
 };
 use sector0_weapons::VoxelMaterialClass;
 
+use crate::infantry::state::ActiveLaserBeam;
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState, WorldHeatPlume};
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
@@ -84,6 +87,8 @@ pub enum ParticleKind {
     Snow = 10,
     Lightning = 11,
     GlassShard = 12,
+    Laser = 13,
+    LaserDot = 14,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +209,7 @@ pub struct VehicleVfxTrack {
     pub left_last_dist: Option<f32>,
     pub right_last_dist: Option<f32>,
     pub cannon_heat_s: f32,
+    pub prev_fpe_charges: Option<u8>,
 }
 
 impl VehicleVfxTrack {
@@ -821,6 +827,8 @@ pub struct Sector0VfxPool {
     pub(crate) rocket_projectile_ids: HashMap<u32, f32>,
     pub(crate) rocket_trail_anchors: HashMap<u32, ([f64; 3], f32, f32)>,
     pub(crate) uav_rato_anchors: HashMap<u32, ([f64; 3], f32)>,
+    pub(crate) uav_damage_accum_s: f32,
+    pub(crate) reset_epoch: u64,
     local_1p_muzzle_vfx: VecDeque<(u32, f64)>,
     local_hot_barrel_accum_s: f32,
     lightning_seq: u32,
@@ -2675,6 +2683,76 @@ impl Sector0VfxPool {
         }
     }
 
+    /// Emits a crisp white pressurized CO2/halon discharge burst from a vehicle's engine
+    /// compartment louvers when FPE activates.
+    pub fn spawn_fpe_discharge(&mut self, pos: [f64; 3], hull_quat: glam::Quat) {
+        if !pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let q = if hull_quat.is_finite() {
+            hull_quat
+        } else {
+            glam::Quat::IDENTITY
+        };
+        // 14 dense bright-white pressurized CO2/halon billow clouds hugging and venting off the deck.
+        for i in 0..14 {
+            let ang = (i as f32 / 14.0) * std::f32::consts::TAU + self.rand_signed() * 0.25;
+            let radial = Vec3::new(ang.cos(), 0.0, ang.sin());
+            let local_vel = radial * (2.2 + self.next_rand() * 2.4)
+                + Vec3::Y * (1.8 + self.next_rand() * 1.9);
+            let w_vel = q * local_vel;
+            let local_off = radial * (0.20 + self.next_rand() * 0.55) + Vec3::Y * 0.12;
+            let w_off = q * local_off;
+            let shade = 0.94 + self.next_rand() * 0.08;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(w_off.x),
+                    pos[1] + f64::from(w_off.y),
+                    pos[2] + f64::from(w_off.z),
+                ],
+                vel: w_vel.to_array(),
+                size: 0.20 + self.next_rand() * 0.14,
+                grow_rate: 1.15,
+                color_hdr: [0.92 * shade, 0.96 * shade, 1.02 * shade],
+                alpha: 0.72 + self.next_rand() * 0.14,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 0.45,
+                drag: 3.4,
+                age: 0.0,
+                lifetime: 0.75 + self.next_rand() * 0.60,
+                soft_fade: 0.48,
+            };
+            self.push(part);
+        }
+        // 6 high-velocity pressurized mist jets shooting straight through the deck louvers.
+        for i in 0..6 {
+            let ang = (i as f32 / 6.0) * std::f32::consts::TAU + self.rand_signed() * 0.35;
+            let local_vel = Vec3::new(
+                ang.cos() * (1.6 + self.next_rand() * 1.8),
+                4.0 + self.next_rand() * 2.5,
+                ang.sin() * (1.6 + self.next_rand() * 1.8),
+            );
+            let w_vel = q * local_vel;
+            let part = Particle {
+                pos_world: pos,
+                vel: w_vel.to_array(),
+                size: 0.12 + self.next_rand() * 0.06,
+                grow_rate: 0.85,
+                color_hdr: [0.96, 0.99, 1.04],
+                alpha: 0.62,
+                kind: ParticleKind::Smoke,
+                rot_rad: self.next_rand() * std::f32::consts::TAU,
+                gravity: 0.25,
+                drag: 4.6,
+                age: 0.0,
+                lifetime: 0.40 + self.next_rand() * 0.28,
+                soft_fade: 0.36,
+            };
+            self.push(part);
+        }
+    }
+
     pub fn step(&mut self, dt: f32, is_solid: impl Fn(IVec3) -> bool) {
         self.step_with_wind(dt, self.last_wind_xz, is_solid);
     }
@@ -2824,7 +2902,12 @@ impl Sector0VfxPool {
             } else {
                 1.0
             };
-            p.size = (p.size + p.grow_rate * grow_scale * dt).max(0.04);
+            let min_size = if matches!(p.kind, ParticleKind::Laser | ParticleKind::LaserDot) {
+                0.0005
+            } else {
+                0.04
+            };
+            p.size = (p.size + p.grow_rate * grow_scale * dt).max(min_size);
             true
         });
         self.block_chips.retain_mut(|c| {
@@ -2865,6 +2948,370 @@ impl Sector0VfxPool {
     }
 }
 
+/// Computes the world-space turret ammo bustle blowout vent offset rotated by hull orientation
+/// and live `turret_yaw_rad` so blowout flames track the rotated turret bustle (90°-180°).
+#[must_use]
+pub(crate) fn turret_bustle_blowout_world_offset(
+    hull_quat: glam::Quat,
+    turret_yaw_rad: f32,
+) -> Vec3 {
+    let q = if hull_quat.is_finite() {
+        hull_quat
+    } else {
+        glam::Quat::IDENTITY
+    };
+    let yaw = if turret_yaw_rad.is_finite() {
+        turret_yaw_rad
+    } else {
+        0.0
+    };
+    let turret_rot = q * glam::Quat::from_rotation_y(yaw);
+    turret_rot * Vec3::new(0.0, 2.55, 1.15)
+}
+
+/// Smooth distance fade factor for tactical laser beams & surface dots toward `max_range_m`
+/// (`75 m` visible / `135 m` IR). Matches `vfx_particle.wgsl` `1.0 - smoothstep(0.50, 1.0, frac)`.
+#[must_use]
+pub(crate) fn laser_range_fade(dist_m: f32, max_range_m: f32) -> f32 {
+    if !dist_m.is_finite() || !max_range_m.is_finite() || max_range_m <= 0.0 {
+        return 0.0;
+    }
+    let frac = (dist_m.max(0.0) / max_range_m).clamp(0.0, 1.0);
+    let t = ((frac - 0.50) / 0.50).clamp(0.0, 1.0);
+    let s = t * t * (3.0 - 2.0 * t);
+    1.0 - s
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaserBeamVisuals {
+    pub beam_radius_m: f32,
+    pub beam_alpha: f32,
+    pub beam_color_hdr: [f32; 3],
+    pub dot_radius_m: f32,
+    pub dot_alpha: f32,
+    pub dot_color_hdr: [f32; 3],
+    pub beam_len_m: f32,
+    pub max_range_m: f32,
+}
+
+/// Computes adaptive beam diameter (2-4 mm), air-scatter alpha, pure laser hue, and range-faded
+/// surface dot parameters for a 1-frame ephemeral `ActiveLaserBeam`.
+#[must_use]
+pub(crate) fn compute_laser_beam_visuals(
+    beam: &ActiveLaserBeam,
+    rain_level: f32,
+    haze_01: f32,
+) -> Option<LaserBeamVisuals> {
+    if !beam.origin.iter().all(|v| v.is_finite()) || !beam.end.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let dx = beam.end[0] - beam.origin[0];
+    let dy = beam.end[1] - beam.origin[1];
+    let dz = beam.end[2] - beam.origin[2];
+    let beam_len_m = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
+    if !beam_len_m.is_finite() || beam_len_m < 0.02 {
+        return None;
+    }
+    let max_range_m = if beam.max_range_m.is_finite() && beam.max_range_m > 1.0 {
+        beam.max_range_m
+    } else if beam.is_ir {
+        135.0
+    } else {
+        75.0
+    };
+    let ambient = if beam.ambient_light_01.is_finite() {
+        beam.ambient_light_01.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let rain = if rain_level.is_finite() {
+        rain_level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let haze = if haze_01.is_finite() {
+        haze_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (beam_radius_m, beam_alpha, beam_color_hdr, dot_base_alpha, dot_color_hdr) = if beam.is_ir {
+        // IR laser under NVG: crisp ~3.6 mm beam, bright 0.75 alpha up to 135 m.
+        (
+            0.0018_f32,
+            0.75_f32,
+            [0.65_f32, 3.80, 0.85],
+            0.98_f32,
+            [1.05_f32, 5.80, 1.30],
+        )
+    } else {
+        // Visible tactical laser:
+        // - Bright sunlight (> 0.7): ~2.2 mm diameter, subtle translucent 0.04..0.09 air beam.
+        // - Darkness / indoors (< 0.4): ~3.0 mm diameter, clearer 0.35..0.55 air beam.
+        let base_alpha = if ambient >= 0.7 {
+            let t = ((ambient - 0.7) / 0.3).clamp(0.0, 1.0);
+            0.085 - 0.035 * t
+        } else if ambient <= 0.4 {
+            let t = (ambient / 0.4).clamp(0.0, 1.0);
+            0.52 - 0.14 * t
+        } else {
+            let t = ((ambient - 0.4) / 0.3).clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            0.38 + (0.085 - 0.38) * s
+        };
+        let scatter = (rain * 0.55 + haze * 0.75).clamp(0.0, 1.0);
+        let alpha = (base_alpha + (0.48 - base_alpha).max(0.0) * scatter * 0.75).clamp(0.04, 0.55);
+        let radius = 0.0015 - 0.0004 * ((ambient - 0.4) / 0.6).clamp(0.0, 1.0);
+        let dot_a = 0.82 + 0.14 * (1.0 - ambient);
+        (
+            radius,
+            alpha,
+            [3.60_f32, 0.14, 0.12],
+            dot_a.clamp(0.75, 0.96),
+            [5.80_f32, 0.24, 0.18],
+        )
+    };
+
+    let dot_fade = laser_range_fade(beam_len_m, max_range_m);
+    let dot_radius_m = (0.014 + beam_len_m * 0.0008).clamp(0.014, 0.075);
+    let dot_alpha = if beam.hit_surface {
+        (dot_base_alpha * dot_fade).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Some(LaserBeamVisuals {
+        beam_radius_m,
+        beam_alpha,
+        beam_color_hdr,
+        dot_radius_m,
+        dot_alpha,
+        dot_color_hdr,
+        beam_len_m,
+        max_range_m,
+    })
+}
+
+/// Appends 1-frame ephemeral `Laser` (+ optional `LaserDot`) instances straight into the GPU
+/// additive list (completely bypassing `step_vfx_pool` for zero persistence/smear/stutter).
+fn append_live_laser_gpu_instances(
+    beam: &ActiveLaserBeam,
+    cam_sec: [i32; 3],
+    rain_level: f32,
+    haze_01: f32,
+    out: &mut Vec<ParticleInstanceGpu>,
+) {
+    let Some(vis) = compute_laser_beam_visuals(beam, rain_level, haze_01) else {
+        return;
+    };
+    let dir = Vec3::new(
+        (beam.end[0] - beam.origin[0]) as f32,
+        (beam.end[1] - beam.origin[1]) as f32,
+        (beam.end[2] - beam.origin[2]) as f32,
+    )
+    .normalize_or(Vec3::NEG_Z);
+    let sx = f64::from(cam_sec[0]) * 16.0;
+    let sy = f64::from(cam_sec[1]) * 16.0;
+    let sz = f64::from(cam_sec[2]) * 16.0;
+    let mid_rel = Vec3::new(
+        ((beam.origin[0] + beam.end[0]) * 0.5 - sx) as f32,
+        ((beam.origin[1] + beam.end[1]) * 0.5 - sy) as f32,
+        ((beam.origin[2] + beam.end[2]) * 0.5 - sz) as f32,
+    );
+    out.push(ParticleInstanceGpu {
+        pos_size: [mid_rel.x, mid_rel.y, mid_rel.z, vis.beam_radius_m],
+        color_alpha: [
+            vis.beam_color_hdr[0],
+            vis.beam_color_hdr[1],
+            vis.beam_color_hdr[2],
+            vis.beam_alpha,
+        ],
+        meta: [
+            ParticleKind::Laser as u32 as f32,
+            vis.beam_len_m,
+            vis.max_range_m,
+            0.0,
+        ],
+        axis_len: [dir.x, dir.y, dir.z, vis.beam_len_m * 0.5],
+    });
+    if beam.hit_surface && vis.dot_alpha > 0.005 {
+        let pull = 0.018_f32.min(vis.beam_len_m * 0.25);
+        let dot_rel = Vec3::new(
+            (beam.end[0] - sx) as f32 - dir.x * pull,
+            (beam.end[1] - sy) as f32 - dir.y * pull,
+            (beam.end[2] - sz) as f32 - dir.z * pull,
+        );
+        out.push(ParticleInstanceGpu {
+            pos_size: [dot_rel.x, dot_rel.y, dot_rel.z, vis.dot_radius_m],
+            color_alpha: [
+                vis.dot_color_hdr[0],
+                vis.dot_color_hdr[1],
+                vis.dot_color_hdr[2],
+                vis.dot_alpha,
+            ],
+            meta: [ParticleKind::LaserDot as u32 as f32, 0.0, 0.0, 0.0],
+            axis_len: [0.0; 4],
+        });
+    }
+}
+
+/// Emits engine fire flames/smoke/sparks and vaporized fuel-leak trails behind damaged active UAVs.
+pub(crate) fn step_uav_damage_trails(
+    pool: &mut Sector0VfxPool,
+    ws: &Sector0ClientWorldState,
+    dt: f32,
+    mut lights: Option<&mut Sector0DynamicLights>,
+) {
+    if !dt.is_finite() || dt <= 0.0 || ws.uavs.is_empty() {
+        return;
+    }
+    pool.uav_damage_accum_s += dt;
+    const CADENCE_S: f32 = 0.045;
+    if pool.uav_damage_accum_s < CADENCE_S {
+        return;
+    }
+    pool.uav_damage_accum_s %= CADENCE_S;
+
+    for u in ws.uavs.values() {
+        let on_fire = (u.flags & UAV_FLAG_ON_FIRE) != 0
+            || u.flight_phase == UavFlightPhase::BurningSpiral;
+        let fuel_leak = (u.flags & UAV_FLAG_FUEL_LEAK) != 0;
+        let engine_damaged = (u.flags & UAV_FLAG_ENGINE_DAMAGED) != 0;
+        if !on_fire && !fuel_leak && !engine_damaged {
+            continue;
+        }
+        let pose = u.render_pose();
+        if !pose.pos.is_finite() {
+            continue;
+        }
+        let rear_dir = (pose.body * Vec3::Z).try_normalize().unwrap_or_else(|| {
+            let v = Vec3::from_array(u.vel);
+            (-v).normalize_or(Vec3::Z)
+        });
+        let tail_off = pose.body * Vec3::new(0.0, 0.0, 0.55);
+        let emit_pos = [
+            pose.pos.x + f64::from(tail_off.x),
+            pose.pos.y + f64::from(tail_off.y),
+            pose.pos.z + f64::from(tail_off.z),
+        ];
+        if !emit_pos.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+
+        if on_fire {
+            let flame = Particle {
+                pos_world: emit_pos,
+                vel: [
+                    rear_dir.x * 1.4 + pool.rand_signed() * 0.45,
+                    rear_dir.y * 1.4 + 0.35 + pool.next_rand() * 0.45,
+                    rear_dir.z * 1.4 + pool.rand_signed() * 0.45,
+                ],
+                size: 0.22 + pool.next_rand() * 0.12,
+                grow_rate: 0.55,
+                color_hdr: [2.8, 1.15, 0.22],
+                alpha: 0.90,
+                kind: ParticleKind::Fireball,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: -0.8,
+                drag: 1.8,
+                age: 0.0,
+                lifetime: 0.22 + pool.next_rand() * 0.14,
+                soft_fade: 0.35,
+            };
+            pool.push(flame);
+            let smoke = Particle {
+                pos_world: emit_pos,
+                vel: [
+                    rear_dir.x * 0.9 + pool.rand_signed() * 0.35,
+                    0.45 + pool.next_rand() * 0.40,
+                    rear_dir.z * 0.9 + pool.rand_signed() * 0.35,
+                ],
+                size: 0.24 + pool.next_rand() * 0.10,
+                grow_rate: 0.85,
+                color_hdr: [0.07, 0.065, 0.06],
+                alpha: 0.78,
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: -0.35,
+                drag: 1.15,
+                age: 0.0,
+                lifetime: 1.8 + pool.next_rand() * 0.8,
+                soft_fade: 0.55,
+            };
+            pool.push(smoke);
+            let spark = Particle {
+                pos_world: emit_pos,
+                vel: [
+                    rear_dir.x * 2.5 + pool.rand_signed() * 1.6,
+                    rear_dir.y * 2.5 + pool.rand_signed() * 1.2,
+                    rear_dir.z * 2.5 + pool.rand_signed() * 1.6,
+                ],
+                size: 0.048,
+                grow_rate: 0.0,
+                color_hdr: [3.2, 1.8, 0.45],
+                alpha: 0.95,
+                kind: ParticleKind::Spark,
+                rot_rad: 0.0,
+                gravity: 6.5,
+                drag: 0.9,
+                age: 0.0,
+                lifetime: 0.30 + pool.next_rand() * 0.18,
+                soft_fade: 0.15,
+            };
+            pool.push(spark);
+            if let Some(ref mut l) = lights {
+                l.push_transient(
+                    DynamicLightInput::point(emit_pos, 10.0, [1.0, 0.48, 0.14], 2.8),
+                    0.10,
+                );
+            }
+        }
+        if fuel_leak {
+            let mist = Particle {
+                pos_world: emit_pos,
+                vel: [
+                    rear_dir.x * 1.1 + pool.rand_signed() * 0.28,
+                    rear_dir.y * 1.1 - 0.15 + pool.rand_signed() * 0.18,
+                    rear_dir.z * 1.1 + pool.rand_signed() * 0.28,
+                ],
+                size: 0.14 + pool.next_rand() * 0.08,
+                grow_rate: 0.55,
+                color_hdr: [0.76, 0.80, 0.84],
+                alpha: 0.42,
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: 0.35,
+                drag: 1.4,
+                age: 0.0,
+                lifetime: 1.4 + pool.next_rand() * 0.6,
+                soft_fade: 0.45,
+            };
+            pool.push(mist);
+        } else if engine_damaged && !on_fire {
+            let puff = Particle {
+                pos_world: emit_pos,
+                vel: [
+                    rear_dir.x * 0.8 + pool.rand_signed() * 0.25,
+                    0.25 + pool.next_rand() * 0.25,
+                    rear_dir.z * 0.8 + pool.rand_signed() * 0.25,
+                ],
+                size: 0.16 + pool.next_rand() * 0.08,
+                grow_rate: 0.45,
+                color_hdr: [0.22, 0.21, 0.20],
+                alpha: 0.52,
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: -0.20,
+                drag: 1.3,
+                age: 0.0,
+                lifetime: 1.2 + pool.next_rand() * 0.4,
+                soft_fade: 0.45,
+            };
+            pool.push(puff);
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct VfxUniforms {
@@ -2900,9 +3347,25 @@ struct BlockChipInstanceGpu {
 pub(crate) struct BlockSpriteCache {
     /// `BlockStateId::number() as u16 -> (sprite_id, tint_idx, face_priority)`.
     by_state: HashMap<u16, (u16, u8, u8)>,
+    last_reset_epoch: u64,
+    last_dimension_key: Option<String>,
 }
 
 impl BlockSpriteCache {
+    fn clear_if_reset(&mut self, reset_epoch: u64, dim_key: Option<&str>) {
+        let epoch_changed = self.last_reset_epoch != reset_epoch;
+        let dim_changed = match (&self.last_dimension_key, dim_key) {
+            (Some(prev), Some(curr)) => prev != curr,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if epoch_changed || dim_changed {
+            self.by_state.clear();
+        }
+        self.last_reset_epoch = reset_epoch;
+        self.last_dimension_key = dim_key.map(str::to_owned);
+    }
+
     fn observe_placement(&mut self, p: &Placement, columns: &ColumnStore) {
         let [desc] = p.sections.1.as_slice() else {
             return;
@@ -2911,6 +3374,27 @@ impl BlockSpriteCache {
             return;
         }
         let sec_base = IVec3::from_array(desc.section) * 16;
+        // Cache `desc.section` once per meshed section instead of hashing `ColumnStore` per quad.
+        let cached_sec = columns
+            .get(ColumnPos::new(desc.section[0], desc.section[2]))
+            .and_then(|col| col.section(desc.section[1]));
+        let lookup_state = |lx: i32, ly: i32, lz: i32| -> Option<mcrs_voxel::BlockStateId> {
+            if (0..16).contains(&lx)
+                && (0..16).contains(&ly)
+                && (0..16).contains(&lz)
+                && let Some(sec) = cached_sec
+            {
+                let idx = LocalPos::new(lx as u8, ly as u8, lz as u8).index();
+                return sec.blocks.get(idx).copied();
+            }
+            columns
+                .block(BlockPos::new(
+                    sec_base.x + lx,
+                    sec_base.y + ly,
+                    sec_base.z + lz,
+                ))
+                .ok()
+        };
         for &[w0, w1] in &p.quads.1 {
             let x = QUAD_X.get(u64::from(w0)) as i32;
             let y = QUAD_Y.get(u64::from(w0)) as i32;
@@ -2928,8 +3412,7 @@ impl BlockSpriteCache {
                 0 => 2,
                 _ => 1,
             };
-            let wp = BlockPos::new(sec_base.x + x, sec_base.y + y, sec_base.z + z);
-            if let Ok(state) = columns.block(wp) {
+            if let Some(state) = lookup_state(x, y, z) {
                 let key = state.number();
                 if self
                     .by_state
@@ -2955,16 +3438,63 @@ impl BlockSpriteCache {
             }
             let sprite = (quad[2] & 0xFFFF) as u16;
             let tint = (((quad[1] >> 28) & 0xF) | (((quad[0] >> 30) & 0x3) << 4)) as u8;
-            let wp = BlockPos::new(
-                sec_base.x + local.x,
-                sec_base.y + local.y,
-                sec_base.z + local.z,
-            );
-            if let Ok(state) = columns.block(wp) {
+            if let Some(state) = lookup_state(local.x, local.y, local.z) {
                 let key = state.number();
                 self.by_state.entry(key).or_insert((sprite, tint, 2));
             }
         }
+    }
+}
+
+/// Caches the camera 3x3 chunk `Neighbourhood` plus the last out-of-range chunk neighbourhood
+/// so per-particle voxel light sampling eliminates ~2.6M `HashMap` lookups/sec during rain/snow.
+struct CachedLightSampler<'a> {
+    columns: &'a ColumnStore,
+    primary: Option<(ColumnPos, Neighbourhood)>,
+    last_far: Option<(ColumnPos, Neighbourhood)>,
+}
+
+impl<'a> CachedLightSampler<'a> {
+    fn new(columns: &'a ColumnStore, cam_origin: Option<&CameraOrigin>) -> Self {
+        let primary = cam_origin.map(|o| {
+            let pos = ColumnPos::new(o.section.x, o.section.z);
+            (pos, columns.around(pos))
+        });
+        Self {
+            columns,
+            primary,
+            last_far: None,
+        }
+    }
+
+    #[inline]
+    fn sample(&mut self, pos_world: [f64; 3]) -> u8 {
+        if !pos_world.iter().all(|v| v.is_finite()) {
+            return 0x0F;
+        }
+        let bx = pos_world[0].floor() as i32;
+        let by = pos_world[1].floor() as i32;
+        let bz = pos_world[2].floor() as i32;
+        let bp = BlockPos::new(bx, by, bz);
+        let cx = bx.div_euclid(16);
+        let cz = bz.div_euclid(16);
+        if let Some((origin, ref nb)) = self.primary
+            && cx.abs_diff(origin.x) <= 1
+            && cz.abs_diff(origin.z) <= 1
+        {
+            return nb.light(bp).unwrap_or(0x0F);
+        }
+        if let Some((origin, ref nb)) = self.last_far
+            && cx.abs_diff(origin.x) <= 1
+            && cz.abs_diff(origin.z) <= 1
+        {
+            return nb.light(bp).unwrap_or(0x0F);
+        }
+        let col_pos = ColumnPos::new(cx, cz);
+        let nb = self.columns.around(col_pos);
+        let val = nb.light(bp).unwrap_or(0x0F);
+        self.last_far = Some((col_pos, nb));
+        val
     }
 }
 
@@ -3728,6 +4258,8 @@ fn step_vfx_pool(
         pool.rocket_projectile_ids.clear();
         pool.rocket_trail_anchors.clear();
         pool.uav_rato_anchors.clear();
+        pool.uav_damage_accum_s = 0.0;
+        pool.reset_epoch = pool.reset_epoch.wrapping_add(1);
         pool.local_1p_muzzle_vfx.clear();
         pool.local_hot_barrel_accum_s = 0.0;
         pool.vehicle_tracks.clear();
@@ -3777,6 +4309,7 @@ fn step_vfx_pool(
         gunfire::step_projectile_trails(&mut pool, ws, &mut accum, dt, lights.as_deref_mut());
         pool.projectile_trail_accum_s = accum;
         gunfire::step_uav_rato_trails(&mut pool, ws, dt, lights.as_deref_mut());
+        step_uav_damage_trails(&mut pool, ws, dt, lights.as_deref_mut());
     }
 
     // Step post-shot bore-evacuator and heated small-arms wisps with shared wind drift.
@@ -3862,6 +4395,7 @@ fn step_vfx_pool(
         let mut deck_smoke_jobs: Vec<([f64; 3], bool, bool)> = Vec::new();
         let mut track_jobs: Vec<([f64; 3], Vec3, f32, bool)> = Vec::new();
         let mut landing_jobs: Vec<([f64; 3], f32)> = Vec::new();
+        let mut fpe_jobs: Vec<([f64; 3], glam::Quat)> = Vec::new();
         let mut light_jobs: Vec<[f64; 3]> = Vec::new();
         let mut heat_plume_jobs: Vec<WorldHeatPlume> = Vec::new();
 
@@ -3890,6 +4424,35 @@ fn step_vfx_pool(
             if tr.prev_vy < -2.1 && v.vel[1] > -0.6 {
                 landing_jobs.push((pos, (-tr.prev_vy).clamp(2.0, 9.0)));
             }
+            if let Some(prev_fpe) = tr.prev_fpe_charges
+                && v.fpe_charges < prev_fpe
+            {
+                let deck_local = spec
+                    .and_then(|sp| {
+                        let sc = 1.0 / sp.units_per_meter.max(1.0);
+                        sp.modules
+                            .iter()
+                            .find(|m| m.kind == ModuleKind::Engine)
+                            .map(|m| {
+                                Vec3::new(
+                                    -m.center[0] * sc,
+                                    (m.center[1] + m.half_extents[1] + 2.0) * sc,
+                                    m.center[2] * sc,
+                                )
+                            })
+                    })
+                    .unwrap_or(Vec3::new(0.0, 1.68, 2.65));
+                let w_off = q * deck_local;
+                fpe_jobs.push((
+                    [
+                        pos[0] + f64::from(w_off.x),
+                        pos[1] + f64::from(w_off.y),
+                        pos[2] + f64::from(w_off.z),
+                    ],
+                    q,
+                ));
+            }
+            tr.prev_fpe_charges = Some(v.fpe_charges);
             tr.prev_rpm = v.engine_rpm;
             tr.prev_vy = v.vel[1];
 
@@ -4301,7 +4864,7 @@ fn step_vfx_pool(
                     });
                 }
                 if (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
-                    let bust = q * Vec3::new(0.0, 2.55, 1.15);
+                    let bust = turret_bustle_blowout_world_offset(q, v.smooth_turret_yaw_rad());
                     heat_plume_jobs.push(WorldHeatPlume {
                         pos_world: [
                             pos[0] + f64::from(bust.x),
@@ -4326,16 +4889,15 @@ fn step_vfx_pool(
                         }
                     }
                     if (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
-                        let bust = q * Vec3::new(0.0, 2.55, 1.15);
-                        deck_smoke_jobs.push((
-                            [
-                                pos[0] + f64::from(bust.x),
-                                pos[1] + f64::from(bust.y),
-                                pos[2] + f64::from(bust.z),
-                            ],
-                            true,
-                            true,
-                        ));
+                        let bust =
+                            turret_bustle_blowout_world_offset(q, v.smooth_turret_yaw_rad());
+                        let bust_pos = [
+                            pos[0] + f64::from(bust.x),
+                            pos[1] + f64::from(bust.y),
+                            pos[2] + f64::from(bust.z),
+                        ];
+                        deck_smoke_jobs.push((bust_pos, true, true));
+                        light_jobs.push(bust_pos);
                     }
                 }
             }
@@ -4345,6 +4907,9 @@ fn step_vfx_pool(
             for plume in heat_plume_jobs {
                 atm.push_heat_plume(plume);
             }
+        }
+        for (fpe_pos, fq) in fpe_jobs {
+            pool.spawn_fpe_discharge(fpe_pos, fq);
         }
 
         // Emit rear exhaust particles (preserving clear distinction: subtle turbine haze vs diesel vs dark damaged smoke vs ESS).
@@ -4772,6 +5337,7 @@ fn step_vfx_pool(
 
 fn extract_vfx(
     main: Res<MainWorld>,
+    dim: bevy::render::Extract<Query<&CurrentDimension>>,
     mut extracted: ResMut<ExtractedVfx>,
     uploads: Option<Res<Uploads>>,
     mut sprite_cache: ResMut<BlockSpriteCache>,
@@ -4780,6 +5346,14 @@ fn extract_vfx(
     extracted.particle_lights.clear();
     extracted.block_chips.clear();
     extracted.block_chip_lights.clear();
+    let pool_epoch = main
+        .get_resource::<Sector0VfxPool>()
+        .map_or(0, |p| p.reset_epoch);
+    let dim_key = dim.iter().next().map(|d| d.key.as_str());
+    sprite_cache.clear_if_reset(pool_epoch, dim_key);
+    if main.get_resource::<ColumnStore>().is_none() {
+        sprite_cache.by_state.clear();
+    }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -4824,9 +5398,11 @@ fn extract_vfx(
     }
     // Ambient weather only borrows unused capacity after gameplay particles.
     rain::emit(&main, &mut extracted);
-    // Sample packed local voxel (block << 4 | sky) lighting for non-emissive particles so impact
-    // dust, smoke, blood mist, and debris match dark rooms and torchlight instead of self-glowing.
+    // Sample packed local voxel (block << 4 | sky) lighting for non-emissive particles using a
+    // cached 3x3 chunk Neighbourhood so impact dust, smoke, rain, and snow avoid 2.6M HashMap lookups/sec.
     let columns = main.get_resource::<ColumnStore>();
+    let cam_origin = main.get_resource::<CameraOrigin>();
+    let mut light_sampler = columns.map(|c| CachedLightSampler::new(c, cam_origin));
     let ex = &mut *extracted;
     ex.particle_lights.reserve(ex.particles.len());
     for p in &ex.particles {
@@ -4837,32 +5413,18 @@ fn extract_vfx(
             | ParticleKind::Rain
             | ParticleKind::Splash
             | ParticleKind::Ripple
-            | ParticleKind::Snow => columns
-                .and_then(|c| {
-                    c.light(BlockPos::new(
-                        p.pos_world[0].floor() as i32,
-                        p.pos_world[1].floor() as i32,
-                        p.pos_world[2].floor() as i32,
-                    ))
-                    .ok()
-                })
-                .unwrap_or(0x0F),
+            | ParticleKind::Snow => light_sampler
+                .as_mut()
+                .map_or(0x0F, |sampler| sampler.sample(p.pos_world)),
             _ => 0xFF,
         };
         ex.particle_lights.push(light);
     }
     ex.block_chip_lights.reserve(ex.block_chips.len());
     for c in &ex.block_chips {
-        let light = columns
-            .and_then(|col| {
-                col.light(BlockPos::new(
-                    c.pos_world[0].floor() as i32,
-                    c.pos_world[1].floor() as i32,
-                    c.pos_world[2].floor() as i32,
-                ))
-                .ok()
-            })
-            .unwrap_or(0x0F);
+        let light = light_sampler
+            .as_mut()
+            .map_or(0x0F, |sampler| sampler.sample(c.pos_world));
         ex.block_chip_lights.push(light);
     }
     if let Some(probe) = main.get_resource::<crate::qa_bridge::weather::WeatherProbe>() {
@@ -5200,6 +5762,7 @@ pub(crate) fn run_vfx_pass(
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
     targets: VfxPassTargets,
+    extracted_laser: Option<Res<super::viewmodel_pass::ExtractedLaserBeam>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<VfxGpuPipeline>>,
@@ -5229,10 +5792,14 @@ pub(crate) fn run_vfx_pass(
     {
         commands.insert_resource(create_block_chip_pipeline(wgpu_dev, &pipeline_cache, t));
     }
+    let live_laser = super::viewmodel_pass::latest_live_laser_beam()
+        .or_else(|| extracted_laser.as_deref().and_then(|r| r.0.clone()));
     let plan = extracted.config.resolve();
     if !plan.use_hdr_pipeline
         || !plan.enable_vfx
-        || (extracted.particles.is_empty() && extracted.block_chips.is_empty())
+        || (extracted.particles.is_empty()
+            && extracted.block_chips.is_empty()
+            && live_laser.is_none())
     {
         return;
     }
@@ -5257,7 +5824,8 @@ pub(crate) fn run_vfx_pass(
     let daylight = sky.as_deref().map_or(1., |sky| {
         super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
     });
-    for (idx, p) in extracted.particles.iter().take(MAX_PARTICLES).enumerate() {
+    let particle_limit = MAX_PARTICLES.saturating_sub(if live_laser.is_some() { 2 } else { 0 });
+    for (idx, p) in extracted.particles.iter().take(particle_limit).enumerate() {
         let rel = Vec3::new(
             (p.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
             (p.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
@@ -5434,8 +6002,22 @@ pub(crate) fn run_vfx_pass(
             | ParticleKind::Spark
             | ParticleKind::Tracer
             | ParticleKind::FlameJet
-            | ParticleKind::Lightning => additive_parts.push(inst),
+            | ParticleKind::Lightning
+            | ParticleKind::Laser
+            | ParticleKind::LaserDot => additive_parts.push(inst),
         }
+    }
+    // Emit live 1-frame ephemeral tactical laser beam (+ surface hit dot) directly into the GPU
+    // additive list with 0-frame lag (bypassing `step_vfx_pool` completely).
+    if let Some(ref beam) = live_laser {
+        let haze_01 = extracted.combat_haze.max(extracted.blizzard_haze);
+        append_live_laser_gpu_instances(
+            beam,
+            [cam_sec.x, cam_sec.y, cam_sec.z],
+            extracted.rain_level,
+            haze_01,
+            &mut additive_parts,
+        );
     }
     // Sort translucent smoke puffs & glass shards back-to-front; keep weather particles unsorted.
     if glass_parts.len() > 1 {
@@ -6410,5 +6992,201 @@ mod tests {
                 assert!((0.075..=0.24).contains(&h[1]));
             }
         }
+    }
+
+    #[test]
+    fn active_laser_beam_adaptive_alpha_diameter_and_range_falloff() {
+        let day_beam = ActiveLaserBeam {
+            origin: [0.0, 65.5, 0.0],
+            end: [0.0, 65.5, -20.0],
+            hit_surface: true,
+            is_ir: false,
+            ambient_light_01: 0.90,
+            max_range_m: 75.0,
+        };
+        let day_vis = compute_laser_beam_visuals(&day_beam, 0.0, 0.0).expect("day laser valid");
+        assert!(
+            (0.04..=0.09).contains(&day_vis.beam_alpha),
+            "bright sunlight beam alpha must stay subtle 0.04..0.09, got {}",
+            day_vis.beam_alpha
+        );
+        assert!(
+            day_vis.beam_radius_m * 2.0 < 0.01,
+            "laser diameter must stay < 1 cm (no 0.04 m clamp!), got {}",
+            day_vis.beam_radius_m * 2.0
+        );
+        assert!(
+            day_vis.dot_alpha > 0.70,
+            "daylight surface dot must stay crisp and readable, got {}",
+            day_vis.dot_alpha
+        );
+
+        let dark_beam = ActiveLaserBeam {
+            ambient_light_01: 0.15,
+            ..day_beam.clone()
+        };
+        let dark_vis = compute_laser_beam_visuals(&dark_beam, 0.0, 0.0).expect("dark laser valid");
+        assert!(
+            (0.35..=0.55).contains(&dark_vis.beam_alpha),
+            "darkness/indoors beam alpha must be 0.35..0.55, got {}",
+            dark_vis.beam_alpha
+        );
+        assert!(dark_vis.beam_radius_m * 2.0 < 0.01);
+
+        let ir_beam = ActiveLaserBeam {
+            origin: [0.0, 65.5, 0.0],
+            end: [0.0, 65.5, -90.0],
+            hit_surface: true,
+            is_ir: true,
+            ambient_light_01: 0.05,
+            max_range_m: 135.0,
+        };
+        let ir_vis = compute_laser_beam_visuals(&ir_beam, 0.0, 0.0).expect("IR laser valid");
+        assert!(
+            (ir_vis.beam_alpha - 0.75).abs() < 1e-4,
+            "IR laser alpha must be ~0.75, got {}",
+            ir_vis.beam_alpha
+        );
+        assert!(ir_vis.beam_radius_m * 2.0 < 0.01);
+        assert!(ir_vis.dot_alpha > 0.15, "IR dot at 90 m must remain visible within 135 m range");
+
+        // Smooth range falloff toward 75 m (visible) and 135 m (IR).
+        assert!((laser_range_fade(0.0, 75.0) - 1.0).abs() < 1e-5);
+        assert!((laser_range_fade(37.5, 75.0) - 1.0).abs() < 1e-5);
+        assert!(laser_range_fade(56.25, 75.0) > 0.45 && laser_range_fade(56.25, 75.0) < 0.55);
+        assert!(laser_range_fade(75.0, 75.0) <= 1e-5);
+        assert!(laser_range_fade(100.0, 135.0) > 0.45);
+        assert!(laser_range_fade(135.0, 135.0) <= 1e-5);
+
+        // GPU emission emits beam + dot when hit_surface=true, and beam only when hit_surface=false.
+        let mut gpu = Vec::new();
+        append_live_laser_gpu_instances(&day_beam, [0, 4, 0], 0.0, 0.0, &mut gpu);
+        assert_eq!(gpu.len(), 2);
+        assert_eq!(gpu[0].meta[0], ParticleKind::Laser as u32 as f32);
+        assert!(gpu[0].pos_size[3] < 0.005, "GPU laser radius must not be clamped to 0.04");
+        assert_eq!(gpu[1].meta[0], ParticleKind::LaserDot as u32 as f32);
+
+        let mut no_hit = day_beam;
+        no_hit.hit_surface = false;
+        gpu.clear();
+        append_live_laser_gpu_instances(&no_hit, [0, 4, 0], 0.0, 0.0, &mut gpu);
+        assert_eq!(gpu.len(), 1);
+
+        // Pool stepping must never clamp ParticleKind::Laser up to 0.04 m either.
+        let mut pool = Sector0VfxPool::default();
+        pool.push(Particle {
+            pos_world: [0.0, 65.5, -5.0],
+            vel: [0.0, 0.0, 0.0],
+            size: 0.0014,
+            grow_rate: 0.0,
+            color_hdr: [3.6, 0.14, 0.12],
+            alpha: 0.4,
+            kind: ParticleKind::Laser,
+            rot_rad: 0.0,
+            gravity: 0.0,
+            drag: 0.0,
+            age: 0.0,
+            lifetime: 0.1,
+            soft_fade: 0.0,
+        });
+        pool.step(0.016, |_| false);
+        assert!(
+            pool.particles[0].size < 0.005,
+            "step_with_wind must never bloat Laser size to 0.04 m, got {}",
+            pool.particles[0].size
+        );
+    }
+
+    #[test]
+    fn turret_bustle_blowout_rotates_with_live_turret_yaw() {
+        let hull = glam::Quat::IDENTITY;
+        let off_0 = turret_bustle_blowout_world_offset(hull, 0.0);
+        assert!((off_0.x - 0.0).abs() < 1e-4);
+        assert!((off_0.y - 2.55).abs() < 1e-4);
+        assert!((off_0.z - 1.15).abs() < 1e-4);
+
+        let off_90 = turret_bustle_blowout_world_offset(hull, std::f32::consts::FRAC_PI_2);
+        assert!((off_90.x - 1.15).abs() < 1e-4, "90 deg turret yaw bustle={off_90:?}");
+        assert!((off_90.y - 2.55).abs() < 1e-4);
+        assert!(off_90.z.abs() < 1e-4);
+
+        let off_180 = turret_bustle_blowout_world_offset(hull, std::f32::consts::PI);
+        assert!(off_180.x.abs() < 1e-4, "180 deg turret yaw bustle={off_180:?}");
+        assert!((off_180.y - 2.55).abs() < 1e-4);
+        assert!((off_180.z - (-1.15)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn uav_fire_fuel_leak_and_fpe_discharge_emit_expected_particles() {
+        use sector0_protocol::messages::UavSpawnMsg;
+
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::UavSpawn(UavSpawnMsg {
+            uav_id: 91,
+            owner_launcher_id: 1,
+            owner_entity_id: 1,
+            team_id: 1,
+            spec_id: "rq20_puma".to_owned(),
+            payload_id: String::new(),
+            pos: [0.0, 90.0, 0.0],
+            vel: [0.0, 0.0, -25.0],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            flags: UAV_FLAG_ON_FIRE | UAV_FLAG_FUEL_LEAK,
+            terminal_mode: 0,
+            orbit_radius_m: 120.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0, 64.0, -300.0],
+        }));
+
+        let mut pool = Sector0VfxPool::default();
+        let mut lights = Sector0DynamicLights::default();
+        step_uav_damage_trails(&mut pool, &ws, 0.05, Some(&mut lights));
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Fireball));
+        assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Spark));
+        // Both dark fire smoke and pale fuel-leak mist should be present.
+        assert!(
+            pool.particles
+                .iter()
+                .any(|p| p.kind == ParticleKind::Smoke && p.color_hdr[0] < 0.15)
+        );
+        assert!(
+            pool.particles
+                .iter()
+                .any(|p| p.kind == ParticleKind::Smoke && p.color_hdr[2] > 0.75)
+        );
+        assert_eq!(lights.transient_lights.len(), 1);
+
+        // FPE CO2/halon discharge burst emits crisp white pressurized smoke clouds.
+        pool.particles.clear();
+        pool.spawn_fpe_discharge([10.0, 65.5, 10.0], glam::Quat::IDENTITY);
+        assert!(pool.particles.len() >= 18);
+        assert!(
+            pool.particles
+                .iter()
+                .all(|p| p.kind == ParticleKind::Smoke && p.color_hdr[0] > 0.85 && p.color_hdr[2] > 0.95)
+        );
+    }
+
+    #[test]
+    fn block_sprite_cache_clears_on_connection_end_and_dimension_change() {
+        let mut cache = BlockSpriteCache::default();
+        cache.by_state.insert(42, (7, 1, 3));
+        cache.clear_if_reset(0, Some("minecraft:overworld"));
+        assert_eq!(cache.by_state.len(), 1);
+
+        // Same epoch & dimension retains cache.
+        cache.clear_if_reset(0, Some("minecraft:overworld"));
+        assert_eq!(cache.by_state.len(), 1);
+
+        // Dimension switch clears stale sprites.
+        cache.clear_if_reset(0, Some("minecraft:the_nether"));
+        assert!(cache.by_state.is_empty());
+
+        // ConnectionEnded epoch bump clears stale sprites.
+        cache.by_state.insert(99, (12, 0, 2));
+        cache.clear_if_reset(1, Some("minecraft:the_nether"));
+        assert!(cache.by_state.is_empty());
     }
 }

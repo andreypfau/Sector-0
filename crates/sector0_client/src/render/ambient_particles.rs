@@ -1,18 +1,36 @@
+use std::collections::{HashMap, HashSet};
+
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use mcrs_minecraft_client::camera::PlayerCamera;
+use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_client_world::player::Player;
+use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_entity_render::PlayerModel;
+use mcrs_minecraft_entity_visual::{CameraMode, ClientEntity, Motion as EntityMotion};
+use mcrs_minecraft_network::client::ConnectionEnded;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, FrameView, WorldPass};
+use mcrs_minecraft_volume::BiomeVolume;
+use mcrs_voxel::BlockPos;
+use sector0_protocol::messages::{NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NpcPosture};
 
-use crate::render::atmosphere::Sector0AtmosphereState;
+use crate::infantry::state::InfantryControlState;
+use crate::protocol_bridge::Sector0ClientWorldState;
+use crate::render::atmosphere::{BiomeClimate, BiomeClimateTable, Sector0AtmosphereState};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::hdr_lighting::Sector0HdrTarget;
 use crate::render::shadow_pass::ShadowAtlasGpu;
 use crate::render::vfx_pass::rain::{Roofs, f32_to_f16_bits};
+use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
+use crate::vehicle::control::{VehicleControlState, mc_look_dir};
 
 /// Common multiple of 16 (section), 24 (motes), 28 (ash), 32 (leaves), 160 (birds),
 /// and 12/14 (Y boxes), and 0.8/0.6 * 3360 = 2688/2016 are exact multiples of 24/28/32.
@@ -350,6 +368,7 @@ pub struct Sector0AmbientParticlesPlugin;
 
 impl Plugin for Sector0AmbientParticlesPlugin {
     fn build(&self, app: &mut App) {
+        app.add_systems(Update, emit_cold_breath_vapor);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
@@ -365,10 +384,357 @@ impl Plugin for Sector0AmbientParticlesPlugin {
                     // Ordered after `smoke::draw` via `smoke::SmokePlugin` (`.before(run_ambient_particles)`)
                     // and transitively via `run_vfx_pass`.
                     .after(super::vfx_pass::run_vfx_pass)
+                    // Run strictly before `glazing::draw` (cab glass) and transitively before
+                    // `viewmodel_pass::draw_viewmodel_1p` (which is `.after(glazing::draw)`),
+                    // preventing floating motes/leaves/ash from drawing over held 1P weapons/hands.
+                    .before(super::geo_gbuffer::glazing::draw)
                     .before(super::post_chain::run_post_chain)
                     .before(mcrs_minecraft_gui_render::draw_gui),
             );
     }
+}
+
+const COLD_BREATH_BASE_HZ: f32 = 0.28;
+const COLD_BREATH_MAX_HZ: f32 = 0.85;
+const COLD_BREATH_PEER_RANGE_M: f64 = 24.0;
+
+/// Returns true when local weather/biome air is cold enough to condense exhaled breath vapor
+/// (`snow_cover > 0.25`, blizzard haze, or freezing biome temperature `< 0.25`).
+#[must_use]
+pub(crate) fn is_cold_breath_environment(
+    snow_cover: f32,
+    blizzard_haze: f32,
+    biome_temp: Option<f32>,
+) -> bool {
+    (snow_cover.is_finite() && snow_cover > 0.25)
+        || (blizzard_haze.is_finite() && blizzard_haze > 0.10)
+        || biome_temp.is_some_and(|t| t.is_finite() && t < 0.25)
+}
+
+/// Respiratory exhale cadence in `[0.28, 0.85] Hz` driven by exertion and pain
+/// (matching Java `ColdBreathController.computeBreathRateHz`).
+#[must_use]
+pub(crate) fn compute_cold_breath_rate_hz(leg_stamina_01: f32, pain_01: f32) -> f32 {
+    let stam = if leg_stamina_01.is_finite() {
+        leg_stamina_01.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let pain = if pain_01.is_finite() {
+        pain_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let exert = ((0.40 - stam) / 0.40).clamp(0.0, 1.0);
+    let drive = exert.max(pain * 0.72).clamp(0.0, 1.0);
+    COLD_BREATH_BASE_HZ + (COLD_BREATH_MAX_HZ - COLD_BREATH_BASE_HZ) * drive
+}
+
+/// Mouth vapor offset `(forward_m, vertical_m)` relative to eye position.
+/// Drops cleanly below the 1P sightline during ADS so optics/iron sights stay unobstructed.
+#[must_use]
+pub(crate) fn compute_cold_breath_mouth_offset(
+    first_person: bool,
+    ads_progress_01: f32,
+) -> (f32, f32) {
+    if !first_person {
+        return (0.15, -0.10);
+    }
+    let ads = if ads_progress_01.is_finite() {
+        ads_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let drop_blend = if ads > 0.15 {
+        ((ads - 0.15) / 0.45).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (0.44 + 0.08 * drop_blend, -0.16 - 0.22 * drop_blend)
+}
+
+/// Emits 2-3 soft translucent cold-breath vapor puffs into `Sector0VfxPool`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_cold_breath_puff(
+    pool: &mut Sector0VfxPool,
+    eye_world: [f64; 3],
+    look_dir: Vec3,
+    inherit_vel: [f32; 3],
+    exertion_01: f32,
+    first_person: bool,
+    ads_progress_01: f32,
+) {
+    if !eye_world.iter().all(|v| v.is_finite()) || !look_dir.is_finite() {
+        return;
+    }
+    let dir = look_dir.normalize_or(Vec3::NEG_Z);
+    let exert = if exertion_01.is_finite() {
+        exertion_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ads = if first_person && ads_progress_01.is_finite() {
+        ads_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (fwd_m, vert_m) = compute_cold_breath_mouth_offset(first_person, ads);
+    let mx = eye_world[0] + f64::from(dir.x * fwd_m);
+    let my = eye_world[1] + f64::from(vert_m + dir.y * fwd_m * 0.35);
+    let mz = eye_world[2] + f64::from(dir.z * fwd_m);
+
+    let count = if exert > 0.55 { 3 } else { 2 };
+    let ads_att = 1.0 - 0.45 * ads;
+    let base_alpha = ((if first_person { 0.12 } else { 0.20 }) + 0.12 * exert) * ads_att;
+    let iv = [
+        if inherit_vel[0].is_finite() {
+            inherit_vel[0].clamp(-12.0, 12.0)
+        } else {
+            0.0
+        },
+        if inherit_vel[1].is_finite() {
+            inherit_vel[1].clamp(-12.0, 12.0)
+        } else {
+            0.0
+        },
+        if inherit_vel[2].is_finite() {
+            inherit_vel[2].clamp(-12.0, 12.0)
+        } else {
+            0.0
+        },
+    ];
+    let horiz_inherit = if first_person { 0.85 } else { 0.40 };
+
+    for i in 0..count {
+        let spread = 0.028 + 0.022 * (i as f32);
+        let ox = pool.rand_signed() * spread;
+        let oy = pool.rand_signed() * 0.02;
+        let oz = pool.rand_signed() * spread;
+        let push = (0.34 + 0.30 * exert) * (0.82 + 0.36 * pool.next_rand());
+        let vel = [
+            iv[0] * horiz_inherit + dir.x * push + pool.rand_signed() * 0.09,
+            iv[1] * 0.25 + dir.y * push * 0.35 + 0.14 + 0.10 * pool.next_rand(),
+            iv[2] * horiz_inherit + dir.z * push + pool.rand_signed() * 0.09,
+        ];
+        let size = (if first_person { 0.042 } else { 0.052 }) + 0.016 * exert;
+        let alpha = (base_alpha * (0.86 + 0.28 * pool.next_rand())).clamp(0.06, 0.34);
+        let part = Particle {
+            pos_world: [mx + f64::from(ox), my + f64::from(oy), mz + f64::from(oz)],
+            vel,
+            size,
+            grow_rate: 0.11 + 0.05 * exert,
+            color_hdr: [0.84, 0.90, 0.95],
+            alpha,
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: -0.14,
+            drag: 2.2,
+            age: 0.0,
+            lifetime: 1.05 + 0.55 * pool.next_rand(),
+            soft_fade: 0.30,
+        };
+        pool.push(part);
+    }
+}
+
+type BreathPeers<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static EntityMotion, &'static ClientEntity),
+    (With<PlayerModel>, Without<Player>),
+>;
+
+#[derive(SystemParam)]
+struct ColdBreathContext<'w, 's> {
+    columns: Option<Res<'w, ColumnStore>>,
+    climates: Option<Res<'w, BiomeClimateTable>>,
+    world_state: Option<Res<'w, Sector0ClientWorldState>>,
+    inf: Option<Res<'w, InfantryControlState>>,
+    vehicle_ctrl: Option<Res<'w, VehicleControlState>>,
+    camera_mode: Option<Res<'w, CameraMode>>,
+    cam_origin: Option<Res<'w, CameraOrigin>>,
+    cam_tf: Query<'w, 's, &'static Transform, With<PlayerCamera>>,
+    local_player: Query<'w, 's, &'static PhysicsTransform, With<Player>>,
+    joined: Query<'w, 's, &'static JoinedGame>,
+    peers: BreathPeers<'w, 's>,
+}
+
+fn emit_cold_breath_vapor(
+    mut ended: MessageReader<ConnectionEnded>,
+    time: Res<Time>,
+    atm: Option<Res<Sector0AtmosphereState>>,
+    ctx: ColdBreathContext,
+    mut pool: Option<ResMut<Sector0VfxPool>>,
+    mut phases: Local<HashMap<u64, f32>>,
+) {
+    if ended.read().next().is_some() {
+        phases.clear();
+    }
+    let dt = time.delta_secs().clamp(0.0, 0.15);
+    if dt <= 0.0 {
+        return;
+    }
+    let (Some(atm), Some(pool)) = (atm.as_deref(), pool.as_deref_mut()) else {
+        return;
+    };
+
+    let first_person = ctx
+        .camera_mode
+        .as_deref()
+        .is_none_or(|m| *m == CameraMode::FirstPerson);
+    let local_eye_and_look = if first_person
+        && let Some(origin) = ctx.cam_origin.as_deref()
+        && let Ok(tf) = ctx.cam_tf.single()
+    {
+        let eye = [
+            f64::from(origin.section.x) * 16.0 + f64::from(origin.offset.x),
+            f64::from(origin.section.y) * 16.0 + f64::from(origin.offset.y),
+            f64::from(origin.section.z) * 16.0 + f64::from(origin.offset.z),
+        ];
+        let q = glam::Quat::from_xyzw(tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w);
+        let look = (q * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+        eye.iter().all(|v| v.is_finite()).then_some((eye, look))
+    } else if let Some(ptf) = ctx.local_player.iter().next() {
+        let eye_h = 1.62 + ctx.inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
+        let eye = [
+            ptf.translation.x,
+            ptf.translation.y + f64::from(eye_h),
+            ptf.translation.z,
+        ];
+        let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or(Vec3::NEG_Z);
+        eye.iter().all(|v| v.is_finite()).then_some((eye, look))
+    } else {
+        None
+    };
+
+    let biome_temp = local_eye_and_look.and_then(|(eye, _)| {
+        let (cols, table) = ctx.columns.as_deref().zip(ctx.climates.as_deref())?;
+        let bp = BlockPos::new(
+            eye[0].floor() as i32,
+            eye[1].floor() as i32,
+            eye[2].floor() as i32,
+        );
+        let biome_id = cols.biome_at(bp).ok()?;
+        let climate = table.climate(biome_id)?;
+        Some(climate.temperature_at(bp.y, BiomeClimate::OVERWORLD_SEA_LEVEL))
+    });
+    if !is_cold_breath_environment(atm.snow_cover, atm.blizzard_haze, biome_temp) {
+        return;
+    }
+
+    let mut seen: HashSet<u64> = HashSet::new();
+    let local_id = ctx.joined.iter().next().map(|j| j.player_id);
+
+    // 1. Local player (suppressed while seated in vehicle or holding breath).
+    let seated = ctx.vehicle_ctrl.as_deref().is_some_and(|v| v.is_seated());
+    let holding_breath = ctx.inf.as_deref().is_some_and(|i| i.hold_breath_active);
+    if !seated
+        && !holding_breath
+        && let Some((eye, look)) = local_eye_and_look
+    {
+        seen.insert(0);
+        let stam = ctx
+            .world_state
+            .as_deref()
+            .and_then(|ws| ws.local_stamina.as_ref())
+            .map_or(1.0, |s| f32::from(s.leg_stamina_q) / 255.0);
+        let pain = local_id
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|uid| {
+                ctx.world_state
+                    .as_deref()?
+                    .player_medical_detailed
+                    .get(&uid)
+            })
+            .map_or(0.0, |m| m.effective_pain_01);
+        let hz = compute_cold_breath_rate_hz(stam, pain);
+        let phase = phases.entry(0).or_insert(0.35);
+        *phase += hz * dt;
+        if *phase >= 1.0 {
+            *phase -= 1.0;
+            let exert = ((hz - COLD_BREATH_BASE_HZ) / (COLD_BREATH_MAX_HZ - COLD_BREATH_BASE_HZ))
+                .clamp(0.0, 1.0);
+            let ads_01 = ctx.inf.as_deref().map_or(0.0, |i| i.ads_progress_01);
+            spawn_cold_breath_puff(pool, eye, look, [0.0; 3], exert, first_person, ads_01);
+        }
+    }
+
+    let Some((ref_eye, _)) = local_eye_and_look else {
+        phases.retain(|k, _| seen.contains(k));
+        return;
+    };
+    let max_d2 = COLD_BREATH_PEER_RANGE_M * COLD_BREATH_PEER_RANGE_M;
+
+    // 2. Nearby remote players (<= 24 m).
+    for (entity, motion, net) in &ctx.peers {
+        if local_id == Some(net.network_id) {
+            continue;
+        }
+        let p = motion.current.position;
+        let eye = [p.x, p.y + 1.56, p.z];
+        if !eye.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let dx = eye[0] - ref_eye[0];
+        let dy = eye[1] - ref_eye[1];
+        let dz = eye[2] - ref_eye[2];
+        if dx * dx + dy * dy + dz * dz > max_d2 {
+            continue;
+        }
+        let key = entity.to_bits() | (1u64 << 63);
+        seen.insert(key);
+        let seed_phase = ((entity.to_bits().wrapping_mul(37) & 0xFF) as f32) / 255.0;
+        let phase = phases.entry(key).or_insert(seed_phase);
+        *phase += COLD_BREATH_BASE_HZ * dt;
+        if *phase >= 1.0 {
+            *phase -= 1.0;
+            let look = mc_look_dir(motion.current.yaw, motion.current.pitch)
+                .normalize_or(Vec3::NEG_Z);
+            spawn_cold_breath_puff(pool, eye, look, [0.0; 3], 0.15, false, 0.0);
+        }
+    }
+
+    // 3. Nearby alive NPCs (<= 24 m).
+    if let Some(ws) = ctx.world_state.as_deref() {
+        for npc in ws.ragdoll_npcs.values() {
+            if !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
+                || (npc.ai_flags & NPC_AI_FLAG_DOWNED) != 0
+                || (npc.destroyed_zones_mask & 128) != 0
+                || !npc.pos.iter().all(|v| v.is_finite())
+                || !npc.yaw_rad.is_finite()
+            {
+                continue;
+            }
+            let eye_y = if (npc.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
+                1.22
+            } else {
+                1.56
+            };
+            let eye = [npc.pos[0], npc.pos[1] + eye_y, npc.pos[2]];
+            let dx = eye[0] - ref_eye[0];
+            let dy = eye[1] - ref_eye[1];
+            let dz = eye[2] - ref_eye[2];
+            if dx * dx + dy * dy + dz * dz > max_d2 {
+                continue;
+            }
+            let key = u64::from(npc.npc_id) | (1u64 << 62);
+            seen.insert(key);
+            let seed_phase = ((npc.npc_id.wrapping_mul(53) & 0xFF) as f32) / 255.0;
+            let speed = npc.vel[0].hypot(npc.vel[2]);
+            let hz = if speed > 4.2 { 0.56 } else { COLD_BREATH_BASE_HZ };
+            let phase = phases.entry(key).or_insert(seed_phase);
+            *phase += hz * dt;
+            if *phase >= 1.0 {
+                *phase -= 1.0;
+                let look = Vec3::new(npc.yaw_rad.sin(), -0.04, npc.yaw_rad.cos())
+                    .normalize_or(Vec3::NEG_Z);
+                let exert = if speed > 4.2 { 0.45 } else { 0.12 };
+                spawn_cold_breath_puff(pool, eye, look, npc.vel, exert, false, 0.0);
+            }
+        }
+    }
+
+    phases.retain(|k, _| seen.contains(k));
 }
 
 fn extract_ambient_particles(
@@ -458,16 +824,30 @@ fn extract_ambient_particles(
 }
 
 fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from((bits >> 15) & 1);
-    let exp = i32::from((bits >> 10) & 0x1F);
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1F;
     let mant = u32::from(bits & 0x03FF);
     if exp == 0 {
-        0.0
-    } else if exp == 31 {
-        f32::NAN
-    } else {
-        f32::from_bits((sign << 31) | (((exp + 112) as u32) << 23) | (mant << 13))
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let val = (mant as f32) * 2.0_f32.powi(-24);
+        return if sign != 0 { -val } else { val };
     }
+    if exp == 31 {
+        return if mant == 0 {
+            if sign != 0 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            }
+        } else {
+            f32::NAN
+        };
+    }
+    let f_exp = (u32::from(exp) + 112) << 23;
+    let f_mant = mant << 13;
+    f32::from_bits(sign | f_exp | f_mant)
 }
 
 /// Estimates true local terrain ground elevation (25th percentile of valid cached surface cells)
@@ -729,29 +1109,6 @@ pub(crate) fn run_ambient_particles(
 mod tests {
     use super::*;
 
-    fn f16_bits_to_f32(bits: u16) -> f32 {
-        let sign = u32::from(bits & 0x8000) << 16;
-        let exp = (bits >> 10) & 0x1F;
-        let mant = u32::from(bits & 0x03FF);
-        if exp == 0 {
-            if mant == 0 {
-                return f32::from_bits(sign);
-            }
-            let val = (mant as f32) * 2.0_f32.powi(-24);
-            return if sign != 0 { -val } else { val };
-        }
-        if exp == 31 {
-            return if mant == 0 {
-                if sign != 0 { f32::NEG_INFINITY } else { f32::INFINITY }
-            } else {
-                f32::NAN
-            };
-        }
-        let f_exp = (u32::from(exp) + 112) << 23;
-        let f_mant = mant << 13;
-        f32::from_bits(sign | f_exp | f_mant)
-    }
-
     #[test]
     fn ambient_particle_uniforms_are_16_byte_aligned() {
         assert_eq!(std::mem::size_of::<AmbientParticleUniforms>() % 16, 0);
@@ -846,5 +1203,45 @@ mod tests {
         grid[63] = f32_to_f16_bits(-33.0);
         let est = estimate_terrain_ground_y(&grid).expect("valid surface cells present");
         assert!((est - (-60.0)).abs() < 0.25, "expected -60.0, got {est}");
+    }
+
+    #[test]
+    fn cold_breath_vapor_triggers_in_snowy_weather_and_drops_below_1p_ads_sightline() {
+        assert!(!is_cold_breath_environment(0.0, 0.0, Some(0.8)));
+        assert!(!is_cold_breath_environment(0.20, 0.0, None));
+        assert!(is_cold_breath_environment(0.30, 0.0, Some(0.8)));
+        assert!(is_cold_breath_environment(0.0, 0.25, None));
+        assert!(is_cold_breath_environment(0.0, 0.0, Some(0.05)));
+        assert!(!is_cold_breath_environment(f32::NAN, f32::NAN, Some(f32::NAN)));
+
+        let rest_hz = compute_cold_breath_rate_hz(1.0, 0.0);
+        let tired_hz = compute_cold_breath_rate_hz(0.0, 0.5);
+        assert!((rest_hz - COLD_BREATH_BASE_HZ).abs() < 1e-4);
+        assert!((tired_hz - COLD_BREATH_MAX_HZ).abs() < 1e-4);
+
+        let (hip_fwd, hip_dy) = compute_cold_breath_mouth_offset(true, 0.0);
+        let (ads_fwd, ads_dy) = compute_cold_breath_mouth_offset(true, 1.0);
+        assert!(hip_fwd >= 0.42 && ads_fwd >= hip_fwd);
+        assert!(
+            ads_dy < hip_dy - 0.18,
+            "1P ADS mouth offset must drop cleanly below sightline: hip={hip_dy}, ads={ads_dy}"
+        );
+
+        let mut pool = Sector0VfxPool::default();
+        spawn_cold_breath_puff(
+            &mut pool,
+            [0.0, 65.6, 0.0],
+            Vec3::NEG_Z,
+            [0.0; 3],
+            0.25,
+            true,
+            1.0,
+        );
+        assert!(!pool.particles.is_empty());
+        for p in &pool.particles {
+            assert_eq!(p.kind, ParticleKind::Smoke);
+            assert!(p.alpha > 0.04 && p.alpha <= 0.22, "1P ADS breath must stay subtle: {}", p.alpha);
+            assert!(p.pos_world[1] < 65.35, "1P ADS breath must emit below eye sightline");
+        }
     }
 }

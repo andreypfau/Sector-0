@@ -1,6 +1,49 @@
 //! The permanent coordinate line anchors a single transient row of inventory cells.
 //! The compass and vitals share a narrow strip above it.
 use super::{ExtractedHudState, HudBatch, draw_hotbar_item_icon, hotbar::Layout};
+use crate::tactical::gear_ui::GearPanelKind;
+use sector0_protocol::messages::{
+    GEAR_ACTION_CLOSE_BACKPACK, GEAR_ACTION_EQUIP_BACKPACK, GEAR_ACTION_EQUIP_HELMET,
+    GEAR_ACTION_EQUIP_VEST, GEAR_ACTION_NONE, GEAR_ACTION_OPEN_BACKPACK,
+    GEAR_ACTION_REMOVE_BACK_PLATE, GEAR_ACTION_REMOVE_FRONT_PLATE, GEAR_ACTION_SWAP_BACK_PLATE,
+    GEAR_ACTION_SWAP_FRONT_PLATE, GEAR_ACTION_UNEQUIP_BACKPACK, GEAR_ACTION_UNEQUIP_HELMET,
+    GEAR_ACTION_UNEQUIP_VEST,
+};
+
+pub(super) const HELD_GEAR_HINT: &str = "[ПКМ] НАДЕТЬ/ПЛИТА · [E/G] СНАРЯЖЕНИЕ";
+
+pub(super) fn held_gear_hint(st: &ExtractedHudState) -> Option<&'static str> {
+    if st.tactical.gear_panel != GearPanelKind::None
+        || st.seated_vehicle.is_some()
+        || st.infantry_med_inspect_open
+    {
+        return None;
+    }
+    let slot = st
+        .hotbar_slots
+        .get(usize::from(st.selected_hotbar_slot))
+        .and_then(Option::as_ref)?;
+    let key = slot.item_id.strip_prefix("sector0:").unwrap_or(&slot.item_id);
+    sector0_medical::armor_hook::is_gear_item_id(key).then_some(HELD_GEAR_HINT)
+}
+
+fn gear_action_label_ru(kind: u8) -> &'static str {
+    match kind {
+        GEAR_ACTION_EQUIP_HELMET => "НАДЕВАНИЕ ШЛЕМА",
+        GEAR_ACTION_UNEQUIP_HELMET => "СНЯТИЕ ШЛЕМА",
+        GEAR_ACTION_EQUIP_VEST => "НАДЕВАНИЕ ЖИЛЕТА",
+        GEAR_ACTION_UNEQUIP_VEST => "СНЯТИЕ ЖИЛЕТА",
+        GEAR_ACTION_SWAP_FRONT_PLATE => "ПЕРЕДНЯЯ ПЛИТА",
+        GEAR_ACTION_SWAP_BACK_PLATE => "ЗАДНЯЯ ПЛИТА",
+        GEAR_ACTION_REMOVE_FRONT_PLATE => "СНЯТИЕ ПЕР. ПЛИТЫ",
+        GEAR_ACTION_REMOVE_BACK_PLATE => "СНЯТИЕ ЗАД. ПЛИТЫ",
+        GEAR_ACTION_OPEN_BACKPACK => "ОТКРЫТИЕ РЮКЗАКА",
+        GEAR_ACTION_CLOSE_BACKPACK => "ЗАКРЫТИЕ РЮКЗАКА",
+        GEAR_ACTION_EQUIP_BACKPACK => "НАДЕВАНИЕ РЮКЗАКА",
+        GEAR_ACTION_UNEQUIP_BACKPACK => "СНЯТИЕ РЮКЗАКА",
+        _ => "СНАРЯЖЕНИЕ",
+    }
+}
 
 type Color = [f32; 4];
 const IVORY: Color = [0.98, 0.97, 0.91, 1.];
@@ -278,6 +321,270 @@ fn fade(b: &mut HudBatch, first: usize, alpha: f32) {
     }
 }
 
+/// Compact frosted combat armor indicator (`ШЛМ / ЖИЛ / ПЕР / ЗАД`) anchored bottom-right
+/// beside the hotbar (lifts cleanly above `top` on very narrow viewports). Hidden when nothing
+/// is worn or when `st.foot.is_none()` (vehicle, start menu, F1 hidden, modals).
+fn draw_combat_armor_hud(
+    b: &mut HudBatch,
+    st: &ExtractedHudState,
+    l: &Layout,
+    w: f32,
+    h: f32,
+    top: f32,
+) {
+    let Some(gear) = st.tactical.gear.as_ref() else {
+        return;
+    };
+    let mut worn = [("", 0u8); 4];
+    let mut count = 0usize;
+    for (tag, id, dur) in [
+        ("ШЛМ", gear.helmet_id.as_str(), gear.helmet_dur_q),
+        ("ЖИЛ", gear.vest_id.as_str(), gear.vest_dur_q),
+        ("ПЕР", gear.front_plate_id.as_str(), gear.front_plate_dur_q),
+        ("ЗАД", gear.back_plate_id.as_str(), gear.back_plate_dur_q),
+    ] {
+        if !id.is_empty() {
+            worn[count] = (tag, dur);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+
+    let unit = l.unit;
+    let margin = (14.0 * unit).round().max(6.0);
+    let pad = (6.0 * unit).round().max(4.0);
+    let gap = (4.0 * unit).round().max(2.0);
+    let hotbar_right = l.cx + 4.5 * l.pitch;
+    let avail_right = w - hotbar_right - margin * 2.0;
+    let n = count as f32;
+    let gaps_w = (count.saturating_sub(1)) as f32 * gap;
+    let desired_cw = (44.0 * unit).round().clamp(26.0, 96.0);
+    let desired_ch = (32.0 * unit).round().clamp(22.0, 72.0);
+    let min_cw = 24.0_f32;
+    let min_card_w = pad * 2.0 + n * min_cw + gaps_w;
+
+    let (cell_w, cell_h, card_w, card_h, x, y) = if avail_right >= min_card_w {
+        let cw = desired_cw
+            .min(((avail_right - pad * 2.0 - gaps_w) / n).floor())
+            .max(min_cw);
+        let card_w = pad * 2.0 + n * cw + gaps_w;
+        let card_h = desired_ch + pad * 2.0;
+        let hi_x = (w - card_w - 4.0).max(4.0);
+        let lo_x = (hotbar_right + 4.0).min(hi_x);
+        let x = (w - card_w - margin).clamp(lo_x, hi_x).round();
+        let hi_y = (h - card_h - 4.0).max(4.0);
+        let y = (h - card_h - margin).clamp(4.0, hi_y).round();
+        (cw, desired_ch, card_w, card_h, x, y)
+    } else {
+        let max_w = (w - 12.0).max(72.0);
+        let cw = desired_cw
+            .min(((max_w - pad * 2.0 - gaps_w) / n).floor())
+            .max(16.0);
+        let card_w = (pad * 2.0 + n * cw + gaps_w).min(max_w);
+        let ch = desired_ch.min(26.0).min((top - pad * 2.0 - 8.0).max(18.0));
+        let card_h = ch + pad * 2.0;
+        let hi_x = (w - card_w - 4.0).max(4.0);
+        let x = (w - card_w - 6.0).clamp(4.0, hi_x).round();
+        let hi_y = (h - card_h - 4.0).max(4.0);
+        let y = (top - card_h - 6.0).clamp(4.0, hi_y).round();
+        (cw, ch, card_w, card_h, x, y)
+    };
+
+    let any_broken = worn[..count].iter().any(|(_, dur)| *dur == 0);
+    let pulse = 0.5 + 0.5 * (st.elapsed_s * 7.5).sin();
+    let panel_tint = if any_broken {
+        [0.14 + 0.10 * pulse, 0.045, 0.04, 0.84]
+    } else {
+        [0.065, 0.082, 0.060, 0.80]
+    };
+    let panel_border = if any_broken {
+        [1.0, 0.22 + 0.16 * pulse, 0.18 + 0.10 * pulse, 0.78 + 0.22 * pulse]
+    } else {
+        [0.58, 0.66, 0.44, 0.84]
+    };
+    b.ui_panel(
+        x,
+        y,
+        card_w,
+        card_h,
+        -5.0 * unit,
+        panel_tint,
+        panel_border,
+        true,
+        w,
+        h,
+    );
+
+    let bar_h = (3.0 * unit).round().clamp(2.0, 6.0);
+    for (i, &(tag, dur)) in worn[..count].iter().enumerate() {
+        let cx = (x + pad + i as f32 * (cell_w + gap)).round();
+        let cy = (y + pad).round();
+        let broken = dur == 0;
+        let frac = f32::from(dur) / 255.0;
+        let pct = if broken {
+            0u8
+        } else {
+            (frac * 100.0).round().max(1.0) as u8
+        };
+        let cell_fill = if broken {
+            [0.34 + 0.22 * pulse, 0.05, 0.04, 0.88]
+        } else {
+            [0.04, 0.055, 0.042, 0.72]
+        };
+        b.rect(cx, cy, cell_w, cell_h, cell_fill);
+        if broken {
+            b.rect_outline(
+                cx,
+                cy,
+                cell_w,
+                cell_h,
+                1.2,
+                [1.0, 0.24 + 0.16 * pulse, 0.18, 0.82 + 0.18 * pulse],
+            );
+        }
+
+        let lbl_fs = (0.95 * unit)
+            .clamp(0.75, 1.9)
+            .min((cell_w - 4.0).max(8.0) / (tag.chars().count() as f32 * 6.0))
+            .max(0.60);
+        let lbl_w = tag.chars().count() as f32 * 6.0 * lbl_fs;
+        let lbl_col = if broken {
+            [1.0, 0.84, 0.78, 1.0]
+        } else {
+            MUTED
+        };
+        shadow(
+            b,
+            (cx + (cell_w - lbl_w) * 0.5).round(),
+            (cy + 2.0 * unit).round(),
+            lbl_fs,
+            tag,
+            lbl_col,
+        );
+
+        let pct_txt = format!("{pct}%");
+        let pct_fs = (1.05 * unit)
+            .clamp(0.78, 2.0)
+            .min((cell_w - 4.0).max(8.0) / (pct_txt.len() as f32 * 6.0))
+            .max(0.60);
+        let pct_w = pct_txt.len() as f32 * 6.0 * pct_fs;
+        let (pct_col, bar_col) = if broken {
+            let red = [1.0, 0.26 + 0.22 * pulse, 0.20 + 0.14 * pulse, 0.82 + 0.18 * pulse];
+            (red, red)
+        } else if frac > 0.6 {
+            ([0.78, 0.96, 0.76, 1.0], [0.40, 0.90, 0.48, 0.96])
+        } else if frac > 0.3 {
+            ([1.0, 0.84, 0.38, 1.0], [0.96, 0.74, 0.22, 0.96])
+        } else {
+            (ALERT, ALERT)
+        };
+        let pct_y = (cy + (cell_h - bar_h - 3.0 - 7.0 * pct_fs).max(2.0 + 7.0 * lbl_fs) - 1.0)
+            .min(cy + cell_h - bar_h - 7.0 * pct_fs - 2.0)
+            .max(cy + 2.0)
+            .round();
+        shadow(
+            b,
+            (cx + (cell_w - pct_w) * 0.5).round(),
+            pct_y,
+            pct_fs,
+            &pct_txt,
+            pct_col,
+        );
+
+        let bar_border = if broken {
+            [1.0, 0.24 + 0.18 * pulse, 0.18, 0.80 + 0.20 * pulse]
+        } else {
+            [0.24, 0.30, 0.22, 0.60]
+        };
+        b.ui_progress_bar(
+            cx + 2.5,
+            (cy + cell_h - bar_h - 2.0).round(),
+            (cell_w - 5.0).max(4.0),
+            bar_h,
+            frac,
+            [0.05, 0.06, 0.05, 0.88],
+            bar_col,
+            bar_border,
+        );
+    }
+}
+
+/// Sleek frosted gear equip/remove progress bar on the main combat HUD even when `G` is closed.
+fn draw_gear_action_progress(
+    b: &mut HudBatch,
+    st: &ExtractedHudState,
+    l: &Layout,
+    w: f32,
+    h: f32,
+    top: &mut f32,
+) {
+    let Some(gear) = st.tactical.gear.as_ref() else {
+        return;
+    };
+    if gear.active_action_kind == GEAR_ACTION_NONE || gear.active_action_progress_q == 0 {
+        return;
+    }
+    let unit = l.unit;
+    let frac = (f32::from(gear.active_action_progress_q) / 255.0).clamp(0.0, 1.0);
+    let pct = (frac * 100.0).round() as u32;
+    let lbl = gear_action_label_ru(gear.active_action_kind);
+    let max_w = (w - 12.0).max(80.0);
+    let bar_w = (220.0 * unit).round().clamp(140.0_f32.min(max_w), max_w);
+    let bar_h = (26.0 * unit).round().clamp(20.0, 44.0);
+    *top = (*top - bar_h - (6.0 * unit).round()).max(6.0);
+    let hi_x = (w - bar_w - 4.0).max(4.0);
+    let bx = (l.cx - bar_w * 0.5).clamp(4.0, hi_x).round();
+    let hi_y = (h - bar_h - 4.0).max(4.0);
+    let by = (*top).clamp(4.0, hi_y).round();
+
+    b.ui_panel(
+        bx,
+        by,
+        bar_w,
+        bar_h,
+        -5.0 * unit,
+        [0.065, 0.082, 0.060, 0.84],
+        [0.88, 0.72, 0.26, 0.90],
+        true,
+        w,
+        h,
+    );
+
+    let pad_x = (8.0 * unit).round().max(5.0);
+    let pct_txt = format!("{pct}%");
+    let text_avail = (bar_w - pad_x * 2.0).max(32.0);
+    let total_chars = (lbl.chars().count() + pct_txt.len() + 2) as f32;
+    let fs = (1.02 * unit)
+        .clamp(0.75, 1.8)
+        .min(text_avail / (total_chars * 6.0))
+        .max(0.62);
+    let ty = (by + 4.0 * unit).round();
+    shadow(b, bx + pad_x, ty, fs, lbl, IVORY);
+    let pct_w = pct_txt.len() as f32 * 6.0 * fs;
+    shadow(
+        b,
+        (bx + bar_w - pad_x - pct_w).round(),
+        ty,
+        fs,
+        &pct_txt,
+        [0.98, 0.84, 0.36, 1.0],
+    );
+
+    let pb_h = (4.0 * unit).round().clamp(3.0, 7.0);
+    b.ui_progress_bar(
+        bx + pad_x,
+        (by + bar_h - pb_h - 4.0 * unit).round(),
+        (bar_w - pad_x * 2.0).max(16.0),
+        pb_h,
+        frac,
+        [0.05, 0.06, 0.05, 0.90],
+        [0.94, 0.76, 0.26, 1.0],
+        [0.36, 0.42, 0.28, 0.65],
+    );
+}
+
 pub(super) fn draw(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) -> f32 {
     let Some(foot) = &st.foot else {
         return h - 100.;
@@ -285,7 +592,7 @@ pub(super) fn draw(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) -> 
     let l = Layout::new(w, h, foot.gui_scale);
     let left = coordinates(b, &l, foot.xyz);
     let mut top = l.top - 0.62 * l.pitch;
-    if let Some(hint) = st.tactical.inspect_hint {
+    if let Some(hint) = st.tactical.inspect_hint.or_else(|| held_gear_hint(st)) {
         let width = hint.chars().count() as f32 * 6.;
         let padding = 12. * l.unit;
         let size = ((left - 2. * padding) / width).min(1.7 * l.unit);
@@ -306,6 +613,8 @@ pub(super) fn draw(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) -> 
         fade(b, start, foot.alpha);
     }
     vitals(b, st, &l, foot.alpha);
+    draw_combat_armor_hud(b, st, &l, w, h, top);
+    draw_gear_action_progress(b, st, &l, w, h, &mut top);
     top
 }
 
@@ -464,5 +773,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn has_text(verts: &[HudVertex], label: &str) -> bool {
+        let mut sample = HudBatch::new();
+        sample.text(0.0, 0.0, 1.0, label, IVORY);
+        if sample.verts.is_empty() {
+            return false;
+        }
+        verts.windows(sample.verts.len()).any(|row| {
+            row.iter()
+                .zip(&sample.verts)
+                .all(|(v, s)| v.mode == 1.0 && v.uv == s.uv)
+        })
+    }
+
+    #[test]
+    fn combat_armor_hud_pulses_red_zero_percent_on_broken_piece_and_hides_when_empty() {
+        use sector0_protocol::messages::PlayerGearSyncMsg;
+        let mut st = ExtractedHudState {
+            foot: Some(FootHud::visible()),
+            elapsed_s: 0.0,
+            ..Default::default()
+        };
+        let baseline = render(&st, 1280.0, 720.0);
+        // Empty gear (nothing worn) must emit zero armor HUD vertices.
+        st.tactical.gear = Some(PlayerGearSyncMsg {
+            entity_id: 1,
+            helmet_id: String::new(),
+            helmet_dur_q: 0,
+            vest_id: String::new(),
+            vest_dur_q: 0,
+            front_plate_id: String::new(),
+            front_plate_dur_q: 0,
+            back_plate_id: String::new(),
+            back_plate_dur_q: 0,
+            backpack_id: String::new(),
+            gear_flags: 0,
+            active_action_kind: GEAR_ACTION_NONE,
+            active_action_progress_q: 0,
+            total_gear_kg_q: 0,
+        });
+        assert_eq!(render(&st, 1280.0, 720.0).len(), baseline.len());
+
+        // Worn helmet + vest + broken front plate + intact back plate.
+        st.tactical.gear = Some(PlayerGearSyncMsg {
+            entity_id: 1,
+            helmet_id: "helmet_6b47".to_owned(),
+            helmet_dur_q: 255,
+            vest_id: "vest_6b45".to_owned(),
+            vest_dur_q: 180,
+            front_plate_id: "plate_ceramic_4".to_owned(),
+            front_plate_dur_q: 0,
+            back_plate_id: "plate_steel_5".to_owned(),
+            back_plate_dur_q: 204,
+            backpack_id: String::new(),
+            gear_flags: 0,
+            active_action_kind: GEAR_ACTION_NONE,
+            active_action_progress_q: 0,
+            total_gear_kg_q: 840,
+        });
+        let v_t0 = render(&st, 1280.0, 720.0);
+        assert!(v_t0.len() > baseline.len());
+        assert!(v_t0.iter().any(|v| v.mode == 14.0), "combat armor card must be frosted");
+        for lbl in ["ШЛМ", "ЖИЛ", "ПЕР", "ЗАД", "0%"] {
+            assert!(has_text(&v_t0, lbl), "missing combat armor label `{lbl}`");
+        }
+        assert!(
+            v_t0.iter()
+                .any(|v| v.color[0] > 0.95 && v.color[1] < 0.50 && v.color[3] > 0.75),
+            "broken plate must render red danger highlight"
+        );
+        // Pulse phase shifts color across elapsed_s.
+        st.elapsed_s = 0.21;
+        let v_t1 = render(&st, 1280.0, 720.0);
+        assert_eq!(v_t0.len(), v_t1.len());
+        assert!(
+            v_t0.iter().zip(&v_t1).any(|(a, b)| (a.color[1] - b.color[1]).abs() > 0.05),
+            "broken armor indicator must pulse over time"
+        );
+        // Fits in-bounds and clear of hotbar across tiny, standard, and 4K viewports.
+        for (w, h) in [(320.0, 240.0), (640.0, 360.0), (1280.0, 720.0), (3840.0, 2160.0)] {
+            let verts = render(&st, w, h);
+            assert!(
+                verts.iter().all(|v| v.pos_px[0].is_finite()
+                    && v.pos_px[1].is_finite()
+                    && (0.0..=w).contains(&v.pos_px[0])
+                    && (0.0..=h).contains(&v.pos_px[1])),
+                "{w}x{h}: combat armor HUD clipped outside viewport"
+            );
+        }
+        // Hidden cleanly when foot HUD is suppressed (vehicle / menu / F1 hidden / modal).
+        st.foot = None;
+        assert!(render(&st, 1280.0, 720.0).is_empty());
+    }
+
+    #[test]
+    fn gear_equip_progress_bar_and_held_gear_hint_render_on_main_hud() {
+        use sector0_protocol::messages::PlayerGearSyncMsg;
+        let mut st = ExtractedHudState {
+            foot: Some(FootHud::visible()),
+            selected_hotbar_slot: 0,
+            ..Default::default()
+        };
+        let mut b_base = HudBatch::new();
+        let top_base = draw(&mut b_base, &st, 1280.0, 720.0);
+
+        st.hotbar_slots[0] = Some(HotbarSlotVisual {
+            item_id: "plate_ceramic_4".to_owned(),
+            count: 1,
+            ..Default::default()
+        });
+        st.tactical.gear = Some(PlayerGearSyncMsg {
+            entity_id: 1,
+            helmet_id: String::new(),
+            helmet_dur_q: 0,
+            vest_id: "vest_6b45".to_owned(),
+            vest_dur_q: 255,
+            front_plate_id: String::new(),
+            front_plate_dur_q: 0,
+            back_plate_id: String::new(),
+            back_plate_dur_q: 0,
+            backpack_id: String::new(),
+            gear_flags: 0,
+            active_action_kind: GEAR_ACTION_SWAP_FRONT_PLATE,
+            active_action_progress_q: 128,
+            total_gear_kg_q: 360,
+        });
+        let mut b_act = HudBatch::new();
+        let top_act = draw(&mut b_act, &st, 1280.0, 720.0);
+        assert!(top_act < top_base, "equip progress bar must shift panel_top upward for toasts");
+        assert!(has_text(&b_act.verts, "ПЕРЕДНЯЯ ПЛИТА"));
+        assert!(has_text(&b_act.verts, "50%"));
+        assert!(has_text(&b_act.verts, HELD_GEAR_HINT));
+        assert!(b_act.verts.iter().all(|v| v.pos_px[0].is_finite()
+            && v.pos_px[1].is_finite()
+            && (0.0..=1280.0).contains(&v.pos_px[0])
+            && (0.0..=720.0).contains(&v.pos_px[1])));
     }
 }

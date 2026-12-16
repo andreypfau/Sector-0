@@ -213,7 +213,17 @@ pub(super) fn dressings(
     id: u32,
 ) -> [u8; 7] {
     if let Some(detail) = world.player_medical_detailed.get(&id) {
-        return std::array::from_fn(|i| detail.zones[i].dressings_mask);
+        return std::array::from_fn(|i| {
+            let mut mask = detail.zones[i].dressings_mask;
+            if detail.zones[i]
+                .wounds
+                .iter()
+                .any(|w| w.kind == sector0_medical::WoundKind::LodgedShrapnel as u8)
+            {
+                mask |= SHRAPNEL_BIT;
+            }
+            mask
+        });
     }
     world
         .peer_medical_visuals
@@ -623,6 +633,8 @@ const STRAP: &str = "dressing:applied_tourniquet";
 const PATCH: &str = "dressing:applied_plaster";
 const SPLINT: &str = "dressing:applied_splint";
 const PAD: &str = "dressing:applied_tamponade_pad";
+const SHRAPNEL: &str = "dressing:wound_shrapnel_shard";
+const SHRAPNEL_BIT: u8 = 1 << 6;
 
 pub(super) fn visit_layers(p: Pose, mut show: impl FnMut(usize, &'static str, f32)) {
     for (zone, mask) in p.dressings.iter().copied().enumerate() {
@@ -632,6 +644,7 @@ pub(super) fn visit_layers(p: Pose, mut show: impl FnMut(usize, &'static str, f3
             (DRESS_TOURNIQUET, STRAP),
             (DRESS_SPLINT, SPLINT),
             (DRESS_TAMPONADE, PAD),
+            (SHRAPNEL_BIT, SHRAPNEL),
         ] {
             if mask & flag != 0 {
                 show(zone, key, 1.);
@@ -679,6 +692,14 @@ pub(super) fn layer_frame(
                     Vec3::new(x, 0., -0.004),
                 );
         }
+        if key == SHRAPNEL {
+            let x = if zone == 0 { -0.062 } else { 0.045 };
+            return face
+                * Mat4::from_rotation_translation(
+                    Quat::from_rotation_x(0.45) * Quat::from_rotation_z(0.28),
+                    Vec3::new(x, -0.02, -0.008),
+                );
+        }
         if key == BODY_WRAP {
             let depth = if zone == 0 { 4.5 / 16. } else { 2.25 / 16. };
             let width = if zone == 0 { 4.5 / 16. } else { 4.25 / 16. };
@@ -714,7 +735,7 @@ pub(super) fn layer_frame(
         1.
     };
     let depth = if zone == 0 { 1.97 } else { 1. };
-    if matches!(key, STRAP | SPLINT | PATCH) && zone >= 3 {
+    if matches!(key, STRAP | SPLINT | PATCH | SHRAPNEL) && zone >= 3 {
         // The overlay follows the same square skin frame as the moving item.
         let side = if zone == 3 || zone == 5 { 1. } else { -1. };
         let aim = if zone >= 5 {
@@ -739,6 +760,8 @@ pub(super) fn layer_frame(
                 0.25
             } else if key == SPLINT {
                 0.48
+            } else if key == SHRAPNEL {
+                0.42
             } else {
                 0.52
             },
@@ -769,6 +792,16 @@ pub(super) fn layer_frame(
                 Vec3::new(0.94, 0.84 * height, 0.91),
                 rot,
                 at + face * (radial + 0.019) + segment * 0.19687 * height,
+            );
+        }
+        if key == SHRAPNEL {
+            let rot = turn(face.cross(segment), face, segment)
+                * Quat::from_rotation_x(-0.55)
+                * Quat::from_rotation_z(0.32);
+            return Mat4::from_scale_rotation_translation(
+                Vec3::splat(height.max(0.5)),
+                rot,
+                at + face * (radial - 0.006),
             );
         }
         let rot = turn(face.cross(segment), face, segment);
@@ -2168,6 +2201,99 @@ mod tests {
                     assert!(m.abs_diff_eq(orig, 0.0001));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn wound_shrapnel_shard_registers_and_loads_cleanly() {
+        use sector0_protocol::messages::{
+            DetailedZoneEntry, LifeStateKind, MedicalDetailedStateMsg, WeaponModsWire,
+            WoundWireEntry,
+        };
+        let root = crate::vehicle::catalog::default_assets_root();
+        let path = root.join("medical/_overlays/wound_shrapnel_shard.geo.json");
+        let raw = std::fs::read_to_string(&path).expect("read wound_shrapnel_shard.geo.json");
+        let model = sector0_data::geo::parse_geo_json(&raw).expect("parse shrapnel geo");
+        let baked = crate::geo_mesh::bake_geo_model(&model, 16.0);
+        assert!(!baked.vertices.is_empty());
+        assert!(!baked.indices.is_empty());
+
+        let mut zones = std::array::from_fn(|i| DetailedZoneEntry {
+            zone: sector0_protocol::BodyZone::try_from(i as u8).unwrap(),
+            hp: 40.0,
+            max_hp_cap: 65.0,
+            base_max_hp: 65.0,
+            dressings_mask: 0,
+            wounds: Vec::new(),
+        });
+        zones[3].wounds.push(WoundWireEntry {
+            wound_id: 1,
+            kind: sector0_medical::WoundKind::LodgedShrapnel as u8,
+            severity_01: 0.7,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        });
+        zones[5].wounds.push(WoundWireEntry {
+            wound_id: 2,
+            kind: sector0_medical::WoundKind::LodgedShrapnel as u8,
+            severity_01: 0.6,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        });
+        let mut world = crate::protocol_bridge::Sector0ClientWorldState::default();
+        world.player_medical_detailed.insert(
+            77,
+            MedicalDetailedStateMsg {
+                entity_id: 77,
+                life_state: LifeStateKind::Alive,
+                bleedout_s: 0.0,
+                death_elapsed_s: 0.0,
+                posture: 0,
+                knockdown_impulse: [0.0; 3],
+                energy: 100.0,
+                hydration: 100.0,
+                pain_01: 0.0,
+                effective_pain_01: 0.0,
+                painkiller_s: 0.0,
+                painkiller_strength: 0.0,
+                toxicity_01: 0.0,
+                nausea_01: 0.0,
+                adrenaline_s: 0.0,
+                vomit_event_seq: 0,
+                cough_event_seq: 0,
+                limp_mode: 0,
+                movement_speed_mult: 1.0,
+                weapon_mods: WeaponModsWire {
+                    aim_sway_mult: 1.0,
+                    recoil_mult: 1.0,
+                    ads_speed_mult: 1.0,
+                    reload_speed_mult: 1.0,
+                    med_procedure_speed_mult: 1.0,
+                    impaired_arm_flags: 0,
+                },
+                zones,
+            },
+        );
+        let mask = dressings(&world, 77);
+        assert_ne!(mask[3] & SHRAPNEL_BIT, 0);
+        assert_ne!(mask[5] & SHRAPNEL_BIT, 0);
+        assert_eq!(mask[1] & SHRAPNEL_BIT, 0);
+
+        let pose = Pose {
+            dressings: mask,
+            ..Default::default()
+        };
+        let mut emitted = Vec::new();
+        visit_layers(pose, |zone, key, _| emitted.push((zone, key)));
+        assert!(emitted.contains(&(3, "dressing:wound_shrapnel_shard")));
+        assert!(emitted.contains(&(5, "dressing:wound_shrapnel_shard")));
+
+        let body = pose::unarmed(pose, false);
+        for zone in 0..7 {
+            let mat = layer_frame(&body, zone, SHRAPNEL, 1.0, false);
+            assert!(mat.is_finite(), "shrapnel layer_frame finite for zone {zone}");
         }
     }
 }

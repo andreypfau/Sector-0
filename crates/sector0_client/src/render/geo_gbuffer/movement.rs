@@ -48,10 +48,17 @@ impl Pose {
         {
             return;
         }
-        // Local parkour already has exact zero-latency progress and world-space palms
-        // from `inf.parkour`; never let the delayed server sample rewind it or replay
-        // it after local parkour finishes.
-        if local && matches!(m.action, wire::MANTLE | wire::VAULT | wire::CLIMB) {
+        // Local roll and parkour already have zero-latency progress and world-space anchors
+        // from `InfantryControlState`; never let early RTT `IDLE` or delayed server action
+        // packets wipe, rewind, or replay them.
+        if local
+            && (self.roll.is_some()
+                || self.ledge.is_some()
+                || matches!(
+                    m.action,
+                    wire::ROLL | wire::PRONE_TURN | wire::MANTLE | wire::VAULT | wire::CLIMB
+                ))
+        {
             return;
         }
         let delta = DVec3::from_array(m.feet) - pos;
@@ -237,5 +244,61 @@ mod tests {
         p.playback(Some(sample), DVec3::ZERO, 0., false);
         assert!(p.item.is_some());
         assert_eq!(p.stamp.map(|s| s.action), Some(wire::MEAL));
+    }
+
+    #[test]
+    fn stale_server_motion_packets_do_not_overwrite_local_roll_or_parkour() {
+        let mut roll = Roll::from_input(Vec3::NEG_Z, 0.0, 1.0, false);
+        roll.elapsed = 0.18;
+        let idle_sample = Sample {
+            packet: wire::Motion {
+                action: wire::IDLE,
+                progress: 0.0,
+                ..Default::default()
+            },
+            from: 10,
+            travel: Vec3::ZERO,
+            blend: 1.,
+        };
+        let late_roll_sample = Sample {
+            packet: wire::Motion {
+                action: wire::ROLL,
+                progress: 0.72,
+                anchor: [0.0, 0.0, -1.0],
+                ..Default::default()
+            },
+            from: 11,
+            travel: Vec3::ZERO,
+            blend: 1.,
+        };
+
+        // 1. Active local roll survives early RTT `IDLE` packet without getting cleared.
+        let mut p = Pose {
+            roll: Some(roll),
+            ..Default::default()
+        };
+        p.playback(Some(idle_sample), DVec3::ZERO, 0., true);
+        assert!(p.roll.is_some(), "local roll must survive stale IDLE packet");
+        assert!((p.roll.unwrap().elapsed - 0.18).abs() < 1e-5);
+
+        // 2. Active local parkour survives early RTT `IDLE` packet without overwriting progress/ledge.
+        let mut pk = Pose {
+            ledge: Some(Vec3::new(0.0, 1.0, -0.6)),
+            action: wire::VAULT,
+            progress: 0.35,
+            ..Default::default()
+        };
+        pk.playback(Some(idle_sample), DVec3::ZERO, 0., true);
+        assert!(pk.ledge.is_some());
+        assert_eq!(pk.action, wire::VAULT);
+        assert!((pk.progress - 0.35).abs() < 1e-5);
+
+        // 3. Finished local roll is NOT replayed by a late server `ROLL` packet, while remote applies it.
+        let mut finished = Pose::default();
+        finished.playback(Some(late_roll_sample), DVec3::ZERO, 0., true);
+        assert!(finished.roll.is_none());
+        let mut remote = Pose::default();
+        remote.playback(Some(late_roll_sample), DVec3::ZERO, 0., false);
+        assert!(remote.roll.is_some());
     }
 }

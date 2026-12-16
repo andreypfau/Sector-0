@@ -576,24 +576,33 @@ impl Plugin for Sector0LightClusterPlugin {
     }
 }
 
-fn decay_transient_lights(time: Res<Time>, mut lights: ResMut<Sector0DynamicLights>) {
-    let dt = time.delta_secs();
+/// Exponential decay factor calibrated so a single 60 FPS frame (`dt = 1/60`) matches `0.92x`.
+fn transient_light_decay_factor(dt: f32) -> f32 {
+    let k = -60.0 * 0.92_f32.ln();
+    (-k * dt).exp()
+}
+
+fn step_transient_lights(transient_lights: &mut Vec<DynamicLightInput>, dt: f32) {
     if !dt.is_finite() || dt <= 0.0 {
         return;
     }
-    lights.transient_lights.retain_mut(|l| {
+    let decay = transient_light_decay_factor(dt);
+    transient_lights.retain_mut(|l| {
         if let Some(ttl) = l.ttl_sec.as_mut() {
             *ttl -= dt;
             if *ttl <= 0.0 {
                 return false;
             }
             if l.initial_ttl > 0.0 {
-                let frac = (*ttl / l.initial_ttl).clamp(0.0, 1.0);
-                l.intensity *= 0.92 + 0.08 * frac;
+                l.intensity *= decay;
             }
         }
         true
     });
+}
+
+fn decay_transient_lights(time: Res<Time>, mut lights: ResMut<Sector0DynamicLights>) {
+    step_transient_lights(&mut lights.transient_lights, time.delta_secs());
 }
 
 fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedDynamicLights>) {
@@ -1103,5 +1112,50 @@ mod tests {
             crate::render::shadow_pass::NO_EXCLUDED_CASTER,
             0x8180_002A,
         ));
+    }
+
+    #[test]
+    fn transient_light_decay_is_fps_independent_across_60_and_144_hz() {
+        let mut lights_60 = Sector0DynamicLights::default();
+        let mut lights_144 = Sector0DynamicLights::default();
+        let seed = DynamicLightInput::point([0.0, 64.0, 0.0], 10.0, [1.0, 0.6, 0.2], 12.0);
+        lights_60.push_transient(seed.clone(), 2.0);
+        lights_144.push_transient(seed, 2.0);
+
+        // Single 60 FPS step matches calibrated 0.92x multiplier.
+        let mut single = lights_60.transient_lights.clone();
+        step_transient_lights(&mut single, 1.0 / 60.0);
+        assert!(
+            (single[0].intensity - 12.0 * 0.92).abs() < 1e-4,
+            "single 60 Hz step should match 0.92x, got {}",
+            single[0].intensity
+        );
+
+        for _ in 0..60 {
+            step_transient_lights(&mut lights_60.transient_lights, 1.0 / 60.0);
+        }
+        for _ in 0..144 {
+            step_transient_lights(&mut lights_144.transient_lights, 1.0 / 144.0);
+        }
+
+        assert_eq!(lights_60.transient_lights.len(), 1);
+        assert_eq!(lights_144.transient_lights.len(), 1);
+        let i60 = lights_60.transient_lights[0].intensity;
+        let i144 = lights_144.transient_lights[0].intensity;
+        let expected = 12.0 * 0.92_f32.powi(60);
+        assert!(
+            (i60 - i144).abs() < 1e-4,
+            "decay after 1.0 s must match at 60 FPS ({i60}) vs 144 FPS ({i144})"
+        );
+        assert!(
+            (i60 - expected).abs() < 1e-4,
+            "decay after 1.0 s should match 0.92^60 ({expected}), got {i60}"
+        );
+
+        // Advancing past remaining TTL expires both lights cleanly.
+        step_transient_lights(&mut lights_60.transient_lights, 1.05);
+        step_transient_lights(&mut lights_144.transient_lights, 1.05);
+        assert!(lights_60.transient_lights.is_empty());
+        assert!(lights_144.transient_lights.is_empty());
     }
 }

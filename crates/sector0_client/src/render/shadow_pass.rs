@@ -13,12 +13,14 @@ use mcrs_minecraft_client::sky::SkyEnvironment;
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
 use mcrs_minecraft_client_world::column_change::ColumnChange;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
+use mcrs_minecraft_client_world::joined_game::CurrentDimension;
 use mcrs_minecraft_client_world::player_view::RequestedViewDistance;
 use mcrs_minecraft_dimension_environment::environment::WeatherLevel;
 use mcrs_minecraft_environment::{AdvanceTime, ClockTime, ClockTimeMarkers, Easing, WorldClocks};
+use mcrs_minecraft_network::client::ConnectionEnded;
 use mcrs_minecraft_render::sky::{ExtractedSky, SkyEffects};
 use mcrs_minecraft_render::{CameraOrigin, FrameView, RenderDistance, WorldFog, WorldPass};
-use mcrs_voxel::{ColumnPos, LocalPos};
+use mcrs_voxel::{BlockStateId, ColumnPos, LocalPos};
 
 use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::config::Sector0RenderConfig;
@@ -39,6 +41,7 @@ const SKYLINE_VERT_START: u32 = (MAX_OCCLUDER_QUADS * 6) as u32;
 const MACRO_VERT_START: u32 = SKYLINE_VERT_START + (MAX_SKYLINE_QUADS * 6) as u32;
 const SKYLINE_COLUMNS_PER_FRAME: usize = 24;
 const MACRO_COLUMNS_PER_FRAME: usize = 32;
+const REBLOCKED_REBUILD_COOLDOWN_S: f64 = 0.180;
 
 fn shadow_trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -91,6 +94,116 @@ pub struct ShadowAtlasGpu {
     macro_vert_count: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum CasterKind {
+    None = 0,
+    Solid = 1,
+    Leaves = 2,
+    Partial = 3,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PartialBox {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+#[derive(Default)]
+struct CasterLookup {
+    blocks_ptr: usize,
+    state_count: usize,
+    by_state: Vec<CasterKind>,
+    partial_ranges: Vec<(u32, u16)>,
+    partial_boxes: Vec<PartialBox>,
+}
+
+impl CasterLookup {
+    fn ensure(&mut self, blocks: &Blocks) {
+        let ptr = Arc::as_ptr(&blocks.0) as usize;
+        let count = blocks.state_count();
+        if self.blocks_ptr == ptr && self.state_count == count {
+            return;
+        }
+        self.by_state.clear();
+        self.partial_ranges.clear();
+        self.partial_boxes.clear();
+        self.by_state.reserve(count);
+        self.partial_ranges.reserve(count);
+        for id in blocks.states() {
+            let st = blocks.state(id);
+            let mut kind = CasterKind::None;
+            let mut range = (0u32, 0u16);
+            if !st.flags.contains(BlockStateFlags::IS_AIR) {
+                if st.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
+                    kind = CasterKind::Solid;
+                } else if blocks
+                    .owner(id)
+                    .is_some_and(|b| b.identifier.as_str().ends_with("_leaves"))
+                {
+                    kind = CasterKind::Leaves;
+                } else {
+                    let start = self.partial_boxes.len() as u32;
+                    for b in blocks.shape(st.occlusion_shape) {
+                        let min = [b.min.x, b.min.y, b.min.z];
+                        let max = [b.max.x, b.max.y, b.max.z];
+                        if (max[0] - min[0]) > 1e-4
+                            && (max[1] - min[1]) > 1e-4
+                            && (max[2] - min[2]) > 1e-4
+                        {
+                            self.partial_boxes.push(PartialBox { min, max });
+                        }
+                    }
+                    let added = self.partial_boxes.len() as u32 - start;
+                    if added > 0 {
+                        kind = CasterKind::Partial;
+                        range = (start, added.min(u32::from(u16::MAX)) as u16);
+                    }
+                }
+            }
+            self.by_state.push(kind);
+            self.partial_ranges.push(range);
+        }
+        self.blocks_ptr = ptr;
+        self.state_count = count;
+    }
+
+    #[inline]
+    fn get(&self, id: BlockStateId) -> CasterKind {
+        self.by_state
+            .get(id.index())
+            .copied()
+            .unwrap_or(CasterKind::None)
+    }
+
+    #[inline]
+    fn partial_boxes(&self, id: BlockStateId) -> &[PartialBox] {
+        let Some(&(start, len)) = self.partial_ranges.get(id.index()) else {
+            return &[];
+        };
+        let s = start as usize;
+        let e = s.saturating_add(usize::from(len));
+        self.partial_boxes.get(s..e).unwrap_or(&[])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PrioritizedQuad {
+    dist_sq: f32,
+    verts: [[f32; 3]; 4],
+}
+
+#[derive(Default)]
+struct OccluderScratch {
+    solid: Vec<bool>,
+    occupied_rows: Vec<bool>,
+    occupied_y: Vec<bool>,
+    partials: Vec<(IVec3, BlockStateId)>,
+    mask_a: Vec<bool>,
+    mask_b: Vec<bool>,
+    quads: Vec<PrioritizedQuad>,
+}
+
 #[derive(Resource, Default)]
 struct LocalShadowOccluders {
     focus_relative: Vec3,
@@ -101,11 +214,16 @@ struct LocalShadowOccluders {
     flight_ground: Option<(u32, f32)>,
     flight_offset: Vec3,
     /// Section-relative positions `[f32; 3]` (6 vertices per quad) rebuilt on dirty columns / movement.
-    vertices: Vec<[f32; 3]>,
+    vertices: Arc<Vec<[f32; 3]>>,
+    caster_lut: CasterLookup,
+    scratch: OccluderScratch,
     last_center: Option<IVec3>,
     last_section: Option<IVec3>,
+    last_rebuild_s: Option<f64>,
+    last_dimension: Option<String>,
     generation: u64,
     dirty: bool,
+    reblocked_dirty: bool,
 }
 
 #[derive(Resource, Default)]
@@ -125,9 +243,8 @@ pub(super) struct ExtractedShadowState {
     macro_coverage: f32,
     macro_update: Option<Arc<Vec<[f32; 3]>>>,
     config: Sector0RenderConfig,
-    occluder_verts: Vec<[f32; 3]>,
+    occluder_update: Option<Arc<Vec<[f32; 3]>>>,
     generation: u64,
-    occluders_updated: bool,
 }
 
 #[must_use]
@@ -327,15 +444,25 @@ impl Plugin for Sector0ShadowPassPlugin {
 }
 
 fn mark_occluders_dirty(
+    mut ended: Option<MessageReader<ConnectionEnded>>,
+    dimension: Query<&CurrentDimension>,
     mut changes: MessageReader<ColumnChange>,
     mut occluders: ResMut<LocalShadowOccluders>,
 ) {
+    if ended.as_mut().is_some_and(|r| r.read().count() > 0) {
+        occluders.clear_for_reset();
+        let _ = changes.read().count();
+        return;
+    }
+    let current_dim = dimension.iter().next().map(|d| d.key.as_str());
+    occluders.sync_dimension(current_dim);
+
     let (radius, _, _) = caster_radii(occluders.aerial);
     for change in changes.read() {
-        let (sx, sz) = match change {
-            ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => (p.x, p.z),
-            ColumnChange::Filled(p) => (p.0.x, p.0.z),
-            ColumnChange::Reblocked(p, _) => (p.x >> 4, p.z >> 4),
+        let (sx, sz, is_reblocked) = match change {
+            ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => (p.x, p.z, false),
+            ColumnChange::Filled(p) => (p.0.x, p.0.z, false),
+            ColumnChange::Reblocked(p, _) => (p.x >> 4, p.z >> 4, true),
             ColumnChange::Relit(..) | ColumnChange::Signed(..) => continue,
         };
         // Distant streaming columns cannot change a face in this local mesh.
@@ -346,7 +473,11 @@ fn mark_occluders_dirty(
             let range = |x: i32| ((x - radius - 1) >> 4)..=((x + radius + 1) >> 4);
             range(c.x).contains(&sx) && range(c.z).contains(&sz)
         }) {
-            occluders.dirty = true;
+            if is_reblocked {
+                occluders.reblocked_dirty = true;
+            } else {
+                occluders.dirty = true;
+            }
         }
     }
 }
@@ -505,6 +636,7 @@ fn column_bounds(col: &mcrs_minecraft_client_world::column::Column) -> Option<(i
 fn column_surface(
     col: &mcrs_minecraft_client_world::column::Column,
     blocks: &Blocks,
+    caster_lut: &CasterLookup,
     x: u8,
     z: u8,
     top: i32,
@@ -518,18 +650,11 @@ fn column_surface(
             let Some(&id) = section.blocks.get(LocalPos::new(x, y, z).index()) else {
                 continue;
             };
-            let flags = blocks.state(id).flags;
-            if flags.contains(BlockStateFlags::IS_AIR) {
-                continue;
-            }
-            let solid = flags.contains(BlockStateFlags::IS_SOLID_RENDER);
-            let leaves = !solid
-                && blocks
-                    .owner(id)
-                    .is_some_and(|b| b.identifier.as_str().ends_with("_leaves"));
-            if !solid && !leaves {
-                continue;
-            }
+            let leaves = match caster_lut.get(id) {
+                CasterKind::Solid => false,
+                CasterKind::Leaves => true,
+                CasterKind::None | CasterKind::Partial => continue,
+            };
             let top_y = sy * 16 + i32::from(y) + 1;
             let below = top_y - 4;
             let cover = leaves
@@ -546,6 +671,7 @@ fn column_surface(
 fn macro_cell_surface(
     col: &mcrs_minecraft_client_world::column::Column,
     blocks: &Blocks,
+    caster_lut: &CasterLookup,
     cx: u8,
     cz: u8,
     top: i32,
@@ -568,18 +694,11 @@ fn macro_cell_surface(
                     let Some(&id) = section.blocks.get(LocalPos::new(x, y, z).index()) else {
                         continue;
                     };
-                    let flags = blocks.state(id).flags;
-                    if flags.contains(BlockStateFlags::IS_AIR) {
-                        continue;
-                    }
-                    let solid = flags.contains(BlockStateFlags::IS_SOLID_RENDER);
-                    let leaves = !solid
-                        && blocks
-                            .owner(id)
-                            .is_some_and(|b| b.identifier.as_str().ends_with("_leaves"));
-                    if !solid && !leaves {
-                        continue;
-                    }
+                    let leaves = match caster_lut.get(id) {
+                        CasterKind::Solid => false,
+                        CasterKind::Leaves => true,
+                        CasterKind::None | CasterKind::Partial => continue,
+                    };
                     found = true;
                     if !cover {
                         let top_y = sy * 16 + i32::from(y) + 1;
@@ -604,7 +723,12 @@ fn macro_cell_surface(
     None
 }
 
-fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<SkylineQuad> {
+fn skyline_column(
+    pos: IVec2,
+    columns: &ColumnStore,
+    blocks: &Blocks,
+    caster_lut: &CasterLookup,
+) -> Vec<SkylineQuad> {
     let mut quads = Vec::new();
     let Some(column) = columns.get(ColumnPos::new(pos.x, pos.y)) else {
         return quads;
@@ -619,19 +743,26 @@ fn skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<Sky
         .get(ColumnPos::new(pos.x, pos.y - 1))
         .and_then(|col| column_bounds(col).map(|(t, b)| (col, t, b)));
     let west: [Surface; 16] = std::array::from_fn(|z| {
-        west_col.and_then(|(c, t, b)| column_surface(c, blocks, 15, z as u8, t, b))
+        west_col.and_then(|(c, t, b)| column_surface(c, blocks, caster_lut, 15, z as u8, t, b))
     });
     let north: [Surface; 16] = std::array::from_fn(|x| {
-        north_col.and_then(|(c, t, b)| column_surface(c, blocks, x as u8, 15, t, b))
+        north_col.and_then(|(c, t, b)| column_surface(c, blocks, caster_lut, x as u8, 15, t, b))
     });
     let grid: [[Surface; 16]; 16] = std::array::from_fn(|z| {
-        std::array::from_fn(|x| column_surface(column, blocks, x as u8, z as u8, top, bottom))
+        std::array::from_fn(|x| {
+            column_surface(column, blocks, caster_lut, x as u8, z as u8, top, bottom)
+        })
     });
     emit_skyline_grid(&mut quads, pos * 16, 1, 1, west, north, grid);
     quads
 }
 
-fn macro_skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> Vec<SkylineQuad> {
+fn macro_skyline_column(
+    pos: IVec2,
+    columns: &ColumnStore,
+    blocks: &Blocks,
+    caster_lut: &CasterLookup,
+) -> Vec<SkylineQuad> {
     let mut quads = Vec::new();
     let Some(column) = columns.get(ColumnPos::new(pos.x, pos.y)) else {
         return quads;
@@ -646,13 +777,15 @@ fn macro_skyline_column(pos: IVec2, columns: &ColumnStore, blocks: &Blocks) -> V
         .get(ColumnPos::new(pos.x, pos.y - 1))
         .and_then(|col| column_bounds(col).map(|(t, b)| (col, t, b)));
     let west: [Surface; 4] = std::array::from_fn(|cz| {
-        west_col.and_then(|(c, t, b)| macro_cell_surface(c, blocks, 3, cz as u8, t, b))
+        west_col.and_then(|(c, t, b)| macro_cell_surface(c, blocks, caster_lut, 3, cz as u8, t, b))
     });
     let north: [Surface; 4] = std::array::from_fn(|cx| {
-        north_col.and_then(|(c, t, b)| macro_cell_surface(c, blocks, cx as u8, 3, t, b))
+        north_col.and_then(|(c, t, b)| macro_cell_surface(c, blocks, caster_lut, cx as u8, 3, t, b))
     });
     let grid: [[Surface; 4]; 4] = std::array::from_fn(|cz| {
-        std::array::from_fn(|cx| macro_cell_surface(column, blocks, cx as u8, cz as u8, top, bottom))
+        std::array::from_fn(|cx| {
+            macro_cell_surface(column, blocks, caster_lut, cx as u8, cz as u8, top, bottom)
+        })
     });
     emit_skyline_grid(&mut quads, pos * 16, 4, 2, west, north, grid);
     quads
@@ -663,7 +796,7 @@ struct SkylineSpec {
     max_quads: usize,
     columns_per_frame: usize,
     min_coverage: f32,
-    build_column: fn(IVec2, &ColumnStore, &Blocks) -> Vec<SkylineQuad>,
+    build_column: fn(IVec2, &ColumnStore, &Blocks, &CasterLookup) -> Vec<SkylineQuad>,
 }
 
 #[derive(Default)]
@@ -680,6 +813,18 @@ struct SkylineCache {
 }
 
 impl SkylineCache {
+    fn clear(&mut self) {
+        self.region = None;
+        self.order.clear();
+        self.columns.clear();
+        self.pending = false;
+        self.upload_delay = 0;
+        self.section = None;
+        Arc::make_mut(&mut self.vertices).clear();
+        self.coverage = 0.0;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn invalidate(&mut self, pos: IVec2) {
         // The eastern and southern neighbours hold shared X/Z boundary walls.
         for p in [pos, pos + IVec2::X, pos + IVec2::Y] {
@@ -710,6 +855,7 @@ impl SkylineCache {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
         focus: IVec3,
@@ -717,6 +863,7 @@ impl SkylineCache {
         section: IVec3,
         columns: &ColumnStore,
         blocks: &Blocks,
+        caster_lut: &CasterLookup,
         spec: SkylineSpec,
     ) {
         let center = IVec2::new(focus.x >> 4, focus.z >> 4);
@@ -741,7 +888,7 @@ impl SkylineCache {
                         self.pending = true;
                         break;
                     }
-                    slot.insert((spec.build_column)(p, columns, blocks));
+                    slot.insert((spec.build_column)(p, columns, blocks, caster_lut));
                     budget -= 1;
                 }
             }
@@ -807,12 +954,479 @@ impl LocalShadowOccluders {
             return;
         }
         let delta = ((old - next) * 16).as_vec3();
-        for [x, y, z] in &mut self.vertices {
+        for [x, y, z] in Arc::make_mut(&mut self.vertices) {
             *x += delta.x;
             *y += delta.y;
             *z += delta.z;
         }
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn should_rebuild(&self, moved_far: bool, now_s: f64) -> bool {
+        if self.dirty || moved_far || self.last_section.is_none() {
+            return true;
+        }
+        if self.reblocked_dirty {
+            return self.last_rebuild_s.is_none_or(|last| {
+                !now_s.is_finite() || now_s < last || (now_s - last) >= REBLOCKED_REBUILD_COOLDOWN_S
+            });
+        }
+        false
+    }
+
+    fn clear_for_reset(&mut self) {
+        Arc::make_mut(&mut self.vertices).clear();
+        self.skyline.clear();
+        self.macro_skyline.clear();
+        self.last_center = None;
+        self.last_section = None;
+        self.last_rebuild_s = None;
+        self.last_dimension = None;
+        self.flight_ground = None;
+        self.flight_offset = Vec3::ZERO;
+        self.dirty = false;
+        self.reblocked_dirty = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn sync_dimension(&mut self, current_dim: Option<&str>) -> bool {
+        let Some(cur) = current_dim else {
+            return false;
+        };
+        let switched = self
+            .last_dimension
+            .as_deref()
+            .is_some_and(|prev| prev != cur);
+        if switched {
+            self.clear_for_reset();
+        }
+        if self.last_dimension.as_deref() != Some(cur) {
+            self.last_dimension = Some(cur.to_owned());
+        }
+        switched
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn has_adj_wall_above(is_solid: impl Fn(i32, i32, i32) -> bool, x: i32, y: i32, z: i32) -> bool {
+    is_solid(x - 1, y + 1, z)
+        || is_solid(x + 1, y + 1, z)
+        || is_solid(x, y + 1, z - 1)
+        || is_solid(x, y + 1, z + 1)
+        || is_solid(x - 1, y + 1, z - 1)
+        || is_solid(x + 1, y + 1, z - 1)
+        || is_solid(x - 1, y + 1, z + 1)
+        || is_solid(x + 1, y + 1, z + 1)
+}
+
+#[inline]
+fn has_adj_wall_above_idx(solid: &[bool], above: usize, stride_z: usize) -> bool {
+    solid[above - 1]
+        || solid[above + 1]
+        || solid[above - stride_z]
+        || solid[above + stride_z]
+        || solid[above - stride_z - 1]
+        || solid[above - stride_z + 1]
+        || solid[above + stride_z - 1]
+        || solid[above + stride_z + 1]
+}
+
+#[inline]
+fn quad_dist_sq_to_point(min: [f32; 3], max: [f32; 3], p: Vec3) -> f32 {
+    let dx = (min[0] - p.x).max(0.0).max(p.x - max[0]);
+    let dy = (min[1] - p.y).max(0.0).max(p.y - max[1]);
+    let dz = (min[2] - p.z).max(0.0).max(p.z - max[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Greedy 2D rectangle merger over a `u_len × v_len` mask (`mask[v * u_len + u]`).
+/// Clears every merged cell in-place and invokes `emit(u0, v0, u1, v1)`.
+fn greedy_merge_2d(
+    mask: &mut [bool],
+    u_len: usize,
+    v_len: usize,
+    mut emit: impl FnMut(usize, usize, usize, usize),
+) {
+    for v in 0..v_len {
+        let row_off = v * u_len;
+        let mut u = 0;
+        while u < u_len {
+            if !mask[row_off + u] {
+                u += 1;
+                continue;
+            }
+            let mut w = 1;
+            while u + w < u_len && mask[row_off + u + w] {
+                w += 1;
+            }
+            let mut h = 1;
+            'grow: while v + h < v_len {
+                let next_row = (v + h) * u_len + u;
+                for du in 0..w {
+                    if !mask[next_row + du] {
+                        break 'grow;
+                    }
+                }
+                h += 1;
+            }
+            for dv in 0..h {
+                let clear_row = (v + dv) * u_len + u;
+                for du in 0..w {
+                    mask[clear_row + du] = false;
+                }
+            }
+            emit(u, v, u + w, v + h);
+            u += w;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_partial_box_quads(
+    out: &mut Vec<PrioritizedQuad>,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    box_shape: PartialBox,
+    adj_solid: [bool; 6], // [+Y, -Y, -X, +X, -Z, +Z]
+    cam_rel: Vec3,
+) {
+    let x0 = rx + box_shape.min[0];
+    let y0 = ry + box_shape.min[1];
+    let z0 = rz + box_shape.min[2];
+    let x1 = rx + box_shape.max[0];
+    let y1 = ry + box_shape.max[1];
+    let z1 = rz + box_shape.max[2];
+    if (x1 - x0) <= 1e-4 || (y1 - y0) <= 1e-4 || (z1 - z0) <= 1e-4 {
+        return;
+    }
+    let dist_sq = quad_dist_sq_to_point([x0, y0, z0], [x1, y1, z1], cam_rel);
+    if !(box_shape.max[1] >= 1.0 - 1e-4 && adj_solid[0]) {
+        out.push(PrioritizedQuad {
+            dist_sq,
+            verts: [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
+        });
+    }
+    if !(box_shape.min[1] <= 1e-4 && adj_solid[1]) {
+        out.push(PrioritizedQuad {
+            dist_sq,
+            verts: [[x0, y0, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1]],
+        });
+    }
+    if !(box_shape.min[0] <= 1e-4 && adj_solid[2]) {
+        out.push(PrioritizedQuad {
+            dist_sq,
+            verts: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+        });
+    }
+    if !(box_shape.max[0] >= 1.0 - 1e-4 && adj_solid[3]) {
+        out.push(PrioritizedQuad {
+            dist_sq,
+            verts: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+        });
+    }
+    if !(box_shape.min[2] <= 1e-4 && adj_solid[4]) {
+        out.push(PrioritizedQuad {
+            dist_sq,
+            verts: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+        });
+    }
+    if !(box_shape.max[2] >= 1.0 - 1e-4 && adj_solid[5]) {
+        out.push(PrioritizedQuad {
+            dist_sq,
+            verts: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_occluder_vertices_from_volume(
+    scratch: &mut OccluderScratch,
+    caster_lut: &CasterLookup,
+    cam_block: IVec3,
+    sec_base: IVec3,
+    r_xz: i32,
+    r_y: i32,
+    max_quads: usize,
+    out_vertices: &mut Vec<[f32; 3]>,
+) {
+    out_vertices.clear();
+    if r_xz < 0 || r_y < 0 || max_quads == 0 {
+        return;
+    }
+    let pad = IVec3::new(r_xz + 1, r_y + 1, r_xz + 1);
+    let lo = cam_block - pad;
+    let inner_lo = cam_block - IVec3::new(r_xz, r_y, r_xz);
+    let width = (2 * r_xz + 3) as usize;
+    let height = (2 * r_y + 3) as usize;
+    let inner_w = (2 * r_xz + 1) as usize;
+    let inner_h = (2 * r_y + 1) as usize;
+    let stride_z = width;
+    let stride_y = width * width;
+    let expected_vol = height * stride_y;
+    if scratch.solid.len() < expected_vol
+        || scratch.occupied_rows.len() < height * width
+        || scratch.occupied_y.len() < height
+    {
+        return;
+    }
+
+    let rx0 = (inner_lo.x - sec_base.x) as f32;
+    let ry0 = (inner_lo.y - sec_base.y) as f32;
+    let rz0 = (inner_lo.z - sec_base.z) as f32;
+    let cam_rel = Vec3::new(
+        (cam_block.x - sec_base.x) as f32 + 0.5,
+        (cam_block.y - sec_base.y) as f32 + 0.5,
+        (cam_block.z - sec_base.z) as f32 + 0.5,
+    );
+
+    let solid = &scratch.solid;
+    let occupied_rows = &scratch.occupied_rows;
+    let occupied_y = &scratch.occupied_y;
+    let mask_a = &mut scratch.mask_a;
+    let mask_b = &mut scratch.mask_b;
+    let quads = &mut scratch.quads;
+    quads.clear();
+
+    // Pass 1: +Y and -Y horizontal faces greedy-merged in XZ per Y slice.
+    let xz_len = inner_w * inner_w;
+    mask_a.resize(xz_len, false);
+    mask_b.resize(xz_len, false);
+    mask_a.fill(false);
+    mask_b.fill(false);
+    for uy in 0..inner_h {
+        let gy = uy + 1;
+        if !occupied_y[gy] {
+            continue;
+        }
+        let mut any_py = false;
+        let mut any_ny = false;
+        for uz in 0..inner_w {
+            let gz = uz + 1;
+            if !occupied_rows[gy * width + gz] {
+                continue;
+            }
+            let row_base = (gy * width + gz) * width;
+            let mask_row = uz * inner_w;
+            for ux in 0..inner_w {
+                let gx = ux + 1;
+                let i = row_base + gx;
+                if !solid[i] {
+                    continue;
+                }
+                let above_solid = solid[i + stride_y];
+                let below_solid = solid[i - stride_y];
+                if !above_solid {
+                    // Keep the 1-block floor collar (including diagonal corners) at every wall base
+                    // to eliminate PCF bright-seam light leaks along wall-floor intersections.
+                    let flat_interior = below_solid
+                        && solid[i - 1]
+                        && solid[i + 1]
+                        && solid[i - stride_z]
+                        && solid[i + stride_z]
+                        && !has_adj_wall_above_idx(solid, i + stride_y, stride_z);
+                    if !flat_interior {
+                        mask_a[mask_row + ux] = true;
+                        any_py = true;
+                    }
+                }
+                if !below_solid {
+                    mask_b[mask_row + ux] = true;
+                    any_ny = true;
+                }
+            }
+        }
+        let ry = ry0 + uy as f32;
+        if any_py {
+            let yp = ry + 1.0;
+            greedy_merge_2d(mask_a, inner_w, inner_w, |u0, v0, u1, v1| {
+                let x0 = rx0 + u0 as f32;
+                let x1 = rx0 + u1 as f32;
+                let z0 = rz0 + v0 as f32;
+                let z1 = rz0 + v1 as f32;
+                quads.push(PrioritizedQuad {
+                    dist_sq: quad_dist_sq_to_point([x0, yp, z0], [x1, yp, z1], cam_rel),
+                    verts: [[x0, yp, z0], [x0, yp, z1], [x1, yp, z1], [x1, yp, z0]],
+                });
+            });
+        }
+        if any_ny {
+            greedy_merge_2d(mask_b, inner_w, inner_w, |u0, v0, u1, v1| {
+                let x0 = rx0 + u0 as f32;
+                let x1 = rx0 + u1 as f32;
+                let z0 = rz0 + v0 as f32;
+                let z1 = rz0 + v1 as f32;
+                quads.push(PrioritizedQuad {
+                    dist_sq: quad_dist_sq_to_point([x0, ry, z0], [x1, ry, z1], cam_rel),
+                    verts: [[x0, ry, z1], [x0, ry, z0], [x1, ry, z0], [x1, ry, z1]],
+                });
+            });
+        }
+    }
+
+    // Pass 2: -Z and +Z vertical faces greedy-merged in XY per Z slice.
+    let xy_len = inner_w * inner_h;
+    mask_a.resize(xy_len, false);
+    mask_b.resize(xy_len, false);
+    mask_a.fill(false);
+    mask_b.fill(false);
+    for uz in 0..inner_w {
+        let gz = uz + 1;
+        let mut any_nz = false;
+        let mut any_pz = false;
+        for uy in 0..inner_h {
+            let gy = uy + 1;
+            if !occupied_rows[gy * width + gz] {
+                continue;
+            }
+            let row_base = (gy * width + gz) * width;
+            let mask_row = uy * inner_w;
+            for ux in 0..inner_w {
+                let gx = ux + 1;
+                let i = row_base + gx;
+                if !solid[i] {
+                    continue;
+                }
+                if !solid[i - stride_z] {
+                    mask_a[mask_row + ux] = true;
+                    any_nz = true;
+                }
+                if !solid[i + stride_z] {
+                    mask_b[mask_row + ux] = true;
+                    any_pz = true;
+                }
+            }
+        }
+        let rz = rz0 + uz as f32;
+        if any_nz {
+            greedy_merge_2d(mask_a, inner_w, inner_h, |u0, v0, u1, v1| {
+                let x0 = rx0 + u0 as f32;
+                let x1 = rx0 + u1 as f32;
+                let y0 = ry0 + v0 as f32;
+                let y1 = ry0 + v1 as f32;
+                quads.push(PrioritizedQuad {
+                    dist_sq: quad_dist_sq_to_point([x0, y0, rz], [x1, y1, rz], cam_rel),
+                    verts: [[x1, y0, rz], [x0, y0, rz], [x0, y1, rz], [x1, y1, rz]],
+                });
+            });
+        }
+        if any_pz {
+            let zp = rz + 1.0;
+            greedy_merge_2d(mask_b, inner_w, inner_h, |u0, v0, u1, v1| {
+                let x0 = rx0 + u0 as f32;
+                let x1 = rx0 + u1 as f32;
+                let y0 = ry0 + v0 as f32;
+                let y1 = ry0 + v1 as f32;
+                quads.push(PrioritizedQuad {
+                    dist_sq: quad_dist_sq_to_point([x0, y0, zp], [x1, y1, zp], cam_rel),
+                    verts: [[x0, y0, zp], [x1, y0, zp], [x1, y1, zp], [x0, y1, zp]],
+                });
+            });
+        }
+    }
+
+    // Pass 3: -X and +X vertical faces greedy-merged in ZY per X slice.
+    mask_a.fill(false);
+    mask_b.fill(false);
+    for ux in 0..inner_w {
+        let gx = ux + 1;
+        let mut any_nx = false;
+        let mut any_px = false;
+        for uy in 0..inner_h {
+            let gy = uy + 1;
+            if !occupied_y[gy] {
+                continue;
+            }
+            let layer_base = gy * stride_y;
+            let mask_row = uy * inner_w;
+            for uz in 0..inner_w {
+                let gz = uz + 1;
+                if !occupied_rows[gy * width + gz] {
+                    continue;
+                }
+                let i = layer_base + gz * width + gx;
+                if !solid[i] {
+                    continue;
+                }
+                if !solid[i - 1] {
+                    mask_a[mask_row + uz] = true;
+                    any_nx = true;
+                }
+                if !solid[i + 1] {
+                    mask_b[mask_row + uz] = true;
+                    any_px = true;
+                }
+            }
+        }
+        let rx = rx0 + ux as f32;
+        if any_nx {
+            greedy_merge_2d(mask_a, inner_w, inner_h, |u0, v0, u1, v1| {
+                let z0 = rz0 + u0 as f32;
+                let z1 = rz0 + u1 as f32;
+                let y0 = ry0 + v0 as f32;
+                let y1 = ry0 + v1 as f32;
+                quads.push(PrioritizedQuad {
+                    dist_sq: quad_dist_sq_to_point([rx, y0, z0], [rx, y1, z1], cam_rel),
+                    verts: [[rx, y0, z0], [rx, y0, z1], [rx, y1, z1], [rx, y1, z0]],
+                });
+            });
+        }
+        if any_px {
+            let xp = rx + 1.0;
+            greedy_merge_2d(mask_b, inner_w, inner_h, |u0, v0, u1, v1| {
+                let z0 = rz0 + u0 as f32;
+                let z1 = rz0 + u1 as f32;
+                let y0 = ry0 + v0 as f32;
+                let y1 = ry0 + v1 as f32;
+                quads.push(PrioritizedQuad {
+                    dist_sq: quad_dist_sq_to_point([xp, y0, z0], [xp, y1, z1], cam_rel),
+                    verts: [[xp, y0, z1], [xp, y0, z0], [xp, y1, z0], [xp, y1, z1]],
+                });
+            });
+        }
+    }
+
+    // Pass 4: Non-solid partial occluders (slabs, stairs, walls/fences) via exact occlusion_shape AABBs.
+    for &(pos, id) in &scratch.partials {
+        let gx = pos.x - lo.x;
+        let gy = pos.y - lo.y;
+        let gz = pos.z - lo.z;
+        if gx <= 0
+            || gx + 1 >= width as i32
+            || gy <= 0
+            || gy + 1 >= height as i32
+            || gz <= 0
+            || gz + 1 >= width as i32
+        {
+            continue;
+        }
+        let i = (gy as usize * width + gz as usize) * width + gx as usize;
+        let adj_solid = [
+            solid[i + stride_y],
+            solid[i - stride_y],
+            solid[i - 1],
+            solid[i + 1],
+            solid[i - stride_z],
+            solid[i + stride_z],
+        ];
+        let rx = (pos.x - sec_base.x) as f32;
+        let ry = (pos.y - sec_base.y) as f32;
+        let rz = (pos.z - sec_base.z) as f32;
+        for &box_shape in caster_lut.partial_boxes(id) {
+            emit_partial_box_quads(quads, rx, ry, rz, box_shape, adj_solid, cam_rel);
+        }
+    }
+
+    // Pass 5: Camera-centered radial priority ensures nearby walls/plinths/slabs never truncate.
+    if quads.len() > max_quads {
+        quads.select_nth_unstable_by(max_quads, |a, b| a.dist_sq.total_cmp(&b.dist_sq));
+        quads.truncate(max_quads);
+    }
+    out_vertices.reserve(quads.len() * 6);
+    for q in quads.iter() {
+        let [a, b, c, d] = q.verts;
+        out_vertices.extend_from_slice(&[a, b, c, a, c, d]);
     }
 }
 
@@ -932,6 +1546,8 @@ fn rebuild_local_block_occluders(
         occluders.flight_ground = None;
         occluders.flight_offset = Vec3::ZERO;
     }
+    let occluders = &mut *occluders;
+    occluders.caster_lut.ensure(&blocks);
     occluders.focus_relative = focus;
     let (r_xz, r_y, step_y) = caster_radii(aerial);
     let cam_block = origin.section * 16 + IVec3::from_array(focus.floor().as_ivec3().to_array());
@@ -944,6 +1560,7 @@ fn rebuild_local_block_occluders(
         origin.section,
         &columns,
         &blocks,
+        &occluders.caster_lut,
         SkylineSpec {
             max_quads: MAX_SKYLINE_QUADS,
             columns_per_frame: SKYLINE_COLUMNS_PER_FRAME,
@@ -958,6 +1575,7 @@ fn rebuild_local_block_occluders(
             origin.section,
             &columns,
             &blocks,
+            &occluders.caster_lut,
             SkylineSpec {
                 max_quads: MAX_MACRO_QUADS,
                 columns_per_frame: MACRO_COLUMNS_PER_FRAME,
@@ -970,23 +1588,33 @@ fn rebuild_local_block_occluders(
         let d = (c - cam_block).abs();
         d.x >= 8 || d.z >= 8 || d.y >= step_y
     });
-    if !occluders.dirty && !moved_far && occluders.last_section.is_some() {
+    let now_s = time.elapsed_secs_f64();
+    if !occluders.should_rebuild(moved_far, now_s) {
         occluders.rebase(origin.section);
         return;
     }
 
-    occluders.vertices.clear();
-    // One padded occupancy volume per rebuild. Read contiguous rows from
-    // resident sections once instead of looking up six neighbours per face.
+    // One padded occupancy volume per rebuild using reused scratch buffers and BlockStateId LUT.
     let pad = IVec3::new(r_xz + 1, r_y + 1, r_xz + 1);
     let lo = cam_block - pad;
     let hi = cam_block + pad;
+    let inner_lo = cam_block - IVec3::new(r_xz, r_y, r_xz);
+    let inner_hi = cam_block + IVec3::new(r_xz, r_y, r_xz);
     let width = hi.x - lo.x + 1;
+    let height = hi.y - lo.y + 1;
     let index = |x, y, z| (((y - lo.y) * width + (z - lo.z)) * width + (x - lo.x)) as usize;
-    let mut solid = vec![false; index(hi.x, hi.y, hi.z) + 1];
-    // The tall aerial cache often covers many empty rows. Visit only rows
-    // containing casters, without changing the order or the padded neighbours.
-    let mut occupied_rows = vec![false; solid.len() / width as usize];
+    let vol_len = index(hi.x, hi.y, hi.z) + 1;
+    let row_len = (height * width) as usize;
+    let caster_lut = &occluders.caster_lut;
+    let scratch = &mut occluders.scratch;
+    scratch.solid.clear();
+    scratch.solid.resize(vol_len, false);
+    scratch.occupied_rows.clear();
+    scratch.occupied_rows.resize(row_len, false);
+    scratch.occupied_y.clear();
+    scratch.occupied_y.resize(height as usize, false);
+    scratch.partials.clear();
+
     for sz in (lo.z >> 4)..=(hi.z >> 4) {
         for sx in (lo.x >> 4)..=(hi.x >> 4) {
             let Some(col) = columns.get(ColumnPos::new(sx, sz)) else {
@@ -998,128 +1626,68 @@ fn rebuild_local_block_occluders(
                 let Some(section) = col.section(y >> 4) else {
                     continue;
                 };
+                let y_in_inner = y >= inner_lo.y && y <= inner_hi.y;
                 for z in lo.z.max(sz * 16)..=hi.z.min(sz * 16 + 15) {
+                    let z_in_inner = y_in_inner && z >= inner_lo.z && z <= inner_hi.z;
                     let src = LocalPos::new(x0 as u8, y as u8, z as u8).index();
                     let dst = index(x0, y, z);
                     let mut occupied = false;
-                    for (v, &id) in solid[dst..dst + count]
+                    for (dx, (v, &id)) in scratch.solid[dst..dst + count]
                         .iter_mut()
                         .zip(&section.blocks[src..src + count])
+                        .enumerate()
                     {
-                        let flags = blocks.state(id).flags;
-                        // Cutout leaf blocks are absent from IS_SOLID_RENDER.
-                        // Their exterior is sufficient for stable canopy shadows.
-                        *v = !flags.contains(BlockStateFlags::IS_AIR)
-                            && (flags.contains(BlockStateFlags::IS_SOLID_RENDER)
-                                || blocks
-                                    .owner(id)
-                                    .is_some_and(|b| b.identifier.as_str().ends_with("_leaves")));
-                        occupied |= *v;
+                        match caster_lut.get(id) {
+                            CasterKind::Solid | CasterKind::Leaves => {
+                                *v = true;
+                                occupied = true;
+                            }
+                            CasterKind::Partial => {
+                                *v = false;
+                                if z_in_inner {
+                                    let wx = x0 + dx as i32;
+                                    if wx >= inner_lo.x && wx <= inner_hi.x {
+                                        scratch.partials.push((IVec3::new(wx, y, z), id));
+                                    }
+                                }
+                            }
+                            CasterKind::None => {
+                                *v = false;
+                            }
+                        }
                     }
-                    if occupied && let Some(row) = occupied_rows.get_mut(dst / width as usize) {
-                        *row = true;
+                    if occupied {
+                        if let Some(row) = scratch.occupied_rows.get_mut(dst / width as usize) {
+                            *row = true;
+                        }
+                        if let Some(layer) = scratch.occupied_y.get_mut((y - lo.y) as usize) {
+                            *layer = true;
+                        }
                     }
                 }
             }
         }
     }
-    let is_solid = |x, y, z| solid[index(x, y, z)];
 
     let sec_base = origin.section * 16;
-    let mut quads = 0usize;
-
-    // Scan top-down so elevated roofs/walls are always captured first before hitting the quad cap.
-    'outer: for y in ((cam_block.y - r_y)..=(cam_block.y + r_y)).rev() {
-        for z in (cam_block.z - r_xz)..=(cam_block.z + r_xz) {
-            if occupied_rows.get(index(lo.x, y, z) / width as usize) == Some(&false) {
-                continue;
-            }
-            for x in (cam_block.x - r_xz)..=(cam_block.x + r_xz) {
-                if !is_solid(x, y, z) {
-                    continue;
-                }
-                // Skip interior flat floor blocks only when none of their 4 horizontal neighbors
-                // rises into a wall above — keeping the 1-block floor collar at every wall base
-                // eliminates PCF bright-seam light leaks along wall-floor intersections.
-                let above_solid = is_solid(x, y + 1, z);
-                let below_solid = is_solid(x, y - 1, z);
-                let nx = is_solid(x - 1, y, z);
-                let px = is_solid(x + 1, y, z);
-                let nz = is_solid(x, y, z - 1);
-                let pz = is_solid(x, y, z + 1);
-                let adj_wall_above = is_solid(x - 1, y + 1, z)
-                    || is_solid(x + 1, y + 1, z)
-                    || is_solid(x, y + 1, z - 1)
-                    || is_solid(x, y + 1, z + 1);
-                if nx && px && nz && pz && !above_solid && below_solid && !adj_wall_above {
-                    continue;
-                }
-                let rx = (x - sec_base.x) as f32;
-                let ry = (y - sec_base.y) as f32;
-                let rz = (z - sec_base.z) as f32;
-                let mut push_quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
-                    occluders.vertices.extend_from_slice(&[a, b, c, a, c, d]);
-                    quads += 1;
-                };
-                if !above_solid {
-                    push_quad(
-                        [rx, ry + 1.0, rz],
-                        [rx, ry + 1.0, rz + 1.0],
-                        [rx + 1.0, ry + 1.0, rz + 1.0],
-                        [rx + 1.0, ry + 1.0, rz],
-                    );
-                }
-                if !below_solid {
-                    push_quad(
-                        [rx, ry, rz + 1.0],
-                        [rx, ry, rz],
-                        [rx + 1.0, ry, rz],
-                        [rx + 1.0, ry, rz + 1.0],
-                    );
-                }
-                if !nx {
-                    push_quad(
-                        [rx, ry, rz],
-                        [rx, ry, rz + 1.0],
-                        [rx, ry + 1.0, rz + 1.0],
-                        [rx, ry + 1.0, rz],
-                    );
-                }
-                if !px {
-                    push_quad(
-                        [rx + 1.0, ry, rz + 1.0],
-                        [rx + 1.0, ry, rz],
-                        [rx + 1.0, ry + 1.0, rz],
-                        [rx + 1.0, ry + 1.0, rz + 1.0],
-                    );
-                }
-                if !nz {
-                    push_quad(
-                        [rx + 1.0, ry, rz],
-                        [rx, ry, rz],
-                        [rx, ry + 1.0, rz],
-                        [rx + 1.0, ry + 1.0, rz],
-                    );
-                }
-                if !pz {
-                    push_quad(
-                        [rx, ry, rz + 1.0],
-                        [rx + 1.0, ry, rz + 1.0],
-                        [rx + 1.0, ry + 1.0, rz + 1.0],
-                        [rx, ry + 1.0, rz + 1.0],
-                    );
-                }
-                if quads >= MAX_OCCLUDER_QUADS {
-                    break 'outer;
-                }
-            }
-        }
-    }
+    let out_vertices = Arc::make_mut(&mut occluders.vertices);
+    build_occluder_vertices_from_volume(
+        scratch,
+        caster_lut,
+        cam_block,
+        sec_base,
+        r_xz,
+        r_y,
+        MAX_OCCLUDER_QUADS,
+        out_vertices,
+    );
 
     occluders.last_center = Some(cam_block);
     occluders.last_section = Some(origin.section);
+    occluders.last_rebuild_s = Some(now_s);
     occluders.generation = occluders.generation.wrapping_add(1);
     occluders.dirty = false;
+    occluders.reblocked_dirty = false;
 }
 
 fn day_clock_ticks_24k(clock: ClockTime, overstep: f32) -> Option<f32> {
@@ -1531,9 +2099,8 @@ fn extract_shadow_state(main: Res<MainWorld>, mut extracted: ResMut<ExtractedSha
         if extracted.generation == occ.generation {
             return;
         }
-        extracted.occluder_verts = occ.vertices.clone();
+        extracted.occluder_update = Some(Arc::clone(&occ.vertices));
         extracted.generation = occ.generation;
-        extracted.occluders_updated = true;
     }
 }
 
@@ -1650,9 +2217,9 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 1,
-                slope_scale: 0.85,
-                clamp: 0.0012,
+                constant: 0,
+                slope_scale: 0.35,
+                clamp: 0.0004,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1695,9 +2262,9 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
-                constant: 1,
-                slope_scale: 0.85,
-                clamp: 0.0012,
+                constant: 0,
+                slope_scale: 0.35,
+                clamp: 0.0004,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -1875,7 +2442,7 @@ fn raster_shadow_atlas(
                 sun_angle = ?sky.as_deref().map(|s| s.uniform.angles[0]),
                 splits = ?atlas.uniforms.sun_splits,
                 far_params = ?atlas.uniforms.far_params,
-                local_verts = extracted.occluder_verts.len(),
+                local_verts = extracted.occluder_update.as_ref().map_or(atlas.block_vert_count, |v| v.len() as u32),
                 far_verts = extracted.skyline_update.as_ref().map_or(atlas.skyline_vert_count, |v| v.len() as u32),
                 macro_verts = extracted.macro_update.as_ref().map_or(atlas.macro_vert_count, |v| v.len() as u32),
                 first = ?extracted.skyline_update.as_ref().and_then(|v| v.first()),
@@ -1891,15 +2458,14 @@ fn raster_shadow_atlas(
         return;
     }
 
-    if extracted.occluders_updated {
-        let count = extracted.occluder_verts.len().min(MAX_OCCLUDER_QUADS * 6);
-        if let Some(slice) = extracted.occluder_verts.get(..count)
+    if let Some(vertices) = extracted.occluder_update.take() {
+        let count = vertices.len().min(MAX_OCCLUDER_QUADS * 6);
+        atlas.block_vert_count = count as u32;
+        if let Some(slice) = vertices.get(..count)
             && !slice.is_empty()
         {
             queue.write_buffer(&atlas.block_vb, 0, bytemuck::cast_slice(slice));
         }
-        atlas.block_vert_count = count as u32;
-        extracted.occluders_updated = false;
     }
     if let Some(vertices) = extracted.skyline_update.take() {
         let count = vertices.len().min(MAX_SKYLINE_QUADS * 6);
@@ -2255,18 +2821,18 @@ mod tests {
         let mut mesh = LocalShadowOccluders {
             last_section: Some(old),
             last_center: Some(IVec3::new(14, -48, 0)),
-            vertices: vec![[0., 15., 16.], [1., 16., 15.]],
+            vertices: Arc::new(vec![[0., 15., 16.], [1., 16., 15.]]),
             ..Default::default()
         };
-        let before = mesh.vertices.clone();
+        let before = (*mesh.vertices).clone();
         mesh.rebase(next);
-        assert_eq!(mesh.vertices, vec![[16., -1., 0.], [17., 0., -1.]]);
+        assert_eq!(*mesh.vertices, vec![[16., -1., 0.], [17., 0., -1.]]);
         assert_eq!(mesh.last_center, Some(IVec3::new(14, -48, 0)));
         assert_eq!(mesh.generation, 1);
         mesh.rebase(next);
         assert_eq!(mesh.generation, 1);
         mesh.rebase(old);
-        assert_eq!(mesh.vertices, before);
+        assert_eq!(*mesh.vertices, before);
         assert_eq!(mesh.generation, 2);
     }
 
@@ -2633,5 +3199,279 @@ mod tests {
                 assert!(separated, "tiles {i} ({a:?}) and {j} ({b:?}) overlap");
             }
         }
+    }
+
+    fn make_test_volume(
+        cam_block: IVec3,
+        r_xz: i32,
+        r_y: i32,
+        solids: &[IVec3],
+        partials: &[(IVec3, BlockStateId)],
+    ) -> OccluderScratch {
+        let pad = IVec3::new(r_xz + 1, r_y + 1, r_xz + 1);
+        let lo = cam_block - pad;
+        let width = (2 * r_xz + 3) as usize;
+        let height = (2 * r_y + 3) as usize;
+        let mut scratch = OccluderScratch {
+            solid: vec![false; height * width * width],
+            occupied_rows: vec![false; height * width],
+            occupied_y: vec![false; height],
+            partials: partials.to_vec(),
+            ..Default::default()
+        };
+        for &p in solids {
+            let gx = (p.x - lo.x) as usize;
+            let gy = (p.y - lo.y) as usize;
+            let gz = (p.z - lo.z) as usize;
+            scratch.solid[(gy * width + gz) * width + gx] = true;
+            scratch.occupied_rows[gy * width + gz] = true;
+            scratch.occupied_y[gy] = true;
+        }
+        scratch
+    }
+
+    #[test]
+    fn local_occluder_greedy_rle_reduces_flat_wall_quads_by_at_least_4x() {
+        let cam = IVec3::ZERO;
+        let mut wall = Vec::new();
+        // 12 wide × 8 tall × 1 thick flat wall at z = 3.
+        for y in 0..8 {
+            for x in -6..6 {
+                wall.push(IVec3::new(x, y, 3));
+            }
+        }
+        let unmerged_exposed_faces = 12 * 8 * 2 + 12 * 2 + 8 * 2; // 232 unit quads
+        let mut scratch = make_test_volume(cam, 10, 10, &wall, &[]);
+        let lut = CasterLookup::default();
+        let mut verts = Vec::new();
+        build_occluder_vertices_from_volume(
+            &mut scratch,
+            &lut,
+            cam,
+            IVec3::ZERO,
+            10,
+            10,
+            MAX_OCCLUDER_QUADS,
+            &mut verts,
+        );
+        let merged_quads = verts.len() / 6;
+        assert_eq!(merged_quads, 6, "solid 12x8x1 wall must merge into 6 box faces");
+        assert!(
+            merged_quads * 4 <= unmerged_exposed_faces,
+            "greedy merge must reduce quad count by >= 4x ({merged_quads} vs {unmerged_exposed_faces})"
+        );
+    }
+
+    #[test]
+    fn slab_occlusion_shape_emits_half_height_occluder_quads() {
+        let cam = IVec3::ZERO;
+        let slab_id = BlockStateId::checked(1, 2).unwrap();
+        let lut = CasterLookup {
+            blocks_ptr: 1,
+            state_count: 2,
+            by_state: vec![CasterKind::None, CasterKind::Partial],
+            partial_ranges: vec![(0, 0), (0, 1)],
+            partial_boxes: vec![PartialBox {
+                min: [0.0, 0.0, 0.0],
+                max: [1.0, 0.5, 1.0],
+            }],
+        };
+        let slab_pos = IVec3::new(2, 1, 2);
+        let mut scratch = make_test_volume(cam, 4, 4, &[], &[(slab_pos, slab_id)]);
+        let mut verts = Vec::new();
+        build_occluder_vertices_from_volume(
+            &mut scratch,
+            &lut,
+            cam,
+            IVec3::ZERO,
+            4,
+            4,
+            MAX_OCCLUDER_QUADS,
+            &mut verts,
+        );
+        assert_eq!(verts.len(), 6 * 6, "floating half-slab emits 6 faces");
+        let min_y = verts.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+        let max_y = verts.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!((min_y - 1.0).abs() < 1e-5, "slab bottom at y=1.0, got {min_y}");
+        assert!((max_y - 1.5).abs() < 1e-5, "slab top at y=1.5 (0..0.5), got {max_y}");
+        // Top cap at y = 1.5 must be present.
+        assert!(
+            verts.iter().filter(|v| (v[1] - 1.5).abs() < 1e-5).count() >= 6,
+            "slab must emit top cap at +0.5 Y"
+        );
+    }
+
+    #[test]
+    fn adj_wall_above_catches_cardinal_and_diagonal_corner_neighbors() {
+        // Every cardinal and diagonal offset at y + 1 must trigger `has_adj_wall_above`.
+        for (dx, dz) in [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ] {
+            assert!(
+                has_adj_wall_above(|x, y, z| x == dx && y == 1 && z == dz, 0, 0, 0),
+                "expected adj_wall_above for offset ({dx}, +1, {dz})"
+            );
+        }
+        assert!(!has_adj_wall_above(|_, _, _| false, 0, 0, 0));
+
+        // 5x5 solid floor (y = 0) with solid foundation underneath (y = -1) and one corner pillar at (1, 1, 1).
+        // Floor cell (0, 0, 0) touches the pillar ONLY diagonally at (+1, +1, +1), so its +Y plinth must be kept!
+        let cam = IVec3::ZERO;
+        let mut solids = Vec::new();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                solids.push(IVec3::new(x, -1, z));
+                solids.push(IVec3::new(x, 0, z));
+            }
+        }
+        solids.push(IVec3::new(1, 1, 1));
+        let mut scratch = make_test_volume(cam, 4, 4, &solids, &[]);
+        let lut = CasterLookup::default();
+        let mut verts = Vec::new();
+        build_occluder_vertices_from_volume(
+            &mut scratch,
+            &lut,
+            cam,
+            IVec3::ZERO,
+            4,
+            4,
+            MAX_OCCLUDER_QUADS,
+            &mut verts,
+        );
+        // Check that a +Y quad at y = 1.0 covers the diagonal plinth cell [0..1, 1.0, 0..1].
+        let covers_diag_plinth = verts.chunks_exact(6).any(|tri| {
+            tri.iter().all(|v| (v[1] - 1.0).abs() < 1e-5) && {
+                let x0 = tri.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+                let x1 = tri.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
+                let z0 = tri.iter().map(|v| v[2]).fold(f32::INFINITY, f32::min);
+                let z1 = tri.iter().map(|v| v[2]).fold(f32::NEG_INFINITY, f32::max);
+                x0 <= 0.01 && x1 >= 0.99 && z0 <= 0.01 && z1 >= 0.99
+            }
+        });
+        assert!(
+            covers_diag_plinth,
+            "diagonal corner plinth at (0, 0, 0) next to pillar (1, 1, 1) must emit +Y quad"
+        );
+    }
+
+    #[test]
+    fn near_camera_priority_keeps_near_walls_before_far_walls_under_quad_cap() {
+        let cam = IVec3::ZERO;
+        // One single block at x = 2 (6 quads, dist ~1.5) and one at x = 14 (6 quads, dist ~13.5).
+        let solids = [IVec3::new(2, 0, 0), IVec3::new(14, 0, 0)];
+        let mut scratch = make_test_volume(cam, 16, 4, &solids, &[]);
+        let lut = CasterLookup::default();
+        let mut verts = Vec::new();
+        build_occluder_vertices_from_volume(
+            &mut scratch,
+            &lut,
+            cam,
+            IVec3::ZERO,
+            16,
+            4,
+            6,
+            &mut verts,
+        );
+        assert_eq!(verts.len(), 6 * 6);
+        assert!(
+            verts.iter().all(|v| v[0] <= 3.01),
+            "quad cap must keep the near block at x=2..3 and drop the far block at x=14..15"
+        );
+    }
+
+    #[test]
+    fn reblocked_respects_180ms_cooldown_while_chunk_arrivals_rebuild_immediately() {
+        let mut app = App::new();
+        app.add_message::<ConnectionEnded>()
+            .add_message::<ColumnChange>()
+            .init_resource::<LocalShadowOccluders>()
+            .add_systems(Update, mark_occluders_dirty);
+
+        {
+            let mut occ = app.world_mut().resource_mut::<LocalShadowOccluders>();
+            occ.last_center = Some(IVec3::ZERO);
+            occ.last_section = Some(IVec3::ZERO);
+            occ.last_rebuild_s = Some(10.0);
+        }
+
+        // Reblocked inside local radius triggers throttled flag only.
+        app.world_mut().write_message(ColumnChange::Reblocked(
+            mcrs_voxel::BlockPos::new(4, 64, 4),
+            BlockStateId::AIR,
+        ));
+        app.update();
+
+        let occ = app.world().resource::<LocalShadowOccluders>();
+        assert!(!occ.dirty);
+        assert!(occ.reblocked_dirty);
+        assert!(!occ.should_rebuild(false, 10.050));
+        assert!(!occ.should_rebuild(false, 10.179));
+        assert!(occ.should_rebuild(false, 10.181));
+        assert!(occ.should_rebuild(false, 10.500));
+
+        // Chunk arrival sets immediate `dirty`, bypassing the 180 ms Reblocked cooldown.
+        app.world_mut().write_message(ColumnChange::Filled(
+            mcrs_voxel::SectionPos::new(0, 4, 0),
+        ));
+        app.update();
+        let occ = app.world().resource::<LocalShadowOccluders>();
+        assert!(occ.dirty);
+        assert!(occ.should_rebuild(false, 10.010));
+    }
+
+    #[test]
+    fn connection_ended_and_dimension_change_clear_local_shadow_occluders() {
+        let mut app = App::new();
+        app.add_message::<ConnectionEnded>()
+            .add_message::<ColumnChange>()
+            .init_resource::<LocalShadowOccluders>()
+            .add_systems(Update, mark_occluders_dirty);
+
+        {
+            let mut occ = app.world_mut().resource_mut::<LocalShadowOccluders>();
+            occ.last_center = Some(IVec3::new(10, 64, 10));
+            occ.last_section = Some(IVec3::new(0, 4, 0));
+            occ.last_rebuild_s = Some(5.0);
+            occ.dirty = true;
+            occ.reblocked_dirty = true;
+            occ.vertices = Arc::new(vec![[1.0, 2.0, 3.0]; 6]);
+            occ.skyline.vertices = Arc::new(vec![[4.0, 5.0, 6.0]; 6]);
+            occ.macro_skyline.vertices = Arc::new(vec![[7.0, 8.0, 9.0]; 6]);
+        }
+
+        let gen_before = app.world().resource::<LocalShadowOccluders>().generation;
+        app.world_mut().write_message(ConnectionEnded {
+            reason: mcrs_minecraft_network::client::ConnectionEnd::Left,
+        });
+        app.update();
+
+        let mut occ = app.world_mut().resource_mut::<LocalShadowOccluders>();
+        assert!(occ.vertices.is_empty());
+        assert!(occ.skyline.vertices.is_empty());
+        assert!(occ.macro_skyline.vertices.is_empty());
+        assert!(occ.last_center.is_none());
+        assert!(occ.last_section.is_none());
+        assert!(occ.last_rebuild_s.is_none());
+        assert!(!occ.dirty && !occ.reblocked_dirty);
+        assert_eq!(occ.generation, gen_before.wrapping_add(1));
+
+        // Dimension switch also wipes cached geometry cleanly.
+        assert!(!occ.sync_dimension(Some("minecraft:overworld")));
+        occ.vertices = Arc::new(vec![[1.0, 2.0, 3.0]; 6]);
+        occ.last_center = Some(IVec3::ZERO);
+        let gen_dim = occ.generation;
+        assert!(!occ.sync_dimension(Some("minecraft:overworld")));
+        assert_eq!(occ.vertices.len(), 6);
+        assert!(occ.sync_dimension(Some("minecraft:the_nether")));
+        assert!(occ.vertices.is_empty());
+        assert!(occ.last_center.is_none());
+        assert_eq!(occ.generation, gen_dim.wrapping_add(1));
     }
 }

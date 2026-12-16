@@ -621,7 +621,7 @@ mod tests {
                         for (idx, side) in [(7, 1.), (10, -1.)] {
                             let at = body[idx].w_axis.truncate();
                             assert!(
-                                at.abs_diff_eq(edge + Vec3::X * (side * 0.28), 0.003),
+                                at.abs_diff_eq(edge + Vec3::new(side * 0.28, 0.115, 0.), 0.003),
                                 "{action} {progress} {at:?}"
                             );
                             assert!(body[idx].y_axis.y > 0.999);

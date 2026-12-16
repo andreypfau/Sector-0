@@ -67,6 +67,61 @@ fn headgear_hidden(destroyed_mask: u8, mutilation_mask: u16) -> bool {
         || (destroyed_mask & 0x01) != 0
 }
 
+fn gear_flap_bones(
+    mesh: &crate::geo_mesh::BakedGeoMesh,
+    slot_idx: usize,
+    gear_flags: u8,
+) -> Vec<Mat4> {
+    use sector0_protocol::messages::{
+        GEAR_FLAG_BACK_FLAP_OPEN, GEAR_FLAG_BACKPACK_OPEN, GEAR_FLAG_FRONT_FLAP_OPEN,
+    };
+    let front_open = slot_idx == 1 && (gear_flags & GEAR_FLAG_FRONT_FLAP_OPEN) != 0;
+    let back_open = slot_idx == 1 && (gear_flags & GEAR_FLAG_BACK_FLAP_OPEN) != 0;
+    let top_open = slot_idx == 2 && (gear_flags & GEAR_FLAG_BACKPACK_OPEN) != 0;
+    if !front_open && !back_open && !top_open {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(mesh.bones.len());
+    for bone in &mesh.bones {
+        let angle_rad = match bone.name.as_str() {
+            "flap_front" if front_open => 112.0_f32.to_radians(),
+            "flap_back" if back_open => -112.0_f32.to_radians(),
+            "flap_top" if top_open => -105.0_f32.to_radians(),
+            _ => 0.0,
+        };
+        if angle_rad.abs() > 1e-4 {
+            let pivot = bone.pivot_m;
+            let rot = Quat::from_rotation_x(angle_rad);
+            out.push(
+                Mat4::from_translation(pivot)
+                    * Mat4::from_quat(rot)
+                    * Mat4::from_translation(-pivot),
+            );
+        } else {
+            out.push(Mat4::IDENTITY);
+        }
+    }
+    out
+}
+
+fn solve_unarmed_body(
+    pose: peer::Pose,
+    slim: bool,
+    view: local::View,
+    vest: bool,
+) -> avatar::Palette {
+    if matches!(view, local::View::First { .. }) && (pose.ledge.is_some() || pose.roll.is_some()) {
+        sector0_medical::body_pose::locomotion::eye_motion(
+            pose::base_motion(pose, slim),
+            pose.roll.map(crate::infantry::roll::Roll::turn),
+            pose.palm_side,
+            vest,
+        )
+    } else {
+        pose::unarmed(pose, slim)
+    }
+}
+
 impl PeerDraw {
     pub fn preload(
         &self,
@@ -140,6 +195,7 @@ impl PeerDraw {
         &self,
         reg: &GpuGeoRegistry,
         section: [i32; 3],
+        gear_flags: u8,
         instances: &mut Vec<GeoInstanceGpu>,
         matrices: &mut Vec<[[f32; 4]; 4]>,
         batches: &mut Vec<GeoDrawBatch>,
@@ -308,7 +364,15 @@ impl PeerDraw {
                             push(key, id, root * display.root, &bones);
                         }
                     } else if !key.is_empty() {
-                        push(key, id, root * anchor, &[]);
+                        let bones = if gear_flags != 0
+                            && (idx == 1 || idx == 2)
+                            && let Some(asset) = reg.assets.get(key).and_then(Option::as_ref)
+                        {
+                            gear_flap_bones(&asset.baked, idx, gear_flags)
+                        } else {
+                            Vec::new()
+                        };
+                        push(key, id, root * anchor, &bones);
                     }
                 }
             }
@@ -367,19 +431,8 @@ impl PeerDraw {
             return None;
         }
         if self.weapon.is_empty() {
-            let body = if matches!(view, local::View::First { arms: true })
-                && (self.pose.ledge.is_some() || self.pose.roll.is_some())
-            {
-                let vest = self.local.as_ref().is_some_and(|l| !l.gear[1].is_empty());
-                sector0_medical::body_pose::locomotion::eye_motion(
-                    pose::base_motion(self.pose, self.skin.slim),
-                    self.pose.roll.map(crate::infantry::roll::Roll::turn),
-                    self.pose.palm_side,
-                    vest,
-                )
-            } else {
-                pose::unarmed(self.pose, self.skin.slim)
-            };
+            let vest = self.local.as_ref().is_some_and(|l| !l.gear[1].is_empty());
+            let body = solve_unarmed_body(self.pose, self.skin.slim, view, vest);
             equipment(&body, None);
             push(
                 &self.skin.key,
@@ -568,5 +621,58 @@ mod tests {
             set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_CRUSHED)
         ));
         assert!(headgear_hidden(0x01, 0));
+    }
+
+    #[test]
+    fn gear_flap_bones_open_vest_and_backpack_flaps_on_gear_flags() {
+        use sector0_protocol::messages::{
+            GEAR_FLAG_BACK_FLAP_OPEN, GEAR_FLAG_BACKPACK_OPEN, GEAR_FLAG_FRONT_FLAP_OPEN,
+        };
+        let root = crate::vehicle::catalog::default_assets_root();
+        let load_gear = |id: &str| {
+            let path = root.join("gear").join(id).join(format!("{id}.geo.json"));
+            let raw = std::fs::read_to_string(&path).expect("read gear geo");
+            let model = sector0_data::geo::parse_geo_json(&raw).expect("parse gear geo");
+            crate::geo_mesh::bake_geo_model(&model, super::super::GEAR_UPM)
+        };
+
+        let vest = load_gear("vest_6b45");
+        assert!(gear_flap_bones(&vest, 1, 0).is_empty());
+        let front_idx = *vest.bone_by_name.get("flap_front").expect("flap_front");
+        let back_idx = *vest.bone_by_name.get("flap_back").expect("flap_back");
+
+        let front_mats = gear_flap_bones(&vest, 1, GEAR_FLAG_FRONT_FLAP_OPEN);
+        assert_ne!(front_mats[front_idx], Mat4::IDENTITY);
+        assert_eq!(front_mats[back_idx], Mat4::IDENTITY);
+
+        let back_mats = gear_flap_bones(&vest, 1, GEAR_FLAG_BACK_FLAP_OPEN);
+        assert_eq!(back_mats[front_idx], Mat4::IDENTITY);
+        assert_ne!(back_mats[back_idx], Mat4::IDENTITY);
+
+        let pack = load_gear("backpack_assault_small");
+        let top_idx = *pack.bone_by_name.get("flap_top").expect("flap_top");
+        assert!(gear_flap_bones(&pack, 2, 0).is_empty());
+        let pack_mats = gear_flap_bones(&pack, 2, GEAR_FLAG_BACKPACK_OPEN);
+        assert_ne!(pack_mats[top_idx], Mat4::IDENTITY);
+        // Vest flags must not open backpack lid.
+        assert!(gear_flap_bones(&pack, 2, GEAR_FLAG_FRONT_FLAP_OPEN).is_empty());
+    }
+
+    #[test]
+    fn first_person_roll_and_parkour_use_eye_motion_for_both_armed_and_unarmed_views() {
+        let mut roll = crate::infantry::roll::Roll::from_input(Vec3::NEG_Z, 0.0, 1.0, false);
+        roll.elapsed = crate::infantry::roll::Roll::DURATION * 0.45;
+        let pose = peer::Pose {
+            roll: Some(roll),
+            ..Default::default()
+        };
+        let unarmed_1p = solve_unarmed_body(pose, false, local::View::First { arms: true }, false);
+        let armed_1p = solve_unarmed_body(pose, false, local::View::First { arms: false }, false);
+        let world_3p = solve_unarmed_body(pose, false, local::View::World, false);
+        assert_eq!(
+            armed_1p, unarmed_1p,
+            "armed 1P roll body must align with eye_motion chest-tucked roll pose"
+        );
+        assert_ne!(world_3p, unarmed_1p);
     }
 }

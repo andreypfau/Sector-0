@@ -27,7 +27,7 @@ impl HotbarSlotVisual {
         }
     }
 
-    pub(super) fn quantity(&self) -> Option<i32> {
+    pub(crate) fn quantity(&self) -> Option<i32> {
         self.mag_rounds
             .or_else(|| self.med_charges.filter(|n| *n > 1))
             .or_else(|| (self.count > 1).then_some(i32::from(self.count)))
@@ -188,8 +188,9 @@ impl FootHud {
     }
 }
 
-/// Compact interactive 9-slot hotbar dock kept visible at the bottom of `Backpack` (`B`),
-/// `PlateCarrier` (`G`), and Medical Inspect (`` ` ``) modals without showing compass/XYZ/vitals.
+/// Compact interactive 9-slot hotbar dock kept visible at the bottom of `PlateCarrier` (`G`)
+/// and Medical Inspect (`` ` ``) modals without showing compass/XYZ/vitals.
+/// Disabled for `Backpack` (`B`), which renders the full 36-slot inventory inline.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ModalHotbarDock {
     pub gui_scale: u32,
@@ -203,11 +204,8 @@ impl ModalHotbarDock {
         position: [f64; 3],
     ) -> Option<Self> {
         let t = &st.tactical;
-        let dock_modal = st.infantry_med_inspect_open
-            || matches!(
-                t.gear_panel,
-                GearPanelKind::Backpack | GearPanelKind::PlateCarrier
-            );
+        let dock_modal =
+            st.infantry_med_inspect_open || t.gear_panel == GearPanelKind::PlateCarrier;
         if !dock_modal
             || st.is_spectator
             || main
@@ -298,7 +296,7 @@ pub(crate) fn modal_hotbar_slot_rects(w: f32, h: f32, gui_scale: u32) -> [UiRect
     std::array::from_fn(|i| UiRect::new(x0 + i as f32 * (cell + gap), y0, cell, cell))
 }
 
-/// Draws the frosted-glass 9-slot interactive hotbar dock at the bottom of `B`/`G`/`` ` `` modals.
+/// Draws the frosted-glass 9-slot interactive hotbar dock at the bottom of `G`/`` ` `` modals.
 pub(super) fn draw_modal_hotbar_dock(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) {
     let gui_scale = st.modal_hotbar.as_ref().map_or(1, |m| m.gui_scale);
     let unit = (h / 720.0).min(w / 960.0).clamp(0.65, 2.5);
@@ -817,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn modal_hotbar_dock_stays_live_for_backpack_plate_carrier_and_med_inspect() {
+    fn modal_hotbar_dock_suppressed_for_backpack_and_live_for_plate_carrier_and_med_inspect() {
         let world = World::new();
         let mut st = ExtractedHudState::default();
         let sample_icon = crate::item_pack::ICONS.first().map_or("ak12", |(id, _)| *id);
@@ -831,7 +829,7 @@ mod tests {
         assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_none());
 
         st.tactical.gear_panel = GearPanelKind::Backpack;
-        assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_some());
+        assert!(ModalHotbarDock::extract(&world, &mut st, [0.; 3]).is_none());
         assert!(st.hotbar_slots[0].is_some());
 
         st.tactical.gear_panel = GearPanelKind::PlateCarrier;

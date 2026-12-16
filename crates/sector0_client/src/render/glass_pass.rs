@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
@@ -14,7 +15,7 @@ use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
-use mcrs_voxel::{BlockPos, BlockStateId, ColumnPos};
+use mcrs_voxel::{BlockPos, BlockStateId, ColumnPos, LocalPos};
 
 use crate::audio::SpatialSound;
 use crate::render::atmosphere::Sector0AtmosphereState;
@@ -50,7 +51,7 @@ pub(crate) struct PendingGlassSound {
     pub rate: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GlassStyle {
     pub rgb: [f32; 3],
     pub alpha: f32,
@@ -59,7 +60,7 @@ pub(crate) struct GlassStyle {
     pub is_pane: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CachedGlassQuad {
     corners: [[f32; 3]; 4],
     normal: [f32; 3],
@@ -92,6 +93,50 @@ struct GlassUniforms {
     sky_color: [f32; 4],
 }
 
+#[derive(Default)]
+struct GlassStateLut {
+    blocks_ptr: usize,
+    state_count: usize,
+    styles: Vec<Option<GlassStyle>>,
+    solid_render: Vec<bool>,
+}
+
+impl GlassStateLut {
+    fn ensure(&mut self, blocks: &Blocks) {
+        let ptr = Arc::as_ptr(&blocks.0) as usize;
+        let count = blocks.0.state_count();
+        if self.blocks_ptr == ptr && self.state_count == count {
+            return;
+        }
+        self.styles.clear();
+        self.solid_render.clear();
+        self.styles.reserve(count);
+        self.solid_render.reserve(count);
+        for id in blocks.0.states() {
+            self.styles.push(classify_glass_state(blocks, id));
+            self.solid_render.push(
+                blocks
+                    .0
+                    .state(id)
+                    .flags
+                    .contains(BlockStateFlags::IS_SOLID_RENDER),
+            );
+        }
+        self.blocks_ptr = ptr;
+        self.state_count = count;
+    }
+
+    #[inline]
+    fn style(&self, id: BlockStateId) -> Option<GlassStyle> {
+        self.styles.get(id.index()).copied().flatten()
+    }
+
+    #[inline]
+    fn is_solid_render(&self, id: BlockStateId) -> bool {
+        self.solid_render.get(id.index()).copied().unwrap_or(false)
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct GlassColumnCache {
     by_column: HashMap<ColumnPos, Vec<CachedGlassQuad>>,
@@ -105,9 +150,54 @@ pub struct GlassColumnCache {
     burst_window_s: f32,
     burst_pane_count: u32,
     shatter_seq: u32,
+    revision: u64,
+    state_lut: GlassStateLut,
 }
 
 impl GlassColumnCache {
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn set_column_quads(&mut self, col_pos: ColumnPos, col_quads: Vec<CachedGlassQuad>) -> bool {
+        let changed = if col_quads.is_empty() {
+            self.by_column.remove(&col_pos).is_some()
+        } else if self.by_column.get(&col_pos) == Some(&col_quads) {
+            false
+        } else {
+            self.by_column.insert(col_pos, col_quads);
+            true
+        };
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn remove_column_quads(&mut self, col_pos: &ColumnPos) -> bool {
+        let changed = self.by_column.remove(col_pos).is_some();
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn clear_all(&mut self) {
+        let had_quads = !self.by_column.is_empty();
+        self.by_column.clear();
+        self.glass_blocks.clear();
+        self.by_col_positions.clear();
+        self.dirty_columns.clear();
+        self.recent_glass_impulses.clear();
+        self.cracked_blocks.clear();
+        self.pending_glass_sounds.clear();
+        self.burst_window_s = 0.0;
+        self.burst_pane_count = 0;
+        if had_quads {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
     /// Records a directional ballistic impulse on a glass block, pruning entries older than `0.6 s`.
     pub fn record_glass_impulse(
         &mut self,
@@ -229,6 +319,9 @@ pub(crate) struct ExtractedGlass {
     config: Sector0RenderConfig,
     quads: Vec<CachedGlassQuad>,
     rain_level: f32,
+    cache_revision: u64,
+    extracted_cam_chunk: Option<(i32, i32, i32)>,
+    mesh_revision: u64,
 }
 
 #[derive(Resource)]
@@ -512,16 +605,11 @@ fn track_dirty_glass_and_shatter(
     tick_pending_glass_sounds(&mut cache.pending_glass_sounds, dt);
     cache.prune_stale_impulses(now_s);
 
-    if ended.read().next().is_some() {
-        cache.by_column.clear();
-        cache.glass_blocks.clear();
-        cache.by_col_positions.clear();
-        cache.dirty_columns.clear();
-        cache.recent_glass_impulses.clear();
-        cache.cracked_blocks.clear();
-        cache.pending_glass_sounds.clear();
-        cache.burst_window_s = 0.0;
-        cache.burst_pane_count = 0;
+    if ended.read().count() > 0 {
+        cache.clear_all();
+    }
+    if let Some(b) = blocks.as_deref() {
+        cache.state_lut.ensure(b);
     }
     for ev in changes.read() {
         match ev {
@@ -536,7 +624,7 @@ fn track_dirty_glass_and_shatter(
                 }
             }
             ColumnChange::Departed(col, _) => {
-                cache.by_column.remove(col);
+                cache.remove_column_quads(col);
                 cache.dirty_columns.remove(col);
                 if let Some(positions) = cache.by_col_positions.remove(col) {
                     for p in positions {
@@ -575,10 +663,7 @@ fn track_dirty_glass_and_shatter(
                             );
                         }
                     }
-                } else if blocks
-                    .as_deref()
-                    .is_some_and(|b| classify_glass_state(b, *new_state).is_none())
-                {
+                } else if blocks.is_some() && cache.state_lut.style(*new_state).is_none() {
                     cache.cracked_blocks.remove(pos);
                 }
             }
@@ -679,6 +764,8 @@ fn rebuild_dirty_glass_columns(
     if cache.dirty_columns.is_empty() {
         return;
     }
+    let cache = &mut *cache;
+    cache.state_lut.ensure(&blocks);
     let dirty = std::mem::take(&mut cache.dirty_columns);
     const DIRS: [(i32, i32, i32); 6] = [
         (0, 1, 0),
@@ -696,7 +783,7 @@ fn rebuild_dirty_glass_columns(
             }
         }
         let Some(col) = columns.get(col_pos) else {
-            cache.by_column.remove(&col_pos);
+            cache.remove_column_quads(&col_pos);
             continue;
         };
         let mut col_quads = Vec::new();
@@ -708,26 +795,35 @@ fn rebuild_dirty_glass_columns(
             let Some(sec) = sec_opt else {
                 continue;
             };
-            let has_glass = sec
-                .states
-                .iter()
-                .any(|&id| classify_glass_state(&blocks, id).is_some());
+            let lut = &cache.state_lut;
+            let has_glass = sec.states.iter().any(|&id| lut.style(id).is_some());
             if !has_glass {
                 continue;
             }
+            let nb_state = |lx: i32, ly: i32, lz: i32, dx: i32, dy: i32, dz: i32| {
+                let nx = lx + dx;
+                let ny = ly + dy;
+                let nz = lz + dz;
+                if (0..16).contains(&nx) && (0..16).contains(&ny) && (0..16).contains(&nz) {
+                    Some(sec.blocks[LocalPos::new(nx as u8, ny as u8, nz as u8).index()])
+                } else {
+                    columns
+                        .block(BlockPos::new(base_x + nx, sy * 16 + ny, base_z + nz))
+                        .ok()
+                }
+            };
             for ly in 0..16i32 {
                 let wy = sy * 16 + ly;
                 for lz in 0..16i32 {
                     let wz = base_z + lz;
+                    let row_idx = LocalPos::new(0, ly as u8, lz as u8).index();
                     for lx in 0..16i32 {
+                        let state_id = sec.blocks[row_idx + lx as usize];
+                        let Some(style) = lut.style(state_id) else {
+                            continue;
+                        };
                         let wx = base_x + lx;
                         let bp = BlockPos::new(wx, wy, wz);
-                        let Ok(state_id) = columns.block(bp) else {
-                            continue;
-                        };
-                        let Some(style) = classify_glass_state(&blocks, state_id) else {
-                            continue;
-                        };
                         if style.kind != 3 {
                             cache.glass_blocks.insert(bp, style.rgb);
                             col_glass_positions.push(bp);
@@ -752,14 +848,11 @@ fn rebuild_dirty_glass_columns(
                             let shapes = blocks.0.shape(blocks.0.state(state_id).selection_shape);
                             let mut cull = [false; 6];
                             for (fi, (dx, dy, dz)) in DIRS.into_iter().enumerate() {
-                                if let Ok(nb) = columns.block(BlockPos::new(wx + dx, wy + dy, wz + dz))
+                                if let Some(nb) = nb_state(lx, ly, lz, dx, dy, dz)
+                                    && (lut.style(nb).is_some_and(|s| s.is_pane)
+                                        || lut.is_solid_render(nb))
                                 {
-                                    let nb_flags = blocks.0.state(nb).flags;
-                                    if classify_glass_state(&blocks, nb).is_some_and(|s| s.is_pane)
-                                        || nb_flags.contains(BlockStateFlags::IS_SOLID_RENDER)
-                                    {
-                                        cull[fi] = true;
-                                    }
+                                    cull[fi] = true;
                                 }
                             }
                             for aabb in shapes {
@@ -780,15 +873,11 @@ fn rebuild_dirty_glass_columns(
                         } else {
                             let mut cull = [false; 6];
                             for (fi, (dx, dy, dz)) in DIRS.into_iter().enumerate() {
-                                if let Ok(nb) = columns.block(BlockPos::new(wx + dx, wy + dy, wz + dz))
+                                if let Some(nb) = nb_state(lx, ly, lz, dx, dy, dz)
+                                    && (nb == state_id
+                                        || (lut.is_solid_render(nb) && lut.style(nb).is_none()))
                                 {
-                                    let nb_flags = blocks.0.state(nb).flags;
-                                    if nb == state_id
-                                        || (nb_flags.contains(BlockStateFlags::IS_SOLID_RENDER)
-                                            && classify_glass_state(&blocks, nb).is_none())
-                                    {
-                                        cull[fi] = true;
-                                    }
+                                    cull[fi] = true;
                                 }
                             }
                             emit_box_faces(
@@ -813,16 +902,11 @@ fn rebuild_dirty_glass_columns(
         if !col_glass_positions.is_empty() {
             cache.by_col_positions.insert(col_pos, col_glass_positions);
         }
-        if col_quads.is_empty() {
-            cache.by_column.remove(&col_pos);
-        } else {
-            cache.by_column.insert(col_pos, col_quads);
-        }
+        cache.set_column_quads(col_pos, col_quads);
     }
 }
 
 fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
-    extracted.quads.clear();
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -833,9 +917,19 @@ fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
     if !plan.use_hdr_pipeline
         || (!plan.disable_mcrs_translucent && !extracted.config.optics.is_active())
     {
+        if !extracted.quads.is_empty() {
+            extracted.quads.clear();
+            extracted.extracted_cam_chunk = None;
+            extracted.mesh_revision = extracted.mesh_revision.wrapping_add(1);
+        }
         return;
     }
     let Some(cache) = main.get_resource::<GlassColumnCache>() else {
+        if !extracted.quads.is_empty() {
+            extracted.quads.clear();
+            extracted.extracted_cam_chunk = None;
+            extracted.mesh_revision = extracted.mesh_revision.wrapping_add(1);
+        }
         return;
     };
     let cam_sec = main
@@ -845,6 +939,12 @@ fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
         crate::render::config::Sector0ShaderPreset::High => 16,
         _ => 12,
     };
+    let window = (cam_sec.x, cam_sec.z, max_chunk_dist);
+    let rev = cache.revision();
+    if extracted.extracted_cam_chunk == Some(window) && extracted.cache_revision == rev {
+        return;
+    }
+    extracted.quads.clear();
     for (col, quads) in &cache.by_column {
         if (col.x - cam_sec.x).abs() <= max_chunk_dist
             && (col.z - cam_sec.z).abs() <= max_chunk_dist
@@ -852,6 +952,9 @@ fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
             extracted.quads.extend_from_slice(quads);
         }
     }
+    extracted.extracted_cam_chunk = Some(window);
+    extracted.cache_revision = rev;
+    extracted.mesh_revision = extracted.mesh_revision.wrapping_add(1);
 }
 
 fn create_glass_pipeline(device: &wgpu::Device) -> GlassGpuPipeline {
@@ -986,7 +1089,7 @@ pub(crate) fn run_glass_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<GlassGpuPipeline>>,
-    mut last_upload: Local<Option<(IVec3, usize, u64, u32)>>,
+    mut last_upload: Local<Option<(IVec3, u64, u32)>>,
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
@@ -1009,24 +1112,9 @@ pub(crate) fn run_glass_pass(
     let by = sec_base.y as f32;
     let bz = sec_base.z as f32;
 
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for q in &extracted.quads {
-        for v in [
-            q.corners[0][0].to_bits(),
-            q.corners[0][1].to_bits(),
-            q.corners[0][2].to_bits(),
-            u32::from(q.kind),
-            q.crack_code,
-        ] {
-            h ^= u64::from(v);
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-    }
-
-    let vert_count = if let Some((prev_sec, prev_len, prev_h, prev_verts)) = *last_upload
+    let vert_count = if let Some((prev_sec, prev_rev, prev_verts)) = *last_upload
         && prev_sec == frame_view.camera_section
-        && prev_len == extracted.quads.len()
-        && prev_h == h
+        && prev_rev == extracted.mesh_revision
     {
         prev_verts
     } else {
@@ -1062,7 +1150,7 @@ pub(crate) fn run_glass_pass(
         }
         queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
         let count = verts.len() as u32;
-        *last_upload = Some((frame_view.camera_section, extracted.quads.len(), h, count));
+        *last_upload = Some((frame_view.camera_section, extracted.mesh_revision, count));
         count
     };
     if vert_count == 0 {
@@ -1309,5 +1397,53 @@ mod tests {
         assert!(queue.is_empty());
         assert_eq!(emitted.len(), total);
         assert!(emitted.iter().all(|s| s.clip == GLASS_IMPACT_CLIP && s.npc_fall.is_none()));
+    }
+
+    #[test]
+    fn glass_cache_revision_advances_only_on_actual_mesh_change() {
+        let mut cache = GlassColumnCache::default();
+        let col = ColumnPos::new(2, -1);
+        assert_eq!(cache.revision(), 0);
+
+        // No-op operations on an empty column must not bump revision.
+        assert!(!cache.set_column_quads(col, Vec::new()));
+        assert!(!cache.remove_column_quads(&col));
+        cache.clear_all();
+        assert_eq!(cache.revision(), 0);
+
+        let quad = CachedGlassQuad {
+            corners: [
+                [0.0, 64.0, 0.0],
+                [1.0, 64.0, 0.0],
+                [1.0, 65.0, 0.0],
+                [0.0, 65.0, 0.0],
+            ],
+            normal: [0.0, 0.0, 1.0],
+            uvs: [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            rgb: [0.76, 0.87, 0.94],
+            alpha: 0.20,
+            sky_01: 1.0,
+            block_01: 0.0,
+            kind: 0,
+            is_pane: false,
+            crack_code: 0,
+        };
+
+        // Inserting new quads advances revision; re-inserting identical quads does not.
+        assert!(cache.set_column_quads(col, vec![quad]));
+        assert_eq!(cache.revision(), 1);
+        assert!(!cache.set_column_quads(col, vec![quad]));
+        assert_eq!(cache.revision(), 1);
+
+        // Modifying crack code or clearing advances revision monotonically.
+        let mut cracked = quad;
+        cracked.crack_code = 0x81;
+        assert!(cache.set_column_quads(col, vec![cracked]));
+        assert_eq!(cache.revision(), 2);
+        cache.clear_all();
+        assert_eq!(cache.revision(), 3);
+        // Second clear on already-empty cache does not bump revision.
+        cache.clear_all();
+        assert_eq!(cache.revision(), 3);
     }
 }

@@ -49,6 +49,10 @@ pub(crate) struct Body {
 }
 
 impl Body {
+    pub(super) fn active_id(&self) -> Option<u32> {
+        self.active
+    }
+
     // The local host has a sentinel entity ID. Capture the previous frame
     // before animate clears the active pose on the first frame of death.
     pub(super) fn fall_pose(&self, id: u32) -> Option<(Pose, f32, Skin)> {
@@ -383,7 +387,8 @@ pub(super) fn animate(
     p.roll = inf.roll;
     let vm = inf.viewmodel_pose;
     p.ads = vm.ads_t;
-    p.lower = (1. - inf.draw_elapsed_s / 0.70).clamp(0., 1.).powi(3);
+    let draw_ready_s = weapon_draw_ready_s(&catalog, held.map(|w| w.weapon_id.as_str()));
+    p.lower = (1. - inf.draw_elapsed_s / draw_ready_s).clamp(0., 1.).powi(3);
     p.kick = (vm.bolt_kick_m / 0.09).clamp(0., 1.);
     p.bolt_cycle_t = if let Some(t) = inf.bolt_cycle_elapsed_s
         && let Some(w) = held
@@ -488,6 +493,21 @@ pub(super) fn animate(
         dt,
         columns.as_deref().zip(blocks.as_deref()),
     );
+}
+
+pub(super) fn weapon_draw_ready_s(
+    catalog: &ClientWeaponCatalog,
+    weapon_id: Option<&str>,
+) -> f32 {
+    let raw = weapon_id
+        .filter(|id| !id.is_empty())
+        .map_or(1.0, |id| catalog.handling_feel(id).equip_speed_mult);
+    let equip_mult = if raw.is_finite() {
+        raw.clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    (0.70 / equip_mult).clamp(0.28, 1.75)
 }
 
 pub(super) fn gear_keys(gear: &sector0_protocol::messages::PlayerGearSyncMsg) -> [String; 3] {
@@ -744,6 +764,11 @@ pub(super) fn extract(
                 // Preserve world-space contacts in the avatar's own frame.
                 rear = 0.;
             }
+        }
+        if pose.ledge.is_some() || pose.roll.is_some() {
+            // Never pull the torso backward into blocks during armed 1P parkour/rolls;
+            // eye_motion handles near-plane clearance for both armed and unarmed 1P views.
+            rear = 0.;
         }
         draw.pos =
             (body.pos + (Quat::from_rotation_y(body.yaw) * Vec3::Z * rear).as_dvec3()).to_array();
@@ -1246,5 +1271,48 @@ mod tests {
             assert!(out.iter().all(|d| d.weapon.is_empty()));
             assert!(out.iter().all(|d| d.pose.gear_gesture.is_some()));
         }
+    }
+
+    #[test]
+    fn armed_and_unarmed_parkour_zero_rear_offset_and_draw_scales_by_draw_ready_s() {
+        let mut world = world_with_body();
+        world.insert_resource(CameraMode::FirstPerson);
+        world.resource_mut::<Body>().pose.ledge = Some(Vec3::new(0.0, 1.0, -0.55));
+        world.resource_mut::<Body>().pose.action = BODY_ACTION_MANTLE_1B;
+        world.resource_mut::<Body>().pose.progress = 0.4;
+        let state = equipped_state();
+        for owns_arms in [true, false] {
+            let mut out = vec![];
+            extract(&world, &state, 23, owns_arms, &mut out);
+            assert_eq!(out.len(), 2);
+            let rear = (out[1].pos[2] - out[0].pos[2]).abs();
+            assert!(
+                rear < 1e-6,
+                "owns_arms={owns_arms} parkour must have rear == 0.0, got {rear}"
+            );
+        }
+
+        // Verify draw_ready_s scales inversely with weapon equip_speed_mult from the loaded catalog.
+        let catalog = ClientWeaponCatalog::load_from_assets(
+            &crate::vehicle::catalog::default_assets_root(),
+        );
+        let default_ready = weapon_draw_ready_s(&catalog, None);
+        assert!((default_ready - 0.70).abs() < 1e-5);
+        let fast_ready = weapon_draw_ready_s(&catalog, Some("s0_cinder"));
+        let slow_ready = weapon_draw_ready_s(&catalog, Some("s0_taiga"));
+        assert!(
+            (fast_ready - (0.70 / 1.12)).abs() < 1e-4,
+            "s0_cinder equip_speed_mult=1.12 expected ~0.625s, got {fast_ready}"
+        );
+        assert!(
+            (slow_ready - (0.70 / 0.76)).abs() < 1e-4,
+            "s0_taiga equip_speed_mult=0.76 expected ~0.921s, got {slow_ready}"
+        );
+        assert!(fast_ready < default_ready && default_ready < slow_ready);
+        // At t = 0.65 s, fast weapon is fully raised (lower == 0), slow weapon is still raising (lower > 0).
+        let fast_lower = (1.0 - 0.65 / fast_ready).clamp(0.0, 1.0).powi(3);
+        let slow_lower = (1.0 - 0.65 / slow_ready).clamp(0.0, 1.0).powi(3);
+        assert_eq!(fast_lower, 0.0);
+        assert!(slow_lower > 0.02);
     }
 }

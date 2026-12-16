@@ -481,6 +481,59 @@ fn cabin_lighting(
     return mix(hdr, lit, edge);
 }
 
+// Fast 5-tap coplanar normal/depth-aware bilateral filter on (block_light, sky_light)
+// smoothing 1-level block/chunk light steps on flat walls without bleeding across 90-deg corners.
+fn filter_voxel_light(
+    px: vec2<i32>,
+    dims: vec2<i32>,
+    rev_depth: f32,
+    n: vec3<f32>,
+    light_gb: vec4<f32>,
+    is_foliage: bool,
+) -> vec2<f32> {
+    let center = clamp(light_gb.gb * (1.0 / 240.0), vec2<f32>(0.0), vec2<f32>(1.0));
+    if (light_gb.a <= 0.5 || is_foliage) {
+        return center;
+    }
+    let max_px = max(dims - vec2<i32>(1), vec2<i32>(0));
+    let step_px = clamp(dims.y / 360, 1, 3);
+    let offsets = array<vec2<i32>, 4>(
+        vec2<i32>(-1, 0),
+        vec2<i32>(1, 0),
+        vec2<i32>(0, -1),
+        vec2<i32>(0, 1),
+    );
+    let inv_depth = 1.0 / max(rev_depth, 1e-5);
+    var acc = center * 1.25;
+    var w_sum = 1.25;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let npx = clamp(px + offsets[i] * step_px, vec2<i32>(0), max_px);
+        let nb_depth = textureLoad(depth_tex, npx, 0);
+        if (nb_depth <= 0.000001) {
+            continue;
+        }
+        let depth_diff = abs(nb_depth - rev_depth) * inv_depth;
+        if (depth_diff >= 0.04) {
+            continue;
+        }
+        let nb_light = textureLoad(light_tex, npx, 0);
+        if (nb_light.a <= 0.5 || nb_light.r > 0.05) {
+            continue;
+        }
+        let n_nb = octahedral_decode(textureLoad(normal_motion_tex, npx, 0).xy);
+        let ndot = dot(n, n_nb);
+        if (ndot <= 0.95) {
+            continue;
+        }
+        let w_n = smoothstep(0.95, 0.995, ndot);
+        let w_d = 1.0 - smoothstep(0.005, 0.04, depth_diff);
+        let w = w_n * w_d;
+        acc = acc + clamp(nb_light.gb * (1.0 / 240.0), vec2<f32>(0.0), vec2<f32>(1.0)) * w;
+        w_sum = w_sum + w;
+    }
+    return clamp(acc / max(w_sum, 1e-4), vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u.viewport_tiles.x), i32(u.viewport_tiles.y));
@@ -642,8 +695,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // daylight instead of crushing to #000000 void, while unlit interiors still go dark via irradiance.
     let raw_albedo = srgb_to_linear(surface);
     let base_albedo = select(raw_albedo, raw_albedo * 0.985 + vec3<f32>(0.016), light_gb.a > 0.5);
-    let block_light = clamp(light_gb.g / 240.0, 0.0, 1.0);
-    let sky_light = clamp(light_gb.b / 240.0, 0.0, 1.0);
+    let filtered_light = filter_voxel_light(px, dims, rev_depth, n, light_gb, is_foliage);
+    let block_light = filtered_light.x;
+    let sky_light = filtered_light.y;
 
     let world_pos = unproject_relative(in.uv, rev_depth);
     let cam_pos = u.camera_offset_time.xyz;
@@ -677,15 +731,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let ndotl_raw = dot(n, sun_dir);
     let ndotl = max(ndotl_raw, 0.0);
-    // Tighter lower edge prevents back-facing walls from leaking sunlit seams at block intersections.
-    let sun_lit_gate = smoothstep(-0.04, 0.22, ndotl_raw);
+    // Zero lower edge prevents grazing/back-facing walls from leaking sunlit seams at block junctions.
+    let sun_lit_gate = smoothstep(0.0, 0.18, ndotl_raw);
     let sky_exposure = pow(smoothstep(0.03, 0.95, sky_light), 2.0);
+    let sun_sky_exposure = smoothstep(0.58, 0.94, sky_light);
     let sun_wrap_floor = mix(0.22, 0.08, day_factor);
     let sun_direct = u.sun_color_day.rgb
         * mix(sun_wrap_floor, 1.0, ndotl)
         * sun_lit_gate
         * sun_shadow
-        * sky_exposure;
+        * sun_sky_exposure;
 
     // Hemisphere ambient: calibrated sky zenith + horizon ring + ground bounce.
     // Strictly zero sky bounce when sky_light == 0 so indoor_fill + GTAO govern dark rooms.
@@ -702,7 +757,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let character = light_gb.a < 0.5 && light_gb.r < 0.5;
     let skin_fill = select(0.0, 0.14 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
     let indoor_fill = (1.0 - sky_light) * mix(0.011, 0.028, day_factor);
-    let sky_hemi_weight = sky_light * (0.65 + 0.35 * sky_light);
+    let sky_hemi_weight = select(0.0, pow(sky_light, 1.35), sky_light > 0.0);
     let ambient = (sky_bounce * shadow_cool * sky_hemi_weight + vec3<f32>(indoor_fill)) * ao
         + vec3<f32>(skin_fill);
 
@@ -731,7 +786,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             * (1.0 - smoothstep(150.0, 200.0, dist_cam))
             * sun_lit_gate
             * sun_shadow
-            * sky_exposure
+            * sun_sky_exposure
             * day_factor,
         0.0,
         strategic_map,

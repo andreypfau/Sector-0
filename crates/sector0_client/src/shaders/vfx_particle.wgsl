@@ -15,8 +15,8 @@ struct ParticleInstanceGpu {
     // rgb = linear HDR color (> 1.0 triggers bloom), w = alpha
     color_alpha: vec4<f32>,
     // x = kind (0=smoke, 1=fireball, 2=ring, 3=spark, 4=voxel_clod, 5=tracer, 6=flame_jet,
-    //           7=rain, 8=splash, 9=ripple, 10=snow, 11=lightning, 12=glass_shard),
-    // y = rot_rad, z = age_01, w = soft_fade_m
+    //           7=rain, 8=splash, 9=ripple, 10=snow, 11=lightning, 12=glass_shard, 13=laser, 14=laser_dot),
+    // y = rot_rad (or beam_len_m for kind=13), z = age_01 (or max_range_m for kind=13), w = soft_fade_m
     info: vec4<f32>,
     // xyz = world unit axis for directional ribbons (or x=seed, y=spin for glass shards), w = half_length_m (>0 enables ribbon)
     axis_len: vec4<f32>,
@@ -90,8 +90,41 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
             let view_axis = select(u.cam_up.xyz, view_axis_raw / max(view_axis_len, 0.0001), view_axis_len > 0.001);
             let end_on = clamp(abs(dot(to_cam, axis)), 0.0, 1.0);
             along_vec = along_vec + view_axis * (half_w * 1.45 * end_on * end_on);
+        } else if (p.info.x > 12.5 && p.info.x < 13.5) {
+            // Dedicated 1-frame tactical laser beam: evaluate screen-space minimum width AT THIS
+            // VERTEX along the beam spine so the near end stays razor-thin (2-4 mm) while the far
+            // end maintains a gentle 0.62 px anti-aliased floor with zero comet tapering.
+            let vtx_center = p.pos_size.xyz + along_vec * c.x;
+            let vtx_clip = u.clip_from_relative * vec4<f32>(vtx_center, 1.0);
+            if (vtx_clip.w > 0.05) {
+                let side_clip = u.clip_from_relative * vec4<f32>(side, 0.0);
+                let inv_w = 1.0 / vtx_clip.w;
+                let d_ndc = (side_clip.xy - vtx_clip.xy * (side_clip.w * inv_w)) * inv_w;
+                let vp = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
+                let px_per_m = length(d_ndc * (0.5 * vp));
+                if (px_per_m > 0.001) {
+                    let min_half_w = clamp(0.62 / px_per_m, 0.0, 0.06);
+                    half_w = max(half_w, min_half_w);
+                }
+            }
         }
         world_rel = p.pos_size.xyz + along_vec * c.x + side * (c.y * half_w);
+    } else if (p.info.x > 13.5 && p.info.x < 14.5) {
+        // Surface laser hit dot: crisp screen-aligned pinpoint with gentle min-pixel floor downrange.
+        var dot_r = p.pos_size.w;
+        let center_clip = u.clip_from_relative * vec4<f32>(p.pos_size.xyz, 1.0);
+        if (center_clip.w > 0.05) {
+            let right_clip = u.clip_from_relative * vec4<f32>(u.cam_right.xyz, 0.0);
+            let inv_w = 1.0 / center_clip.w;
+            let d_ndc = (right_clip.xy - center_clip.xy * (right_clip.w * inv_w)) * inv_w;
+            let vp = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
+            let px_per_m = length(d_ndc * (0.5 * vp));
+            if (px_per_m > 0.001) {
+                let min_r = clamp(1.65 / px_per_m, 0.0, 0.14);
+                dot_r = max(dot_r, min_r);
+            }
+        }
+        world_rel = p.pos_size.xyz + (u.cam_right.xyz * c.x + u.cam_up.xyz * c.y) * dot_r;
     } else if (p.info.x < 0.5) {
         // Keep ParticleKind::Smoke screen-aligned so pixel grid texels never blur diagonally;
         // internal lobes rotate by info.y inside fs_main.
@@ -451,6 +484,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Translucent body (0.45..0.78 when scaled by color_alpha.w) with brighter beveled rim & glint peak.
         let base_shape = select(0.74, 1.0, is_edge);
         shape = clamp(max(base_shape, glint * 0.96), 0.45, 1.0);
+    } else if (kind == 13u) {
+        // Dedicated 1-frame tactical laser beam: uniform thin cylindrical Gaussian core,
+        // zero comet taper, pure laser hue, smooth distance falloff toward max_range_m.
+        let u_t = clamp(in.uv.x, 0.0, 1.0);
+        let v_abs = abs(in.uv.y - 0.5) * 2.0;
+        let dist_along = u_t * max(in.info.y, 0.0);
+        let max_range = max(in.info.z, 1.0);
+        let range_frac = clamp(dist_along / max_range, 0.0, 1.0);
+        let range_fade = 1.0 - smoothstep(0.50, 1.0, range_frac);
+        let muzzle_fade = smoothstep(0.0, 0.025, dist_along);
+        let core = exp(-v_abs * v_abs * 11.5);
+        let halo = exp(-v_abs * v_abs * 3.0) * 0.24;
+        let edge = 1.0 - smoothstep(0.84, 1.0, v_abs);
+        shape = clamp(max(core, halo) * edge * range_fade * muzzle_fade, 0.0, 1.0);
+        col = col * (0.95 + 0.35 * core);
+    } else if (kind == 14u) {
+        // Crisp circular tactical laser surface hit dot with tight pinpoint core + soft halo.
+        if (d >= 1.0) {
+            discard;
+        }
+        let core = exp(-d * d * 18.0);
+        let halo = exp(-d * d * 4.2) * 0.40;
+        let edge = 1.0 - smoothstep(0.76, 1.0, d);
+        shape = clamp(max(core, halo) * edge, 0.0, 1.0);
+        col = col * (1.0 + 0.65 * core);
     } else {
         // Voxel dirt/debris clod: crisp pixel cube silhouette with subtle top shade.
         let edge = max(abs(p.x), abs(p.y));
@@ -461,7 +519,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = col * mix(0.75, 1.15, in.uv.y);
     }
 
-    if (shape < 0.015) {
+    let is_laser = (kind == 13u) || (kind == 14u);
+    let shape_min = select(0.015, 0.002, is_laser);
+    if (shape < shape_min) {
         discard;
     }
 
@@ -469,16 +529,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let screen_uv = clamp(in.clip_pos.xy / vp, vec2<f32>(0.0), vec2<f32>(1.0));
     let part_dist_m = length(in.world_rel - u.cam_pos_time.xyz);
 
-    // Soft linear-distance depth fade against opaque geometry (skip depth fetch for hard weather/sparks/shards).
+    // Explicit reverse-Z occlusion test against Sector0DepthCopy so non-laser world particles
+    // never bleed through held 1P items, plus soft linear-distance depth fade for smoke/flames.
+    let dims = max(vec2<i32>(textureDimensions(depth_tex)), vec2<i32>(1));
+    let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+    let scene_d = textureLoad(depth_tex, px, 0);
+    if (!is_laser && in.clip_pos.z <= scene_d) {
+        discard;
+    }
+    if (is_laser && in.clip_pos.z < scene_d) {
+        discard;
+    }
+
+    var near_fade = 1.0;
+    if (!is_laser && kind != 6u && kind != 1u) {
+        near_fade = smoothstep(0.22, 0.40, part_dist_m);
+        if (near_fade <= 0.001) {
+            discard;
+        }
+    }
+
     var soft = 1.0;
-    if (in.info.w > 0.01 && kind != 12u) {
-        let dims = vec2<i32>(i32(u.viewport.x), i32(u.viewport.y));
-        let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-        let scene_d = textureLoad(depth_tex, px, 0);
+    if (in.info.w > 0.01 && kind != 12u && !is_laser) {
         if (scene_d > 0.000001) {
             let sndc = vec2<f32>(screen_uv.x * 2.0 - 1.0, (1.0 - screen_uv.y) * 2.0 - 1.0);
             let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
-            let scene_rel = sp.xyz / max(abs(sp.w), 1e-5) * sign(sp.w);
+            let w_sign = select(-1.0, 1.0, sp.w >= 0.0);
+            let scene_rel = sp.xyz / (max(abs(sp.w), 1e-5) * w_sign);
             let scene_dist = length(scene_rel - u.cam_pos_time.xyz);
             let sep_m = max(scene_dist - part_dist_m, 0.0);
             soft = smoothstep(0.0, max(in.info.w, 0.25), sep_m);
@@ -498,13 +575,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let is_additive = (kind == 1u) || (kind == 2u) || (kind == 3u)
-        || (kind == 5u) || (kind == 6u) || (kind == 11u);
+        || (kind == 5u) || (kind == 6u) || (kind == 11u)
+        || (kind == 13u) || (kind == 14u);
     if (is_additive) {
         col = col * smoke_vis;
     }
 
-    var alpha = clamp(shape * in.color_alpha.w * soft * smoke_vis, 0.0, 1.0);
-    if (alpha < 0.012) {
+    var alpha = clamp(shape * in.color_alpha.w * soft * near_fade * smoke_vis, 0.0, 1.0);
+    let alpha_min = select(0.012, 0.002, is_laser);
+    if (alpha < alpha_min) {
         discard;
     }
     if (kind == 0u) {

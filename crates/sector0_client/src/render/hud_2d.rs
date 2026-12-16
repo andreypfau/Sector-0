@@ -24,9 +24,10 @@ use sector0_data::ShellKind;
 use sector0_data::ammo::ShellDef;
 use sector0_data::vehicle::{DeployKind, NationId, ReticleStyle, VehicleSpec};
 use sector0_protocol::messages::{
-    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_POD_RELOADING,
-    EXT_FLAG_SALVO_ACTIVE, FLAG_FIRE_ACTIVE, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
-    MedicalInspectSnapshotMsg, MedicalStateMsg, XRayHitMsg,
+    EXT_FLAG_CAB_HAZARD, EXT_FLAG_DEPLOYED, EXT_FLAG_DEPLOYING, EXT_FLAG_FCC_DISABLED,
+    EXT_FLAG_JACK_DISABLED, EXT_FLAG_POD_DISABLED, EXT_FLAG_POD_RELOADING, EXT_FLAG_SALVO_ACTIVE,
+    FLAG_BARREL_RUPTURED, FLAG_FIRE_ACTIVE, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
+    MedicalInspectSnapshotMsg, MedicalStateMsg, SpotFeedbackMsg, XRayHitMsg,
 };
 
 use crate::infantry::catalog::ClientWeaponCatalog;
@@ -473,6 +474,89 @@ impl Plugin for Sector0Hud2dPlugin {
     }
 }
 
+fn extract_slot_visual(main: &World, slots: &Slots, idx: usize) -> Option<HotbarSlotVisual> {
+    let stack_ent = slots.get(idx)?;
+    let ent_ref = main.get_entity(stack_ent).ok()?;
+    let count = ent_ref.get::<Count>().map_or(1, |c| c.get());
+    let kind_id = ent_ref.get::<Kind>().map_or(0, |k| k.0);
+    let mut item_id = String::new();
+    let mut mag_rounds = None;
+    let mut med_charges = None;
+    if let Some(cd) = ent_ref.get::<CustomData>() {
+        if let Some(s) = cd.0.get_string("sector0_item_id") {
+            item_id = s.to_owned();
+        }
+        if let Some(NbtTag::ByteArray(bytes)) = cd.0.get("sector0_mag_rounds") {
+            mag_rounds = Some(bytes.iter().filter(|&&b| b > 0).count() as i32);
+        } else if let Some(r) = cd.0.get_int("sector0_mag_rounds") {
+            mag_rounds = Some(r);
+        } else if let Some(r) = cd.0.get_int("sector0_ammo_count") {
+            mag_rounds = Some(r);
+        }
+        if let Some(ch) = cd.0.get_int("sector0_med_charges") {
+            med_charges = Some(ch);
+        }
+    }
+    if item_id.is_empty() && kind_id == 0 {
+        return None;
+    }
+    let native = match item_id.as_str() {
+        "" | "tactical_radio" | "ew_jammer_dome" => ent_ref
+            .get::<mcrs_minecraft_gui_primitives::SlotIcon>()
+            .copied(),
+        _ => None,
+    };
+    Some(HotbarSlotVisual {
+        item_id,
+        kind: kind_id,
+        native,
+        count,
+        mag_rounds,
+        med_charges,
+    })
+}
+
+const SPOT_FEEDBACK_TTL_S: f32 = 3.0;
+
+#[derive(Default)]
+struct SpotFeedbackTracker {
+    last_msg: Option<SpotFeedbackMsg>,
+    last_packets_total: u64,
+    shown_at_s: f32,
+    active: Option<SpotFeedbackMsg>,
+}
+
+impl SpotFeedbackTracker {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn update(
+        &mut self,
+        msg: Option<SpotFeedbackMsg>,
+        last_message_kind: &str,
+        received_packets_total: u64,
+        now_s: f32,
+    ) -> Option<(SpotFeedbackMsg, f32)> {
+        let packet_retriggered = msg.is_some()
+            && received_packets_total != self.last_packets_total
+            && last_message_kind.starts_with("SpotFeedback(");
+        if msg != self.last_msg || packet_retriggered {
+            self.last_msg = msg;
+            self.active = msg;
+            self.shown_at_s = now_s;
+        }
+        self.last_packets_total = received_packets_total;
+        let fb = self.active?;
+        let age_s = (now_s - self.shown_at_s).max(0.0);
+        if !age_s.is_finite() || age_s >= SPOT_FEEDBACK_TTL_S {
+            self.active = None;
+            return None;
+        }
+        Some((fb, SPOT_FEEDBACK_TTL_S - age_s))
+    }
+}
+
 fn extract_hud_state(
     main: Res<MainWorld>,
     joined: bevy::render::Extract<Query<&JoinedGame>>,
@@ -489,6 +573,7 @@ fn extract_hud_state(
     >,
     mut out: ResMut<ExtractedHudRes>,
     mut reveal: Local<hotbar::Reveal>,
+    mut spot_tracker: Local<SpotFeedbackTracker>,
 ) {
     let mut state = ExtractedHudState::default();
     let mut foot_pose = None;
@@ -520,16 +605,19 @@ fn extract_hud_state(
             });
         }
         reveal.reset();
+        spot_tracker.reset();
         out.0 = state;
         return;
     }
     let Some(ctrl) = main.get_resource::<VehicleControlState>() else {
         reveal.reset();
+        spot_tracker.reset();
         out.0 = state;
         return;
     };
     let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() else {
         reveal.reset();
+        spot_tracker.reset();
         out.0 = state;
         return;
     };
@@ -684,57 +772,28 @@ fn extract_hud_state(
             }
             if let Some(sel) = sel_comp {
                 state.selected_hotbar_slot = sel.0.min(8);
+                state.tactical.gear_selected_hotbar_slot = state.selected_hotbar_slot;
             }
             if let Some(gm) = gm_comp {
                 state.is_spectator = gm.0 == GameMode::Spectator;
             }
             if let Some(slots) = slots_comp {
                 for (i, slot_out) in state.hotbar_slots.iter_mut().enumerate() {
-                    if let Some(stack_ent) = slots.get(i)
-                        && let Ok(ent_ref) = main.get_entity(stack_ent)
-                    {
-                        let count = ent_ref.get::<Count>().map_or(1, |c| c.get());
-                        let kind_id = ent_ref.get::<Kind>().map_or(0, |k| k.0);
-                        let mut item_id = String::new();
-                        let mut mag_rounds = None;
-                        let mut med_charges = None;
-                            if let Some(cd) = ent_ref.get::<CustomData>() {
-                                if let Some(s) = cd.0.get_string("sector0_item_id") {
-                                    item_id = s.to_owned();
-                                }
-                                if let Some(NbtTag::ByteArray(bytes)) =
-                                    cd.0.get("sector0_mag_rounds")
-                                {
-                                    mag_rounds =
-                                        Some(bytes.iter().filter(|&&b| b > 0).count() as i32);
-                                } else if let Some(r) = cd.0.get_int("sector0_mag_rounds") {
-                                    mag_rounds = Some(r);
-                                } else if let Some(r) = cd.0.get_int("sector0_ammo_count") {
-                                    mag_rounds = Some(r);
-                                }
-                                if let Some(ch) = cd.0.get_int("sector0_med_charges") {
-                                    med_charges = Some(ch);
-                                }
-                            }
-                            if !item_id.is_empty() || kind_id != 0 {
-                                let native = match item_id.as_str() {
-                                    "" | "tactical_radio" | "ew_jammer_dome" => ent_ref
-                                        .get::<mcrs_minecraft_gui_primitives::SlotIcon>()
-                                        .copied(),
-                                    _ => None,
-                                };
-                                *slot_out = Some(HotbarSlotVisual {
-                                    item_id,
-                                    kind: kind_id,
-                                    native,
-                                    count,
-                                    mag_rounds,
-                                    med_charges,
-                                });
-                            }
-                        }
+                    *slot_out = extract_slot_visual(&main, slots, i);
+                }
+                if main
+                    .get_resource::<GearUiState>()
+                    .is_some_and(|g| g.active_panel == GearPanelKind::Backpack)
+                {
+                    for i in 0..9usize {
+                        state.tactical.backpack_inv_slots[i] = state.hotbar_slots[i].clone();
+                    }
+                    for i in 9..36usize {
+                        state.tactical.backpack_inv_slots[i] =
+                            extract_slot_visual(&main, slots, i);
                     }
                 }
+            }
         }
         if let Some(slot) = state
             .hotbar_slots
@@ -885,14 +944,18 @@ fn extract_hud_state(
             });
         state.tactical.aimed_launcher = uav.aimed_launcher.clone();
         state.tactical.aimed_landed_uav = uav.aimed_landed_uav.clone();
-        if let Some(ref live) = state.tactical.uav_live
-            && let Some(fib) = world_state.fiber_filaments.get(&live.uav_id)
-        {
-            state.tactical.uav_fiber_nodes = fib.nodes.clone();
-        } else if let Some(fib) = world_state.fiber_filaments.values().next() {
-            state.tactical.uav_fiber_nodes = fib.nodes.clone();
-        }
     }
+    if !world_state.fiber_filaments.is_empty() {
+        let mut filaments: Vec<_> = world_state.fiber_filaments.values().cloned().collect();
+        filaments.sort_by_key(|f| f.uav_id);
+        state.tactical.uav_fiber_filaments = filaments;
+    }
+    state.tactical.spot_feedback = spot_tracker.update(
+        world_state.latest_spot_feedback,
+        &world_state.last_message_kind,
+        world_state.received_packets_total,
+        state.elapsed_s,
+    );
     if let Some(arty) = main.get_resource::<ArtilleryMapState>() {
         state.tactical.arty_open = arty.open;
         if let (Some(rec), Some(spec)) = (&state.seated_vehicle, &state.seated_spec)
@@ -989,6 +1052,9 @@ fn extract_hud_state(
                 (_, _, Some(_)) => Some("[C]  3D-ОСМОТР"),
                 _ => None,
             });
+        if state.tactical.inspect_hint.is_none() {
+            state.tactical.inspect_hint = foot_panel::held_gear_hint(&state);
+        }
         state.tactical.gear_selected_row = gear_ui.selected_row;
         state.tactical.gear_selected_bp_slot = gear_ui.selected_bp_slot;
         state.tactical.gear_customize_slot = gear_ui.customize_slot;
@@ -4277,6 +4343,64 @@ fn build_vehicle_hud_vertices_with_scope(
         && swap_s > 0.05
     {
         draw_chip(&format!("SWAP {:.1}S", swap_s), true, true);
+    }
+
+    // Critical vehicle damage flags & ERA depletion strip (stacked bottom-left above hologram/chips,
+    // using chamfered panels so 1P optics never mixes in frosted mode-14 quads).
+    let mut dmg_badges: Vec<(String, bool)> = Vec::new();
+    if (rec.flags & FLAG_BARREL_RUPTURED) != 0 {
+        dmg_badges.push(("СТВОЛ РАЗОРВАН".to_owned(), true));
+    }
+    if (rec.ext_flags & EXT_FLAG_FCC_DISABLED) != 0 {
+        dmg_badges.push(("СУО ВЫВЕДЕНА".to_owned(), true));
+    }
+    if (rec.ext_flags & EXT_FLAG_JACK_DISABLED) != 0 {
+        dmg_badges.push(("ОПОРЫ ПОВРЕЖД.".to_owned(), true));
+    }
+    if (rec.ext_flags & EXT_FLAG_POD_DISABLED) != 0 {
+        dmg_badges.push(("ПАКЕТ ВЫВЕДЕН".to_owned(), true));
+    }
+    if (rec.ext_flags & EXT_FLAG_CAB_HAZARD) != 0 && !active_1p_mlrs {
+        dmg_badges.push(("УГРОЗА КАБИНЕ".to_owned(), false));
+    }
+    if rec.era_depleted_mask != 0 {
+        dmg_badges.push((
+            format!("ДЗ СБИТО: {}", rec.era_depleted_mask.count_ones()),
+            false,
+        ));
+    }
+    if !dmg_badges.is_empty() {
+        let mut dmg_y = if own_pip_active {
+            let holo_w = (h * 0.335).clamp(216.0, 264.0);
+            let holo_h = holo_w * (236.0 / 360.0);
+            (tele_y - holo_h + 12.0 - 26.0).round()
+        } else {
+            (chip_y - 22.0).round()
+        };
+        let max_bw = (w - tele_x - 16.0).max(80.0);
+        for (lbl, is_critical) in dmg_badges {
+            if dmg_y < 16.0 {
+                break;
+            }
+            let bw = (lbl.chars().count() as f32 * 7.2 + 18.0).min(max_bw);
+            let (bg, bd, fg) = if is_critical {
+                (
+                    [0.34, 0.06, 0.05, 0.90],
+                    [1.0, 0.32, 0.24, 0.98],
+                    [1.0, 0.88, 0.84, 1.0],
+                )
+            } else {
+                (
+                    [0.26, 0.14, 0.04, 0.88],
+                    [1.0, 0.68, 0.20, 0.96],
+                    [1.0, 0.90, 0.56, 1.0],
+                )
+            };
+            b.chamfered_panel(tele_x, dmg_y, bw, 18.0, 3.0, bg, bd, 1.15);
+            b.rect(tele_x + 2.0, dmg_y + 2.5, 3.0, 13.0, bd);
+            b.text(tele_x + 9.0, dmg_y + 4.5, 1.15, &lbl, fg);
+            dmg_y -= 22.0;
+        }
     }
 
     // 4. Bottom-Center: Selectable Ammo Slots (`1`–`4`) with Shell Pictogram, Type,
@@ -7991,5 +8115,139 @@ mod tests {
             txt_cab.contains("СНАЧАЛА ОТКРОЙТЕ ДВЕРЬ"),
             "expected blocked cab door toast on seated HUD, got:\n{txt_cab}"
         );
+    }
+
+    #[test]
+    fn vehicle_damage_flags_era_summary_and_spot_feedback_tracker() {
+        let assert_in_bounds = |verts: &[HudVertex], label: &str| {
+            assert!(verts.len() > 300, "{label} emitted too few vertices");
+            assert!(
+                verts.iter().all(|v| {
+                    v.pos_px[0].is_finite()
+                        && v.pos_px[1].is_finite()
+                        && (0.0..=1280.0).contains(&v.pos_px[0])
+                        && (0.0..=720.0).contains(&v.pos_px[1])
+                }),
+                "{label} emitted out-of-bounds or non-finite vertices"
+            );
+        };
+
+        let mut st = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 61,
+                spec_id: "m1a2_sepv3_abrams".to_owned(),
+                reload_progress: 1.0,
+                flags: FLAG_BARREL_RUPTURED,
+                ext_flags: EXT_FLAG_FCC_DISABLED
+                    | EXT_FLAG_JACK_DISABLED
+                    | EXT_FLAG_POD_DISABLED
+                    | EXT_FLAG_CAB_HAZARD,
+                era_depleted_mask: 0b101101,
+                ..ClientVehicleRecord::default()
+            }),
+            seated_seat_id: "driver_main".to_owned(),
+            first_person_optics: true,
+            zoom_factor: 4.0,
+            active_fov_deg: 17.5,
+            ..ExtractedHudState::default()
+        };
+        let (v_opt, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], true, false, false);
+        assert_in_bounds(&v_opt, "tank_damage_flags_1p_optics");
+        assert!(
+            v_opt.iter().all(|v| v.mode != 14.0),
+            "vehicle damage flags in 1P optics must not emit mode-14 frosted quads"
+        );
+        let txt_opt = decode_rendered_text(&v_opt);
+        for expected in [
+            "СТВОЛ РАЗОРВАН",
+            "СУО ВЫВЕДЕНА",
+            "ОПОРЫ ПОВРЕЖД.",
+            "ПАКЕТ ВЫВЕДЕН",
+            "УГРОЗА КАБИНЕ",
+            "ДЗ СБИТО: 4",
+        ] {
+            assert!(
+                txt_opt.contains(expected),
+                "missing vehicle damage flag `{expected}` in:\n{txt_opt}"
+            );
+        }
+
+        // Inside 1P MLRS quadrant optics, EXT_FLAG_CAB_HAZARD stays deduplicated (MlrsQuadrant shows ЗОНА КАБИНЫ).
+        let catalog =
+            VehicleSpecCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        let grad_spec = catalog.get("bm21_grad").expect("bm21_grad spec").clone();
+        let st_mlrs = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 62,
+                spec_id: "bm21_grad".to_owned(),
+                ext_flags: EXT_FLAG_CAB_HAZARD | EXT_FLAG_POD_DISABLED,
+                reload_progress: 1.0,
+                ..ClientVehicleRecord::default()
+            }),
+            seated_spec: Some(grad_spec),
+            seated_seat_id: "driver_main".to_owned(),
+            first_person_optics: true,
+            zoom_factor: 1.0,
+            active_fov_deg: 70.0,
+            ..ExtractedHudState::default()
+        };
+        let (v_mlrs, _) =
+            build_vehicle_hud_vertices(&st_mlrs, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_mlrs, "mlrs_damage_flags_1p");
+        let txt_mlrs = decode_rendered_text(&v_mlrs);
+        assert!(txt_mlrs.contains("ПАКЕТ ВЫВЕДЕН"), "{txt_mlrs}");
+        assert!(txt_mlrs.contains("ЗОНА КАБИНЫ"), "{txt_mlrs}");
+        assert!(
+            !txt_mlrs.contains("УГРОЗА КАБИНЕ"),
+            "1P MLRS optic must not duplicate cab hazard badge:\n{txt_mlrs}"
+        );
+
+        // Combat armor HUD stays cleanly suppressed while seated in a vehicle.
+        st.tactical.gear = Some(sector0_protocol::messages::PlayerGearSyncMsg {
+            entity_id: 1,
+            helmet_id: "helmet_6b47".to_owned(),
+            helmet_dur_q: 0,
+            vest_id: "vest_6b45".to_owned(),
+            vest_dur_q: 200,
+            front_plate_id: "plate_ceramic_4".to_owned(),
+            front_plate_dur_q: 0,
+            back_plate_id: String::new(),
+            back_plate_dur_q: 0,
+            backpack_id: String::new(),
+            gear_flags: 0,
+            active_action_kind: sector0_protocol::messages::GEAR_ACTION_NONE,
+            active_action_progress_q: 0,
+            total_gear_kg_q: 500,
+        });
+        let (v_seated, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        let txt_seated = decode_rendered_text(&v_seated);
+        assert!(!txt_seated.contains("ШЛМ"), "combat armor HUD leaked into vehicle HUD");
+
+        // SpotFeedbackTracker: < 3s active, >= 3s expires, re-triggers on identical repeat packet.
+        let mut tracker = SpotFeedbackTracker::default();
+        assert!(tracker.update(None, "", 0, 1.0).is_none());
+        let miss = SpotFeedbackMsg {
+            hit: false,
+            cooldown_s: 0.0,
+            target_id: None,
+            target_pos: None,
+        };
+        let (fb, ttl) = tracker
+            .update(Some(miss), "SpotFeedback(hit=false)", 1, 10.0)
+            .expect("first spot feedback must show");
+        assert_eq!(fb, miss);
+        assert!((ttl - 3.0).abs() < 1e-4);
+        assert!(tracker.update(Some(miss), "VehicleTelemetry", 2, 12.5).is_some());
+        assert!(tracker.update(Some(miss), "VehicleTelemetry", 3, 13.1).is_none());
+        // Identical repeat miss packet re-triggers banner cleanly.
+        assert!(
+            tracker
+                .update(Some(miss), "SpotFeedback(hit=false)", 4, 15.0)
+                .is_some()
+        );
+        tracker.reset();
+        assert!(tracker.update(None, "", 4, 15.1).is_none());
     }
 }

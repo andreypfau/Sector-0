@@ -2,9 +2,12 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use sector0_data::armor::ArmorMaterial;
 use sector0_data::geo::{GeoBone, GeoCorner, GeoCube, GeoModel, GeoPolyMesh, GeoPolys, GeoUv};
 use sector0_data::vehicle::{PodReloadMode, TrackSideDef, VehicleSpec};
-use sector0_protocol::messages::{EXT_FLAG_POD_RELOADING, UAV_FLAG_RATO_ATTACHED};
+use sector0_protocol::messages::{
+    EXT_FLAG_POD_RELOADING, FLAG_BARREL_RUPTURED, UAV_FLAG_RATO_ATTACHED,
+};
 use sector0_vehicle_physics::tracks::{
     TrackLinkPose, compute_rest_track_len, solve_broken_track_links_into, solve_track_links_into,
     track_link_count,
@@ -171,6 +174,10 @@ pub struct VehicleBoneRoles {
     pub turret_subtree: Vec<bool>,
     /// True for static `belt_bone_to_hide` bones and descendants (hidden when animated track links render).
     pub belt_subtree: Vec<bool>,
+    /// `(era_bit, bone_idx)` pairs mapping `VehicleStateMsg::era_depleted_mask` bits to ERA brick bones.
+    pub era_bones: Vec<(u8, usize)>,
+    /// Outer barrel tip bone collapsed when `FLAG_BARREL_RUPTURED` is set.
+    pub barrel_rupture_tip_bone: Option<usize>,
 }
 
 /// Static baked track-link mesh (left + right sides combined into one GPU draw call) whose
@@ -370,9 +377,31 @@ pub fn write_track_link_matrices(
     );
 }
 
+const ERA_SYNTHETIC_BONE_PREFIX: &str = "__era_bit_";
+const BARREL_RUPTURE_TIP_BONE: &str = "__barrel_rupture_tip";
+
+fn is_era_bone_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "era"
+        || lower.starts_with("era_")
+        || lower.ends_with("_era")
+        || lower.contains("_era_")
+}
+
 /// Converts a Bedrock `.geo.json` model into a static GPU vertex/index buffer with bone indices.
 /// Coordinates follow Sector-0 convention (`16 u = 1 m`, forward `-Z`, right `+X`, up `+Y`).
 pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
+    bake_vehicle_geo_model(model, None, units_per_meter)
+}
+
+/// Converts a Bedrock `.geo.json` model into a GPU mesh, optionally splitting ERA brick cubes and
+/// outer barrel tip cubes into synthetic child bones driven by `era_depleted_mask` and
+/// `FLAG_BARREL_RUPTURED`.
+pub fn bake_vehicle_geo_model(
+    model: &GeoModel,
+    spec: Option<&VehicleSpec>,
+    units_per_meter: f32,
+) -> BakedGeoMesh {
     let scale = if units_per_meter.is_finite() && units_per_meter > 0.0 {
         1.0 / units_per_meter
     } else {
@@ -386,7 +415,7 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
         bone_by_name.insert(bone.name.clone(), idx);
     }
 
-    let bones: Vec<BakedBone> = model
+    let mut bones: Vec<BakedBone> = model
         .bones
         .iter()
         .map(|bone| BakedBone {
@@ -403,6 +432,126 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
             rest_rot: mirror_x_quat(bone.rotation_quat()),
         })
         .collect();
+
+    let mut cube_bone_overrides: HashMap<(usize, usize), u32> = HashMap::new();
+    if let Some(spec) = spec {
+        // Assign each ERA armor plate's visual brick cubes to a synthetic child bone `__era_bit_{i}`
+        // so depleting bit `i` in `era_depleted_mask` collapses only those bricks without hiding base armor.
+        let mut era_bit = 0_u8;
+        for plate in &spec.armor_plates {
+            if plate.material != ArmorMaterial::Era || plate.era_charges == 0 {
+                continue;
+            }
+            let bit = era_bit;
+            era_bit = era_bit.saturating_add(1);
+            if bit >= 32 || bones.len() >= MAX_VEHICLE_BONES {
+                continue;
+            }
+            let Some(&parent_idx) = bone_by_name.get(&plate.parent_bone) else {
+                continue;
+            };
+            let Some(parent_bone) = model.bones.get(parent_idx) else {
+                continue;
+            };
+            let inv_rot = plate.local_rotation_quat().inverse();
+            let plate_center = Vec3::from_array(plate.center);
+            let margin = 0.35_f32;
+            let mut matched: Vec<usize> = Vec::new();
+            for (cube_idx, cube) in parent_bone.cubes.iter().enumerate() {
+                if cube_bone_overrides.contains_key(&(parent_idx, cube_idx)) {
+                    continue;
+                }
+                let center_u = Vec3::new(
+                    cube.origin[0] + cube.size[0] * 0.5,
+                    cube.origin[1] + cube.size[1] * 0.5,
+                    cube.origin[2] + cube.size[2] * 0.5,
+                );
+                let local = inv_rot * (center_u - plate_center);
+                if local.x.abs() <= plate.half_extents[0] + margin
+                    && local.y.abs() <= plate.half_extents[1] + margin
+                    && local.z.abs() <= plate.half_extents[2] + margin
+                {
+                    matched.push(cube_idx);
+                }
+            }
+            // Never consume every cube of a structural parent bone (e.g. base cheek/skirt slab).
+            if matched.len() == parent_bone.cubes.len()
+                && parent_bone.cubes.len() > 1
+                && !is_era_bone_name(&parent_bone.name)
+                && let Some((largest_pos, _)) = matched.iter().enumerate().max_by(|(_, a), (_, b)| {
+                    let vol = |idx: usize| {
+                        parent_bone
+                            .cubes
+                            .get(idx)
+                            .map_or(0.0, |c| (c.size[0] * c.size[1] * c.size[2]).abs())
+                    };
+                    vol(**a).total_cmp(&vol(**b))
+                })
+            {
+                matched.swap_remove(largest_pos);
+            }
+            if matched.is_empty() {
+                continue;
+            }
+            let synth_idx = bones.len();
+            let synth_name = format!("{ERA_SYNTHETIC_BONE_PREFIX}{bit}");
+            bones.push(BakedBone {
+                name: synth_name.clone(),
+                parent: Some(parent_idx),
+                pivot_m: Vec3::ZERO,
+                rest_rot: Quat::IDENTITY,
+            });
+            bone_by_name.insert(synth_name, synth_idx);
+            for cube_idx in matched {
+                cube_bone_overrides.insert((parent_idx, cube_idx), synth_idx as u32);
+            }
+        }
+
+        // Split outer front barrel cubes into `__barrel_rupture_tip` so `FLAG_BARREL_RUPTURED`
+        // visibly blows off the outer tube/muzzle while leaving the breech stub & bore evacuator.
+        if bones.len() < MAX_VEHICLE_BONES
+            && let Some(barrel_idx) = bone_by_name.get("barrel").copied().or_else(|| {
+                spec.weapons
+                    .iter()
+                    .find(|w| w.role.has_barrel_recoil())
+                    .and_then(|w| bone_by_name.get(&w.parent_bone).copied())
+            })
+            && let Some(barrel_bone) = model.bones.get(barrel_idx)
+            && barrel_bone.cubes.len() >= 2
+        {
+            let mut min_z = f32::INFINITY;
+            for cube in &barrel_bone.cubes {
+                min_z = min_z.min(cube.origin[2]);
+            }
+            let pivot_z = barrel_bone.pivot[2];
+            if min_z.is_finite() && pivot_z - min_z > 8.0 {
+                let split_z = min_z + (pivot_z - min_z) * 0.40;
+                let tip_cubes: Vec<usize> = barrel_bone
+                    .cubes
+                    .iter()
+                    .enumerate()
+                    .filter(|(cube_idx, cube)| {
+                        !cube_bone_overrides.contains_key(&(barrel_idx, *cube_idx))
+                            && (cube.origin[2] + cube.size[2] * 0.5) < split_z
+                    })
+                    .map(|(cube_idx, _)| cube_idx)
+                    .collect();
+                if !tip_cubes.is_empty() && tip_cubes.len() < barrel_bone.cubes.len() {
+                    let tip_idx = bones.len();
+                    bones.push(BakedBone {
+                        name: BARREL_RUPTURE_TIP_BONE.to_owned(),
+                        parent: Some(barrel_idx),
+                        pivot_m: Vec3::ZERO,
+                        rest_rot: Quat::IDENTITY,
+                    });
+                    bone_by_name.insert(BARREL_RUPTURE_TIP_BONE.to_owned(), tip_idx);
+                    for cube_idx in tip_cubes {
+                        cube_bone_overrides.insert((barrel_idx, cube_idx), tip_idx as u32);
+                    }
+                }
+            }
+        }
+    }
 
     let deco_cubes = model.collect_destructible_deco_cubes();
     let mut deco_lookup: HashMap<(&str, i32, i32, i32), i32> = HashMap::new();
@@ -433,7 +582,11 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
                 &mut indices,
             );
         }
-        for cube in &bone.cubes {
+        for (cube_idx, cube) in bone.cubes.iter().enumerate() {
+            let cube_bone_idx = cube_bone_overrides
+                .get(&(bone_idx, cube_idx))
+                .copied()
+                .unwrap_or(clamped_bone_idx);
             let center_u = [
                 cube.origin[0] + cube.size[0] * 0.5,
                 cube.origin[1] + cube.size[1] * 0.5,
@@ -454,7 +607,7 @@ pub fn bake_geo_model(model: &GeoModel, units_per_meter: f32) -> BakedGeoMesh {
                 scale,
                 tex_w,
                 tex_h,
-                clamped_bone_idx,
+                cube_bone_idx,
                 deco_bit,
                 bone_heat,
                 &mut vertices,
@@ -730,6 +883,8 @@ pub fn resolve_vehicle_bone_roles(
             pod_box_bone,
             turret_subtree: vec![false; mesh.bones.len()],
             belt_subtree: vec![false; mesh.bones.len()],
+            era_bones: Vec::new(),
+            barrel_rupture_tip_bone: None,
         }
     } else {
         VehicleBoneRoles {
@@ -757,8 +912,33 @@ pub fn resolve_vehicle_bone_roles(
             pod_box_bone: None,
             turret_subtree: vec![false; mesh.bones.len()],
             belt_subtree: vec![false; mesh.bones.len()],
+            era_bones: Vec::new(),
+            barrel_rupture_tip_bone: None,
         }
     };
+
+    // Collect synthetic `__era_bit_{i}` bones from `bake_vehicle_geo_model` first; if none were
+    // synthesized (e.g. a custom model with dedicated authored `era_*` bones), map those sequentially.
+    for (idx, bone) in mesh.bones.iter().enumerate() {
+        if let Some(rest) = bone.name.strip_prefix(ERA_SYNTHETIC_BONE_PREFIX)
+            && let Ok(bit) = rest.parse::<u8>()
+            && bit < 32
+        {
+            roles.era_bones.push((bit, idx));
+        }
+    }
+    if roles.era_bones.is_empty() {
+        let mut next_bit = 0_u8;
+        for (idx, bone) in mesh.bones.iter().enumerate() {
+            if is_era_bone_name(&bone.name) && next_bit < 32 {
+                roles.era_bones.push((next_bit, idx));
+                next_bit = next_bit.saturating_add(1);
+            }
+        }
+    }
+    roles.barrel_rupture_tip_bone = find(BARREL_RUPTURE_TIP_BONE)
+        .or_else(|| find("barrel_tip"))
+        .or_else(|| find("muzzle_brake"));
 
     let mark_subtree = |root: usize, dst: &mut [bool]| {
         for (i, flag) in dst.iter_mut().enumerate().take(mesh.bones.len()) {
@@ -891,6 +1071,61 @@ pub(crate) fn evaluate_steered_bone_matrices_into(
             }
         }
     }
+    if record.era_depleted_mask != 0 {
+        for &(era_bit, bone_idx) in &roles.era_bones {
+            if era_bit < 32
+                && (record.era_depleted_mask & (1_u32 << era_bit)) != 0
+                && let Some(m) = world_mats.get_mut(bone_idx)
+            {
+                *m = Mat4::ZERO;
+            }
+        }
+    }
+    if (record.flags & FLAG_BARREL_RUPTURED) != 0
+        && let Some(tip_idx) = roles.barrel_rupture_tip_bone
+        && let Some(m) = world_mats.get_mut(tip_idx)
+    {
+        *m = Mat4::ZERO;
+    }
+}
+
+/// Transforms a `.geo.json`-space bone-local point (`local_pos_u`, unmirrored geo units) and
+/// normal (`local_normal`, unmirrored geo space) through a live evaluated vehicle bone matrix
+/// into `(world_pos, world_normal, world_forward)`.
+#[must_use]
+pub fn transform_geo_bone_local_to_world(
+    mesh: &BakedGeoMesh,
+    bone_mats: &[Mat4],
+    hull_pos: glam::DVec3,
+    hull_rot: Quat,
+    bone_name: &str,
+    local_pos_u: [f32; 3],
+    local_normal: [f32; 3],
+) -> Option<(glam::DVec3, Vec3, Vec3)> {
+    let bone_idx = if bone_name.is_empty() {
+        0
+    } else {
+        mesh.bone_by_name.get(bone_name).copied()?
+    };
+    let bone_mat = *bone_mats.get(bone_idx)?;
+    if bone_mat == Mat4::ZERO {
+        return None;
+    }
+    let inv_u = 1.0 / mesh.units_per_meter.max(1.0);
+    let p_m = Vec3::new(
+        -local_pos_u[0] * inv_u,
+        local_pos_u[1] * inv_u,
+        local_pos_u[2] * inv_u,
+    );
+    let n_m = Vec3::new(-local_normal[0], local_normal[1], local_normal[2]);
+    let model_pos = bone_mat.transform_point3(p_m);
+    let world_pos = hull_pos + (hull_rot * model_pos).as_dvec3();
+    let world_normal = (hull_rot * bone_mat.transform_vector3(n_m)).normalize_or(Vec3::Y);
+    let world_fwd = (hull_rot * bone_mat.transform_vector3(Vec3::NEG_Z)).normalize_or(Vec3::NEG_Z);
+    if !world_pos.is_finite() || !world_normal.is_finite() || !world_fwd.is_finite() {
+        return None;
+    }
+    Some((world_pos, world_normal, world_fwd))
 }
 
 /// Evaluates bone matrices for a detached turret rigid body: renders ONLY the turret subtree
@@ -988,9 +1223,16 @@ fn compute_bone_recursive(
         recoil_z_m = evaluate_recoil_curve(record.rcws_recoil_elapsed_s, 0.6, 0.04, 0.12) / u_per_m;
     }
 
+    let mut barrel_scale = Vec3::ONE;
     if roles.recoil_barrel_bone == Some(idx) {
         recoil_z_m +=
             evaluate_recoil_curve(record.main_recoil_elapsed_s, 5.5, 0.06, 0.65) / u_per_m;
+        if (record.flags & FLAG_BARREL_RUPTURED) != 0 {
+            anim_rot *= Quat::from_rotation_x(-4.5_f32.to_radians());
+            if roles.barrel_rupture_tip_bone.is_none() {
+                barrel_scale = Vec3::new(1.0, 1.0, 0.55);
+            }
+        }
     }
 
     if roles.steering_wheel_bone == Some(idx) {
@@ -1144,6 +1386,7 @@ fn compute_bone_recursive(
     let pivot = bone.pivot_m;
     let local_mat = Mat4::from_translation(pivot + offset_m)
         * Mat4::from_quat(local_rot)
+        * Mat4::from_scale(barrel_scale)
         * Mat4::from_translation(-pivot + Vec3::new(0.0, 0.0, recoil_z_m));
 
     let result = parent_mat * local_mat;
@@ -2670,5 +2913,195 @@ mod tests {
         apply_live_uav_bone_overrides(&lancet, "uav:lancet_3", 0, 0.30, &mut l_done);
         assert_eq!(l_done[fw_idx], Mat4::IDENTITY);
         assert_eq!(l_done[rw_idx], Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn era_depleted_mask_hides_only_depleted_era_bones_and_ruptured_barrel_modifies_geometry() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = crate::vehicle::catalog::VehicleSpecCatalog::load_from_assets(&root);
+        for vehicle_id in ["m1a2_sepv3_abrams", "t72b3", "t90m_proryv"] {
+            let spec = catalog.get(vehicle_id).expect("tank spec loaded");
+            let geo = catalog.geo(vehicle_id).expect("tank geo loaded");
+            let mesh = bake_vehicle_geo_model(geo, Some(spec), spec.units_per_meter);
+            let roles = resolve_vehicle_bone_roles(&mesh, Some(spec));
+            assert!(
+                !roles.era_bones.is_empty(),
+                "{vehicle_id} should bind ERA synthetic bones"
+            );
+            assert!(
+                roles.barrel_rupture_tip_bone.is_some(),
+                "{vehicle_id} should split outer barrel tip bone"
+            );
+
+            // Intact tank: all ERA bones and barrel tip are non-zero.
+            let intact = ClientVehicleRecord::default();
+            let intact_mats = evaluate_bone_matrices(&mesh, &roles, &intact);
+            for &(_, idx) in &roles.era_bones {
+                assert_ne!(intact_mats[idx], Mat4::ZERO);
+            }
+            let tip_idx = roles.barrel_rupture_tip_bone.unwrap();
+            let barrel_idx = roles.recoil_barrel_bone.unwrap();
+            assert_ne!(intact_mats[tip_idx], Mat4::ZERO);
+
+            // Deplete ERA bit 0 only -> bit 0 collapses to Mat4::ZERO, others remain visible.
+            let mut depleted = ClientVehicleRecord::default();
+            depleted.era_depleted_mask = 1_u32 << roles.era_bones[0].0;
+            let depleted_mats = evaluate_bone_matrices(&mesh, &roles, &depleted);
+            assert_eq!(depleted_mats[roles.era_bones[0].1], Mat4::ZERO);
+            for &(bit, idx) in &roles.era_bones[1..] {
+                assert_ne!(
+                    depleted_mats[idx],
+                    Mat4::ZERO,
+                    "{vehicle_id} intact ERA bit {bit} must remain visible"
+                );
+            }
+
+            // Ruptured barrel collapses tip bone and droops remaining barrel stub.
+            let mut ruptured = ClientVehicleRecord::default();
+            ruptured.flags = FLAG_BARREL_RUPTURED;
+            let ruptured_mats = evaluate_bone_matrices(&mesh, &roles, &ruptured);
+            assert_eq!(ruptured_mats[tip_idx], Mat4::ZERO);
+            assert_ne!(ruptured_mats[barrel_idx], intact_mats[barrel_idx]);
+        }
+
+        // Fallback without VehicleSpec (authored `era_front` bone & single-bone barrel) still works.
+        let synthetic = GeoModel {
+            format_version: "1.12.0".into(),
+            identifier: "geometry.test_tank".into(),
+            texture_width: 64,
+            texture_height: 64,
+            visible_bounds_width: 4.0,
+            visible_bounds_height: 3.0,
+            visible_bounds_offset: [0.0, 1.5, 0.0],
+            bones: vec![
+                GeoBone {
+                    name: "hull".into(),
+                    parent: None,
+                    pivot: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    cubes: vec![],
+                    poly_mesh: None,
+                },
+                GeoBone {
+                    name: "camera_optic".into(),
+                    parent: Some("hull".into()),
+                    pivot: [0.0, 16.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    cubes: vec![],
+                    poly_mesh: None,
+                },
+                GeoBone {
+                    name: "era_front".into(),
+                    parent: Some("hull".into()),
+                    pivot: [0.0, 8.0, -16.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    cubes: vec![],
+                    poly_mesh: None,
+                },
+                GeoBone {
+                    name: "barrel".into(),
+                    parent: Some("hull".into()),
+                    pivot: [0.0, 16.0, -16.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    cubes: vec![],
+                    poly_mesh: None,
+                },
+            ],
+        };
+        let mesh = bake_geo_model(&synthetic, 16.0);
+        let roles = resolve_vehicle_bone_roles(&mesh, None);
+        // `camera_optic` contains "era" as substring and MUST NOT be matched as ERA.
+        assert_eq!(roles.era_bones, vec![(0, 2)]);
+        assert!(roles.barrel_rupture_tip_bone.is_none());
+        let mut dmg = ClientVehicleRecord::default();
+        dmg.era_depleted_mask = 1;
+        dmg.flags = FLAG_BARREL_RUPTURED;
+        let mats = evaluate_bone_matrices(&mesh, &roles, &dmg);
+        assert_ne!(mats[1], Mat4::ZERO);
+        assert_eq!(mats[2], Mat4::ZERO);
+        assert_ne!(mats[3], Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn transform_geo_bone_local_to_world_rotates_with_turret_yaw() {
+        let model = GeoModel {
+            format_version: "1.12.0".into(),
+            identifier: "geometry.turret_test".into(),
+            texture_width: 64,
+            texture_height: 64,
+            visible_bounds_width: 4.0,
+            visible_bounds_height: 3.0,
+            visible_bounds_offset: [0.0, 1.5, 0.0],
+            bones: vec![
+                GeoBone {
+                    name: "hull".into(),
+                    parent: None,
+                    pivot: [0.0, 0.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    cubes: vec![],
+                    poly_mesh: None,
+                },
+                GeoBone {
+                    name: "turret".into(),
+                    parent: Some("hull".into()),
+                    pivot: [0.0, 16.0, 0.0],
+                    rotation: [0.0, 0.0, 0.0],
+                    cubes: vec![],
+                    poly_mesh: None,
+                },
+            ],
+        };
+        let mesh = bake_geo_model(&model, 16.0);
+        let roles = resolve_vehicle_bone_roles(&mesh, None);
+        let hull_pos = glam::DVec3::new(100.0, 64.0, -50.0);
+
+        let mut rec = ClientVehicleRecord::default();
+        rec.turret_yaw_rad = 0.0;
+        rec.prev_turret_yaw_rad = 0.0;
+        let mats0 = evaluate_bone_matrices(&mesh, &roles, &rec);
+        let (p0, n0, _) = transform_geo_bone_local_to_world(
+            &mesh,
+            &mats0,
+            hull_pos,
+            Quat::IDENTITY,
+            "turret",
+            [0.0, 16.0, -16.0],
+            [0.0, 0.0, -1.0],
+        )
+        .expect("turret local transform");
+        assert!((p0 - (hull_pos + glam::DVec3::new(0.0, 1.0, -1.0))).length() < 1e-4);
+        assert!((n0 - Vec3::NEG_Z).length() < 1e-4);
+
+        // Rotate turret +90 deg around Y -> forward (-Z) swings to -X.
+        rec.turret_yaw_rad = std::f32::consts::FRAC_PI_2;
+        rec.prev_turret_yaw_rad = std::f32::consts::FRAC_PI_2;
+        let mats90 = evaluate_bone_matrices(&mesh, &roles, &rec);
+        let (p90, n90, f90) = transform_geo_bone_local_to_world(
+            &mesh,
+            &mats90,
+            hull_pos,
+            Quat::IDENTITY,
+            "turret",
+            [0.0, 16.0, -16.0],
+            [0.0, 0.0, -1.0],
+        )
+        .expect("rotated turret local transform");
+        assert!((p90 - (hull_pos + glam::DVec3::new(-1.0, 1.0, 0.0))).length() < 1e-4);
+        assert!((n90 - Vec3::NEG_X).length() < 1e-4);
+        assert!((f90 - Vec3::NEG_X).length() < 1e-4);
+
+        // Detached turret collapses to Mat4::ZERO and hides turret-attached items/decals.
+        rec.flags = sector0_protocol::messages::FLAG_TURRET_DETACHED;
+        let mats_det = evaluate_bone_matrices(&mesh, &roles, &rec);
+        assert!(transform_geo_bone_local_to_world(
+            &mesh,
+            &mats_det,
+            hull_pos,
+            Quat::IDENTITY,
+            "turret",
+            [0.0, 16.0, -16.0],
+            [0.0, 0.0, -1.0],
+        )
+        .is_none());
     }
 }

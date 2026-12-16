@@ -850,15 +850,16 @@ fn has_nearby_artificial_light(q: &McrsWorldVoxelQuery<'_>, npc_pos: glam::DVec3
 /// glass panes, open doorways, or an open porch/skylight (`has_voxel_los` passes through glass).
 fn has_daytime_window_or_door_light(q: &McrsWorldVoxelQuery<'_>, npc_pos: glam::DVec3) -> bool {
     let eye = npc_pos + glam::DVec3::new(0.0, 1.55, 0.0);
+    let d = std::f64::consts::FRAC_1_SQRT_2;
     let dirs: [(f64, f64); 8] = [
         (1.0, 0.0),
         (-1.0, 0.0),
         (0.0, 1.0),
         (0.0, -1.0),
-        (0.7071, 0.7071),
-        (0.7071, -0.7071),
-        (-0.7071, 0.7071),
-        (-0.7071, -0.7071),
+        (d, d),
+        (d, -d),
+        (-d, d),
+        (-d, -d),
     ];
     for &(dx, dz) in &dirs {
         // 1) Angled-up sky probe (~35°): catches open doorways, porches, and bright windows.

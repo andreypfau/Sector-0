@@ -19,7 +19,7 @@ mod peer_draw;
 mod pose;
 pub(crate) mod swallow;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
@@ -40,23 +40,31 @@ use mcrs_minecraft_render::{DEPTH_COMPARE, DeferredFrame, FrameView, GBUFFER_FOR
 use mcrs_minecraft_volume::LightVolume;
 use mcrs_voxel::BlockPos;
 use sector0_data::vehicle::VehicleSpec;
-use sector0_protocol::messages::{FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT, UavLauncherStateMsg};
+use sector0_protocol::messages::{
+    FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT, GEAR_FLAG_BACKPACK_OPEN, SHELL_STYLE_AUTOCANNON_BULLET,
+    SHELL_STYLE_HE_BLAST, SHELL_STYLE_HEAT, SHELL_STYLE_KINETIC_AP, UAV_FLAG_FIBER_OPTIC,
+    UAV_FLAG_PAYLOAD_ATTACHED, UavLauncherStateMsg,
+};
 
 use crate::geo_mesh::{
     BakedGeoMesh, BakedTrackLinksMesh, GeoVertex, LauncherBonePose, MAX_VEHICLE_BONES,
     VehicleBoneRoles, apply_live_uav_bone_overrides, apply_mounted_uav_bone_animation,
-    bake_geo_model, bake_rocket_tubes_mesh, bake_track_links_mesh,
+    bake_rocket_tubes_mesh, bake_track_links_mesh, bake_vehicle_geo_model, evaluate_bone_matrices,
     evaluate_detached_turret_matrices, evaluate_launcher_bone_matrices,
     evaluate_steered_bone_matrices_into, resolve_vehicle_bone_roles, steering_wheel_deg,
-    vehicle_hull_matrix, write_rocket_tube_matrices, write_track_link_matrices,
+    transform_geo_bone_local_to_world, vehicle_hull_matrix, write_rocket_tube_matrices,
+    write_track_link_matrices,
 };
 use crate::protocol_bridge::{
-    ClientProjectileRecord, ClientVehicleRecord, DetachedTurretRecord, Sector0ClientWorldState,
-    shortest_angle_diff,
+    ClientProjectileRecord, ClientVehicleHitDecal, ClientVehicleRecord, DetachedTurretRecord,
+    Sector0ClientWorldState, shortest_angle_diff,
 };
 use crate::render::config::Sector0RenderConfig;
+use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
 use crate::render::depth_copy::Sector0DepthCopy;
+use crate::tactical::physics::{CasingKind, SecondaryPhysicsState};
 use crate::tactical::uav::UavControlState;
+use crate::vehicle::catalog::VehicleSpecCatalog;
 use crate::vehicle::control::VehicleControlState;
 
 #[derive(Resource, Clone)]
@@ -399,8 +407,234 @@ pub(crate) fn projectile_upm_for_spec(spec_id: &str) -> Option<f32> {
         "ordnance:artillery_155_he" => Some(29.0),
         "ordnance:apfsds_120_125" => Some(28.2),
         "ordnance:heat_he_120_125" => Some(30.1),
+        "ordnance:casing_152_brass" => Some(35.6),
+        "ordnance:casing_120_stub" => Some(58.2),
+        "ordnance:casing_127_brass" => Some(100.0),
         _ => None,
     }
+}
+
+/// Maps a UAV drop or attached belly payload ID to its 3D `.geo.json` ordnance spec key.
+#[must_use]
+pub(crate) fn resolve_uav_drop_spec_id(ordnance_id: &str) -> &'static str {
+    let lower = ordnance_id.to_ascii_lowercase();
+    if lower.contains("pg7") {
+        "ordnance:pg7vl_warhead"
+    } else if lower.contains("og7") {
+        "ordnance:og7v_warhead"
+    } else if lower.contains("vog") {
+        "ordnance:vog_17_drop"
+    } else {
+        "ordnance:hedp_drop_mun"
+    }
+}
+
+/// Returns true only while a belly payload is still physically attached to a Mavic/FPV UAV.
+#[must_use]
+pub(crate) fn should_render_uav_payload(spec_id: &str, payload_id: &str, flags: u16) -> bool {
+    !payload_id.is_empty()
+        && (flags & UAV_FLAG_PAYLOAD_ATTACHED) != 0
+        && matches!(spec_id, "fpv_quad_10" | "mavic_3t")
+}
+
+/// Returns true when an FPV drone carries the rear `fiber_spool_module` reel.
+#[must_use]
+pub(crate) fn should_render_uav_fiber_spool(spec_id: &str, flags: u16) -> bool {
+    (flags & UAV_FLAG_FIBER_OPTIC) != 0 && spec_id == "fpv_quad_10"
+}
+
+/// Maps heavy ejected casings (`152 mm`, `120 mm` stub, `12.7 mm` HMG) to their 3D ordnance meshes.
+#[must_use]
+pub(crate) fn heavy_casing_spec(kind: CasingKind) -> Option<&'static str> {
+    match kind {
+        CasingKind::Artillery152 => Some("ordnance:casing_152_brass"),
+        CasingKind::Tank120Stub => Some("ordnance:casing_120_stub"),
+        CasingKind::Mg127Brass => Some("ordnance:casing_127_brass"),
+        _ => None,
+    }
+}
+
+/// Projects one bone-attached [`ClientVehicleHitDecal`] through the live vehicle bone world matrices
+/// into a [`DecalEntry`] sized and styled by `shell_style`.
+#[must_use]
+pub(crate) fn project_vehicle_hit_decal_entry(
+    mesh: &BakedGeoMesh,
+    bone_mats: &[Mat4],
+    hull_pos: glam::DVec3,
+    hull_rot: Quat,
+    vehicle_id: u32,
+    decal_idx: usize,
+    decal: &ClientVehicleHitDecal,
+) -> Option<DecalEntry> {
+    let (world_pos, world_normal, world_fwd) = transform_geo_bone_local_to_world(
+        mesh,
+        bone_mats,
+        hull_pos,
+        hull_rot,
+        &decal.parent_bone,
+        decal.local_pos,
+        decal.local_normal,
+    )?;
+    let (kind, half_extents, color, alpha) = match decal.shell_style {
+        SHELL_STYLE_KINETIC_AP => (
+            DecalKind::ArmorHitDecal,
+            [0.22, 0.22, 0.22],
+            [0.12, 0.11, 0.10],
+            0.92,
+        ),
+        SHELL_STYLE_HEAT => (
+            DecalKind::ArmorHitDecal,
+            [0.38, 0.38, 0.26],
+            [0.16, 0.13, 0.11],
+            0.95,
+        ),
+        SHELL_STYLE_HE_BLAST => (
+            DecalKind::ScorchCrater,
+            [0.65, 0.65, 0.32],
+            [0.08, 0.08, 0.08],
+            0.90,
+        ),
+        SHELL_STYLE_AUTOCANNON_BULLET => (
+            DecalKind::BulletHole,
+            [0.12, 0.12, 0.16],
+            [0.15, 0.14, 0.13],
+            0.85,
+        ),
+        _ => (
+            DecalKind::ArmorHitDecal,
+            [0.24, 0.24, 0.22],
+            [0.13, 0.12, 0.11],
+            0.88,
+        ),
+    };
+    let yaw_rad =
+        if (world_fwd.x * world_fwd.x + world_fwd.z * world_fwd.z) > 1e-6 {
+            (-world_fwd.x).atan2(-world_fwd.z)
+        } else {
+            0.0
+        };
+    let seed = ((vehicle_id.wrapping_mul(31).wrapping_add(decal_idx as u32)) % 1024) as f32 * 0.37;
+    Some(DecalEntry {
+        pos_world: world_pos.to_array(),
+        yaw_rad,
+        normal: world_normal.to_array(),
+        half_extents,
+        kind,
+        color,
+        alpha,
+        seed,
+        support_block: None,
+        support_state: None,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct EwJammerMount {
+    vehicle_id: u32,
+    attach_bone: String,
+    local_pos: [f32; 3],
+    local_normal: [f32; 3],
+    fallback_yaw_rad: f32,
+}
+
+fn compute_ew_mount_transform(
+    parent_mesh: &BakedGeoMesh,
+    parent_bones: &[Mat4],
+    parent_pos: glam::DVec3,
+    parent_rot: Quat,
+    mount: &EwJammerMount,
+    camera_section: [i32; 3],
+) -> Option<(Mat4, Quat)> {
+    let (world_pos, world_normal, world_fwd) = transform_geo_bone_local_to_world(
+        parent_mesh,
+        parent_bones,
+        parent_pos,
+        parent_rot,
+        &mount.attach_bone,
+        mount.local_pos,
+        mount.local_normal,
+    )?;
+    let up = world_normal.normalize_or(Vec3::Y);
+    let fallback_fwd = Quat::from_rotation_y(mount.fallback_yaw_rad) * Vec3::NEG_Z;
+    let raw_fwd = if world_fwd.length_squared() > 0.25 {
+        world_fwd
+    } else {
+        fallback_fwd
+    };
+    let proj_fwd = raw_fwd - up * raw_fwd.dot(up);
+    let fwd = if proj_fwd.length_squared() > 1e-5 {
+        proj_fwd.normalize()
+    } else {
+        let ref_axis = if up.y.abs() < 0.95 { Vec3::Y } else { Vec3::NEG_Z };
+        up.cross(ref_axis).normalize_or(Vec3::NEG_Z)
+    };
+    let right = fwd.cross(up).normalize_or(Vec3::X);
+    let ortho_fwd = up.cross(right).normalize_or(Vec3::NEG_Z);
+    let rot = Quat::from_mat3(&glam::Mat3::from_cols(right, up, -ortho_fwd)).normalize();
+    let rel_pos = Vec3::new(
+        (world_pos.x - f64::from(camera_section[0]) * 16.0) as f32,
+        (world_pos.y - f64::from(camera_section[1]) * 16.0) as f32,
+        (world_pos.z - f64::from(camera_section[2]) * 16.0) as f32,
+    );
+    if !rel_pos.is_finite() || !rot.is_finite() {
+        return None;
+    }
+    Some((Mat4::from_rotation_translation(rot, rel_pos), rot))
+}
+
+fn sync_vehicle_hit_decals(
+    world: Option<Res<Sector0ClientWorldState>>,
+    catalog: Option<Res<VehicleSpecCatalog>>,
+    decal_store: Option<ResMut<Sector0DecalStore>>,
+    mut mesh_cache: Local<HashMap<String, Option<(BakedGeoMesh, VehicleBoneRoles)>>>,
+) {
+    let (Some(world), Some(catalog), Some(mut decal_store)) = (world, catalog, decal_store) else {
+        return;
+    };
+    let any_decals = world.vehicles.values().any(|v| !v.hit_decals.is_empty());
+    if !any_decals {
+        decal_store.replace_vehicle_hit_decals(Vec::new());
+        return;
+    }
+    let mut entries = Vec::new();
+    let mut vehicles: Vec<&ClientVehicleRecord> = world
+        .vehicles
+        .values()
+        .filter(|v| !v.hit_decals.is_empty())
+        .collect();
+    vehicles.sort_by_key(|v| v.vehicle_id);
+    for v in vehicles {
+        let cached = mesh_cache
+            .entry(v.spec_id.clone())
+            .or_insert_with(|| {
+                let spec = catalog.get(&v.spec_id);
+                let geo = catalog.geo(&v.spec_id)?;
+                let upm = spec.map_or(16.0, |s| s.units_per_meter);
+                let baked = bake_vehicle_geo_model(geo, spec, upm);
+                let roles = resolve_vehicle_bone_roles(&baked, spec);
+                Some((baked, roles))
+            });
+        let Some((baked, roles)) = cached.as_ref() else {
+            continue;
+        };
+        let bone_mats = evaluate_bone_matrices(baked, roles, v);
+        let hull_pos = glam::DVec3::from_array(v.smooth_pos());
+        let hull_rot = v.smooth_hull_quat();
+        for (idx, decal) in v.hit_decals.iter().enumerate() {
+            if let Some(entry) = project_vehicle_hit_decal_entry(
+                baked,
+                &bone_mats,
+                hull_pos,
+                hull_rot,
+                v.vehicle_id,
+                idx,
+                decal,
+            ) {
+                entries.push(entry);
+            }
+        }
+    }
+    decal_store.replace_vehicle_hit_decals(entries);
 }
 
 #[must_use]
@@ -529,6 +763,8 @@ pub(crate) struct ExtractedGeoFrame {
     launcher_anims: HashMap<u32, ClientLauncherAnim>,
     launcher_poses: HashMap<u32, LauncherBonePose>,
     uav_visuals: HashMap<u32, ClientUavVisualState>,
+    ew_mounts: HashMap<u32, EwJammerMount>,
+    peer_gear_flags: HashMap<u32, u8>,
     sockets: FxSockets,
     local_fx: Option<(u32, fx::Origins)>,
     peers: Vec<peer_draw::PeerDraw>,
@@ -665,6 +901,7 @@ fn pack_animated(
         wheels,
         &HashMap::new(),
         &HashMap::new(),
+        &HashMap::new(),
     )
 }
 
@@ -678,6 +915,7 @@ fn pack_animated_with_lookup<'a, F>(
     wheels: &HashMap<u32, f32>,
     launcher_poses: &HashMap<u32, LauncherBonePose>,
     uav_visuals: &HashMap<u32, ClientUavVisualState>,
+    ew_mounts: &HashMap<u32, EwJammerMount>,
 ) -> (Vec<GeoInstanceGpu>, Vec<[[f32; 4]; 4]>, Vec<GeoDrawBatch>)
 where
     F: Fn(
@@ -697,6 +935,9 @@ where
     let mut computed: Vec<bool> = Vec::with_capacity(MAX_VEHICLE_BONES);
     let mut track_pose_buf = Vec::with_capacity(128);
     let mut launcher_mount_mats: HashMap<u32, (Mat4, Quat)> = HashMap::new();
+    let ew_target_vehicles: HashSet<u32> = ew_mounts.values().map(|m| m.vehicle_id).collect();
+    let mut ew_vehicle_poses: HashMap<u32, (glam::DVec3, Quat, &'a BakedGeoMesh, Vec<Mat4>)> =
+        HashMap::new();
 
     for entry in vehicles {
         let record = &entry.record;
@@ -802,10 +1043,39 @@ where
                     }
                 }
             }
-            (
-                vehicle_hull_matrix(record, camera_section),
-                Mat4::from_quat(record.smooth_hull_quat()),
-            )
+            if ew_target_vehicles.contains(&record.vehicle_id) {
+                ew_vehicle_poses.insert(
+                    record.vehicle_id,
+                    (
+                        glam::DVec3::from_array(record.smooth_pos()),
+                        record.smooth_hull_quat(),
+                        baked,
+                        bone_mats.clone(),
+                    ),
+                );
+            }
+            if id_prefix == 0x60
+                && let Some(mount) = ew_mounts.get(&record.vehicle_id)
+                && let Some((parent_pos, parent_rot, parent_mesh, parent_bones)) =
+                    ew_vehicle_poses.get(&mount.vehicle_id)
+            {
+                let Some((mount_mat, mount_rot)) = compute_ew_mount_transform(
+                    parent_mesh,
+                    parent_bones,
+                    *parent_pos,
+                    *parent_rot,
+                    mount,
+                    camera_section,
+                ) else {
+                    continue;
+                };
+                (mount_mat, Mat4::from_quat(mount_rot))
+            } else {
+                (
+                    vehicle_hull_matrix(record, camera_section),
+                    Mat4::from_quat(record.smooth_hull_quat()),
+                )
+            }
         };
         for m in &bone_mats {
             bones_flat.push(m.to_cols_array_2d());
@@ -963,7 +1233,8 @@ impl Plugin for Sector0GeoGBufferPlugin {
             .add_systems(
                 FixedPreUpdate,
                 swallow::demo::suppress_swallow_movement,
-            );
+            )
+            .add_systems(PostUpdate, sync_vehicle_hit_decals);
 
         if app.get_sub_app(RenderApp).is_some() {
             app.init_resource::<fall::Bodies>()
@@ -1055,6 +1326,8 @@ fn extract_geo_frame(
     extracted.detached_turrets.clear();
     extracted.projectiles.clear();
     extracted.launcher_poses.clear();
+    extracted.ew_mounts.clear();
+    extracted.peer_gear_flags.clear();
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
         extracted.assets_root = root.0.clone();
     }
@@ -1176,9 +1449,7 @@ fn extract_geo_frame(
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
-            if !u.payload_id.is_empty()
-                && matches!(u.spec_id.as_str(), "fpv_quad_10" | "mavic_3t")
-            {
+            if should_render_uav_payload(&u.spec_id, &u.payload_id, u.flags) {
                 let hang_local = if u.spec_id == "fpv_quad_10" {
                     Vec3::new(0.0, -0.09, -0.075)
                 } else {
@@ -1188,9 +1459,32 @@ fn extract_geo_frame(
                 extracted.vehicles.push(ExtractedVehicleEntry {
                     record: ClientVehicleRecord {
                         vehicle_id: 0x4800_0000 | (u.uav_id & 0x07FF_FFFF),
-                        spec_id: format!("ordnance:{}", u.payload_id),
+                        spec_id: resolve_uav_drop_spec_id(&u.payload_id).to_owned(),
                         pos: pay_pos,
                         prev_pos: pay_pos,
+                        yaw_rad: yaw,
+                        prev_yaw_rad: yaw,
+                        pitch_rad: pitch,
+                        prev_pitch_rad: pitch,
+                        roll_rad: roll,
+                        prev_roll_rad: roll,
+                        state_interp_t: 1.0,
+                        ..ClientVehicleRecord::default()
+                    },
+                    block_light_240: block_l,
+                    sky_light_240: sky_l,
+                });
+            }
+            if should_render_uav_fiber_spool(&u.spec_id, u.flags) {
+                // Mounted at `spool_mount` pivot `[0, -0.45, 3.6]` u on `fpv_quad_10.geo.json`.
+                let spool_local = Vec3::new(0.0, -0.45 / 16.0, 3.6 / 16.0);
+                let spool_pos = (pose.pos + (pose.body * spool_local).as_dvec3()).to_array();
+                extracted.vehicles.push(ExtractedVehicleEntry {
+                    record: ClientVehicleRecord {
+                        vehicle_id: 0x4C00_0000 | (u.uav_id & 0x03FF_FFFF),
+                        spec_id: "ordnance:fiber_spool_module".to_owned(),
+                        pos: spool_pos,
+                        prev_pos: spool_pos,
                         yaw_rad: yaw,
                         prev_yaw_rad: yaw,
                         pitch_rad: pitch,
@@ -1315,13 +1609,29 @@ fn extract_geo_frame(
             });
         }
         for j in world_state.ew_jammers.values() {
-            if j.placement_mode != 1 && j.placement_mode != 2 {
+            if (j.placement_mode != 1 && j.placement_mode != 2)
+                || j.just_destroyed
+                || j.hp_ratio <= 0.0
+            {
                 continue;
+            }
+            let vid = 0x6000_0000 | (j.jammer_id & 0x0FFF_FFFF);
+            if j.placement_mode == 2 && j.attach_vehicle_id != 0 {
+                extracted.ew_mounts.insert(
+                    vid,
+                    EwJammerMount {
+                        vehicle_id: j.attach_vehicle_id,
+                        attach_bone: j.attach_bone.clone(),
+                        local_pos: j.attach_local_pos,
+                        local_normal: j.attach_local_normal,
+                        fallback_yaw_rad: j.yaw_rad,
+                    },
+                );
             }
             let (block_l, sky_l) = sample_voxel_light(columns, j.pos);
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
-                    vehicle_id: 0x6000_0000 | (j.jammer_id & 0x0FFF_FFFF),
+                    vehicle_id: vid,
                     spec_id: "equip:ew_jammer_dome".to_owned(),
                     pos: j.pos,
                     prev_pos: j.pos,
@@ -1370,25 +1680,85 @@ fn extract_geo_frame(
                 continue;
             }
             let (block_l, sky_l) = sample_voxel_light(columns, dr.pos);
-            let stem = if dr.ordnance_id.contains("pg7") {
-                "pg7vl_warhead"
-            } else if dr.ordnance_id.contains("og7") {
-                "og7v_warhead"
+            let spec_id = resolve_uav_drop_spec_id(&dr.ordnance_id);
+            let vel = Vec3::from_array(dr.vel);
+            let (yaw_rad, pitch_rad, roll_rad) = if vel.is_finite() && vel.length_squared() > 0.04 {
+                let q = if matches!(spec_id, "ordnance:pg7vl_warhead" | "ordnance:og7v_warhead") {
+                    projectile_orientation(vel, 0.0)
+                } else {
+                    Quat::from_rotation_arc(Vec3::NEG_Y, vel.normalize())
+                };
+                q.to_euler(EulerRot::YXZ)
             } else {
-                "hedp_drop_mun"
+                (dr.yaw_rad, dr.pitch_rad, 0.0)
             };
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
                     vehicle_id: 0x7100_0000 | (dr.drop_id & 0x0FFF_FFFF),
-                    spec_id: format!("ordnance:{stem}"),
+                    spec_id: spec_id.to_owned(),
                     pos: dr.pos,
                     prev_pos: dr.pos,
+                    yaw_rad,
+                    prev_yaw_rad: yaw_rad,
+                    pitch_rad,
+                    prev_pitch_rad: pitch_rad,
+                    roll_rad,
+                    prev_roll_rad: roll_rad,
                     state_interp_t: 1.0,
                     ..ClientVehicleRecord::default()
                 },
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
+        }
+        // Heavy 3D ejected shell casings (152 mm brass, 120 mm tank stub, 12.7 mm HMG brass).
+        if let Some(phys) = main.get_resource::<SecondaryPhysicsState>() {
+            for (idx, casing) in phys.casings.iter().enumerate() {
+                let Some(spec_id) = heavy_casing_spec(casing.kind) else {
+                    continue;
+                };
+                if !casing.pos.is_finite() || !casing.rot.is_finite() {
+                    continue;
+                }
+                let pos = casing.pos.to_array();
+                let (yaw_rad, pitch_rad, roll_rad) = casing.rot.normalize().to_euler(EulerRot::YXZ);
+                let (block_l, sky_l) = sample_voxel_light(columns, pos);
+                extracted.vehicles.push(ExtractedVehicleEntry {
+                    record: ClientVehicleRecord {
+                        vehicle_id: 0x7900_0000 | ((idx as u32) & 0x00FF_FFFF),
+                        spec_id: spec_id.to_owned(),
+                        pos,
+                        prev_pos: pos,
+                        yaw_rad,
+                        prev_yaw_rad: yaw_rad,
+                        pitch_rad,
+                        prev_pitch_rad: pitch_rad,
+                        roll_rad,
+                        prev_roll_rad: roll_rad,
+                        state_interp_t: 1.0,
+                        ..ClientVehicleRecord::default()
+                    },
+                    block_light_240: block_l,
+                    sky_light_240: sky_l,
+                });
+            }
+        }
+        for (&eid, gear) in &world_state.player_gear {
+            if gear.gear_flags != 0 {
+                extracted.peer_gear_flags.insert(eid, gear.gear_flags);
+            }
+        }
+        if let Some(local_id) = joined
+            .iter()
+            .next()
+            .and_then(|j| u32::try_from(j.player_id).ok())
+            && main
+                .get_resource::<crate::tactical::gear_ui::GearUiState>()
+                .is_some_and(|ui| {
+                    ui.active_panel == crate::tactical::gear_ui::GearPanelKind::Backpack
+                })
+        {
+            *extracted.peer_gear_flags.entry(local_id).or_insert(0) |= GEAR_FLAG_BACKPACK_OPEN;
         }
         let mut turrets: Vec<&DetachedTurretRecord> =
             world_state.detached_turrets.values().collect();
@@ -2091,7 +2461,7 @@ fn load_geo_asset(
         16.0
     };
     let upm = spec.as_ref().map_or(default_upm, |s| s.units_per_meter);
-    let mut baked = bake_geo_model(&model, upm);
+    let mut baked = bake_vehicle_geo_model(&model, spec.as_ref(), upm);
     if matches!(
         spec_id,
         "uav:rq20_puma" | "uav:mavic_3t" | "uav:fpv_quad_10" | "uav:shahed_136" | "uav:lancet_3"
@@ -2343,9 +2713,13 @@ fn prepare_geo_gpu_buffers(
     };
 
     let wgpu_queue: &wgpu::Queue = &queue;
-    reg.assets.retain(|key, _| {
-        !key.starts_with("skin:") || extracted.peers.iter().any(|p| &p.skin.key == key)
-    });
+    let active_skins: HashSet<&str> = extracted
+        .peers
+        .iter()
+        .map(|p| p.skin.key.as_str())
+        .collect();
+    reg.assets
+        .retain(|key, _| !key.starts_with("skin:") || active_skins.contains(key.as_str()));
     for peer in &extracted.peers {
         peer.preload(&mut reg, wgpu_dev, wgpu_queue, &extracted.assets_root);
     }
@@ -2468,6 +2842,7 @@ fn prepare_geo_gpu_buffers(
         &extracted.wheels,
         &extracted.launcher_poses,
         &extracted.uav_visuals,
+        &extracted.ew_mounts,
     );
     let veh_batch_end = batches.len();
 
@@ -2532,9 +2907,19 @@ fn prepare_geo_gpu_buffers(
         fx.insert(id, origins);
     }
     for peer in &extracted.peers {
-        if let Some(origins) =
-            peer.append(&reg, cam_sec, &mut instances, &mut bones_flat, &mut batches)
-        {
+        let gear_flags = extracted
+            .peer_gear_flags
+            .get(&peer.entity)
+            .copied()
+            .unwrap_or(0);
+        if let Some(origins) = peer.append(
+            &reg,
+            cam_sec,
+            gear_flags,
+            &mut instances,
+            &mut bones_flat,
+            &mut batches,
+        ) {
             fx.insert(peer.entity, origins);
         }
     }
@@ -2996,7 +3381,7 @@ const GEAR_UPM: f32 = 32.;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geo_mesh::classify_bone_thermal_heat;
+    use crate::geo_mesh::{bake_geo_model, classify_bone_thermal_heat};
 
     #[test]
     fn wearable_gear_matches_java_scale_and_clears_the_skin() {
@@ -3253,5 +3638,190 @@ mod tests {
         // FLIR thermal emission boosts while motor burns.
         assert!(projectile_flir_heat_scale(1.6, 0.4) > projectile_flir_heat_scale(1.6, 2.5));
         assert!(projectile_flir_heat_scale(1.6, 2.5) > projectile_flir_heat_scale(0.0, 0.4));
+    }
+
+    #[test]
+    fn uav_payload_flag_vog_mapping_fiber_spool_and_heavy_casings_load_cleanly() {
+        let root = crate::vehicle::catalog::default_assets_root();
+
+        // VOG drop mapping & payload attached flag.
+        assert_eq!(resolve_uav_drop_spec_id("vog"), "ordnance:vog_17_drop");
+        assert_eq!(resolve_uav_drop_spec_id("vog_17"), "ordnance:vog_17_drop");
+        assert_eq!(resolve_uav_drop_spec_id("vog_17_drop"), "ordnance:vog_17_drop");
+        assert_eq!(resolve_uav_drop_spec_id("pg7vl_warhead"), "ordnance:pg7vl_warhead");
+        assert_eq!(resolve_uav_drop_spec_id("og7v_warhead"), "ordnance:og7v_warhead");
+        assert_eq!(resolve_uav_drop_spec_id("hedp_drop_mun"), "ordnance:hedp_drop_mun");
+
+        assert!(should_render_uav_payload(
+            "mavic_3t",
+            "vog_17",
+            UAV_FLAG_PAYLOAD_ATTACHED
+        ));
+        assert!(!should_render_uav_payload("mavic_3t", "vog_17", 0));
+        assert!(!should_render_uav_payload("fpv_quad_10", "pg7vl", 0));
+        assert!(!should_render_uav_payload(
+            "mavic_3t",
+            "",
+            UAV_FLAG_PAYLOAD_ATTACHED
+        ));
+
+        assert!(should_render_uav_fiber_spool("fpv_quad_10", UAV_FLAG_FIBER_OPTIC));
+        assert!(!should_render_uav_fiber_spool("fpv_quad_10", 0));
+        assert!(!should_render_uav_fiber_spool("mavic_3t", UAV_FLAG_FIBER_OPTIC));
+
+        // Heavy 3D casings mapping & asset baking on disk.
+        assert_eq!(
+            heavy_casing_spec(CasingKind::Artillery152),
+            Some("ordnance:casing_152_brass")
+        );
+        assert_eq!(
+            heavy_casing_spec(CasingKind::Tank120Stub),
+            Some("ordnance:casing_120_stub")
+        );
+        assert_eq!(
+            heavy_casing_spec(CasingKind::Mg127Brass),
+            Some("ordnance:casing_127_brass")
+        );
+        assert_eq!(heavy_casing_spec(CasingKind::Rifle545), None);
+
+        for (stem, upm) in [
+            ("vog_17_drop", 16.0),
+            ("fiber_spool_module", 16.0),
+            ("casing_152_brass", 35.6),
+            ("casing_120_stub", 58.2),
+            ("casing_127_brass", 100.0),
+        ] {
+            let path = root.join("ordnance").join(stem).join(format!("{stem}.geo.json"));
+            let raw = std::fs::read_to_string(&path).expect("read ordnance geo");
+            let model = sector0_data::geo::parse_geo_json(&raw).expect("parse ordnance geo");
+            let baked = bake_geo_model(&model, upm);
+            assert!(!baked.vertices.is_empty(), "{stem} must bake non-empty vertices");
+            assert!(!baked.indices.is_empty(), "{stem} must bake non-empty indices");
+        }
+    }
+
+    #[test]
+    fn turret_attached_hit_decals_and_ew_mounts_rotate_with_live_turret_yaw() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = VehicleSpecCatalog::load_from_assets(&root);
+        let spec = catalog.get("m1a2_sepv3_abrams").expect("abrams spec");
+        let geo = catalog.geo("m1a2_sepv3_abrams").expect("abrams geo");
+        let mesh = bake_vehicle_geo_model(geo, Some(spec), spec.units_per_meter);
+        let roles = resolve_vehicle_bone_roles(&mesh, Some(spec));
+
+        let mut rec = ClientVehicleRecord {
+            vehicle_id: 7,
+            spec_id: "m1a2_sepv3_abrams".to_owned(),
+            pos: [50.0, 64.0, -30.0],
+            prev_pos: [50.0, 64.0, -30.0],
+            state_interp_t: 1.0,
+            ..ClientVehicleRecord::default()
+        };
+        let decal_ap = ClientVehicleHitDecal {
+            parent_bone: "turret".to_owned(),
+            local_pos: [0.0, 32.0, -24.0],
+            local_normal: [0.0, 0.0, -1.0],
+            shell_style: SHELL_STYLE_KINETIC_AP,
+            impact_time_s: 1.0,
+        };
+        let decal_he = ClientVehicleHitDecal {
+            shell_style: SHELL_STYLE_HE_BLAST,
+            ..decal_ap.clone()
+        };
+        let decal_mg = ClientVehicleHitDecal {
+            shell_style: SHELL_STYLE_AUTOCANNON_BULLET,
+            ..decal_ap.clone()
+        };
+
+        let mats0 = evaluate_bone_matrices(&mesh, &roles, &rec);
+        let d_ap0 = project_vehicle_hit_decal_entry(
+            &mesh,
+            &mats0,
+            glam::DVec3::from_array(rec.pos),
+            rec.smooth_hull_quat(),
+            rec.vehicle_id,
+            0,
+            &decal_ap,
+        )
+        .expect("ap decal at yaw=0");
+        let d_he0 = project_vehicle_hit_decal_entry(
+            &mesh,
+            &mats0,
+            glam::DVec3::from_array(rec.pos),
+            rec.smooth_hull_quat(),
+            rec.vehicle_id,
+            1,
+            &decal_he,
+        )
+        .expect("he decal at yaw=0");
+        let d_mg0 = project_vehicle_hit_decal_entry(
+            &mesh,
+            &mats0,
+            glam::DVec3::from_array(rec.pos),
+            rec.smooth_hull_quat(),
+            rec.vehicle_id,
+            2,
+            &decal_mg,
+        )
+        .expect("mg decal at yaw=0");
+        assert_eq!(d_ap0.kind, DecalKind::ArmorHitDecal);
+        assert_eq!(d_he0.kind, DecalKind::ScorchCrater);
+        assert_eq!(d_mg0.kind, DecalKind::BulletHole);
+        assert!(d_he0.half_extents[0] > d_ap0.half_extents[0]);
+        assert!(d_ap0.half_extents[0] > d_mg0.half_extents[0]);
+
+        // Rotate turret +90 deg: decal normal & world position must swing around turret pivot.
+        rec.turret_yaw_rad = std::f32::consts::FRAC_PI_2;
+        rec.prev_turret_yaw_rad = std::f32::consts::FRAC_PI_2;
+        let mats90 = evaluate_bone_matrices(&mesh, &roles, &rec);
+        let d_ap90 = project_vehicle_hit_decal_entry(
+            &mesh,
+            &mats90,
+            glam::DVec3::from_array(rec.pos),
+            rec.smooth_hull_quat(),
+            rec.vehicle_id,
+            0,
+            &decal_ap,
+        )
+        .expect("ap decal at yaw=90");
+        assert!((Vec3::from_array(d_ap0.normal) - Vec3::NEG_Z).length() < 1e-3);
+        assert!((Vec3::from_array(d_ap90.normal) - Vec3::NEG_X).length() < 1e-3);
+        assert!(
+            glam::DVec3::from_array(d_ap0.pos_world)
+                .distance(glam::DVec3::from_array(d_ap90.pos_world))
+                > 1.0
+        );
+
+        // Turret-mounted EW jammer also tracks turret yaw & normal smoothly.
+        let mount = EwJammerMount {
+            vehicle_id: rec.vehicle_id,
+            attach_bone: "turret".to_owned(),
+            local_pos: [0.0, 38.0, -16.0],
+            local_normal: [0.0, 1.0, 0.0],
+            fallback_yaw_rad: 0.0,
+        };
+        let (m0, r0) = compute_ew_mount_transform(
+            &mesh,
+            &mats0,
+            glam::DVec3::from_array(rec.pos),
+            rec.smooth_hull_quat(),
+            &mount,
+            [3, 4, -2],
+        )
+        .expect("ew mount yaw=0");
+        let (m90, r90) = compute_ew_mount_transform(
+            &mesh,
+            &mats90,
+            glam::DVec3::from_array(rec.pos),
+            rec.smooth_hull_quat(),
+            &mount,
+            [3, 4, -2],
+        )
+        .expect("ew mount yaw=90");
+        assert!((r0 * Vec3::Y - Vec3::Y).length() < 1e-3);
+        assert!((r90 * Vec3::Y - Vec3::Y).length() < 1e-3);
+        assert!((r0 * Vec3::NEG_Z - Vec3::NEG_Z).length() < 1e-3);
+        assert!((r90 * Vec3::NEG_Z - Vec3::NEG_X).length() < 1e-3);
+        assert!((m0.w_axis.truncate() - m90.w_axis.truncate()).length() > 0.5);
     }
 }

@@ -2,23 +2,24 @@ use bevy::math::Vec2;
 use glam::{Mat4, Vec3};
 use sector0_data::vehicle::MlrsFireMode;
 use sector0_protocol::messages::{
-    BackpackContentsSyncMsg, FpvLinkTelemetryMsg, GEAR_FLAG_NVG_ACTIVE, IndirectSolutionMsg,
-    MagPackSessionSyncMsg, PlayerGearSyncMsg, RadioSpectrumSnapshotMsg, TacticalMapSnapshotMsg,
-    UavLauncherStateMsg, UavWaypointEntry,
+    BackpackContentsSyncMsg, FiberFilamentSyncMsg, FpvLinkTelemetryMsg, GEAR_FLAG_NVG_ACTIVE,
+    IndirectSolutionMsg, MagPackSessionSyncMsg, PlayerGearSyncMsg, RadioSpectrumSnapshotMsg,
+    SpotFeedbackMsg, TacticalMapSnapshotMsg, UavLauncherStateMsg, UavWaypointEntry,
 };
 
 use crate::protocol_bridge::{ClientUavRecord, DecodedSatTile};
-use crate::render::hud_2d::HudBatch;
+use crate::render::hud_2d::{HotbarSlotVisual, HudBatch};
 use crate::tactical::artillery::{
     ArtyBtnAction, ArtyCapabilities, artillery_disabled_reason, arty_map_metrics,
     build_artillery_dock_layout, build_himars_target_delete_rects, sample_ballistic_arc,
 };
 use crate::tactical::gear_ui::{
-    CUSTOMIZE_FOOTER_RU, CustomizeHoverStats, CustomizeSlotOption, GearPanelKind,
-    attachment_name_ru, compute_backpack_layout, compute_customize_hover_stats,
+    BackpackDepositCheck, CUSTOMIZE_FOOTER_RU, CustomizeHoverStats, CustomizeSlotOption,
+    GearPanelKind, attachment_name_ru, compute_backpack_layout, compute_customize_hover_stats,
     compute_customize_rail_layout, compute_mag_pack_layout, compute_plate_carrier_layout,
     customize_empty_label_ru, customize_rail_chip_label_ru, customize_slot_name_ru,
-    gear_armor_class_badge, gear_display_name_ru, icon_id_for_item, live_customize_hud_snapshot,
+    find_first_empty_backpack_slot, gear_armor_class_badge, gear_display_name_ru,
+    icon_id_for_item, live_customize_hud_snapshot, validate_backpack_deposit,
 };
 use crate::tactical::radio_ew::{ew_mode_label, ew_panel_layout};
 use crate::tactical::uav::{
@@ -90,7 +91,9 @@ pub struct ExtractedTacticalHud {
     pub uav_launcher_crosshair_hint: Option<&'static str>,
     pub aimed_launcher: Option<AimedLauncherCallout>,
     pub aimed_landed_uav: Option<AimedLandedUavCallout>,
-    pub uav_fiber_nodes: Vec<[f32; 3]>,
+    pub uav_fiber_filaments: Vec<FiberFilamentSyncMsg>,
+    /// Recent (`< 3 s`) manual spotter feedback (`X`) paired with remaining display TTL (s).
+    pub spot_feedback: Option<(SpotFeedbackMsg, f32)>,
     // Artillery tactical map.
     pub arty_open: bool,
     pub arty_caps: ArtyCapabilities,
@@ -143,6 +146,8 @@ pub struct ExtractedTacticalHud {
     pub gear_transfer_flash_slot: Option<usize>,
     pub gear: Option<PlayerGearSyncMsg>,
     pub backpack: Option<BackpackContentsSyncMsg>,
+    pub(crate) backpack_inv_slots: [Option<HotbarSlotVisual>; 36],
+    pub gear_selected_hotbar_slot: u8,
     pub mag_pack: Option<MagPackSessionSyncMsg>,
     pub active_weapon_attachments: [String; 5],
     pub weapon_customize_options: Vec<CustomizeSlotOption>,
@@ -195,7 +200,8 @@ impl Default for ExtractedTacticalHud {
             uav_launcher_crosshair_hint: None,
             aimed_launcher: None,
             aimed_landed_uav: None,
-            uav_fiber_nodes: Vec::new(),
+            uav_fiber_filaments: Vec::new(),
+            spot_feedback: None,
             arty_open: false,
             arty_caps: ArtyCapabilities::default(),
             arty_theme_ru: false,
@@ -245,6 +251,8 @@ impl Default for ExtractedTacticalHud {
             gear_transfer_flash_slot: None,
             gear: None,
             backpack: None,
+            backpack_inv_slots: std::array::from_fn(|_| None),
+            gear_selected_hotbar_slot: 0,
             mag_pack: None,
             active_weapon_attachments: std::array::from_fn(|_| String::new()),
             weapon_customize_options: Vec::new(),
@@ -265,7 +273,8 @@ impl ExtractedTacticalHud {
         self.uav_live.is_some()
             || self.uav_impact_static
             || self.uav_tablet_open
-            || !self.uav_fiber_nodes.is_empty()
+            || !self.uav_fiber_filaments.is_empty()
+            || self.spot_feedback.is_some()
             || self.arty_open
             || self.radio_panel_open
             || self.ew_panel_open
@@ -299,23 +308,9 @@ pub(crate) fn draw_tactical_hud_2d(
         return;
     }
 
-    // Translucent 3D-projected fiber-optic filament polyline (visible both in-world and in UAV feed).
-    if let Some(m) = clip_from_rel
-        && t.uav_fiber_nodes.len() >= 2
-    {
-        let mut prev: Option<(f32, f32)> = None;
-        for pt in &t.uav_fiber_nodes {
-            let rel = Vec3::new(
-                (f64::from(pt[0]) - f64::from(cam_sec[0]) * 16.0) as f32,
-                (f64::from(pt[1]) - f64::from(cam_sec[1]) * 16.0) as f32,
-                (f64::from(pt[2]) - f64::from(cam_sec[2]) * 16.0) as f32,
-            );
-            let cur = project_relative_to_screen(rel, m, w, h);
-            if let (Some((x0, y0)), Some((x1, y1))) = (prev, cur) {
-                b.line(x0, y0, x1, y1, 1.3, [0.85, 0.96, 1.0, 0.42]);
-            }
-            prev = cur;
-        }
+    // Translucent 3D-projected fiber-optic filament polylines (all active filaments, visible both in-world and in UAV feed).
+    if let Some(m) = clip_from_rel {
+        draw_fiber_filaments(b, &t.uav_fiber_filaments, m, w, h, cam_sec);
     }
 
     if let Some(ref uav) = t.uav_live {
@@ -339,6 +334,11 @@ pub(crate) fn draw_tactical_hud_2d(
         GearPanelKind::WeaponCustomize => draw_weapon_customize_callout(b, t, w, h),
         GearPanelKind::MagPacking => draw_mag_packing_panel(b, t, w, h),
         GearPanelKind::None => {}
+    }
+    if t.gear_panel == GearPanelKind::None
+        && let Some((fb, ttl)) = t.spot_feedback
+    {
+        draw_spot_feedback_banner(b, fb, ttl, w, h, 0.0);
     }
     let mut badge_y = 16.0_f32;
     let badge_right_pad = if t.arty_open { 244.0 } else { 16.0 };
@@ -531,6 +531,169 @@ fn draw_uav_live_hud(
         );
     }
     camera::draw_panels(b, t, uav, w, h);
+    let mut top_alert_off = 0.0_f32;
+    if t.uav_fiber_filaments
+        .iter()
+        .any(|f| f.uav_id == uav.uav_id && f.snapped)
+    {
+        let s = (h / 720.0).clamp(0.78, 1.75);
+        let lbl = "ОБРЫВ ОПТОВОЛОКНА";
+        let bh = (24.0 * s).clamp(18.0, 38.0).round();
+        let max_bw = (w - 16.0).max(80.0);
+        let fs = fitted_font(lbl, (1.28 * s).clamp(1.0, 2.0), (max_bw - 22.0 * s).max(24.0))
+            .max(0.85);
+        let bw = (legible_text_width(lbl, fs) + 24.0 * s)
+            .clamp((120.0 * s).min(max_bw), max_bw);
+        let bx = ((w - bw) * 0.5)
+            .clamp(4.0, (w - bw - 4.0).max(4.0))
+            .round();
+        let by = (46.0 * s)
+            .clamp(4.0, (h - bh - 4.0).max(4.0))
+            .round();
+        b.chamfered_panel(bx, by, bw, bh, 4.0 * s, TAC_DANGER_BG, TAC_DANGER_BORDER, 1.4);
+        b.text_shadow_centered(
+            bx + bw * 0.5,
+            by + (bh - 7.0 * fs) * 0.5,
+            fs,
+            lbl,
+            [1.0, 0.90, 0.80, 1.0],
+        );
+        top_alert_off = bh + 6.0 * s;
+    }
+    if let Some((fb, ttl)) = t.spot_feedback {
+        draw_spot_feedback_banner(b, fb, ttl, w, h, top_alert_off);
+    }
+}
+
+fn draw_fiber_filaments(
+    b: &mut HudBatch,
+    filaments: &[FiberFilamentSyncMsg],
+    clip_from_rel: Mat4,
+    w: f32,
+    h: f32,
+    cam_sec: [i32; 3],
+) {
+    for fil in filaments {
+        if fil.nodes.len() < 2 {
+            continue;
+        }
+        let mut prev: Option<(f32, f32)> = None;
+        let mut last_visible: Option<(f32, f32)> = None;
+        for pt in &fil.nodes {
+            if !pt.iter().all(|v| v.is_finite()) {
+                prev = None;
+                continue;
+            }
+            let rel = Vec3::new(
+                (f64::from(pt[0]) - f64::from(cam_sec[0]) * 16.0) as f32,
+                (f64::from(pt[1]) - f64::from(cam_sec[1]) * 16.0) as f32,
+                (f64::from(pt[2]) - f64::from(cam_sec[2]) * 16.0) as f32,
+            );
+            let cur = project_relative_to_screen(rel, clip_from_rel, w, h);
+            if let (Some((x0, y0)), Some((x1, y1))) = (prev, cur) {
+                if fil.snapped {
+                    draw_dashed_line(
+                        b,
+                        x0,
+                        y0,
+                        x1,
+                        y1,
+                        7.0,
+                        5.0,
+                        1.6,
+                        [1.0, 0.36, 0.20, 0.80],
+                    );
+                } else {
+                    b.line(x0, y0, x1, y1, 1.3, [0.85, 0.96, 1.0, 0.42]);
+                }
+            }
+            if let Some((sx, sy)) = cur
+                && sx >= 8.0
+                && sx <= w - 8.0
+                && sy >= 8.0
+                && sy <= h - 8.0
+            {
+                last_visible = Some((sx, sy));
+            }
+            prev = cur;
+        }
+        if fil.snapped
+            && let Some((sx, sy)) = last_visible
+        {
+            let warn_col = [1.0, 0.44, 0.22, 0.96];
+            let d = 5.0_f32;
+            b.line(sx - d, sy - d, sx + d, sy + d, 1.8, warn_col);
+            b.line(sx + d, sy - d, sx - d, sy + d, 1.8, warn_col);
+            let lbl = "ОБРЫВ";
+            let fs = 1.05_f32;
+            let lw = legible_text_width(lbl, fs);
+            let bw = lw + 10.0;
+            let bh = 15.0;
+            let bx = (sx + 8.0).clamp(4.0, (w - bw - 4.0).max(4.0));
+            let by = (sy - bh * 0.5).clamp(4.0, (h - bh - 4.0).max(4.0));
+            b.chamfered_panel(bx, by, bw, bh, 3.0, TAC_DANGER_BG, TAC_DANGER_BORDER, 1.1);
+            b.text_shadow(bx + 5.0, by + 4.0, fs, lbl, [1.0, 0.90, 0.80, 1.0]);
+        }
+    }
+}
+
+fn draw_spot_feedback_banner(
+    b: &mut HudBatch,
+    fb: SpotFeedbackMsg,
+    ttl_s: f32,
+    w: f32,
+    h: f32,
+    y_offset: f32,
+) {
+    let alpha = (ttl_s / 0.45).clamp(0.0, 1.0);
+    if !alpha.is_finite() || alpha <= 0.01 {
+        return;
+    }
+    let s = (h / 720.0).clamp(0.78, 1.75);
+    let (label, bg, border, fg) = if fb.hit {
+        (
+            "ЦЕЛЬ ОБНАРУЖЕНА".to_owned(),
+            [0.06, 0.16, 0.08, 0.86 * alpha],
+            [0.34, 0.94, 0.48, 0.96 * alpha],
+            [0.88, 1.0, 0.90, alpha],
+        )
+    } else if fb.cooldown_s.is_finite() && fb.cooldown_s > 0.05 {
+        (
+            format!("РАЗВЕДКА: КД {:.1}С", fb.cooldown_s.clamp(0.0, 99.9)),
+            [0.18, 0.12, 0.03, 0.86 * alpha],
+            [0.98, 0.76, 0.24, 0.96 * alpha],
+            [1.0, 0.93, 0.76, alpha],
+        )
+    } else {
+        (
+            "ЦЕЛЬ НЕ ОБНАРУЖЕНА".to_owned(),
+            [0.14, 0.09, 0.06, 0.84 * alpha],
+            [0.78, 0.56, 0.38, 0.90 * alpha],
+            [0.94, 0.88, 0.80, alpha],
+        )
+    };
+    let bh = (24.0 * s).clamp(18.0, 38.0).round();
+    let max_bw = (w - 16.0).max(80.0);
+    let pref_fs = (1.25 * s).clamp(1.0, 2.0);
+    let fs = fitted_font(&label, pref_fs, (max_bw - 24.0 * s).max(24.0)).max(0.85);
+    let bw = (legible_text_width(&label, fs) + 26.0 * s)
+        .clamp((112.0 * s).min(max_bw), max_bw);
+    let bx = ((w - bw) * 0.5)
+        .clamp(4.0, (w - bw - 4.0).max(4.0))
+        .round();
+    let by = (46.0 * s + y_offset)
+        .clamp(4.0, (h - bh - 4.0).max(4.0))
+        .round();
+    b.chamfered_panel(bx, by, bw, bh, 4.0 * s, bg, border, 1.25);
+    let bar_w = (3.0 * s).clamp(2.0, 4.5);
+    b.rect(bx + 2.0, by + 3.0, bar_w, (bh - 6.0).max(2.0), border);
+    b.text_shadow_centered(
+        bx + bw * 0.5 + bar_w * 0.35,
+        by + (bh - 7.0 * fs) * 0.5,
+        fs,
+        &label,
+        fg,
+    );
 }
 
 fn project_world_pt(
@@ -2640,23 +2803,32 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
         );
         let sel = idx == t.gear_selected_row;
         let row_hov = t.gear_cursor_px.is_some_and(|cp| layout.row_rects[idx].contains(cp));
+        let broken = idx < 4 && !item_id.is_empty() && *dur == 0;
         let bg = if sel {
-            [0.16, 0.20, 0.12, 0.92 * ease]
+            if broken {
+                [0.24, 0.08, 0.07, 0.94 * ease]
+            } else {
+                [0.16, 0.20, 0.12, 0.92 * ease]
+            }
+        } else if broken {
+            [0.16, 0.055, 0.050, 0.88 * ease]
         } else if row_hov {
             [0.12, 0.15, 0.09, 0.88 * ease]
         } else {
             [0.06, 0.08, 0.05, 0.82 * ease]
         };
-        let brd = if sel {
+        let brd = if broken {
+            [TAC_DANGER_BORDER[0], TAC_DANGER_BORDER[1], TAC_DANGER_BORDER[2], 0.95 * ease]
+        } else if sel {
             accent
         } else if row_hov {
             [0.72, 0.76, 0.54, 0.90 * ease]
         } else {
             [0.34, 0.38, 0.26, 0.72 * ease]
         };
-        b.chamfered_panel(rr.x, rr.y, rr.w, rr.h, 4.0 * s, bg, brd, if sel { 1.35 } else { 1.0 });
+        b.chamfered_panel(rr.x, rr.y, rr.w, rr.h, 4.0 * s, bg, brd, if sel || broken { 1.35 } else { 1.0 });
         if sel {
-            b.rect(rr.x + 2.0, rr.y + 4.0, 2.5, (rr.h - 8.0).max(4.0), accent);
+            b.rect(rr.x + 2.0, rr.y + 4.0, 2.5, (rr.h - 8.0).max(4.0), if broken { TAC_DANGER_BORDER } else { accent });
         }
 
         // Left item sprite square (`item_pack::ICONS`).
@@ -2696,31 +2868,77 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
         let name_disp = truncate_to_width(&name_str, name_fs, text_avail);
         let name_col = if (idx < 5 && item_id.is_empty()) || (idx == 5 && !nvg_on) {
             TAC_CREAM_MUTED
+        } else if broken {
+            [1.0, 0.80, 0.76, 1.0]
         } else {
             TAC_CREAM
         };
         b.text_shadow(text_x, rr.y + (18.0 * s).round(), name_fs, &name_disp, name_col);
 
-        // Durability bar for armor rows (`0..4`).
-        if idx < 4 && !item_id.is_empty() && *dur > 0 && rr.h >= 38.0 {
-            let frac = f32::from(*dur) / 255.0;
-            let bcol = if frac > 0.6 {
-                TAC_GREEN_BORDER
-            } else if frac > 0.3 {
-                TAC_AMBER_BORDER
-            } else {
-                TAC_DANGER_BORDER
-            };
-            b.ui_progress_bar(
-                text_x,
-                rr.y + rr.h - (8.0 * s).round(),
-                text_avail,
-                (4.0 * s).round().max(3.0),
-                frac,
-                [0.08, 0.10, 0.08, 0.90],
-                bcol,
-                [0.28, 0.32, 0.24, 0.55],
-            );
+        // Durability bar (or clear RED `0% РАЗБИТО` badge when `dur == 0`) for worn armor rows (`0..4`).
+        if idx < 4 && !item_id.is_empty() {
+            if *dur == 0 {
+                let broken_lbl = "0% РАЗБИТО";
+                if rr.h >= 38.0 {
+                    let pill_h = (13.0 * s).round().min((rr.h - 26.0 * s).max(11.0));
+                    let pill_y = (rr.y + rr.h - pill_h - 3.0 * s).round();
+                    let pill_w = (74.0 * s).round().min(text_avail);
+                    b.ui_pill(
+                        text_x,
+                        pill_y,
+                        pill_w,
+                        pill_h,
+                        broken_lbl,
+                        (0.92 * s).max(0.85),
+                        [0.44, 0.07, 0.06, 0.96 * ease],
+                        [TAC_DANGER_BORDER[0], TAC_DANGER_BORDER[1], TAC_DANGER_BORDER[2], ease],
+                        [1.0, 0.88, 0.84, ease],
+                    );
+                    let bar_x = text_x + pill_w + (6.0 * s).round();
+                    let bar_w = text_x + text_avail - bar_x;
+                    let bar_h = (4.0 * s).round().max(3.0);
+                    if bar_w >= 16.0 {
+                        b.ui_progress_bar(
+                            bar_x,
+                            pill_y + (pill_h - bar_h) * 0.5,
+                            bar_w,
+                            bar_h,
+                            0.0,
+                            [0.24, 0.05, 0.05, 0.92 * ease],
+                            TAC_DANGER_BORDER,
+                            [TAC_DANGER_BORDER[0], TAC_DANGER_BORDER[1], TAC_DANGER_BORDER[2], 0.88 * ease],
+                        );
+                    }
+                } else {
+                    let bfs = fitted_font(broken_lbl, (0.90 * s).max(0.75), text_avail);
+                    b.text_shadow_right(
+                        text_right_limit,
+                        rr.y + (4.0 * s).round(),
+                        bfs,
+                        broken_lbl,
+                        [1.0, 0.36, 0.28, ease],
+                    );
+                }
+            } else if rr.h >= 38.0 {
+                let frac = f32::from(*dur) / 255.0;
+                let bcol = if frac > 0.6 {
+                    TAC_GREEN_BORDER
+                } else if frac > 0.3 {
+                    TAC_AMBER_BORDER
+                } else {
+                    TAC_DANGER_BORDER
+                };
+                b.ui_progress_bar(
+                    text_x,
+                    rr.y + rr.h - (8.0 * s).round(),
+                    text_avail,
+                    (4.0 * s).round().max(3.0),
+                    frac,
+                    [0.08, 0.10, 0.08, 0.90],
+                    bcol,
+                    [0.28, 0.32, 0.24, 0.55],
+                );
+            }
         }
 
         // Right clickable action buttons: `[НАДЕТЬ]` / `[СНЯТЬ]` (or `[ВКЛ]` / `[ВЫКЛ]` for NVG).
@@ -2859,6 +3077,29 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
         return;
     }
 
+    let pad = layout
+        .cell_rects
+        .first()
+        .map_or((14.0 * s).round(), |r| (r.x - layout.panel.x).max(4.0));
+    let bp_x0 = layout.cell_rects.first().map_or(p.x + pad, |r| r.x);
+    let bp_y0 = layout
+        .cell_rects
+        .first()
+        .map_or(p.y + pad + 54.0 * s, |r| r.y + dy);
+    let bp_cols = layout.cols.max(1);
+    let bp_last_col = (bp_cols - 1).min(layout.cell_rects.len().saturating_sub(1));
+    let bp_right = layout
+        .cell_rects
+        .get(bp_last_col)
+        .map_or(bp_x0 + 100.0, |r| r.x + r.w);
+    let bp_grid_w = (bp_right - bp_x0).max(40.0);
+    let inv_x0 = layout.inv_cell_rects[9].x;
+    let inv_y0 = layout.inv_cell_rects[9].y + dy;
+    let inv_right = layout.inv_cell_rects[17].x + layout.inv_cell_rects[17].w;
+    let inv_grid_w = (inv_right - inv_x0).max(40.0);
+    let main_inv_bot = layout.inv_cell_rects[27].y + layout.inv_cell_rects[27].h + dy;
+    let hotbar_top = layout.inv_cell_rects[0].y + dy;
+
     let bp_id = t
         .backpack
         .as_ref()
@@ -2866,10 +3107,16 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
         .or_else(|| t.gear.as_ref().map(|g| g.backpack_id.as_str()))
         .unwrap_or("");
     let title = gear_display_name_ru(bp_id);
-    let title_avail = (gear_btn.x - (p.x + pad) - 8.0).max(40.0);
-    let tfs = (1.28 * s).max(1.0);
+    let title_avail = (gear_btn.x - (p.x + pad) - 6.0).max(24.0);
+    let tfs = (1.24 * s).min((close_r.h - 2.0) / 7.0).max(0.85);
     let title_disp = truncate_to_width(&title, tfs, title_avail);
-    b.text_shadow(p.x + pad, p.y + (12.0 * s).round(), tfs, &title_disp, TAC_CREAM);
+    b.text_shadow(
+        p.x + pad,
+        close_r.y + ((close_r.h - 7.0 * tfs) * 0.5).max(0.0),
+        tfs,
+        &title_disp,
+        TAC_CREAM,
+    );
 
     b.ui_button(
         gear_btn.x,
@@ -2878,60 +3125,108 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
         gear_btn.h,
         -3.5 * s,
         "[G] СНАРЯЖЕНИЕ",
-        (0.98 * s).max(1.0),
+        (0.98 * s).min((gear_btn.h - 2.0) / 7.0).max(0.75),
         gear_hov,
         false,
         accent,
     );
 
-    // Capacity & weight progress bars below header.
+    // Capacity & weight progress bars + backpack column header strictly above `cell_rects`.
     let used = t.backpack.as_ref().map_or(0, |bp| bp.slots.len());
     let weight_kg = t
         .backpack
         .as_ref()
         .map_or(0.0, |bp| f32::from(bp.total_weight_kg_q) * 0.01);
     let max_weight_kg = (cap as f32 * 0.85).max(12.0);
-    let stat_y = p.y + (38.0 * s).round();
-    let half_w = ((p.w - pad * 2.0 - 12.0 * s) * 0.5).max(50.0);
-    let cap_txt = format!("{used}/{cap} ЯЧ.");
-    let wt_txt = format!("{weight_kg:.1} КГ");
-    b.text_shadow(p.x + pad, stat_y, (1.0 * s).max(1.0), &cap_txt, TAC_CREAM_MUTED);
-    b.ui_progress_bar(
-        p.x + pad + (62.0 * s).round(),
-        stat_y + 1.0,
-        (half_w - 64.0 * s).max(20.0),
-        (7.0 * s).round(),
-        used as f32 / cap.max(1) as f32,
-        TAC_OLIVE_DARK,
-        TAC_GREEN_BORDER,
-        [0.36, 0.42, 0.30, 0.65],
-    );
-    let wt_x = p.x + pad + half_w + (12.0 * s).round();
-    b.text_shadow(wt_x, stat_y, (1.0 * s).max(1.0), &wt_txt, accent);
-    let wt_frac = (weight_kg / max_weight_kg).clamp(0.0, 1.0);
-    let wt_col = if wt_frac > 0.85 {
-        TAC_DANGER_BORDER
-    } else {
-        accent
-    };
-    b.ui_progress_bar(
-        wt_x + (54.0 * s).round(),
-        stat_y + 1.0,
-        (half_w - 56.0 * s).max(20.0),
-        (7.0 * s).round(),
-        wt_frac,
-        TAC_OLIVE_DARK,
-        wt_col,
-        [0.36, 0.42, 0.30, 0.65],
+    let hdr_free_top = close_r.y + close_r.h + (2.0 * s).round();
+    let hdr_free_h = (bp_y0 - hdr_free_top).max(0.0);
+    let bp_hdr_lbl = "РЮКЗАК (ЛКМ — ЗАБРАТЬ)";
+    if hdr_free_h >= 22.0 {
+        let stat_y = (hdr_free_top + 1.0).round();
+        let half_w = ((p.w - pad * 2.0 - 12.0 * s) * 0.5).max(50.0);
+        let cap_txt = format!("{used}/{cap} ЯЧ.");
+        let wt_txt = format!("{weight_kg:.1} КГ");
+        let s_fs = (0.95 * s).clamp(0.82, 1.2);
+        let bar_h = (6.0 * s).clamp(4.0, 7.0).round();
+        b.text_shadow(p.x + pad, stat_y, s_fs, &cap_txt, TAC_CREAM_MUTED);
+        b.ui_progress_bar(
+            p.x + pad + (62.0 * s).round(),
+            stat_y + 1.0,
+            (half_w - 64.0 * s).max(20.0),
+            bar_h,
+            used as f32 / cap.max(1) as f32,
+            TAC_OLIVE_DARK,
+            TAC_GREEN_BORDER,
+            [0.36, 0.42, 0.30, 0.65],
+        );
+        let wt_x = p.x + pad + half_w + (12.0 * s).round();
+        b.text_shadow(wt_x, stat_y, s_fs, &wt_txt, accent);
+        let wt_frac = (weight_kg / max_weight_kg).clamp(0.0, 1.0);
+        let wt_col = if wt_frac > 0.85 {
+            TAC_DANGER_BORDER
+        } else {
+            accent
+        };
+        b.ui_progress_bar(
+            wt_x + (54.0 * s).round(),
+            stat_y + 1.0,
+            (half_w - 56.0 * s).max(20.0),
+            bar_h,
+            wt_frac,
+            TAC_OLIVE_DARK,
+            wt_col,
+            [0.36, 0.42, 0.30, 0.65],
+        );
+        let bp_hdr_fs = (0.98 * s).clamp(0.82, 1.18);
+        let bp_hdr_y = (bp_y0 - (7.0 * bp_hdr_fs + 3.0))
+            .max(stat_y + 7.0 * s_fs + 2.0)
+            .round();
+        let bp_hdr_disp = truncate_to_width(bp_hdr_lbl, bp_hdr_fs, bp_grid_w);
+        b.text_shadow(bp_x0, bp_hdr_y, bp_hdr_fs, &bp_hdr_disp, accent);
+    } else if hdr_free_h >= 6.0 {
+        let bp_hdr_fs = ((hdr_free_h - 1.0) / 7.0).clamp(0.68, 0.95);
+        let bp_hdr_disp = truncate_to_width(bp_hdr_lbl, bp_hdr_fs, bp_grid_w);
+        b.text_shadow(
+            bp_x0,
+            (hdr_free_top + (hdr_free_h - 7.0 * bp_hdr_fs) * 0.5).round(),
+            bp_hdr_fs,
+            &bp_hdr_disp,
+            accent,
+        );
+    }
+
+    // Dedicated right-side header directly over the 36-slot player inventory grid.
+    let inv_band_h = (inv_y0 - bp_y0).max(7.0);
+    let inv_hdr_fs = ((inv_band_h - 2.0) / 7.0).clamp(0.70, (1.02 * s).max(0.70));
+    let inv_hdr_disp = truncate_to_width("ИНВЕНТАРЬ (ЛКМ — ПОЛОЖИТЬ)", inv_hdr_fs, inv_grid_w);
+    b.text_shadow(
+        inv_x0,
+        (bp_y0 + (inv_band_h - 7.0 * inv_hdr_fs) * 0.5).round(),
+        inv_hdr_fs,
+        &inv_hdr_disp,
+        TAC_CREAM_MUTED,
     );
 
-    // Square item cells with GPU item_icon sprites, count badges, micro durability bar & transfer flash!
-    let mut hovered_slot: Option<usize> = None;
+    // Subtle vertical divider between backpack and inventory grids + horizontal separator between main 27 & hotbar 9.
+    let div_x = ((bp_right + inv_x0) * 0.5).round();
+    let insp_top = layout.inspector_rect.y + dy;
+    b.rect(
+        div_x,
+        bp_y0,
+        1.0,
+        (insp_top - bp_y0 - 4.0).max(4.0),
+        [0.46, 0.52, 0.36, 0.52 * ease],
+    );
+    let sep_y = ((main_inv_bot + hotbar_top) * 0.5).round();
+    b.rect(inv_x0, sep_y, inv_grid_w, 1.0, [0.56, 0.62, 0.44, 0.56 * ease]);
+
+    // Left: Backpack item cells (`0..cap`) with GPU `item_icon` sprites, counts, durability & transfer flash.
+    let mut hovered_bp_slot: Option<usize> = None;
     for (slot, raw_r) in layout.cell_rects.iter().enumerate() {
         let cr = UiRect::new(raw_r.x, raw_r.y + dy, raw_r.w, raw_r.h);
         let is_hov = t.gear_cursor_px.is_some_and(|cp| raw_r.contains(cp));
         if is_hov {
-            hovered_slot = Some(slot);
+            hovered_bp_slot = Some(slot);
         }
         let sel = slot == t.gear_selected_bp_slot;
         let flash = if t.gear_transfer_flash_slot == Some(slot) {
@@ -2962,14 +3257,23 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
         } else {
             [0.30, 0.36, 0.26, 0.74 * ease]
         };
-        b.chamfered_panel(cr.x, cr.y, cr.w, cr.h, 3.5 * s, fill, brd, if sel || flash > 0.02 { 1.45 } else { 1.0 });
+        b.chamfered_panel(
+            cr.x,
+            cr.y,
+            cr.w,
+            cr.h,
+            (3.5 * s).min(cr.w * 0.22),
+            fill,
+            brd,
+            if sel || flash > 0.02 { 1.45 } else { 1.0 },
+        );
 
         if let Some(entry) = t
             .backpack
             .as_ref()
             .and_then(|bp| bp.slots.iter().find(|sl| usize::from(sl.slot_index) == slot))
         {
-            let icon_sz = (cr.w * 0.68).max(16.0);
+            let icon_sz = (cr.w * 0.68).min((cr.w - 2.0).max(6.0)).max(6.0);
             b.item_icon(
                 icon_id_for_item(&entry.item_id),
                 cr.x + (cr.w - icon_sz) * 0.5,
@@ -2977,12 +3281,13 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
                 icon_sz,
                 ease,
             );
-            if entry.count > 1 {
+            if entry.count > 1 && cr.w >= 18.0 {
                 let cnt = format!("×{}", entry.count);
+                let cfs = (1.0_f32).min((cr.w - 4.0) / (cnt.chars().count() as f32 * 6.0));
                 b.text_shadow_right(
-                    cr.x + cr.w - 3.0,
-                    cr.y + cr.h - 11.0,
-                    1.0,
+                    cr.x + cr.w - 2.5,
+                    cr.y + cr.h - (7.0 * cfs + 3.5),
+                    cfs,
                     &cnt,
                     TAC_AMBER_BORDER,
                 );
@@ -2997,16 +3302,149 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
                     TAC_DANGER_BORDER
                 };
                 b.ui_progress_bar(
-                    cr.x + 3.0,
-                    cr.y + cr.h - 4.5,
-                    (cr.w - 6.0).max(4.0),
-                    2.5,
+                    cr.x + 2.5,
+                    cr.y + cr.h - 4.0,
+                    (cr.w - 5.0).max(4.0),
+                    2.2,
                     df,
                     [0.06, 0.08, 0.06, 0.90],
                     dcol,
                     [0.0; 4],
                 );
             }
+        }
+    }
+
+    // Right: Full 36-slot player inventory (`9..35` 9×3 main grid + `0..8` 9×1 hotbar row).
+    let bp_has_free = t
+        .backpack
+        .as_ref()
+        .is_none_or(|bp| find_first_empty_backpack_slot(bp).is_some());
+    let mut hovered_inv_slot: Option<usize> = None;
+    let mut hovered_inv_blocked: Option<(UiRect, BackpackDepositCheck)> = None;
+    for inv_slot in 0..36usize {
+        let raw_r = layout.inv_cell_rects[inv_slot];
+        let cr = UiRect::new(raw_r.x, raw_r.y + dy, raw_r.w, raw_r.h);
+        let is_hov = t.gear_cursor_px.is_some_and(|cp| raw_r.contains(cp));
+        if is_hov {
+            hovered_inv_slot = Some(inv_slot);
+        }
+        let slot_vis = t.backpack_inv_slots[inv_slot].as_ref();
+        let check = validate_backpack_deposit(
+            slot_vis.is_some(),
+            slot_vis.map(|v| v.item_id.as_str()),
+            bp_has_free,
+        );
+        let is_blocked = matches!(
+            check,
+            BackpackDepositCheck::NestedBackpack | BackpackDepositCheck::NonSector0Item
+        );
+        if is_hov && is_blocked {
+            hovered_inv_blocked = Some((cr, check));
+        }
+        let is_hotbar = inv_slot < 9;
+        let is_active_hb = is_hotbar && usize::from(t.gear_selected_hotbar_slot) == inv_slot;
+        let (fill, brd, bw) = if is_blocked && is_hov {
+            (
+                [0.40, 0.08, 0.07, 0.94 * ease],
+                [TAC_DANGER_BORDER[0], TAC_DANGER_BORDER[1], TAC_DANGER_BORDER[2], ease],
+                1.65,
+            )
+        } else if is_blocked {
+            (
+                [0.14, 0.06, 0.055, 0.86 * ease],
+                [0.58, 0.24, 0.20, 0.78 * ease],
+                1.05,
+            )
+        } else if is_hov {
+            if check == BackpackDepositCheck::BackpackFull {
+                ([0.24, 0.16, 0.06, 0.92 * ease], TAC_AMBER_BORDER, 1.35)
+            } else {
+                (
+                    [0.14, 0.20, 0.12, 0.90 * ease],
+                    [0.78, 0.84, 0.56, 0.94 * ease],
+                    1.3,
+                )
+            }
+        } else if is_active_hb {
+            (
+                [0.12, 0.15, 0.09, 0.88 * ease],
+                [0.80, 0.66, 0.26, 0.86 * ease],
+                1.25,
+            )
+        } else {
+            (
+                [0.055, 0.070, 0.050, 0.84 * ease],
+                [0.30, 0.36, 0.26, 0.74 * ease],
+                1.0,
+            )
+        };
+        b.chamfered_panel(cr.x, cr.y, cr.w, cr.h, (3.5 * s).min(cr.w * 0.22), fill, brd, bw);
+
+        if let Some(vis) = slot_vis {
+            let icon_sz = (cr.w * 0.66).min((cr.w - 2.0).max(6.0)).max(6.0);
+            if !vis.item_id.is_empty() {
+                b.item_icon(
+                    icon_id_for_item(&vis.item_id),
+                    cr.x + (cr.w - icon_sz) * 0.5,
+                    cr.y + (cr.h - icon_sz) * 0.44,
+                    icon_sz,
+                    if is_blocked && !is_hov { 0.72 * ease } else { ease },
+                );
+            } else {
+                // Non-Sector0 vanilla Minecraft item placeholder so occupancy & rejection are obvious.
+                let box_sz = (cr.w * 0.54).max(6.0);
+                let bx = cr.x + (cr.w - box_sz) * 0.5;
+                let by = cr.y + (cr.h - box_sz) * 0.5;
+                b.rect(
+                    bx,
+                    by,
+                    box_sz,
+                    box_sz,
+                    if is_hov {
+                        [0.32, 0.08, 0.07, 0.90 * ease]
+                    } else {
+                        [0.12, 0.13, 0.11, 0.85 * ease]
+                    },
+                );
+                if cr.w >= 18.0 {
+                    let mfs = fitted_font("MC", 0.90, (box_sz - 2.0).max(4.0)).max(0.65);
+                    b.text_centered(
+                        cr.x + cr.w * 0.5,
+                        cr.y + (cr.h - 7.0 * mfs) * 0.5,
+                        mfs,
+                        "MC",
+                        if is_hov { TAC_DANGER_BORDER } else { TAC_CREAM_MUTED },
+                    );
+                }
+            }
+            if let Some(qty) = vis.quantity()
+                && cr.w >= 18.0
+            {
+                let qtxt = qty.to_string();
+                let qfs = (1.0_f32).min((cr.w - 4.0) / (qtxt.chars().count() as f32 * 6.0));
+                b.text_shadow_right(
+                    cr.x + cr.w - 2.5,
+                    cr.y + cr.h - (7.0 * qfs + 2.5),
+                    qfs,
+                    &qtxt,
+                    if is_blocked && is_hov {
+                        [1.0, 0.80, 0.76, ease]
+                    } else {
+                        TAC_CREAM
+                    },
+                );
+            }
+        }
+        if is_hotbar && cr.w >= 20.0 {
+            let kfs = (0.85 * s).clamp(0.70, 1.0);
+            b.text_shadow(
+                cr.x + 2.5,
+                cr.y + 2.0,
+                kfs,
+                &(inv_slot + 1).to_string(),
+                if is_active_hb { accent } else { TAC_CREAM_MUTED },
+            );
         }
     }
 
@@ -3017,41 +3455,220 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
         layout.inspector_rect.w,
         layout.inspector_rect.h,
     );
-    b.chamfered_panel(insp.x, insp.y, insp.w, insp.h, 4.0 * s, [0.05, 0.06, 0.045, 0.88 * ease], [0.36, 0.42, 0.28, 0.72 * ease], 1.0);
-    let insp_slot = hovered_slot.unwrap_or(t.gear_selected_bp_slot);
-    let insp_entry = t
-        .backpack
-        .as_ref()
-        .and_then(|bp| bp.slots.iter().find(|sl| usize::from(sl.slot_index) == insp_slot));
-    if let Some(entry) = insp_entry {
-        let ic_sz = (insp.h - 12.0 * s).clamp(18.0, 34.0 * s);
-        b.item_icon(
-            icon_id_for_item(&entry.item_id),
-            insp.x + 8.0 * s,
-            insp.y + (insp.h - ic_sz) * 0.5,
-            ic_sz,
-            ease,
-        );
-        let tx = insp.x + ic_sz + 16.0 * s;
-        let tw = (insp.x + insp.w - tx - 10.0 * s).max(40.0);
-        let full_name = gear_display_name_ru(&entry.item_id);
-        let nfs = (1.12 * s).max(1.0);
-        let name_disp = truncate_to_width(&full_name, nfs, tw - 48.0 * s);
-        b.text_shadow(tx, insp.y + 7.0 * s, nfs, &name_disp, TAC_CREAM);
-        if let Some(cls) = gear_armor_class_badge(&entry.item_id) {
-            let (bbg, bbd, bfg) = armor_badge_colors(cls);
-            b.ui_pill(insp.x + insp.w - 40.0 * s, insp.y + 5.0 * s, 32.0 * s, 14.0 * s, cls, 1.0, bbg, bbd, bfg);
+    let insp_inv_vis = hovered_inv_slot.and_then(|idx| t.backpack_inv_slots[idx].as_ref());
+    let insp_inv_check = hovered_inv_slot.map(|_| {
+        validate_backpack_deposit(
+            insp_inv_vis.is_some(),
+            insp_inv_vis.map(|v| v.item_id.as_str()),
+            bp_has_free,
+        )
+    });
+    let insp_is_err = matches!(
+        insp_inv_check,
+        Some(BackpackDepositCheck::NestedBackpack | BackpackDepositCheck::NonSector0Item)
+    );
+    b.chamfered_panel(
+        insp.x,
+        insp.y,
+        insp.w,
+        insp.h,
+        4.0 * s,
+        if insp_is_err {
+            [0.20, 0.055, 0.050, 0.92 * ease]
+        } else {
+            [0.05, 0.06, 0.045, 0.88 * ease]
+        },
+        if insp_is_err {
+            [TAC_DANGER_BORDER[0], TAC_DANGER_BORDER[1], TAC_DANGER_BORDER[2], 0.90 * ease]
+        } else {
+            [0.36, 0.42, 0.28, 0.72 * ease]
+        },
+        if insp_is_err { 1.25 } else { 1.0 },
+    );
+
+    if let (Some(vis), Some(check)) = (insp_inv_vis, insp_inv_check) {
+        let ic_sz = (insp.h - 8.0 * s)
+            .clamp(12.0, 34.0 * s)
+            .min((insp.h - 4.0).max(8.0));
+        if !vis.item_id.is_empty() {
+            b.item_icon(
+                icon_id_for_item(&vis.item_id),
+                insp.x + 8.0 * s,
+                insp.y + (insp.h - ic_sz) * 0.5,
+                ic_sz,
+                ease,
+            );
+        } else {
+            b.text_shadow_centered(
+                insp.x + 8.0 * s + ic_sz * 0.5,
+                insp.y + (insp.h - 7.0) * 0.5,
+                1.0,
+                "∅",
+                TAC_DANGER_BORDER,
+            );
         }
-        let dur_pct = (f32::from(entry.durability_q) / 255.0 * 100.0).round() as u32;
-        let sub = format!("КОЛ-ВО: {} · ПРОЧН.: {}% · [ЛКМ] ВЗЯТЬ · [ПКМ] ПОЛОЖИТЬ", entry.count, dur_pct);
-        let sfs = (0.96 * s).max(1.0);
-        let sub_disp = truncate_to_width(&sub, sfs, tw);
-        b.text_shadow(tx, insp.y + insp.h - 16.0 * s, sfs, &sub_disp, TAC_CREAM_MUTED);
+        let tx = insp.x + ic_sz + 14.0 * s;
+        let tw = (insp.x + insp.w - tx - 8.0 * s).max(32.0);
+        let title_str = if vis.item_id.is_empty() {
+            "ПРЕДМЕТ MINECRAFT (НЕ SECTOR-0)".to_owned()
+        } else {
+            gear_display_name_ru(&vis.item_id)
+        };
+        let (sub_str, sub_col) = match check {
+            BackpackDepositCheck::NestedBackpack => (
+                "ЗАПРЕЩЕНО: НЕЛЬЗЯ ПОЛОЖИТЬ РЮКЗАК В РЮКЗАК",
+                TAC_DANGER_BORDER,
+            ),
+            BackpackDepositCheck::NonSector0Item => (
+                "ЗАПРЕЩЕНО: В РЮКЗАК ТОЛЬКО ПРЕДМЕТЫ SECTOR-0",
+                TAC_DANGER_BORDER,
+            ),
+            BackpackDepositCheck::BackpackFull => {
+                ("РЮКЗАК ПОЛОН · ОСВОБОДИТЕ ЯЧЕЙКУ", TAC_AMBER_BORDER)
+            }
+            _ => ("[ЛКМ] ПОЛОЖИТЬ В РЮКЗАК", TAC_GREEN_BORDER),
+        };
+        if insp.h >= 34.0 {
+            let nfs = (1.10 * s).clamp(0.85, 1.35);
+            let name_disp = truncate_to_width(&title_str, nfs, (tw - 42.0 * s).max(20.0));
+            b.text_shadow(
+                tx,
+                insp.y + 5.0 * s,
+                nfs,
+                &name_disp,
+                if insp_is_err { [1.0, 0.84, 0.80, 1.0] } else { TAC_CREAM },
+            );
+            if !vis.item_id.is_empty()
+                && let Some(cls) = gear_armor_class_badge(&vis.item_id)
+            {
+                let (bbg, bbd, bfg) = armor_badge_colors(cls);
+                b.ui_pill(
+                    insp.x + insp.w - 38.0 * s,
+                    insp.y + 4.0 * s,
+                    32.0 * s,
+                    14.0 * s,
+                    cls,
+                    1.0,
+                    bbg,
+                    bbd,
+                    bfg,
+                );
+            }
+            let sfs = (0.94 * s).clamp(0.80, 1.18);
+            let sub_disp = truncate_to_width(sub_str, sfs, tw);
+            b.text_shadow(tx, insp.y + insp.h - (7.0 * sfs + 6.0 * s), sfs, &sub_disp, sub_col);
+        } else {
+            let line = if insp_is_err { sub_str } else { title_str.as_str() };
+            let nfs = ((insp.h - 4.0) / 7.0).clamp(0.70, 1.0);
+            let disp = truncate_to_width(line, nfs, tw);
+            b.text_shadow(
+                tx,
+                insp.y + (insp.h - 7.0 * nfs) * 0.5,
+                nfs,
+                &disp,
+                if insp_is_err { TAC_DANGER_BORDER } else { TAC_CREAM },
+            );
+        }
     } else {
-        let hint = "[ЛКМ] ВЗЯТЬ · [ПКМ] ПОЛОЖИТЬ · [1-9 / КЛИК] ХОТБАР";
-        let hfs = (1.0 * s).max(1.0);
-        let disp = truncate_to_width(hint, hfs, (insp.w - 16.0).max(40.0));
-        b.text_shadow_centered(insp.x + insp.w * 0.5, insp.y + (insp.h - 7.0 * hfs) * 0.5, hfs, &disp, TAC_CREAM_MUTED);
+        let insp_slot = hovered_bp_slot.unwrap_or(t.gear_selected_bp_slot);
+        let insp_entry = t
+            .backpack
+            .as_ref()
+            .and_then(|bp| bp.slots.iter().find(|sl| usize::from(sl.slot_index) == insp_slot));
+        if let Some(entry) = insp_entry {
+            let ic_sz = (insp.h - 8.0 * s)
+                .clamp(12.0, 34.0 * s)
+                .min((insp.h - 4.0).max(8.0));
+            b.item_icon(
+                icon_id_for_item(&entry.item_id),
+                insp.x + 8.0 * s,
+                insp.y + (insp.h - ic_sz) * 0.5,
+                ic_sz,
+                ease,
+            );
+            let tx = insp.x + ic_sz + 14.0 * s;
+            let tw = (insp.x + insp.w - tx - 8.0 * s).max(32.0);
+            let full_name = gear_display_name_ru(&entry.item_id);
+            if insp.h >= 34.0 {
+                let nfs = (1.10 * s).clamp(0.85, 1.35);
+                let name_disp = truncate_to_width(&full_name, nfs, (tw - 42.0 * s).max(20.0));
+                b.text_shadow(tx, insp.y + 5.0 * s, nfs, &name_disp, TAC_CREAM);
+                if let Some(cls) = gear_armor_class_badge(&entry.item_id) {
+                    let (bbg, bbd, bfg) = armor_badge_colors(cls);
+                    b.ui_pill(
+                        insp.x + insp.w - 38.0 * s,
+                        insp.y + 4.0 * s,
+                        32.0 * s,
+                        14.0 * s,
+                        cls,
+                        1.0,
+                        bbg,
+                        bbd,
+                        bfg,
+                    );
+                }
+                let dur_pct = (f32::from(entry.durability_q) / 255.0 * 100.0).round() as u32;
+                let sub = format!(
+                    "КОЛ-ВО: {} · ПРОЧН.: {}% · [ЛКМ] ЗАБРАТЬ В ИНВЕНТАРЬ",
+                    entry.count, dur_pct
+                );
+                let sfs = (0.94 * s).clamp(0.80, 1.18);
+                let sub_disp = truncate_to_width(&sub, sfs, tw);
+                b.text_shadow(
+                    tx,
+                    insp.y + insp.h - (7.0 * sfs + 6.0 * s),
+                    sfs,
+                    &sub_disp,
+                    TAC_CREAM_MUTED,
+                );
+            } else {
+                let nfs = ((insp.h - 4.0) / 7.0).clamp(0.70, 1.0);
+                let disp = truncate_to_width(&full_name, nfs, tw);
+                b.text_shadow(tx, insp.y + (insp.h - 7.0 * nfs) * 0.5, nfs, &disp, TAC_CREAM);
+            }
+        } else {
+            let hint = "[ЛКМ] ЗАБРАТЬ ИЗ РЮКЗАКА · [ЛКМ] ПО ИНВЕНТАРЮ — ПОЛОЖИТЬ";
+            let hfs = (0.98 * s).min((insp.h - 4.0) / 7.0).clamp(0.70, 1.15);
+            let disp = truncate_to_width(hint, hfs, (insp.w - 14.0).max(32.0));
+            b.text_shadow_centered(
+                insp.x + insp.w * 0.5,
+                insp.y + (insp.h - 7.0 * hfs) * 0.5,
+                hfs,
+                &disp,
+                TAC_CREAM_MUTED,
+            );
+        }
+    }
+
+    // Concise floating hover tooltip directly over a blocked nested backpack / non-Sector0 cell.
+    if let Some((cell_r, check)) = hovered_inv_blocked {
+        let tip = match check {
+            BackpackDepositCheck::NestedBackpack => "НЕЛЬЗЯ: РЮКЗАК В РЮКЗАК",
+            _ => "ТОЛЬКО ПРЕДМЕТЫ SECTOR-0",
+        };
+        let t_fs = (0.96 * s).clamp(0.80, 1.30);
+        let max_tw = (w - 16.0).max(60.0);
+        let disp = truncate_to_width(tip, t_fs, (max_tw - 14.0).max(20.0));
+        let tw = (legible_text_width(&disp, t_fs) + 14.0).min(max_tw);
+        let th = (7.0 * t_fs + 10.0).round();
+        let tx = (cell_r.x + (cell_r.w - tw) * 0.5)
+            .clamp(4.0, (w - tw - 4.0).max(4.0))
+            .round();
+        let ty_above = cell_r.y - th - 4.0;
+        let ty = if ty_above >= 4.0 {
+            ty_above
+        } else {
+            (cell_r.y + cell_r.h + 4.0).min((h - th - 4.0).max(4.0))
+        }
+        .round();
+        b.chamfered_panel(tx, ty, tw, th, 3.0 * s, TAC_DANGER_BG, TAC_DANGER_BORDER, 1.3);
+        b.text_shadow_centered(
+            tx + tw * 0.5,
+            ty + (th - 7.0 * t_fs) * 0.5,
+            t_fs,
+            &disp,
+            [1.0, 0.90, 0.84, 1.0],
+        );
     }
 }
 
@@ -3835,5 +4452,269 @@ mod tests {
         };
         draw_tactical_hud_2d(&mut b8, &st_mp, 1280.0, 720.0, None, [0, 0, 0]);
         assert!(b8.verts.len() > 150);
+    }
+
+    fn has_hud_label(verts: &[crate::render::hud_2d::HudVertex], label: &str) -> bool {
+        let mut sample = HudBatch::new();
+        sample.text(0.0, 0.0, 1.0, label, TAC_CREAM);
+        if sample.verts.is_empty() {
+            return false;
+        }
+        verts.windows(sample.verts.len()).any(|row| {
+            row.iter()
+                .zip(&sample.verts)
+                .all(|(v, s)| v.mode == 1.0 && v.uv == s.uv)
+        })
+    }
+
+    #[test]
+    fn backpack_36_slot_grid_headers_and_invalid_hover_red_highlight() {
+        let gp = sample_qa_gear_preview();
+        let mut inv_slots: [Option<HotbarSlotVisual>; 36] = std::array::from_fn(|_| None);
+        for i in 0..36usize {
+            inv_slots[i] = Some(HotbarSlotVisual {
+                item_id: "bandage".to_owned(),
+                kind: 1,
+                count: ((i % 4) + 1) as u8,
+                ..Default::default()
+            });
+        }
+        // Slot 12: nested backpack (forbidden); Slot 15: vanilla non-Sector0 item (forbidden).
+        inv_slots[12] = Some(HotbarSlotVisual {
+            item_id: "backpack_assault_small".to_owned(),
+            kind: 2,
+            count: 1,
+            ..Default::default()
+        });
+        inv_slots[15] = Some(HotbarSlotVisual {
+            item_id: String::new(),
+            kind: 4,
+            count: 16,
+            ..Default::default()
+        });
+
+        let cap = gp
+            .backpack
+            .as_ref()
+            .map_or(18, |bp| usize::from(bp.capacity.clamp(6, 30)));
+        for (w, h) in [(320.0, 240.0), (640.0, 360.0), (1280.0, 720.0), (3440.0, 1440.0)] {
+            let layout = compute_backpack_layout(w, h, cap, true);
+            assert_eq!(layout.inv_cell_rects.len(), 36);
+            let mut b = HudBatch::new();
+            let st = ExtractedTacticalHud {
+                gear_panel: GearPanelKind::Backpack,
+                backpack: gp.backpack.clone(),
+                backpack_inv_slots: inv_slots.clone(),
+                gear_selected_hotbar_slot: 2,
+                ..Default::default()
+            };
+            draw_tactical_hud_2d(&mut b, &st, w, h, None, [0, 0, 0]);
+            assert!(
+                b.verts.len() > 36 * 12,
+                "{w}x{h}: expected primitives for all 36 inventory cells, got {}",
+                b.verts.len()
+            );
+            assert!(
+                b.verts.iter().all(|v| v.pos_px[0].is_finite()
+                    && v.pos_px[1].is_finite()
+                    && v.pos_px[0] >= -1.0
+                    && v.pos_px[0] <= w + 1.0
+                    && v.pos_px[1] >= -1.0
+                    && v.pos_px[1] <= h + 1.0),
+                "{w}x{h}: backpack vertices out of viewport bounds"
+            );
+            if w >= 1280.0 {
+                assert!(
+                    has_hud_label(&b.verts, "РЮКЗАК (ЛКМ — ЗАБРАТЬ)"),
+                    "{w}x{h}: missing backpack header"
+                );
+                assert!(
+                    has_hud_label(&b.verts, "ИНВЕНТАРЬ (ЛКМ — ПОЛОЖИТЬ)"),
+                    "{w}x{h}: missing inventory header"
+                );
+            }
+            // Verify every one of the 36 inventory cells received draw geometry inside its rect.
+            for (slot_idx, cell) in layout.inv_cell_rects.iter().enumerate() {
+                let cx = cell.x + cell.w * 0.5;
+                let cy = cell.y + cell.h * 0.5;
+                assert!(
+                    b.verts.iter().any(|v| (v.pos_px[0] - cx).abs() <= cell.w * 0.55
+                        && (v.pos_px[1] - cy).abs() <= cell.h * 0.55),
+                    "{w}x{h}: inventory cell {slot_idx} emitted no geometry"
+                );
+            }
+        }
+
+        // Hovering nested backpack (slot 12) and vanilla item (slot 15) must draw red border + tooltip.
+        let layout = compute_backpack_layout(1280.0, 720.0, cap, true);
+        for (slot_idx, expected_tip) in [
+            (12usize, "НЕЛЬЗЯ: РЮКЗАК В РЮКЗАК"),
+            (15usize, "ТОЛЬКО ПРЕДМЕТЫ SECTOR-0"),
+        ] {
+            let cell = layout.inv_cell_rects[slot_idx];
+            let mut b = HudBatch::new();
+            let st = ExtractedTacticalHud {
+                gear_panel: GearPanelKind::Backpack,
+                backpack: gp.backpack.clone(),
+                backpack_inv_slots: inv_slots.clone(),
+                gear_cursor_px: Some([cell.x + cell.w * 0.5, cell.y + cell.h * 0.5].into()),
+                ..Default::default()
+            };
+            draw_tactical_hud_2d(&mut b, &st, 1280.0, 720.0, None, [0, 0, 0]);
+            assert!(
+                has_hud_label(&b.verts, expected_tip),
+                "slot {slot_idx}: missing blocked hover tooltip `{expected_tip}`"
+            );
+            assert!(
+                b.verts.iter().any(|v| v.color[0] > 0.90 && v.color[1] <= 0.40 && v.color[2] < 0.30 && v.color[3] > 0.5),
+                "slot {slot_idx}: expected red danger highlight on hovered blocked cell"
+            );
+        }
+    }
+
+    #[test]
+    fn plate_carrier_renders_red_zero_percent_broken_badge_when_dur_is_zero() {
+        let gp = sample_qa_gear_preview();
+        let mut gear = gp.gear.expect("sample gear preview must exist");
+        gear.helmet_id = "helmet_6b47".to_owned();
+        gear.helmet_dur_q = 0;
+        gear.front_plate_id = "plate_ceramic_4".to_owned();
+        gear.front_plate_dur_q = 0;
+        for (w, h) in [(320.0, 240.0), (1280.0, 720.0)] {
+            let mut b = HudBatch::new();
+            let st = ExtractedTacticalHud {
+                gear_panel: GearPanelKind::PlateCarrier,
+                gear: Some(gear.clone()),
+                ..Default::default()
+            };
+            draw_tactical_hud_2d(&mut b, &st, w, h, None, [0, 0, 0]);
+            assert!(
+                has_hud_label(&b.verts, "0% РАЗБИТО"),
+                "{w}x{h}: broken worn armor must render `0% РАЗБИТО` badge"
+            );
+            assert!(
+                b.verts
+                    .iter()
+                    .any(|v| v.color[0] > 0.90 && v.color[1] <= 0.40 && v.color[2] < 0.30 && v.color[3] > 0.5),
+                "{w}x{h}: broken worn armor must render red danger vertices"
+            );
+            assert!(
+                b.verts
+                    .iter()
+                    .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite()),
+                "{w}x{h}: non-finite vertices in plate carrier panel"
+            );
+        }
+    }
+
+    #[test]
+    fn all_fiber_filaments_snapped_and_spot_feedback_render() {
+        let fil_ok = FiberFilamentSyncMsg {
+            uav_id: 10,
+            snapped: false,
+            total_length_m: 120.0,
+            nodes: vec![[-0.3, 0.1, 0.5], [0.0, 0.2, 0.5], [0.25, 0.15, 0.5]],
+        };
+        let fil_snap = FiberFilamentSyncMsg {
+            uav_id: 11,
+            snapped: true,
+            total_length_m: 180.0,
+            nodes: vec![[-0.2, -0.1, 0.5], [0.1, -0.15, 0.5], [0.3, -0.05, 0.5]],
+        };
+
+        let mut b_one = HudBatch::new();
+        let st_one = ExtractedTacticalHud {
+            uav_fiber_filaments: vec![fil_ok.clone()],
+            ..Default::default()
+        };
+        assert!(st_one.has_any_overlay());
+        draw_tactical_hud_2d(&mut b_one, &st_one, 1280.0, 720.0, Some(Mat4::IDENTITY), [0; 3]);
+        assert!(!b_one.verts.is_empty());
+
+        let mut b_both = HudBatch::new();
+        let st_both = ExtractedTacticalHud {
+            uav_fiber_filaments: vec![fil_ok, fil_snap.clone()],
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b_both, &st_both, 1280.0, 720.0, Some(Mat4::IDENTITY), [0; 3]);
+        assert!(
+            b_both.verts.len() > b_one.verts.len(),
+            "all active fiber filaments must render, not just the first one"
+        );
+        assert!(
+            has_hud_label(&b_both.verts, "ОБРЫВ"),
+            "snapped filament must render `ОБРЫВ` warning badge"
+        );
+
+        // Live UAV feed for a snapped fiber drone must also show the top-center `ОБРЫВ ОПТОВОЛОКНА` alert.
+        let (mut uav, mut tel) = sample_qa_uav_preview("fpv_quad_10", false, 0.9);
+        uav.uav_id = 11;
+        tel.uav_id = 11;
+        let mut b_uav = HudBatch::new();
+        let st_uav = ExtractedTacticalHud {
+            uav_live: Some(uav),
+            uav_telemetry: Some(tel),
+            uav_fiber_filaments: vec![fil_snap],
+            spot_feedback: Some((
+                SpotFeedbackMsg {
+                    hit: true,
+                    cooldown_s: 0.0,
+                    target_id: Some(7),
+                    target_pos: None,
+                },
+                2.5,
+            )),
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b_uav, &st_uav, 1280.0, 720.0, Some(Mat4::IDENTITY), [0; 3]);
+        assert!(has_hud_label(&b_uav.verts, "ОБРЫВ ОПТОВОЛОКНА"));
+        assert!(has_hud_label(&b_uav.verts, "ЦЕЛЬ ОБНАРУЖЕНА"));
+
+        // Spot feedback banners (hit / cooldown / miss) on main HUD.
+        for (fb, expected) in [
+            (
+                SpotFeedbackMsg {
+                    hit: true,
+                    cooldown_s: 0.0,
+                    target_id: Some(1),
+                    target_pos: None,
+                },
+                "ЦЕЛЬ ОБНАРУЖЕНА",
+            ),
+            (
+                SpotFeedbackMsg {
+                    hit: false,
+                    cooldown_s: 2.5,
+                    target_id: None,
+                    target_pos: None,
+                },
+                "РАЗВЕДКА: КД 2.5С",
+            ),
+            (
+                SpotFeedbackMsg {
+                    hit: false,
+                    cooldown_s: 0.0,
+                    target_id: None,
+                    target_pos: None,
+                },
+                "ЦЕЛЬ НЕ ОБНАРУЖЕНА",
+            ),
+        ] {
+            let mut b_sp = HudBatch::new();
+            let st_sp = ExtractedTacticalHud {
+                spot_feedback: Some((fb, 2.0)),
+                ..Default::default()
+            };
+            assert!(st_sp.has_any_overlay());
+            draw_tactical_hud_2d(&mut b_sp, &st_sp, 1280.0, 720.0, None, [0; 3]);
+            assert!(
+                has_hud_label(&b_sp.verts, expected),
+                "expected spot feedback label `{expected}`"
+            );
+            assert!(b_sp.verts.iter().all(|v| v.pos_px[0].is_finite()
+                && v.pos_px[1].is_finite()
+                && (0.0..=1280.0).contains(&v.pos_px[0])
+                && (0.0..=720.0).contains(&v.pos_px[1])));
+        }
     }
 }

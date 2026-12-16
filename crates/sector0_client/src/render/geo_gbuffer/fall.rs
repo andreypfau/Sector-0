@@ -35,11 +35,14 @@ use sector0_protocol::messages::{
     NpcPosture, PlayerFallCueMsg, ServerMessage, mutilation_stage,
     sync_destroyed_mask_from_mutilation,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 use terrain::surface;
 
 const LIMIT: usize = 64;
+const HEAD_POP_SOUND_CLIP: &str = "weapon/head_pop.ogg";
 
 #[derive(Debug, Clone, Copy)]
 pub struct VehicleBloodSoakEvent {
@@ -158,6 +161,7 @@ struct Fallen {
     destroyed_mask: u8,
     mutilation_mask: u16,
     crushed: bool,
+    head_pop_played: bool,
     impact_foley_until: f32,
     arterial_accum: f32,
 }
@@ -180,12 +184,26 @@ struct Pending {
 pub(crate) struct Bodies {
     flinches: HashMap<u32, Flinch>,
     wounds: HashMap<u32, Vec<(BodyZone, u8, u8, u8)>>,
+    skin_cache: Mutex<HashMap<u32, (u64, Skin)>>,
     cues: HashMap<u32, (PlayerFallCueMsg, f32)>,
     pending: VecDeque<Pending>,
     list: VecDeque<Fallen>,
     sequence: sequence::Sequence,
     gore_bursts: Vec<(DVec3, Vec3, u8, bool, u32)>,
+    head_pop_sounds: Vec<(DVec3, u32)>,
     weapon_drops: Vec<(String, DVec3, Vec3, f32, f32, u32)>,
+}
+
+fn is_unhelmeted_head_pop(
+    cover: Cover,
+    destroyed_mask: u8,
+    mutilation_mask: u16,
+    crushed: bool,
+) -> bool {
+    !cover.head
+        && !crushed
+        && ((destroyed_mask & 0x01) != 0
+            || mutilation_stage(mutilation_mask, BodyZone::Head) > 0)
 }
 
 pub(super) fn dead(world: &Sector0ClientWorldState, eid: u32) -> bool {
@@ -218,38 +236,101 @@ impl Bodies {
     }
 
     /// Applies visible pixel blood/wound stains onto a living player's 64×64 skin copy
-    /// from both incoming hit cues and live `MedicalDetailedState` wounds.
+    /// from both incoming hit cues and live `MedicalDetailedState` wounds, reusing a cached
+    /// painted `Skin` whenever the base skin key and wound set hash unchanged.
     pub(super) fn apply_wounds(
         &self,
         id: u32,
         world: &Sector0ClientWorldState,
         skin: &mut Skin,
     ) {
-        let mut applied = 0usize;
+        let mut marks = [(BodyZone::Thorax, 0_u8, 0_u8, 0_u8); 12];
+        let mut count = 0_usize;
         if let Some(det) = world.player_medical_detailed.get(&id) {
-            for z in &det.zones {
+            'med: for z in &det.zones {
                 for w in &z.wounds {
-                    if applied >= 12 {
-                        return;
+                    if count >= marks.len() {
+                        break 'med;
                     }
                     // Paint bleeding, shrapnel, and burn wounds visibly on skin.
                     if matches!(w.kind, 0 | 1 | 3 | 4) {
                         let u = (w.surface_u.clamp(0.0, 0.999) * 255.0) as u8;
                         let v = (w.surface_v.clamp(0.0, 0.999) * 255.0) as u8;
-                        paint_wound_mark(skin, z.zone, w.surface_side, u, v);
-                        applied += 1;
+                        marks[count] = (z.zone, w.surface_side, u, v);
+                        count += 1;
                     }
                 }
             }
         }
-        if let Some(marks) = self.wounds.get(&id) {
-            for &(zone, side, u, v) in marks {
-                if applied >= 12 {
+        if let Some(hit_marks) = self.wounds.get(&id) {
+            for &mark in hit_marks {
+                if count >= marks.len() {
                     break;
                 }
-                paint_wound_mark(skin, zone, side, u, v);
-                applied += 1;
+                marks[count] = mark;
+                count += 1;
             }
+        }
+        if count == 0 {
+            return;
+        }
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        skin.key.hash(&mut hasher);
+        skin.slim.hash(&mut hasher);
+        for &(zone, side, u, v) in &marks[..count] {
+            (zone as u8, side, u, v).hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        if let Ok(cache) = self.skin_cache.lock()
+            && let Some((cached_hash, cached_skin)) = cache.get(&id)
+            && *cached_hash == hash
+        {
+            *skin = cached_skin.clone();
+            return;
+        }
+        for &(zone, side, u, v) in &marks[..count] {
+            paint_wound_mark(skin, zone, side, u, v);
+        }
+        if let Ok(mut cache) = self.skin_cache.lock() {
+            if cache.len() >= LIMIT * 2 && !cache.contains_key(&id) {
+                cache.clear();
+            }
+            cache.insert(id, (hash, skin.clone()));
+        }
+    }
+
+    /// Prunes wound stains and painted skin cache entries for players who disconnected,
+    /// left tracking view, died, or healed completely.
+    pub(super) fn prune_wounds(
+        &mut self,
+        world: &Sector0ClientWorldState,
+        is_present: impl Fn(u32) -> bool,
+    ) {
+        self.wounds.retain(|id, _| {
+            if !is_present(*id) || dead(world, *id) {
+                return false;
+            }
+            if let Some(m) = world.player_medical.get(id) {
+                let full = m.zones.iter().all(|z| !z.bleeding && z.hp >= z.max_hp - 0.5);
+                if full {
+                    return false;
+                }
+            }
+            true
+        });
+        if let Ok(mut cache) = self.skin_cache.lock() {
+            cache.retain(|id, _| {
+                if !is_present(*id) || dead(world, *id) {
+                    return false;
+                }
+                let has_hit_wounds = self.wounds.get(id).is_some_and(|m| !m.is_empty());
+                let has_med_wounds = world.player_medical_detailed.get(id).is_some_and(|det| {
+                    det.zones
+                        .iter()
+                        .any(|z| z.wounds.iter().any(|w| matches!(w.kind, 0 | 1 | 3 | 4)))
+                });
+                has_hit_wounds || has_med_wounds
+            });
         }
     }
     pub(super) fn extract(&self, columns: Option<&ColumnStore>, out: &mut Vec<PeerDraw>) {
@@ -418,6 +499,8 @@ impl Bodies {
                     .push((weapon_id, hand_pos, drop_vel, yaw, delay_s, seed));
             }
             let active_mutilation = mutilation_active_zone_bits(mutilation_mask);
+            let head_pop =
+                is_unhelmeted_head_pop(cover, destroyed_mask, mutilation_mask, crushed);
             if age < 0.6 && (destroyed_mask != 0 || active_mutilation != 0 || crushed || obliterated)
             {
                 let mut burst_mask = destroyed_mask | active_mutilation;
@@ -433,6 +516,10 @@ impl Bodies {
                     crushed,
                     id ^ seq,
                 ));
+                if head_pop {
+                    let head_pos = gore_origin_for_mask(origin, Some(&pal), 0x01, false);
+                    self.head_pop_sounds.push((head_pos, id ^ seq));
+                }
             }
             let mut fallen = Fallen {
                 initial_variant: body.variant(),
@@ -460,6 +547,7 @@ impl Bodies {
                 destroyed_mask,
                 mutilation_mask,
                 crushed,
+                head_pop_played: head_pop,
                 impact_foley_until: 0.,
                 arterial_accum: 0.,
             };
@@ -598,6 +686,26 @@ pub(super) fn step(
         });
     }
     bodies.spawn_ready(&mut fx.vfx);
+    let bodies_mut = &mut *bodies;
+    for f in &mut bodies_mut.list {
+        if !f.head_pop_played
+            && is_unhelmeted_head_pop(f.cover, f.destroyed_mask, f.mutilation_mask, f.crushed)
+        {
+            f.head_pop_played = true;
+            let pal = f.body.palette();
+            let head_pos = gore_origin_for_mask(f.origin, Some(&pal), 0x01, false);
+            bodies_mut.head_pop_sounds.push((head_pos, f.id ^ f.seq));
+        }
+    }
+    for (pos, seed) in bodies_mut.head_pop_sounds.drain(..) {
+        fx.sounds.write(crate::audio::SpatialSound {
+            npc_fall: None,
+            clip: Cow::Borrowed(HEAD_POP_SOUND_CLIP),
+            pos,
+            gain: 0.92,
+            rate: 0.94 + 0.02 * ((seed % 7) as f32),
+        });
+    }
     if let Some(dropped) = fx.dropped_weapons.as_deref_mut() {
         for (weapon_id, pos, vel, yaw, delay_s, seed) in bodies.weapon_drops.drain(..) {
             dropped.spawn(&weapon_id, pos, vel, yaw, delay_s, seed);
@@ -605,18 +713,20 @@ pub(super) fn step(
     } else {
         bodies.weapon_drops.clear();
     }
-    // Clear hit-wound stains when a player respawns or heals completely.
-    bodies.wounds.retain(|id, _| {
-        if dead(&world, *id) {
-            return false;
+    // Prune wound stains and cached wounded skins when players leave view, disconnect, die, or heal.
+    let local_id = local.active_id();
+    let net_ref = network.as_deref();
+    bodies.prune_wounds(&world, |id| {
+        if local_id == Some(id) {
+            return true;
         }
-        if let Some(m) = world.player_medical.get(id) {
-            let full = m.zones.iter().all(|z| !z.bleeding && z.hp >= z.max_hp - 0.5);
-            if full {
-                return false;
+        match net_ref {
+            Some(net) => net.get(id as i32).is_some(),
+            None => {
+                world.player_medical.contains_key(&id)
+                    || world.player_medical_detailed.contains_key(&id)
             }
         }
-        true
     });
     let terrain = columns.as_deref().zip(blocks.as_deref());
     for (gore_pos, dir, mask, crushed, seed) in bodies.gore_bursts.drain(..) {
@@ -1640,6 +1750,7 @@ mod tests {
             destroyed_mask: 0,
             mutilation_mask: 0,
             crushed: false,
+            head_pop_played: false,
             impact_foley_until: 0.,
             arterial_accum: 0.,
         });
@@ -1786,5 +1897,70 @@ mod tests {
         let ev = soak.0[0];
         assert_eq!(ev.crush_pos, origin);
         assert!((10.0..=12.0).contains(&ev.distance_m));
+    }
+
+    #[test]
+    fn wounded_skin_cache_reuses_arc_and_prunes_disconnected_players() {
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = Bodies::default();
+        bodies.wounds.insert(11, vec![(BodyZone::Thorax, 0, 120, 96)]);
+        let base = Skin {
+            key: "skin:peer11".into(),
+            pixels: vec![255; 64 * 64 * 4].into(),
+            slim: false,
+        };
+        let mut first = base.clone();
+        bodies.apply_wounds(11, &world, &mut first);
+        assert_ne!(first.key, base.key);
+        let mut second = base.clone();
+        bodies.apply_wounds(11, &world, &mut second);
+        assert_eq!(first.key, second.key);
+        assert!(
+            Arc::ptr_eq(&first.pixels, &second.pixels),
+            "repeat apply_wounds with identical wounds must reuse cached Arc<[u8]> without repainting"
+        );
+
+        // Adding another wound invalidates the cached hash and produces a distinct painted skin.
+        bodies
+            .wounds
+            .entry(11)
+            .or_default()
+            .push((BodyZone::RightArm, 1, 80, 110));
+        let mut third = base.clone();
+        bodies.apply_wounds(11, &world, &mut third);
+        assert_ne!(third.key, first.key);
+        assert!(!Arc::ptr_eq(&first.pixels, &third.pixels));
+
+        // Disconnecting / leaving view evicts both wounds and skin_cache entries.
+        bodies.prune_wounds(&world, |id| id != 11);
+        assert!(!bodies.wounds.contains_key(&11));
+        assert!(!bodies.skin_cache.lock().unwrap().contains_key(&11));
+    }
+
+    #[test]
+    fn head_pop_sound_triggers_only_for_unhelmeted_non_crushed_head_mutilation() {
+        let bare = Cover {
+            head: false,
+            torso: false,
+        };
+        let helmeted = Cover {
+            head: true,
+            torso: false,
+        };
+        assert_eq!(HEAD_POP_SOUND_CLIP, "weapon/head_pop.ogg");
+        assert!(is_unhelmeted_head_pop(bare, 0x01, 0, false));
+        assert!(is_unhelmeted_head_pop(
+            bare,
+            0,
+            sector0_protocol::messages::set_mutilation_stage(
+                0,
+                BodyZone::Head,
+                sector0_protocol::messages::MUTILATION_STAGE_DESTROYED,
+            ),
+            false
+        ));
+        assert!(!is_unhelmeted_head_pop(helmeted, 0x01, 0, false));
+        assert!(!is_unhelmeted_head_pop(bare, 0x01, 0, true));
+        assert!(!is_unhelmeted_head_pop(bare, 0x02, 0, false));
     }
 }

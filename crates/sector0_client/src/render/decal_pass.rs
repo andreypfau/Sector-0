@@ -27,6 +27,8 @@ use crate::render::water_pass::run_water_pass;
 use crate::vehicle::control::VehicleControlState;
 
 pub const MAX_DECALS: usize = 2048;
+pub const MAX_VEHICLE_HIT_DECALS: usize = 256;
+const MAX_GPU_DECALS: usize = MAX_DECALS + MAX_VEHICLE_HIT_DECALS;
 pub const MAX_FOOTPRINTS: usize = sector0_protocol::limits::MAX_FOOTPRINTS;
 pub const FOOTPRINT_LIFETIME_S: f32 = 45.0;
 const FOOTPRINT_BASE_ALPHA: f32 = 0.78;
@@ -72,6 +74,7 @@ impl DecalEntry {
 #[derive(Resource, Default, Debug)]
 pub struct Sector0DecalStore {
     pub decals: Vec<DecalEntry>,
+    pub vehicle_hit_decals: Vec<DecalEntry>,
     next_slot: usize,
     footprint_ages: HashMap<u32, f32>,
     next_footprint_id: u32,
@@ -104,6 +107,21 @@ impl Sector0DecalStore {
             && entry.yaw_rad.is_finite()
             && entry.seed.is_finite()
             && entry.color.iter().all(|v| v.is_finite())
+    }
+
+    /// Replaces dynamic per-frame vehicle hit decals (moving hulls & rotating turrets)
+    /// without touching static terrain decals, footprints, or `TrackMark` entries.
+    pub fn replace_vehicle_hit_decals(&mut self, decals: Vec<DecalEntry>) {
+        let mut next: Vec<DecalEntry> = decals
+            .into_iter()
+            .filter(Self::validate_entry)
+            .take(MAX_VEHICLE_HIT_DECALS)
+            .collect();
+        if self.vehicle_hit_decals.is_empty() && next.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut self.vehicle_hit_decals, &mut next);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn push(&mut self, entry: DecalEntry) {
@@ -621,9 +639,11 @@ fn prune_decals_on_chunk_change(
 ) {
     if ended.read().next().is_some() {
         store.decals.clear();
+        store.vehicle_hit_decals.clear();
         store.footprint_ages.clear();
         store.track_mark_ages.clear();
         store.next_slot = 0;
+        store.revision = store.revision.wrapping_add(1);
     }
     if changes.read().count() == 0 || store.decals.is_empty() {
         return;
@@ -728,12 +748,25 @@ fn extract_decals(main: Res<MainWorld>, mut extracted: ResMut<ExtractedDecals>) 
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
-    if let Some(store) = main.get_resource::<Sector0DecalStore>()
-        && (extracted.revision != store.revision || extracted.decals.len() != store.decals.len())
-    {
-        extracted.decals.clear();
-        extracted.decals.extend(store.decals.iter().cloned());
-        extracted.revision = store.revision;
+    if let Some(store) = main.get_resource::<Sector0DecalStore>() {
+        let static_len = store.decals.len().min(MAX_DECALS);
+        let dyn_len = store.vehicle_hit_decals.len().min(MAX_VEHICLE_HIT_DECALS);
+        let total_len = static_len + dyn_len;
+        if extracted.revision != store.revision || extracted.decals.len() != total_len {
+            extracted.decals.clear();
+            extracted.decals.reserve(total_len);
+            extracted
+                .decals
+                .extend(store.decals.iter().take(MAX_DECALS).cloned());
+            extracted.decals.extend(
+                store
+                    .vehicle_hit_decals
+                    .iter()
+                    .take(MAX_VEHICLE_HIT_DECALS)
+                    .cloned(),
+            );
+            extracted.revision = store.revision;
+        }
     }
 }
 
@@ -890,7 +923,7 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
     });
     let instances_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sector0_decal_instances"),
-        size: (MAX_DECALS * std::mem::size_of::<DecalInstanceGpu>()) as u64,
+        size: (MAX_GPU_DECALS * std::mem::size_of::<DecalInstanceGpu>()) as u64,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -953,8 +986,8 @@ fn run_decal_pass(
     let draw_count = if pipe.uploaded_key == Some(upload_key) {
         pipe.uploaded_count
     } else {
-        let mut gpu_decals = Vec::with_capacity(extracted.decals.len().min(MAX_DECALS));
-        for d in extracted.decals.iter().take(MAX_DECALS) {
+        let mut gpu_decals = Vec::with_capacity(extracted.decals.len().min(MAX_GPU_DECALS));
+        for d in extracted.decals.iter().take(MAX_GPU_DECALS) {
             let rel = Vec3::new(
                 (d.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
                 (d.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
@@ -1465,6 +1498,72 @@ mod tests {
             3,
             "scorch, bullet hole, and bloody track must survive track expiry"
         );
+    }
+
+    #[test]
+    fn replace_vehicle_hit_decals_updates_dynamic_armor_hits_without_disturbing_static_or_track_marks()
+    {
+        let mut store = Sector0DecalStore::default();
+        store.push_scorch([10.5, 64.0, 12.5], 2.0);
+        store.push_track_mark(DecalEntry {
+            pos_world: [5.0, 64.02, 5.0],
+            yaw_rad: 0.4,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.34, 0.22, 0.32],
+            kind: DecalKind::TrackMark,
+            color: [0.06, 0.05, 0.035],
+            alpha: 0.70,
+            seed: 0.0,
+            support_block: Some(IVec3::new(5, 63, 5)),
+            support_state: None,
+        });
+        let rev_before = store.revision;
+        let static_before = store.decals.len();
+
+        // Replacing with empty when already empty is a no-op (no unnecessary GPU re-upload).
+        store.replace_vehicle_hit_decals(Vec::new());
+        assert_eq!(store.revision, rev_before);
+
+        // Frame 1: attach two dynamic armor hits on a moving tank + one invalid NaN entry (dropped).
+        let make_hit = |x: f64, seed: f32| DecalEntry {
+            pos_world: [x, 65.8, -4.0],
+            yaw_rad: 0.2,
+            normal: [0.0, 0.0, 1.0],
+            half_extents: [0.16, 0.16, 0.16],
+            kind: DecalKind::ArmorHitDecal,
+            color: [0.05, 0.04, 0.03],
+            alpha: 0.92,
+            seed,
+            support_block: None,
+            support_state: None,
+        };
+        let mut bad_hit = make_hit(20.0, 9.0);
+        bad_hit.pos_world[0] = f64::NAN;
+        store.replace_vehicle_hit_decals(vec![make_hit(18.0, 1.0), bad_hit, make_hit(18.5, 2.0)]);
+        assert_eq!(store.vehicle_hit_decals.len(), 2);
+        assert_eq!(store.decals.len(), static_before);
+        assert_ne!(store.revision, rev_before);
+
+        // Frame 2: tank moved; dynamic hits update in-place while static scorch & TrackMark stay untouched.
+        let rev_frame1 = store.revision;
+        store.replace_vehicle_hit_decals(vec![make_hit(19.2, 1.0)]);
+        assert_eq!(store.vehicle_hit_decals.len(), 1);
+        assert!((store.vehicle_hit_decals[0].pos_world[0] - 19.2).abs() < 1e-6);
+        assert_ne!(store.revision, rev_frame1);
+        assert_eq!(store.decals.len(), static_before);
+        assert!(store.decals.iter().any(|d| d.kind == DecalKind::ScorchCrater));
+        assert!(store.decals.iter().any(|d| d.kind == DecalKind::TrackMark));
+
+        // Terrain pruning / track aging never disturbs dynamic vehicle hit decals.
+        store.tick_track_marks(5.0);
+        assert_eq!(store.vehicle_hit_decals.len(), 1);
+
+        // Clearing dynamic hits bumps revision and leaves static decals intact.
+        let rev_frame2 = store.revision;
+        store.replace_vehicle_hit_decals(Vec::new());
+        assert!(store.vehicle_hit_decals.is_empty());
+        assert_ne!(store.revision, rev_frame2);
+        assert_eq!(store.decals.len(), static_before);
     }
 
     #[test]

@@ -470,6 +470,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vp = max(u.roof_vp.zw, vec2<f32>(1.0));
     let screen_uv = clamp(in.clip_pos.xy / vp, vec2<f32>(0.0), vec2<f32>(1.0));
     let part_dist_m = length(in.world_rel - u.cam_pos_time.xyz);
+    // Near-camera exclusion fade so floating dust/pollen motes never render inside or bleed
+    // through held 1P items drawn in `draw_geo_gbuffer` or `draw_viewmodel_1p`.
+    let near_fade = smoothstep(0.35, 0.55, part_dist_m);
+    if (near_fade <= 0.001) {
+        discard;
+    }
 
     var soft = 1.0;
     if (scene_d > 0.000001) {
@@ -496,7 +502,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = col * smoke_vis;
     }
 
-    let alpha = clamp(shape * in.color_alpha.w * soft * (0.94 + 0.06 * in.misc.z) * smoke_vis, 0.0, 1.0);
+    let alpha = clamp(
+        shape * in.color_alpha.w * soft * near_fade * (0.94 + 0.06 * in.misc.z) * smoke_vis,
+        0.0,
+        1.0,
+    );
     if (alpha < 0.012) {
         discard;
     }

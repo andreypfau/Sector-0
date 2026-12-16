@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use super::atmosphere::Sector0AtmosphereState;
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
@@ -16,7 +17,7 @@ use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_render::sky::ExtractedSky;
 use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::{BlockPos, ColumnPos};
+use mcrs_voxel::{BlockPos, BlockStateId, ColumnPos, LocalPos};
 
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
@@ -130,10 +131,94 @@ fn surface_quads(
     quads
 }
 
+#[derive(Default)]
+struct WaterStateLut {
+    blocks_ptr: usize,
+    state_count: usize,
+    is_water: Vec<bool>,
+    is_air_above: Vec<bool>,
+}
+
+impl WaterStateLut {
+    fn ensure(&mut self, blocks: &Blocks) {
+        let ptr = Arc::as_ptr(&blocks.0) as usize;
+        let count = blocks.state_count();
+        if self.blocks_ptr == ptr && self.state_count == count {
+            return;
+        }
+        let water_id = Fluid::Water.id();
+        self.is_water.clear();
+        self.is_air_above.clear();
+        self.is_water.reserve(count);
+        self.is_air_above.reserve(count);
+        for id in blocks.states() {
+            let st = blocks.state(id);
+            let water = st.fluid.is_some_and(|f| f.fluid == water_id);
+            let air_above = st.flags.contains(BlockStateFlags::IS_AIR)
+                || (!water && !st.flags.contains(BlockStateFlags::IS_SOLID_RENDER));
+            self.is_water.push(water);
+            self.is_air_above.push(air_above);
+        }
+        self.blocks_ptr = ptr;
+        self.state_count = count;
+    }
+
+    #[inline]
+    fn is_water(&self, id: BlockStateId) -> bool {
+        self.is_water.get(id.index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn is_air_above(&self, id: BlockStateId) -> bool {
+        self.is_air_above.get(id.index()).copied().unwrap_or(false)
+    }
+}
+
 #[derive(Resource, Default)]
 struct WaterColumnCache {
     by_column: HashMap<ColumnPos, Vec<(WaterQuad, bool)>>,
     dirty_columns: HashSet<ColumnPos>,
+    revision: u64,
+    state_lut: WaterStateLut,
+}
+
+impl WaterColumnCache {
+    #[must_use]
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn set_column_quads(&mut self, col_pos: ColumnPos, col_quads: Vec<(WaterQuad, bool)>) -> bool {
+        let changed = if col_quads.is_empty() {
+            self.by_column.remove(&col_pos).is_some()
+        } else if self.by_column.get(&col_pos) == Some(&col_quads) {
+            false
+        } else {
+            self.by_column.insert(col_pos, col_quads);
+            true
+        };
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn remove_column_quads(&mut self, col_pos: &ColumnPos) -> bool {
+        let changed = self.by_column.remove(col_pos).is_some();
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    fn clear_all(&mut self) {
+        let had_quads = !self.by_column.is_empty();
+        self.by_column.clear();
+        self.dirty_columns.clear();
+        if had_quads {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
 }
 
 #[derive(Resource, Default)]
@@ -142,6 +227,9 @@ pub(crate) struct ExtractedWater {
     quads: Vec<(WaterQuad, bool)>,
     rain_level: f32,
     time_sec: f32,
+    cache_revision: u64,
+    extracted_cam_chunk: Option<(i32, i32, i32)>,
+    mesh_revision: u64,
 }
 
 #[derive(Resource)]
@@ -186,9 +274,8 @@ fn track_dirty_water_columns(
     mut changes: MessageReader<ColumnChange>,
     mut cache: ResMut<WaterColumnCache>,
 ) {
-    if ended.read().next().is_some() {
-        cache.by_column.clear();
-        cache.dirty_columns.clear();
+    if ended.read().count() > 0 {
+        cache.clear_all();
     }
     for ev in changes.read() {
         match ev {
@@ -196,7 +283,7 @@ fn track_dirty_water_columns(
                 cache.dirty_columns.insert(*col);
             }
             ColumnChange::Departed(col, _) => {
-                cache.by_column.remove(col);
+                cache.remove_column_quads(col);
                 cache.dirty_columns.remove(col);
             }
             ColumnChange::Filled(sec) => {
@@ -223,25 +310,13 @@ fn rebuild_dirty_water_columns(
     if cache.dirty_columns.is_empty() {
         return;
     }
-    let water_id = Fluid::Water.id();
+    let cache = &mut *cache;
+    cache.state_lut.ensure(&blocks);
     let dirty = std::mem::take(&mut cache.dirty_columns);
-    let is_water = |x: i32, y: i32, z: i32| -> bool {
-        columns
-            .block(BlockPos::new(x, y, z))
-            .is_ok_and(|id| blocks.state(id).fluid.is_some_and(|f| f.fluid == water_id))
-    };
-    let is_air_above = |x: i32, y: i32, z: i32| -> bool {
-        columns.block(BlockPos::new(x, y, z)).is_ok_and(|id| {
-            let st = blocks.state(id);
-            st.flags.contains(BlockStateFlags::IS_AIR)
-                || st.fluid.is_none_or(|f| f.fluid != water_id)
-                    && !st.flags.contains(BlockStateFlags::IS_SOLID_RENDER)
-        })
-    };
 
     for col_pos in dirty {
         let Some(col) = columns.get(col_pos) else {
-            cache.by_column.remove(&col_pos);
+            cache.remove_column_quads(&col_pos);
             continue;
         };
         let mut col_quads = Vec::new();
@@ -252,18 +327,32 @@ fn rebuild_dirty_water_columns(
             let Some(sec) = sec_opt else {
                 continue;
             };
-            let has_any_water = sec
-                .states
-                .iter()
-                .any(|&id| blocks.state(id).fluid.is_some_and(|f| f.fluid == water_id));
+            let lut = &cache.state_lut;
+            let has_any_water = sec.states.iter().any(|&id| lut.is_water(id));
             if !has_any_water {
                 continue;
             }
+            let above_sec = col.section(sy + 1);
             let tile = surfaces.get_or_insert_with(|| super::vfx_pass::rain::scan(col, &blocks));
-            for ly in 0..16 {
-                let wy = sy * 16 + ly;
+            for ly in 0..16u8 {
+                let wy = sy * 16 + i32::from(ly);
                 col_quads.extend(surface_quads(base_x, base_z, wy, 16, 16, &|x, y, z| {
-                    if !is_water(x, y, z) || !is_air_above(x, y + 1, z) {
+                    let lx = (x - base_x) as u8;
+                    let lz = (z - base_z) as u8;
+                    let id = sec.blocks[LocalPos::new(lx, ly, lz).index()];
+                    if !lut.is_water(id) {
+                        return None;
+                    }
+                    let air_above = if ly < 15 {
+                        lut.is_air_above(sec.blocks[LocalPos::new(lx, ly + 1, lz).index()])
+                    } else if let Some(above) = above_sec {
+                        lut.is_air_above(above.blocks[LocalPos::new(lx, 0, lz).index()])
+                    } else {
+                        columns
+                            .block(BlockPos::new(x, y + 1, z))
+                            .is_ok_and(|above_id| lut.is_air_above(above_id))
+                    };
+                    if !air_above {
                         return None;
                     }
                     let idx = ((z - base_z) * 16 + x - base_x) as usize;
@@ -275,16 +364,11 @@ fn rebuild_dirty_water_columns(
                 }));
             }
         }
-        if col_quads.is_empty() {
-            cache.by_column.remove(&col_pos);
-        } else {
-            cache.by_column.insert(col_pos, col_quads);
-        }
+        cache.set_column_quads(col_pos, col_quads);
     }
 }
 
 fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
-    extracted.quads.clear();
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
     }
@@ -295,9 +379,19 @@ fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
         extracted.time_sec = time.elapsed_secs();
     }
     if !extracted.config.resolve().enable_water_pass {
+        if !extracted.quads.is_empty() {
+            extracted.quads.clear();
+            extracted.extracted_cam_chunk = None;
+            extracted.mesh_revision = extracted.mesh_revision.wrapping_add(1);
+        }
         return;
     }
     let Some(cache) = main.get_resource::<WaterColumnCache>() else {
+        if !extracted.quads.is_empty() {
+            extracted.quads.clear();
+            extracted.extracted_cam_chunk = None;
+            extracted.mesh_revision = extracted.mesh_revision.wrapping_add(1);
+        }
         return;
     };
     let cam_sec = main
@@ -307,6 +401,12 @@ fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
         crate::render::config::Sector0ShaderPreset::High => 16,
         _ => 12,
     };
+    let window = (cam_sec.x, cam_sec.z, max_chunk_dist);
+    let rev = cache.revision();
+    if extracted.extracted_cam_chunk == Some(window) && extracted.cache_revision == rev {
+        return;
+    }
+    extracted.quads.clear();
     for (col, quads) in &cache.by_column {
         if (col.x - cam_sec.x).abs() <= max_chunk_dist
             && (col.z - cam_sec.z).abs() <= max_chunk_dist
@@ -314,6 +414,9 @@ fn extract_water(main: Res<MainWorld>, mut extracted: ResMut<ExtractedWater>) {
             extracted.quads.extend_from_slice(quads);
         }
     }
+    extracted.extracted_cam_chunk = Some(window);
+    extracted.cache_revision = rev;
+    extracted.mesh_revision = extracted.mesh_revision.wrapping_add(1);
 }
 
 fn create_water_pipeline(device: &wgpu::Device) -> WaterGpuPipeline {
@@ -450,7 +553,7 @@ pub(crate) fn run_water_pass(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<WaterGpuPipeline>>,
-    mut last_upload: Local<Option<(IVec3, usize, u64, u32)>>,
+    mut last_upload: Local<Option<(IVec3, u64, u32)>>,
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
@@ -469,18 +572,9 @@ pub(crate) fn run_water_pass(
     };
 
     let sec_base = frame_view.camera_section * 16;
-    // Hash quad boundaries + count + camera section so static water skips 1.5 MB/frame VB uploads.
-    let mut h = 0xcbf2_9ce4_8422_2325_u64;
-    for (q, exposed) in &extracted.quads {
-        for v in [q.x0, q.z0, q.x1, q.z1, q.y, i32::from(*exposed)] {
-            h ^= v as u64;
-            h = h.wrapping_mul(0x1000_0000_01b3);
-        }
-    }
-    let vert_count = if let Some((prev_sec, prev_len, prev_h, prev_verts)) = *last_upload
+    let vert_count = if let Some((prev_sec, prev_rev, prev_verts)) = *last_upload
         && prev_sec == frame_view.camera_section
-        && prev_len == extracted.quads.len()
-        && prev_h == h
+        && prev_rev == extracted.mesh_revision
     {
         prev_verts
     } else {
@@ -522,7 +616,7 @@ pub(crate) fn run_water_pass(
         }
         queue.write_buffer(&pipe.vb, 0, bytemuck::cast_slice(&verts));
         let count = verts.len() as u32;
-        *last_upload = Some((frame_view.camera_section, extracted.quads.len(), h, count));
+        *last_upload = Some((frame_view.camera_section, extracted.mesh_revision, count));
         count
     };
     if vert_count == 0 {
@@ -671,5 +765,43 @@ mod tests {
             ..Default::default()
         };
         assert!(!flir.resolve().enable_water_pass);
+    }
+
+    #[test]
+    fn water_cache_revision_advances_only_on_actual_mesh_change() {
+        let mut cache = WaterColumnCache::default();
+        let col = ColumnPos::new(-3, 4);
+        assert_eq!(cache.revision(), 0);
+
+        // No-op mutations on empty cache must not bump revision.
+        assert!(!cache.set_column_quads(col, Vec::new()));
+        assert!(!cache.remove_column_quads(&col));
+        cache.clear_all();
+        assert_eq!(cache.revision(), 0);
+
+        let quad = (
+            WaterQuad {
+                x0: -48,
+                z0: 64,
+                x1: -32,
+                z1: 80,
+                y: 62,
+            },
+            true,
+        );
+        assert!(cache.set_column_quads(col, vec![quad]));
+        assert_eq!(cache.revision(), 1);
+
+        // Re-inserting identical water quads leaves revision unchanged.
+        assert!(!cache.set_column_quads(col, vec![quad]));
+        assert_eq!(cache.revision(), 1);
+
+        // Changing exposure or removing column advances revision monotonically.
+        assert!(cache.set_column_quads(col, vec![(quad.0, false)]));
+        assert_eq!(cache.revision(), 2);
+        assert!(cache.remove_column_quads(&col));
+        assert_eq!(cache.revision(), 3);
+        assert!(!cache.remove_column_quads(&col));
+        assert_eq!(cache.revision(), 3);
     }
 }

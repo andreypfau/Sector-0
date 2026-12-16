@@ -18,8 +18,10 @@ fn sh_rpdb_slope(vp: mat4x4<f32>, n: vec3<f32>, cascade_r: f32, z_span: f32) -> 
     let n0 = dot(row0, n) / sx;
     let n1 = dot(row1, n) / sy;
     let n2 = dot(row2, n) / sz;
-    let safe_n2 = select(-1.0, 1.0, n2 >= 0.0) * max(abs(n2), 1e-4);
-    let dz_dndc = vec2<f32>(-(sz / sx) * (n0 / safe_n2), -(sz / sy) * (n1 / safe_n2));
+    let abs_n2 = abs(n2);
+    let grazing_damp = smoothstep(0.04, 0.18, abs_n2);
+    let safe_n2 = select(-1.0, 1.0, n2 >= 0.0) * max(abs_n2, 0.04);
+    let dz_dndc = vec2<f32>(-(sz / sx) * (n0 / safe_n2), -(sz / sy) * (n1 / safe_n2)) * grazing_damp;
     let max_slope = 2.5 * cascade_r / max(z_span, 1e-5);
     return clamp(dz_dndc, vec2<f32>(-max_slope), vec2<f32>(max_slope));
 }
@@ -144,12 +146,12 @@ fn sh_eval_cascade(
 ) -> f32 {
     let z_span = max(84.0, cascade_r * 2.3);
     let texel_m = 2.0 * cascade_r * (1.0 / 1024.0);
-    let solid_off = n * (texel_m * (0.28 + 0.52 * slope));
+    let solid_off = n * (texel_m * (0.10 + 0.22 * slope));
     // Push foliage samples slightly toward the sun instead of along forced +Y so vertical
     // swaying blades receive building/tree shadows without self-shadowing across wind sway.
     let foliage_off = sun_dir * (texel_m * 1.45) + vec3<f32>(0.0, texel_m * 0.35, 0.0);
     let receiver_offset = select(solid_off, foliage_off, is_foliage);
-    let base_bias = texel_m * select(0.18 + 0.32 * slope, 0.65, is_foliage) / max(z_span, 1e-5);
+    let base_bias = texel_m * select(0.06 + 0.14 * slope, 0.65, is_foliage) / max(z_span, 1e-5);
     let radius = kernel_texels * sh_one_texel();
     if (use_9tap) {
         return sample_shadow_tile_rpdb(
@@ -458,15 +460,15 @@ fn eval_contact_shadow(
         return 1.0;
     }
     let high = (u.light_flags.w & 32u) != 0u;
-    let steps = select(6u, 8u, high);
-    let max_len = select(0.55, 0.85, high);
+    let steps = select(10u, 14u, high);
+    let max_len = select(0.35, 0.45, high);
     let dist_fade = 1.0 - smoothstep(select(24.0, 32.0, high), select(38.0, 48.0, high), dist_cam);
     if (dist_fade <= 0.001) {
         return 1.0;
     }
 
     let depth_dims_u = textureDimensions(depth_tex);
-    let depth_dims_f = vec2<f32>(depth_dims_u);
+    let depth_dims_f = max(vec2<f32>(depth_dims_u), vec2<f32>(1.0));
     let depth_max_px = max(vec2<i32>(depth_dims_u) - vec2<i32>(1), vec2<i32>(0));
     let cam_pos = u.camera_offset_time.xyz;
     let start_pos = world_pos + n * 0.015;
@@ -475,8 +477,8 @@ fn eval_contact_shadow(
 
     var occ = 0.0;
     for (var i = 0u; i < steps; i = i + 1u) {
-        let u_t = (f32(i) + 0.35 + 0.55 * jitter) * inv_steps;
-        let t = u_t * u_t * max_len;
+        let u_t = (f32(i) + 0.5 + 0.25 * (jitter - 0.5)) * inv_steps;
+        let t = mix(u_t, u_t * u_t, 0.35) * max_len;
         let sample_pos = start_pos + sdir * t;
         let clip = u.clip_from_relative * vec4<f32>(sample_pos, 1.0);
         if (clip.w <= 1e-4) {
@@ -501,7 +503,10 @@ fn eval_contact_shadow(
             if (occ_light.a > 0.5 && occ_light.r > 0.05) {
                 continue;
             }
-            let scene_pos = unproject_relative(uv, scene_rev_z);
+            let scene_pos = unproject_relative(
+                (vec2<f32>(spx) + vec2<f32>(0.5)) / depth_dims_f,
+                scene_rev_z,
+            );
             let ray_vec = sample_pos - cam_pos;
             let ray_dir = ray_vec / max(length(ray_vec), 1e-5);
             let thickness = dot(sample_pos - scene_pos, ray_dir);
@@ -520,5 +525,5 @@ fn eval_contact_shadow(
         }
     }
 
-    return 1.0 - occ * dist_fade * 0.88;
+    return 1.0 - occ * dist_fade * 0.55;
 }
