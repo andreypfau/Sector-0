@@ -265,6 +265,10 @@ fn is_dead(e: &RagdollNpcEntry) -> bool {
     )
 }
 
+fn is_downed(e: &RagdollNpcEntry) -> bool {
+    e.posture == NpcPosture::KnockedDown && e.ai_flags & NPC_AI_FLAG_DOWNED != 0
+}
+
 /// Projects a root-local impact point onto the nearest of the 15 real Verlet joints
 /// (`0=Pelvis/Stomach, 1=Neck/Thorax, 2=Head, 3..=5=RightArm, 6..=8=LeftArm,
 /// 9..=11=RightLeg, 12..=14=LeftLeg`) and returns `(zone, nearest_joint_pos, dist_sq)`.
@@ -311,11 +315,12 @@ impl Actor {
         } else {
             msg.posture == NpcPosture::DeadCrushed
         };
+        let dropped_at_spawn = dead || is_downed(&msg);
         Self {
             pos: DVec3::from_array(msg.pos),
             yaw: PI + msg.yaw_rad,
-            last_weapon_visual_id: if dead { 0 } else { msg.weapon_visual_id },
-            weapon_dropped: dead,
+            last_weapon_visual_id: if dropped_at_spawn { 0 } else { msg.weapon_visual_id },
+            weapon_dropped: dropped_at_spawn,
             pending_weapon_drop: None,
             last_hit_local: None,
             msg,
@@ -344,10 +349,10 @@ impl Actor {
     fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
         let target = DVec3::from_array(e.pos);
         let last = self.msg;
-        if !is_dead(&last) && last.weapon_visual_id != 0 {
+        if !is_dead(&last) && !is_downed(&last) && last.weapon_visual_id != 0 {
             self.last_weapon_visual_id = last.weapon_visual_id;
         }
-        if !is_dead(&e) {
+        if !is_dead(&e) && !is_downed(&e) {
             if e.weapon_visual_id != 0 {
                 self.last_weapon_visual_id = e.weapon_visual_id;
             }
@@ -451,12 +456,11 @@ impl Actor {
             } else if jump && f.recovering.is_none() {
                 f.body.wake();
             }
-            if !is_dead(&last)
-                && is_dead(&e)
-                && !self.weapon_dropped
-                && !jump
-                && e.fall.is_none_or(|fl| fl.age_ms < 600)
-            {
+            // Drop rifle the instant hands release it (either Downed or Dead); never drop twice
+            // when a downed soldier later bleeds out or is executed, and never replay on late join.
+            let loses_weapon = is_dead(&e) || downed;
+            let fresh_drop = !jump || e.fall.is_none_or(|fl| fl.age_ms < 600);
+            if loses_weapon && !self.weapon_dropped && fresh_drop {
                 let vis = if self.last_weapon_visual_id != 0 {
                     self.last_weapon_visual_id
                 } else if last.weapon_visual_id != 0 {
@@ -950,6 +954,8 @@ impl Actors {
                 serde_json::json!({
                     "id":id,"pos":a.pos.to_array(),"server_pos":a.msg.pos,
                     "seq":a.msg.event_seq,"posture":a.msg.posture as u8,
+                    "mutilation_mask":a.msg.mutilation_mask,
+                    "destroyed_mask":a.msg.destroyed_zones_mask,
                     "generation":a.msg.fall.map(|f| f.generation),
                     "server_ms":a.msg.fall.map(|f| f.age_ms),
                     "variant":a.fall.as_ref().and_then(|f|f.variant),
@@ -2105,5 +2111,48 @@ mod tests {
             .expect("CNS death must queue dropped weapon");
         assert_eq!(wid2, "m4a1_block2");
         assert_eq!(delay2, 0.0);
+
+        // 3) Standing -> Downed drops rifle immediately; later Downed -> DeadIntact (even with
+        // age_ms >= 600) must NOT drop a duplicate rifle.
+        let mut alive3 = entry(1, NpcPosture::Standing);
+        alive3.npc_id = 13;
+        alive3.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+        send(&mut world, alive3);
+        actors.sync(&world, 0.016, |_| true);
+
+        let mut downed3 = entry(2, NpcPosture::KnockedDown);
+        downed3.npc_id = 13;
+        downed3.ai_flags = NPC_AI_FLAG_DOWNED;
+        downed3.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+        downed3.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 0,
+            stagger: Some(14),
+        });
+        send(&mut world, downed3);
+        actors.sync(&world, 0.016, |_| true);
+        let (wid3, _, _, _, _, _) = actors
+            .live
+            .get_mut(&13)
+            .unwrap()
+            .pending_weapon_drop
+            .take()
+            .expect("standing->downed must drop held rifle immediately");
+        assert_eq!(wid3, "ak12_2023");
+
+        let mut dead3 = entry(3, NpcPosture::DeadIntact);
+        dead3.npc_id = 13;
+        dead3.weapon_visual_id = 0;
+        dead3.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 2500,
+            stagger: Some(14),
+        });
+        send(&mut world, dead3);
+        actors.sync(&world, 0.016, |_| true);
+        assert!(
+            actors.live.get_mut(&13).unwrap().pending_weapon_drop.is_none(),
+            "downed->dead must not spawn a duplicate dropped weapon"
+        );
     }
 }

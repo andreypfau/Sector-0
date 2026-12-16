@@ -2195,10 +2195,11 @@ pub fn poll_infantry_controls(
         }
     }
 
-    // Tactical `Q`/`E` spring lean (strictly disabled during active medical hold / vehicle / UI / prone / sprint
-    // so medical cancel keys are never interfered with).
+    // Tactical `Q`/`E` spring lean when holding a firearm (strictly disabled during active medical
+    // hold / vehicle / UI / prone / sprint so medical cancel keys and empty-hand inventory work normally).
     let allow_lean = interactive
         && focused
+        && active_ws.is_some()
         && !local_dead
         && !modal
         && world.medical.held.is_none()

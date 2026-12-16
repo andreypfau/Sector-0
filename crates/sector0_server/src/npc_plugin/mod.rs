@@ -2427,7 +2427,9 @@ pub(crate) fn lying_corpse_zone_probes(
     lean_dir_rad: f32,
 ) -> [(BodyZone, glam::DVec3, f32); 7] {
     let dir = lean_dir_vec(lean_dir_rad);
-    let side = glam::Vec3::new(-dir.z, 0.0, dir.x);
+    // Match `weapon_plugin::resolve_corpse_anatomical_hit`: `+right = (-dir.z, 0, dir.x)` is the
+    // body's anatomical right side (`RightArm`/`RightLeg`), `-right` is `LeftArm`/`LeftLeg`.
+    let right = glam::Vec3::new(-dir.z, 0.0, dir.x);
     let torso_world = pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
     let stomach_world = pos + (dir * -0.14).as_dvec3();
     let legs_base = pos + (dir * LEGS_OFFSET_ALONG_LEAN_M).as_dvec3();
@@ -2435,10 +2437,10 @@ pub(crate) fn lying_corpse_zone_probes(
         (BodyZone::Head, pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3(), 0.16),
         (BodyZone::Thorax, torso_world, 0.18),
         (BodyZone::Stomach, stomach_world, 0.17),
-        (BodyZone::LeftArm, torso_world + (side * 0.34).as_dvec3(), 0.15),
-        (BodyZone::RightArm, torso_world - (side * 0.34).as_dvec3(), 0.15),
-        (BodyZone::LeftLeg, legs_base + (side * 0.16).as_dvec3(), 0.14),
-        (BodyZone::RightLeg, legs_base - (side * 0.16).as_dvec3(), 0.14),
+        (BodyZone::RightArm, torso_world + (right * 0.34).as_dvec3(), 0.15),
+        (BodyZone::LeftArm, torso_world - (right * 0.34).as_dvec3(), 0.15),
+        (BodyZone::RightLeg, legs_base + (right * 0.16).as_dvec3(), 0.14),
+        (BodyZone::LeftLeg, legs_base - (right * 0.16).as_dvec3(), 0.14),
     ]
 }
 
@@ -4864,7 +4866,7 @@ mod tests {
             left_track,
             right_track,
         );
-        assert_eq!(touched, vec![BodyZone::LeftLeg]);
+        assert_eq!(touched, vec![BodyZone::RightLeg]);
         assert!(is_left);
 
         for z in touched {
@@ -4872,11 +4874,11 @@ mod tests {
         }
         assert_eq!(npc.posture, NpcPosture::DeadCrushed);
         assert_eq!(
-            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::LeftLeg)),
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::RightLeg)),
             MUTILATION_STAGE_CRUSHED
         );
         assert_eq!(
-            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::RightLeg)),
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::LeftLeg)),
             MUTILATION_STAGE_INTACT
         );
         assert_eq!(
@@ -4887,7 +4889,7 @@ mod tests {
             mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Head)),
             MUTILATION_STAGE_INTACT
         );
-        assert_eq!(npc.destroyed_zones_mask, ZONE_BIT_LEFT_LEG);
+        assert_eq!(npc.destroyed_zones_mask, ZONE_BIT_RIGHT_LEG);
 
         let left_pop = TrackBand::outward_lateral_dir(glam::Quat::IDENTITY, true);
         let right_pop = TrackBand::outward_lateral_dir(glam::Quat::IDENTITY, false);

@@ -151,13 +151,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let outer_edge = smoothstep(0.24, 0.44, abs(c.x)) * in_track;
         let n1 = hash2(q * 16.0 + vec2<f32>(d.info.y * 3.7, 7.1));
         let n2 = hash2(vec2<f32>(floor(duv.x * 16.0), floor(duv.y * 4.0)) + vec2<f32>(d.info.y * 1.9, 11.3));
-        let end_taper = 1.0 - smoothstep(0.38, 0.50, abs(c.y)) * (0.45 + 0.40 * n1);
-        let rib_blood = cleat_rib * in_track * center_split * (0.72 + 0.28 * n1);
-        let valley_smear = (1.0 - cleat_rib) * in_track * step(0.48, n2 * 0.7 + outer_edge * 0.55) * (0.38 + 0.34 * n1);
-        let edge_smear = step(0.32, abs(c.x)) * step(abs(c.x), 0.49) * step(0.42, n1 + cleat_rib * 0.35) * 0.85;
+        let end_taper = 1.0 - smoothstep(0.42, 0.50, abs(c.y)) * (0.28 + 0.30 * n1);
+        let rib_blood = cleat_rib * in_track * center_split * (0.90 + 0.10 * n1);
+        let valley_smear = (1.0 - cleat_rib) * in_track * step(0.42, n2 * 0.7 + outer_edge * 0.55) * (0.62 + 0.28 * n1);
+        let edge_smear = step(0.32, abs(c.x)) * step(abs(c.x), 0.49) * step(0.38, n1 + cleat_rib * 0.35) * 0.92;
         mask = clamp(max(max(rib_blood, valley_smear), edge_smear) * end_taper, 0.0, 1.0);
-        let clot_shade = mix(1.12, 0.68, cleat_rib * (0.55 + 0.45 * n1));
-        let smear_lift = mix(1.0, 1.24, outer_edge * (1.0 - cleat_rib * 0.4));
+        let clot_shade = mix(1.18, 0.94, cleat_rib * (0.45 + 0.45 * n1));
+        let smear_lift = mix(1.05, 1.28, outer_edge * (1.0 - cleat_rib * 0.35));
         color = color * clot_shade * smear_lift;
     } else {
         // BloodDecal: pixelated organic splatter.

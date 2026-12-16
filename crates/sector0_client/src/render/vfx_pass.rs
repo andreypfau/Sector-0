@@ -57,7 +57,7 @@ const LOCAL_1P_MUZZLE_SEQ_WINDOW_S: f64 = 0.8;
 const LOCAL_1P_MUZZLE_UNSEQ_WINDOW_S: f64 = 0.12;
 const MAX_LOCAL_1P_MUZZLE_ENTRIES: usize = 32;
 const BLOODY_TRACK_STAMP_STEP_M: f32 = 0.42;
-const BLOODY_TRACK_SOAK_RADIUS_M: f64 = 5.5;
+const BLOODY_TRACK_SOAK_RADIUS_M: f64 = 8.0;
 const BLOODY_TRACK_CENTERLINE_HALF_M: f32 = 0.7;
 
 const PRESERVE_DST_ALPHA: wgpu::BlendComponent = wgpu::BlendComponent {
@@ -5313,6 +5313,13 @@ mod tests {
         let last = &decals.decals[decals.decals.len() - 1];
         assert!(last.color[0] < 0.13 && last.color[1] > 0.016);
         assert!(last.alpha < 0.24 && last.alpha >= 0.14);
+
+        // Verify real Abrams track contact geometry aligns left (-X) and right (+X) treads at
+        // ground-probe height and soak radius spans the full ~8 m hull length + latency margin.
+        const _: () = assert!(BLOODY_TRACK_SOAK_RADIUS_M >= 8.0);
+        let (lp, rp) = vehicle_track_contact_points([100.0, -60.0, 20.0], glam::Quat::IDENTITY, None);
+        assert!((lp[0] - 98.65).abs() < 0.05 && (rp[0] - 101.35).abs() < 0.05);
+        assert!((lp[1] - (-59.95)).abs() < 0.05 && (rp[1] - (-59.95)).abs() < 0.05);
     }
 
     #[test]

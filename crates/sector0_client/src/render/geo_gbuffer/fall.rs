@@ -44,7 +44,6 @@ const LIMIT: usize = 64;
 #[derive(Debug, Clone, Copy)]
 pub struct VehicleBloodSoakEvent {
     pub crush_pos: glam::DVec3,
-    pub lateral_dir: glam::Vec3,
     pub distance_m: f32,
 }
 
@@ -1139,7 +1138,6 @@ pub(super) fn spawn_dismemberment_gore(
             let hash_01 = next_f32();
             queue.0.push(VehicleBloodSoakEvent {
                 crush_pos: origin,
-                lateral_dir: lateral_axis,
                 distance_m: 10.0 + hash_01 * 2.0,
             });
         }
@@ -1787,7 +1785,6 @@ mod tests {
         assert_eq!(soak.0.len(), 1);
         let ev = soak.0[0];
         assert_eq!(ev.crush_pos, origin);
-        assert!((ev.lateral_dir - lateral).length() < 1e-4);
         assert!((10.0..=12.0).contains(&ev.distance_m));
     }
 }

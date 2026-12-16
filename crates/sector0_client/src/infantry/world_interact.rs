@@ -638,6 +638,13 @@ pub(crate) fn poll_world_block_interact(
         return;
     }
 
+    // 2a-bis. Suppress native inventory (`E`) and item-drop (`Q`) while holding an active firearm
+    // so tactical `Q`/`E` lean never opens the inventory screen or drops the equipped weapon.
+    if active_weapon {
+        keys.clear_just_pressed(KeyCode::KeyE);
+        keys.clear_just_pressed(KeyCode::KeyQ);
+    }
+
     // 2b. RMB block placement & single-click interactive block use (never auto-repeat toggles).
     if !sector0_owns_rmb(held_item_id, active_weapon) {
         let want_use = if target_is_interactive {

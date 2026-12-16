@@ -663,6 +663,8 @@ struct QaStateResponse {
     last_step: Option<&'static str>,
     voxel_clods: usize,
     blood_decals: usize,
+    bloody_track_decals: usize,
+    dropped_weapons: usize,
     npc_voices_started: u64,
     npc_voices_cancelled: u64,
     npc_voices_active: usize,
@@ -957,6 +959,7 @@ struct QaRenderParams<'w> {
     lights: ResMut<'w, Sector0DynamicLights>,
     flashlight_glare: Option<Res<'w, FlashlightGlareState>>,
     decals: ResMut<'w, Sector0DecalStore>,
+    dropped_weapons: Option<Res<'w, crate::render::geo_gbuffer::DroppedWeapons>>,
     vfx: ResMut<'w, Sector0VfxPool>,
     weather: Res<'w, weather::WeatherProbe>,
     visual_events: MessageWriter<'w, crate::protocol_bridge::Sector0ServerEvent>,
@@ -1332,6 +1335,13 @@ fn process_qa_requests(
                     blood_decals: decals.decals.iter().filter(|d| {
                         d.kind == crate::render::decal_pass::DecalKind::BloodDecal
                     }).count(),
+                    bloody_track_decals: decals.decals.iter().filter(|d| {
+                        d.kind == crate::render::decal_pass::DecalKind::BloodyTrackMark
+                    }).count(),
+                    dropped_weapons: render
+                        .dropped_weapons
+                        .as_deref()
+                        .map_or(0, |d| d.iter_draws().count()),
                     npc_voices_started: audio_metrics.npc_voices_started,
                     npc_voices_cancelled: audio_metrics.npc_voices_cancelled,
                     npc_voices_active: audio_metrics.npc_voices_active,

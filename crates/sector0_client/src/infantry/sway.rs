@@ -14,7 +14,6 @@ impl LookLag {
     }
 
     /// Subtle viewmodel lateral/vertical translational turn-drag `[dx_m, dy_m]` (`±0.015 m` X, `±0.010 m` Y).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn linear_offset(&self) -> [f32; 2] {
         [
             (self.offset[0] * 0.0024).clamp(-0.015, 0.015),
@@ -170,7 +169,6 @@ fn damp_underdamped(
 }
 
 /// Exact critically damped step for a constant target across one frame.
-#[cfg_attr(not(test), allow(dead_code))]
 fn damp(position: &mut f32, velocity: &mut f32, target: f32, omega: f32, dt: f32) {
     let decay = (-omega * dt).exp();
     let x = *position - target;

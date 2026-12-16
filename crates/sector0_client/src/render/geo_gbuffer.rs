@@ -7,6 +7,7 @@ pub(super) mod glazing;
 pub(crate) use fx::FxSockets;
 mod fall;
 pub(crate) use fall::Bodies as PlayerBodies;
+pub(crate) use fall::DroppedWeapons;
 pub(crate) use fall::npc::Actors as NpcActors;
 pub(crate) use fall::VehicleBloodSoakQueue;
 pub(super) mod local;
