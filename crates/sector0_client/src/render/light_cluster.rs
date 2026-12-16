@@ -4,14 +4,25 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
+use mcrs_minecraft_client_entity::NetworkEntities;
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_entity_render::EntityClock;
+use mcrs_minecraft_entity_visual::{Motion as EntityMotion, SyncedData};
 use mcrs_minecraft_render::{FrameView, WorldPass};
 
+use crate::infantry::state::tactical_mode_from_u8;
 use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::vehicle::catalog::VehicleSpecCatalog;
+use crate::vehicle::control::mc_look_dir;
 use sector0_data::vehicle::VehicleSpec;
-use sector0_protocol::messages::FLAG_IR_SPOTLIGHT;
+use sector0_protocol::messages::{
+    FLAG_IR_SPOTLIGHT, LifeStateKind, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED,
+    NPC_AI_FLAG_FLASHLIGHT, NpcPosture, RagdollNpcEntry,
+};
+use sector0_weapons::TacticalMode;
 
 pub const MAX_DYNAMIC_LIGHTS: usize = 256;
 pub const TILE_SIZE: u32 = 16;
@@ -52,6 +63,11 @@ impl DynamicLightInput {
             ttl_sec: None,
             initial_ttl: 0.0,
         }
+    }
+
+    #[must_use]
+    pub fn is_spotlight(&self) -> bool {
+        self.cos_outer > -1.5 && Vec3::from_array(self.dir).normalize_or_zero().length_squared() > 0.5
     }
 
     #[must_use]
@@ -104,6 +120,7 @@ pub struct Sector0DynamicLights {
     pub test_lights: Vec<DynamicLightInput>,
     pub transient_lights: Vec<DynamicLightInput>,
     pub infantry_flashlight: Option<DynamicLightInput>,
+    pub remote_flashlights: Vec<DynamicLightInput>,
     pub force_vehicle_headlights: bool,
 }
 
@@ -327,12 +344,177 @@ pub fn pack_dynamic_lights(
     (gpu_lights, selected_spots)
 }
 
+/// Builds a shadow-casting tactical weapon spotlight for an alive upright NPC with active flashlight.
+/// Offset `>= 0.70 m` forward from torso avoids self-shadowing from own gun/arm.
+#[must_use]
+pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
+    if (e.ai_flags & NPC_AI_FLAG_FLASHLIGHT) == 0
+        || (e.ai_flags & NPC_AI_FLAG_DOWNED) != 0
+        || (e.destroyed_zones_mask & 128) != 0
+        || !matches!(e.posture, NpcPosture::Standing | NpcPosture::Leaning)
+        || !e.pos.iter().all(|v| v.is_finite())
+        || !e.yaw_rad.is_finite()
+    {
+        return None;
+    }
+    let fwd = Vec3::new(e.yaw_rad.sin(), 0.0, e.yaw_rad.cos()).normalize_or_zero();
+    if fwd.length_squared() < 0.5 {
+        return None;
+    }
+    let right = Vec3::new(-e.yaw_rad.cos(), 0.0, e.yaw_rad.sin());
+    let eye_y = if (e.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
+        1.22_f64
+    } else {
+        1.50_f64
+    };
+    let pos_world = [
+        e.pos[0] + f64::from(fwd.x * 0.70 + right.x * 0.14),
+        e.pos[1] + eye_y,
+        e.pos[2] + f64::from(fwd.z * 0.70 + right.z * 0.14),
+    ];
+    Some(DynamicLightInput {
+        pos_world,
+        radius: 28.0,
+        dir: [fwd.x, fwd.y, fwd.z],
+        cos_outer: 26.0_f32.to_radians().cos(),
+        cos_inner: 14.0_f32.to_radians().cos(),
+        color_hdr: [0.933, 0.961, 1.0],
+        intensity: 2.6,
+        volumetric_strength: 0.45,
+        cast_shadow: true,
+        exclude_caster_id: 0x0080_0000 | (e.npc_id & 0x007F_FFFF),
+        ttl_sec: None,
+        initial_ttl: 0.0,
+    })
+}
+
+/// Rebuilds `Sector0DynamicLights::remote_flashlights` every frame from remote players
+/// (excluding the local player) and alive upright NPCs with active flashlights.
+pub fn sync_remote_and_npc_flashlights(
+    world_state: Res<Sector0ClientWorldState>,
+    render_cfg: Option<Res<Sector0RenderConfig>>,
+    net_entities: Option<Res<NetworkEntities>>,
+    entity_clock: Option<Res<EntityClock>>,
+    joined: Query<&JoinedGame>,
+    peer_poses: Query<(
+        Option<&EntityMotion>,
+        Option<&PhysicsTransform>,
+        Option<&SyncedData>,
+    )>,
+    mut lights: ResMut<Sector0DynamicLights>,
+) {
+    lights.remote_flashlights.clear();
+
+    let nvg_active = render_cfg
+        .as_deref()
+        .is_some_and(|c| c.optics == OpticsMode::Nvg);
+    let local_pid = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
+
+    if let Some(net_entities) = net_entities.as_deref() {
+        let partial_tick = entity_clock.as_deref().map_or(1.0, |c| c.partial_tick);
+        for (&eid, vis) in &world_state.remote_weapon_visuals {
+            if Some(eid) == local_pid || vis.weapon_id.is_empty() {
+                continue;
+            }
+            if world_state
+                .player_medical
+                .get(&eid)
+                .is_some_and(|m| m.life_state != LifeStateKind::Alive)
+                || world_state.find_player_seat(eid).is_some()
+            {
+                continue;
+            }
+            let mode = tactical_mode_from_u8(vis.tactical_flags & 0x07);
+            let is_ir = mode == TacticalMode::IrFlood;
+            let is_vis = matches!(mode, TacticalMode::Flashlight | TacticalMode::FlashlightLaser);
+            if !is_vis && !(is_ir && nvg_active) {
+                continue;
+            }
+            let Some(ent) = net_entities.get(eid as i32) else {
+                continue;
+            };
+            let Ok((motion_opt, ptf_opt, synced_opt)) = peer_poses.get(ent) else {
+                continue;
+            };
+            if synced_opt.is_some_and(|d| d.is_dying() || d.is_invisible()) {
+                continue;
+            }
+            let (base_pos, yaw_deg, pitch_deg) = if let Some(m) = motion_opt {
+                let p = m.frame_position(partial_tick);
+                let dy = (m.current.yaw - m.previous.yaw + 180.0).rem_euclid(360.0) - 180.0;
+                (
+                    [p.x, p.y, p.z],
+                    m.previous.yaw + dy * partial_tick,
+                    m.previous.pitch + (m.current.pitch - m.previous.pitch) * partial_tick,
+                )
+            } else if let Some(ptf) = ptf_opt {
+                (
+                    [ptf.translation.x, ptf.translation.y, ptf.translation.z],
+                    ptf.rotation.yaw(),
+                    ptf.rotation.pitch(),
+                )
+            } else {
+                continue;
+            };
+            if !base_pos.iter().all(|v| v.is_finite())
+                || !yaw_deg.is_finite()
+                || !pitch_deg.is_finite()
+            {
+                continue;
+            }
+            let dir = mc_look_dir(yaw_deg, pitch_deg).normalize_or_zero();
+            if dir.length_squared() < 0.5 {
+                continue;
+            }
+            let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+            let eye_y = match world_state.player_stances.get(&eid).map_or(0, |s| s.stance) {
+                1 => 1.22_f64,
+                2 => 0.42_f64,
+                _ => 1.52_f64,
+            };
+            let pos_world = [
+                base_pos[0] + f64::from(dir.x * 0.72 + right.x * 0.14),
+                base_pos[1] + eye_y + f64::from(dir.y * 0.72),
+                base_pos[2] + f64::from(dir.z * 0.72 + right.z * 0.14),
+            ];
+            lights.remote_flashlights.push(DynamicLightInput {
+                pos_world,
+                radius: 28.0,
+                dir: [dir.x, dir.y, dir.z],
+                cos_outer: 26.0_f32.to_radians().cos(),
+                cos_inner: 14.0_f32.to_radians().cos(),
+                color_hdr: if is_ir {
+                    [0.75, 1.0, 0.80]
+                } else {
+                    [0.933, 0.961, 1.0]
+                },
+                intensity: if is_ir { 2.2 } else { 2.6 },
+                volumetric_strength: if is_ir { 0.30 } else { 0.45 },
+                cast_shadow: true,
+                exclude_caster_id: eid & 0x007F_FFFF,
+                ttl_sec: None,
+                initial_ttl: 0.0,
+            });
+        }
+    }
+
+    for entry in world_state.ragdoll_npcs.values() {
+        if let Some(spot) = npc_flashlight_input(entry) {
+            lights.remote_flashlights.push(spot);
+        }
+    }
+}
+
 pub struct Sector0LightClusterPlugin;
 
 impl Plugin for Sector0LightClusterPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Sector0DynamicLights>()
-            .add_systems(Update, decay_transient_lights);
+            .add_systems(Update, decay_transient_lights)
+            .add_systems(PostUpdate, sync_remote_and_npc_flashlights);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -387,6 +569,9 @@ fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedD
     {
         extracted.raw_lights.push(fl.clone());
     }
+    extracted
+        .raw_lights
+        .extend(store.remote_flashlights.iter().cloned());
     extracted
         .raw_lights
         .extend(store.test_lights.iter().cloned());
@@ -762,5 +947,48 @@ mod tests {
             "rotated headlight must point along -X, got {:?}",
             rot_l.dir
         );
+    }
+
+    #[test]
+    fn npc_flashlight_input_respects_flag_posture_yaw_and_self_shadow_offset() {
+        let mut e = RagdollNpcEntry {
+            fall: None,
+            npc_id: 42,
+            pos: [10.0, -60.0, 20.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            posture: NpcPosture::Standing,
+            lean_dir_rad: 0.0,
+            anim_progress: 0.0,
+            destroyed_zones_mask: 0,
+            impulse: [0.0; 3],
+            event_seq: 1,
+            helmet_visual_id: 0,
+            vest_visual_id: 0,
+            weapon_visual_id: 1,
+            ai_flags: 0,
+            ai_ext_flags: 0,
+            skin_visual_id: 0,
+        };
+        assert!(npc_flashlight_input(&e).is_none());
+
+        e.ai_flags = NPC_AI_FLAG_FLASHLIGHT;
+        let spot = npc_flashlight_input(&e).unwrap();
+        assert!(spot.is_spotlight());
+        assert_eq!(spot.radius, 28.0);
+        assert_eq!(spot.intensity, 2.6);
+        assert_eq!(spot.volumetric_strength, 0.45);
+        assert_eq!(spot.exclude_caster_id, 0x0080_0000 | 42);
+        // yaw=0 -> fwd=(0,0,1), right=(-1,0,0) -> pos=(10 - 0.14, -60 + 1.50, 20 + 0.70)
+        assert!((spot.pos_world[0] - (10.0 - 0.14)).abs() < 1e-4);
+        assert!((spot.pos_world[1] - (-60.0 + 1.50)).abs() < 1e-4);
+        assert!((spot.pos_world[2] - (20.0 + 0.70)).abs() < 1e-4);
+        assert!((spot.dir[2] - 1.0).abs() < 1e-5);
+
+        e.posture = NpcPosture::DeadIntact;
+        assert!(npc_flashlight_input(&e).is_none());
+        e.posture = NpcPosture::Standing;
+        e.ai_flags = NPC_AI_FLAG_FLASHLIGHT | NPC_AI_FLAG_DOWNED;
+        assert!(npc_flashlight_input(&e).is_none());
     }
 }

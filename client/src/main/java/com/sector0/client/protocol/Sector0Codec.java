@@ -986,9 +986,10 @@ public final class Sector0Codec {
 				});
 			}
 			case RagdollNpcBatch m -> {
-				boolean extended = m.npcs().stream().anyMatch(e -> e.fall().isPresent());
-				w.writeU8(extended ? 0x44 : 0x0D);
-				encodeRagdollNpcBatch(w, m, extended);
+				boolean hasExt = m.npcs().stream().anyMatch(e -> e.aiExtFlags() != 0 || e.skinVisualId() != 0);
+				boolean hasFall = hasExt || m.npcs().stream().anyMatch(e -> e.fall().isPresent());
+				w.writeU8(hasExt ? 0x45 : (hasFall ? 0x44 : 0x0D));
+				encodeRagdollNpcBatch(w, m, hasFall, hasExt);
 			}
 			case RagdollNpcDespawn m -> {
 				w.writeU8(0x0E);
@@ -1509,7 +1510,7 @@ public final class Sector0Codec {
 					reader.readU32()
 				))
 			);
-			case 0x0D, 0x44 -> decodeRagdollNpcBatch(r, disc == 0x44);
+			case 0x0D, 0x44, 0x45 -> decodeRagdollNpcBatch(r, disc != 0x0D, disc == 0x45);
 			case 0x0E -> new RagdollNpcDespawn(r.readU32());
 			case 0x0F -> new VehicleHitDecal(
 				r.readU32(),
@@ -2070,7 +2071,7 @@ public final class Sector0Codec {
 		return new MedicalState(entityId, lifeState, bleedoutS, movementSpeedMult, aimSwayMult, zones);
 	}
 
-	private static void encodeRagdollNpcBatch(Writer w, RagdollNpcBatch m, boolean extended) throws Sector0ProtocolException {
+	private static void encodeRagdollNpcBatch(Writer w, RagdollNpcBatch m, boolean hasFall, boolean hasExt) throws Sector0ProtocolException {
 		List<RagdollNpcEntry> npcs = m.npcs();
 		if (npcs.size() > MAX_RAGDOLL_NPCS) {
 			throw new Sector0ProtocolException(
@@ -2093,28 +2094,32 @@ public final class Sector0Codec {
 			w.writeU8(validateTagMax("vest_visual_id", e.vestVisualId(), Sector0Messages.MAX_NPC_VEST_VISUAL));
 			w.writeU8(validateTagMax("weapon_visual_id", e.weaponVisualId(), Sector0Messages.MAX_NPC_WEAPON_VISUAL));
 			w.writeU8Checked("ai_flags", e.aiFlags());
-			if (extended) {
+			if (hasFall) {
 				var f = e.fall().orElse(new Sector0Messages.NpcFall(0, 0, -1));
-				if (e.fall().isPresent() && (f.generation() == 0 || f.stagger() < -1 || f.stagger() > 2)) {
+				if (e.fall().isPresent() && (f.generation() == 0 || f.stagger() < -1 || f.stagger() > 10)) {
 					throw new Sector0ProtocolException("invalid npc_fall");
 				}
 				w.writeU16Checked("generation", f.generation());
 				w.writeU16Checked("age_ms", f.ageMs());
 				w.writeU8(f.stagger() + 1);
 			}
+			if (hasExt) {
+				w.writeU8Checked("ai_ext_flags", e.aiExtFlags());
+				w.writeU8(validateTagMax("skin_visual_id", e.skinVisualId(), Sector0Messages.MAX_NPC_SKIN_VISUAL));
+			}
 		}
 	}
 
 	private static Optional<Sector0Messages.NpcFall> readNpcFall(Reader r) throws Sector0ProtocolException {
 		int generation = r.readU16(), age = r.readU16(), code = r.readU8();
-		if (code > 3 || (generation == 0 && (age != 0 || code != 0))) {
+		if (code > 11 || (generation == 0 && (age != 0 || code != 0))) {
 			throw new Sector0ProtocolException("invalid npc_fall");
 		}
 		return generation == 0 ? Optional.empty()
 			: Optional.of(new Sector0Messages.NpcFall(generation, age, code - 1));
 	}
 
-	private static RagdollNpcBatch decodeRagdollNpcBatch(Reader r, boolean extended) throws Sector0ProtocolException {
+	private static RagdollNpcBatch decodeRagdollNpcBatch(Reader r, boolean hasFall, boolean hasExt) throws Sector0ProtocolException {
 		int count = r.readU8();
 		if (count > MAX_RAGDOLL_NPCS) {
 			throw new Sector0ProtocolException(
@@ -2123,22 +2128,30 @@ public final class Sector0Codec {
 		}
 		List<RagdollNpcEntry> npcs = new ArrayList<>(count);
 		for (int i = 0; i < count; i++) {
+			int npcId = r.readU32();
+			double[] pos = r.readVec3d("pos");
+			float[] vel = r.readVec3f("vel");
+			float yawRad = r.readF32("yaw_rad");
+			NpcPosture posture = NpcPosture.fromWire(r.readU8());
+			float leanDirRad = r.readF32("lean_dir_rad");
+			float animProgress = validateUnitProgress("anim_progress", r.readF32("anim_progress"));
+			int destroyedZonesMask = r.readU8();
+			float[] impulse = r.readVec3f("impulse");
+			int eventSeq = r.readU16();
+			int helmetVisualId = validateTagMax("helmet_visual_id", r.readU8(), Sector0Messages.MAX_NPC_HELMET_VISUAL);
+			int vestVisualId = validateTagMax("vest_visual_id", r.readU8(), Sector0Messages.MAX_NPC_VEST_VISUAL);
+			int weaponVisualId = validateTagMax("weapon_visual_id", r.readU8(), Sector0Messages.MAX_NPC_WEAPON_VISUAL);
+			int aiFlags = r.readU8();
+			Optional<Sector0Messages.NpcFall> fall = hasFall ? readNpcFall(r) : Optional.empty();
+			int aiExtFlags = hasExt ? r.readU8() : 0;
+			int skinVisualId = hasExt
+				? validateTagMax("skin_visual_id", r.readU8(), Sector0Messages.MAX_NPC_SKIN_VISUAL)
+				: 0;
 			npcs.add(new RagdollNpcEntry(
-				r.readU32(),
-				r.readVec3d("pos"),
-				r.readVec3f("vel"),
-				r.readF32("yaw_rad"),
-				NpcPosture.fromWire(r.readU8()),
-				r.readF32("lean_dir_rad"),
-				validateUnitProgress("anim_progress", r.readF32("anim_progress")),
-				r.readU8(),
-				r.readVec3f("impulse"),
-				r.readU16(),
-				validateTagMax("helmet_visual_id", r.readU8(), Sector0Messages.MAX_NPC_HELMET_VISUAL),
-				validateTagMax("vest_visual_id", r.readU8(), Sector0Messages.MAX_NPC_VEST_VISUAL),
-				validateTagMax("weapon_visual_id", r.readU8(), Sector0Messages.MAX_NPC_WEAPON_VISUAL),
-				r.readU8(),
-				extended ? readNpcFall(r) : Optional.empty()
+				npcId, pos, vel, yawRad, posture, leanDirRad, animProgress,
+				destroyedZonesMask, impulse, eventSeq,
+				helmetVisualId, vestVisualId, weaponVisualId, aiFlags,
+				fall, aiExtFlags, skinVisualId
 			));
 		}
 		return new RagdollNpcBatch(npcs);

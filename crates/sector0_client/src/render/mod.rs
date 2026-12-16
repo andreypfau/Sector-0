@@ -3,6 +3,7 @@ pub mod atmosphere;
 pub mod config;
 pub mod decal_pass;
 pub mod depth_copy;
+pub mod flashlight_glare;
 mod foliage;
 pub mod geo_gbuffer;
 pub mod glass_pass;
@@ -30,6 +31,7 @@ use self::atmosphere::Sector0AtmospherePlugin;
 use self::config::Sector0RenderConfig;
 use self::decal_pass::Sector0DecalPassPlugin;
 use self::depth_copy::Sector0DepthCopyPlugin;
+use self::flashlight_glare::Sector0FlashlightGlarePlugin;
 use self::geo_gbuffer::Sector0GeoGBufferPlugin;
 use self::glass_pass::Sector0GlassRenderPlugin;
 use self::gtao_pass::Sector0GtaoPassPlugin;
@@ -74,7 +76,7 @@ impl Plugin for Sector0GraphicsPlugin {
             Sector0GeoGBufferPlugin {
                 assets_root: self.assets_root.clone(),
             },
-            Sector0LightClusterPlugin,
+            (Sector0LightClusterPlugin, Sector0FlashlightGlarePlugin),
             (Sector0ShadowPassPlugin, Sector0GtaoPassPlugin),
             Sector0HdrLightingPlugin,
             Sector0DecalPassPlugin,
@@ -160,8 +162,8 @@ mod tests {
         assert_eq!(hdr_lighting::HDR_LIGHTING_UNIFORMS_SIZE % 16, 0);
         assert_eq!(
             post_chain::POST_FINAL_UNIFORMS_SIZE,
-            416,
-            "PostFinalUniforms must match frozen 416-byte layout"
+            448,
+            "PostFinalUniforms must match frozen 448-byte layout"
         );
         assert_eq!(post_chain::POST_FINAL_UNIFORMS_SIZE % 16, 0);
 

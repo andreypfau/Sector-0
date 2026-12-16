@@ -1782,6 +1782,24 @@ public final class Sector0Messages {
 	public static final int NPC_AI_FLAG_RELOADING = 1 << 4;
 	public static final int NPC_AI_FLAG_LIMPING = 1 << 5;
 	public static final int NPC_AI_FLAG_DOWNED = 1 << 6;
+	public static final int NPC_AI_FLAG_FLASHLIGHT = 1 << 7;
+
+	public static final int NPC_AI_EXT_HEALING = 1 << 0;
+	public static final int NPC_AI_EXT_THROWING_GRENADE = 1 << 1;
+	public static final int NPC_AI_EXT_PEEK_LEFT = 1 << 2;
+	public static final int NPC_AI_EXT_PEEK_RIGHT = 1 << 3;
+	public static final int NPC_AI_EXT_MED_SHIFT = 4;
+	public static final int NPC_AI_EXT_MED_MASK = 0b11 << 4;
+	public static final int NPC_AI_EXT_MED_BANDAGE = 0;
+	public static final int NPC_AI_EXT_MED_TOURNIQUET = 1;
+	public static final int NPC_AI_EXT_MED_PAINKILLER = 2;
+	public static final int NPC_AI_EXT_THROW_SMOKE = 1 << 4;
+
+	public static final int NPC_SKIN_VISUAL_DEFAULT = 0;
+	public static final int NPC_SKIN_VISUAL_RU_RATNIK = 1;
+	public static final int NPC_SKIN_VISUAL_NATO_PMC = 2;
+	public static final int NPC_SKIN_VISUAL_BANDIT = 3;
+	public static final int MAX_NPC_SKIN_VISUAL = NPC_SKIN_VISUAL_BANDIT;
 
 	public record NpcFall(int generation, int ageMs, int stagger) {}
 
@@ -1800,13 +1818,22 @@ public final class Sector0Messages {
 		int vestVisualId,
 		int weaponVisualId,
 		int aiFlags,
-		Optional<NpcFall> fall
+		Optional<NpcFall> fall,
+		int aiExtFlags,
+		int skinVisualId
 	) {
+		public RagdollNpcEntry(int npcId, double[] pos, float[] vel, float yawRad, NpcPosture posture,
+				float leanDirRad, float animProgress, int destroyedZonesMask, float[] impulse, int eventSeq,
+				int helmetVisualId, int vestVisualId, int weaponVisualId, int aiFlags, Optional<NpcFall> fall) {
+			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask,
+				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, fall, 0, 0);
+		}
+
 		public RagdollNpcEntry(int npcId, double[] pos, float[] vel, float yawRad, NpcPosture posture,
 				float leanDirRad, float animProgress, int destroyedZonesMask, float[] impulse, int eventSeq,
 				int helmetVisualId, int vestVisualId, int weaponVisualId, int aiFlags) {
 			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask,
-				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, Optional.empty());
+				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, Optional.empty(), 0, 0);
 		}
 
 		public RagdollNpcEntry(
@@ -1865,7 +1892,10 @@ public final class Sector0Messages {
 				&& helmetVisualId == other.helmetVisualId
 				&& vestVisualId == other.vestVisualId
 				&& weaponVisualId == other.weaponVisualId
-				&& aiFlags == other.aiFlags;
+				&& aiFlags == other.aiFlags
+				&& fall.equals(other.fall)
+				&& aiExtFlags == other.aiExtFlags
+				&& skinVisualId == other.skinVisualId;
 		}
 
 		@Override
@@ -1874,7 +1904,7 @@ public final class Sector0Messages {
 				npcId, Arrays.hashCode(pos), Arrays.hashCode(vel), yawRad,
 				posture, leanDirRad, animProgress, destroyedZonesMask,
 				Arrays.hashCode(impulse), eventSeq, helmetVisualId, vestVisualId,
-				weaponVisualId, aiFlags
+				weaponVisualId, aiFlags, fall, aiExtFlags, skinVisualId
 			);
 		}
 
@@ -3719,7 +3749,15 @@ public final class Sector0Messages {
 	public static final int VOCAL_PAIN_STOMACH_NAUSEA = 4;
 	public static final int VOCAL_EXERTION_BREATH = 5;
 	public static final int VOCAL_JUMP_EFFORT = 6;
-	public static final int MAX_VOCAL_KIND = VOCAL_JUMP_EFFORT;
+	public static final int VOCAL_COMBAT_CONTACT = 7;
+	public static final int VOCAL_COMBAT_RELOADING = 8;
+	public static final int VOCAL_COMBAT_GRENADE_OUT = 9;
+	public static final int VOCAL_COMBAT_SMOKE_OUT = 10;
+	public static final int VOCAL_COMBAT_FLANKING = 11;
+	public static final int VOCAL_COMBAT_SUPPRESSING = 12;
+	public static final int VOCAL_COMBAT_MAN_DOWN = 13;
+	public static final int VOCAL_COMBAT_HEALING = 14;
+	public static final int MAX_VOCAL_KIND = VOCAL_COMBAT_HEALING;
 
 	public record PlayerVocalEvent(
 		int entityId,

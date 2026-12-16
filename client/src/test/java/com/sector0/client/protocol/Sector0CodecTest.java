@@ -629,11 +629,27 @@ class Sector0CodecTest {
 		bytes[79] = 0x34;
 		bytes[80] = 3;
 		assertArrayEquals(bytes, Sector0Codec.encodeServer(Sector0Codec.decodeServer(bytes)));
-		bytes[80] = 4;
+		bytes[80] = 11; // stagger = 10 (max valid)
+		assertArrayEquals(bytes, Sector0Codec.encodeServer(Sector0Codec.decodeServer(bytes)));
+		bytes[80] = 12;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
 		bytes[77] = 0;
 		bytes[80] = 3;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
+		// 0x45 extended AI flags + skin_visual_id
+		var v45 = Arrays.copyOf(bytes, 83);
+		v45[2] = 0x45;
+		v45[77] = 7;
+		v45[80] = 3;
+		v45[81] = (byte) (Sector0Messages.NPC_AI_EXT_HEALING
+			| (Sector0Messages.NPC_AI_EXT_MED_TOURNIQUET << Sector0Messages.NPC_AI_EXT_MED_SHIFT));
+		v45[82] = (byte) Sector0Messages.NPC_SKIN_VISUAL_NATO_PMC;
+		assertArrayEquals(v45, Sector0Codec.encodeServer(Sector0Codec.decodeServer(v45)));
+		v45[82] = (byte) (Sector0Messages.MAX_NPC_SKIN_VISUAL + 1);
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(v45));
+		// Combat vocals (7..=14)
+		var bark = new PlayerVocalEvent(0x8000_0007, Sector0Messages.VOCAL_COMBAT_HEALING, 200, new double[] {1, 2, 3});
+		assertEquals(bark, Sector0Codec.decodeServer(Sector0Codec.encodeServer(bark)));
 	}
 
 	@Test

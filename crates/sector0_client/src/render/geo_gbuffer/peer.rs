@@ -103,6 +103,7 @@ pub(super) struct Pose {
     pub native_body: bool,
     pub pitch: f32,
     pub head_yaw_rel: f32,
+    pub lean_lat: f32,
     pub airborne: f32,
     pub vy_mps: f32,
     pub landing_01: f32,

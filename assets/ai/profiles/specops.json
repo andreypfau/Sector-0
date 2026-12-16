@@ -1,0 +1,79 @@
+{
+  "id": "specops",
+  "display_ru": "Спецназ",
+  "default_team_id": 4,
+  "hostile_team_mask": 14,
+  "skin_visual_id": 2,
+  "voice_bank": "usa",
+  "courage": 0.85,
+  "aggression": 0.68,
+  "cover_discipline": 0.88,
+  "flank_willingness": 0.85,
+  "max_repeat_peeks": 2,
+  "has_flashlight": true,
+  "walk_speed_mps": 3.05,
+  "sprint_speed_mps": 5.25,
+  "perception": {
+    "vision_range_m": 56.0,
+    "fov_unalerted_cos": 0.36,
+    "fov_alerted_cos": -0.35,
+    "reaction_min_s": 0.20,
+    "reaction_max_s": 0.32,
+    "has_nvg": true,
+    "hearing_mult": 1.18,
+    "memory_s": 24.0
+  },
+  "marksmanship": {
+    "spread_mult": 0.80,
+    "burst_min": 2,
+    "burst_max": 4,
+    "burst_pause_min_s": 0.38,
+    "burst_pause_max_s": 0.78,
+    "suppressed_weapon": true,
+    "target_lead_skill": 0.85
+  },
+  "medkit": {
+    "bandages": 2,
+    "tourniquets": 2,
+    "painkillers": 2,
+    "ifaks": 2,
+    "splints": 1
+  },
+  "grenades": {
+    "frag_count": 2,
+    "frag_id": "m67_frag_grenade",
+    "smoke_count": 1,
+    "smoke_id": "rdg2_smoke_grenade",
+    "throw_cooldown_s": 12.0
+  },
+  "loadouts": [
+    {
+      "armor": "heavy",
+      "weapon": "m4a1",
+      "sidearm": "glock17",
+      "role": "flanker",
+      "weight": 45
+    },
+    {
+      "armor": "heavy",
+      "weapon": "m4a1",
+      "sidearm": "glock17",
+      "role": "assault",
+      "weight": 25
+    },
+    {
+      "armor": "medium",
+      "weapon": "m4a1",
+      "sidearm": "glock17",
+      "role": "suppressor",
+      "weight": 15
+    },
+    {
+      "armor": "medium",
+      "weapon": "awm",
+      "sidearm": "glock17",
+      "role": "marksman",
+      "weight": 15
+    }
+  ]
+}

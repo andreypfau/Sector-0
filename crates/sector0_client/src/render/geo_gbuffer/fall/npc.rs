@@ -1,6 +1,6 @@
 //! Server NPCs never enter the native player entity table. Keep a single rig
 //! per NPC, including during recovery, to avoid a standing duplicate.
-use super::super::{avatar, local, peer};
+use super::super::{avatar, local, medicine, peer};
 use super::{
     PeerDraw, Pose, Sector0ClientWorldState, Skin, landing, sample_voxel_light, solver, terrain,
 };
@@ -8,19 +8,25 @@ use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::protocol_bridge::Sector0ServerEvent;
 use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::vfx_pass::Sector0VfxPool;
+use crate::tactical::presentation::Device;
 use bevy::prelude::{MessageReader, MessageWriter, Res, ResMut, Resource, Time};
 use glam::{DVec3, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
-use sector0_medical::body_pose::balance::recovery;
+use sector0_medical::body_pose::{TreatmentMotion, balance::recovery};
+use sector0_medical::{BodyZone as MedBodyZone, MedItemKind};
 use sector0_protocol::messages::{
-    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_LIMPING,
-    NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_VEST_VISUAL_6B45,
-    NPC_VEST_VISUAL_JPC, NPC_WEAPON_VISUAL_AK12, NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE,
-    NPC_WEAPON_VISUAL_GLOCK17, NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_SVDS, NpcPosture,
-    RagdollNpcEntry,
+    BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, NPC_AI_EXT_HEALING, NPC_AI_EXT_MED_BANDAGE,
+    NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_PAINKILLER, NPC_AI_EXT_MED_SHIFT,
+    NPC_AI_EXT_MED_TOURNIQUET, NPC_AI_EXT_PEEK_LEFT, NPC_AI_EXT_PEEK_RIGHT, NPC_AI_EXT_THROW_SMOKE,
+    NPC_AI_EXT_THROWING_GRENADE, NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED,
+    NPC_AI_FLAG_FIRING, NPC_AI_FLAG_FLASHLIGHT, NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING,
+    NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST,
+    NPC_SKIN_VISUAL_NATO_PMC, NPC_VEST_VISUAL_6B45, NPC_VEST_VISUAL_JPC, NPC_WEAPON_VISUAL_AK12,
+    NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17,
+    NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcEntry,
 };
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
@@ -28,7 +34,7 @@ use std::f32::consts::{PI, TAU};
 #[derive(Resource, Default)]
 pub(crate) struct Actors {
     live: BTreeMap<u32, Actor>,
-    skin: Option<Skin>,
+    skins: Vec<Skin>,
     dimension: String,
 }
 
@@ -46,6 +52,15 @@ struct Actor {
     prev_destroyed_mask: u8,
     prev_crushed: bool,
     pool: super::Pool,
+    lean_lat: f32,
+    reload_blend: f32,
+    prev_ai_flags: u8,
+    prev_ai_ext_flags: u8,
+    fire_retrigger_s: f32,
+    heal_weight: f32,
+    heal_progress: f32,
+    last_heal: Option<(MedItemKind, MedBodyZone, f32, u8)>,
+    throw_progress: f32,
 }
 
 struct Fall {
@@ -120,6 +135,96 @@ fn uniform() -> Option<Skin> {
     })
 }
 
+fn recolor_skin(base: &Skin, key: &str, variant: u8) -> Skin {
+    let mut pixels = base.pixels.to_vec();
+    for (idx, px) in pixels.chunks_exact_mut(4).enumerate() {
+        if px[3] == 0 {
+            continue;
+        }
+        let x = (idx % 64) as u32;
+        let y = (idx / 64) as u32;
+        // Preserve exposed eye/face strip inside the balaclava.
+        if (8..16).contains(&x) && (10..14).contains(&y) {
+            continue;
+        }
+        let r = f32::from(px[0]);
+        let g = f32::from(px[1]);
+        let b = f32::from(px[2]);
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        let (nr, ng, nb) = match variant {
+            // 1 = RU Ratnik: rich EMR deep woodland green.
+            1 => (r * 0.78, g * 1.08 + 4.0, b * 0.78),
+            // 2 = NATO PMC: warm Coyote FDE / MultiCam tan.
+            2 => {
+                if luma < 36.0 {
+                    (luma * 1.08 + 4.0, luma * 0.96 + 2.0, luma * 0.80)
+                } else {
+                    (luma * 1.34 + 14.0, luma * 1.14 + 8.0, luma * 0.82 + 2.0)
+                }
+            }
+            // 3 = Bandit / Scav: dark charcoal jacket + dark slate-denim pants.
+            _ => {
+                let is_leg = (x < 16 && (16..48).contains(&y)) || (x < 32 && y >= 48);
+                if is_leg {
+                    (luma * 0.58 + 4.0, luma * 0.64 + 6.0, luma * 0.80 + 12.0)
+                } else {
+                    (luma * 0.68 + 2.0, luma * 0.66 + 2.0, luma * 0.70 + 3.0)
+                }
+            }
+        };
+        px[0] = nr.round().clamp(0.0, 255.0) as u8;
+        px[1] = ng.round().clamp(0.0, 255.0) as u8;
+        px[2] = nb.round().clamp(0.0, 255.0) as u8;
+    }
+    Skin {
+        key: key.into(),
+        pixels: pixels.into(),
+        slim: base.slim,
+    }
+}
+
+fn uniform_skins() -> Vec<Skin> {
+    let Some(base) = uniform() else {
+        return Vec::new();
+    };
+    let ratnik = recolor_skin(&base, "skin:sector0:npc_ru_ratnik", 1);
+    let pmc = recolor_skin(&base, "skin:sector0:npc_nato_pmc", 2);
+    let bandit = recolor_skin(&base, "skin:sector0:npc_bandit", 3);
+    vec![base, ratnik, pmc, bandit]
+}
+
+fn med_action_spec(ai_ext_flags: u8) -> (MedItemKind, MedBodyZone, f32, u8) {
+    let med_kind = (ai_ext_flags & NPC_AI_EXT_MED_MASK) >> NPC_AI_EXT_MED_SHIFT;
+    match med_kind {
+        NPC_AI_EXT_MED_TOURNIQUET => (MedItemKind::TourniquetCat, MedBodyZone::LeftArm, 3.5, 3),
+        NPC_AI_EXT_MED_PAINKILLER => (MedItemKind::AnalginBlister, MedBodyZone::Head, 2.0, 2),
+        NPC_AI_EXT_MED_BANDAGE => (MedItemKind::AsepticBandage, MedBodyZone::LeftArm, 3.6, 3),
+        _ => (MedItemKind::AsepticBandage, MedBodyZone::LeftArm, 3.6, 3),
+    }
+}
+
+fn grenade_device(e: &RagdollNpcEntry) -> Option<Device> {
+    if e.ai_ext_flags & NPC_AI_EXT_THROW_SMOKE != 0 {
+        Device::for_id("rdg2_smoke_grenade").or_else(|| Device::for_id("m67_frag_grenade"))
+    } else if e.skin_visual_id == NPC_SKIN_VISUAL_NATO_PMC {
+        Device::for_id("m67_frag_grenade")
+    } else {
+        Device::for_id("f1_frag_grenade")
+    }
+}
+
+fn weapon_attachments(e: &RagdollNpcEntry, held: &str) -> [String; 5] {
+    let mut out: [String; 5] = Default::default();
+    if !held.is_empty() && e.ai_flags & NPC_AI_FLAG_FLASHLIGHT != 0 {
+        out[3] = if e.skin_visual_id == NPC_SKIN_VISUAL_NATO_PMC {
+            "attach:tac_peq15".into()
+        } else {
+            "attach:tac_klesh2ps".into()
+        };
+    }
+    out
+}
+
 fn display_keys(e: &RagdollNpcEntry) -> ([String; 3], &'static str) {
     let helmet = match e.helmet_visual_id {
         NPC_HELMET_VISUAL_6B47 => "gear:helmet_6b47",
@@ -179,6 +284,15 @@ impl Actor {
             prev_destroyed_mask,
             prev_crushed,
             pool: super::Pool::Waiting,
+            lean_lat: 0.0,
+            reload_blend: 0.0,
+            prev_ai_flags: 0,
+            prev_ai_ext_flags: 0,
+            fire_retrigger_s: 0.0,
+            heal_weight: 0.0,
+            heal_progress: 0.0,
+            last_heal: None,
+            throw_progress: 0.0,
         }
     }
     fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
@@ -191,6 +305,9 @@ impl Actor {
         } else {
             None
         };
+        if e.skin_visual_id != last.skin_visual_id {
+            self.stained_skin = None;
+        }
         self.msg = e;
         let old = self.pos;
         let jump = !self.visible || old.distance_squared(target) > 16.;
@@ -322,7 +439,26 @@ impl Actor {
         if self.fall.take().is_some() || jump {
             self.feet = Default::default();
             self.pose = Pose::default();
+            self.lean_lat = 0.0;
+            self.reload_blend = 0.0;
+            self.prev_ai_flags = 0;
+            self.prev_ai_ext_flags = 0;
+            self.fire_retrigger_s = 0.0;
+            self.heal_weight = 0.0;
+            self.heal_progress = 0.0;
+            self.last_heal = None;
+            self.throw_progress = 0.0;
         }
+        let dt_safe = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
+        let anim_prog = if e.anim_progress.is_finite() {
+            e.anim_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let speed = if jump {
             0.
         } else {
@@ -330,21 +466,189 @@ impl Actor {
         };
         let p = &mut self.pose;
         let flag = |bit| f32::from(e.ai_flags & bit != 0);
-        peer::approach(&mut p.ads, flag(NPC_AI_FLAG_AIMING), dt, 16.);
-        peer::approach(&mut p.sprint, flag(NPC_AI_FLAG_SPRINTING), dt, 12.);
-        peer::approach(&mut p.crouch, flag(NPC_AI_FLAG_CROUCHING), dt, 14.);
-        peer::approach(&mut p.moving, (speed / 3.6).min(1.), dt, 14.);
+        peer::approach(&mut p.ads, flag(NPC_AI_FLAG_AIMING), dt_safe, 16.);
+        peer::approach(&mut p.sprint, flag(NPC_AI_FLAG_SPRINTING), dt_safe, 12.);
+        peer::approach(&mut p.crouch, flag(NPC_AI_FLAG_CROUCHING), dt_safe, 14.);
+        peer::approach(&mut p.moving, (speed / 3.6).min(1.), dt_safe, 14.);
         let lean = if e.posture == NpcPosture::Leaning {
-            0.38 * (PI * e.anim_progress.clamp(0., 1.)).sin()
+            0.38 * (PI * anim_prog).sin()
         } else {
             0.
         };
         peer::approach(
             &mut p.pitch,
             -lean - 0.09 * flag(NPC_AI_FLAG_LIMPING),
-            dt,
+            dt_safe,
             14.,
         );
+
+        // Smooth dt-independent lateral cover peek (-1 left, +1 right).
+        let peek_left = e.ai_ext_flags & NPC_AI_EXT_PEEK_LEFT != 0;
+        let peek_right = e.ai_ext_flags & NPC_AI_EXT_PEEK_RIGHT != 0;
+        let target_lean_lat = match (peek_left, peek_right) {
+            (true, false) => -1.0,
+            (false, true) => 1.0,
+            _ => 0.0,
+        };
+        peer::approach(&mut self.lean_lat, target_lean_lat, dt_safe, 10.0);
+        if !self.lean_lat.is_finite() {
+            self.lean_lat = 0.0;
+        }
+        self.lean_lat = self.lean_lat.clamp(-1.0, 1.0);
+        p.lean_lat = self.lean_lat;
+
+        // Recoil kick on firing rising edge (and cyclic re-pulse during sustained auto bursts).
+        peer::approach(&mut p.kick, 0.0, dt_safe, 9.5);
+        peer::approach(&mut p.ready, 0.0, dt_safe, 3.2);
+        let firing = e.ai_flags & NPC_AI_FLAG_FIRING != 0;
+        let was_firing = self.prev_ai_flags & NPC_AI_FLAG_FIRING != 0;
+        if firing {
+            self.fire_retrigger_s += dt_safe;
+            if !was_firing || self.fire_retrigger_s >= 0.11 {
+                p.kick = 1.0;
+                p.ready = 1.0;
+                self.fire_retrigger_s = 0.0;
+            }
+        } else {
+            self.fire_retrigger_s = 0.0;
+        }
+
+        // Medical self-treatment with smooth entry/exit weight damping.
+        let healing = e.ai_ext_flags & NPC_AI_EXT_HEALING != 0;
+        let was_healing = self.prev_ai_ext_flags & NPC_AI_EXT_HEALING != 0;
+        let throwing = !healing && e.ai_ext_flags & NPC_AI_EXT_THROWING_GRENADE != 0;
+        if healing {
+            let spec = med_action_spec(e.ai_ext_flags);
+            self.last_heal = Some(spec);
+            peer::approach(&mut self.heal_weight, 1.0, dt_safe, 12.0);
+            if !was_healing || anim_prog + 0.35 < self.heal_progress {
+                self.heal_progress = anim_prog;
+            } else {
+                peer::approach(&mut self.heal_progress, anim_prog, dt_safe, 18.0);
+            }
+            let (item, zone, duration, steps) = spec;
+            p.treatment = Some(medicine::Action {
+                motion: TreatmentMotion {
+                    zone,
+                    item,
+                    progress: self.heal_progress.clamp(0.0, 1.0),
+                    weight: self.heal_weight.clamp(0.0, 1.0),
+                    other: false,
+                },
+                duration,
+                steps,
+            });
+        } else if throwing {
+            self.heal_weight = 0.0;
+            self.last_heal = None;
+            p.treatment = None;
+        } else {
+            peer::approach(&mut self.heal_weight, 0.0, dt_safe, 14.0);
+            if self.heal_weight > 0.01
+                && let Some((item, zone, duration, steps)) = self.last_heal
+            {
+                p.treatment = Some(medicine::Action {
+                    motion: TreatmentMotion {
+                        zone,
+                        item,
+                        progress: self.heal_progress.clamp(0.0, 1.0),
+                        weight: self.heal_weight.clamp(0.0, 1.0),
+                        other: false,
+                    },
+                    duration,
+                    steps,
+                });
+            } else {
+                self.heal_weight = 0.0;
+                self.last_heal = None;
+                p.treatment = None;
+            }
+        }
+
+        // Grenade throw 3-phase operator sequence (pin -> cook windup -> whip release).
+        p.device_time += dt_safe;
+        let was_throwing = self.prev_ai_ext_flags & NPC_AI_EXT_THROWING_GRENADE != 0;
+        let smoke_changed = (e.ai_ext_flags & NPC_AI_EXT_THROW_SMOKE)
+            != (self.prev_ai_ext_flags & NPC_AI_EXT_THROW_SMOKE);
+        if throwing {
+            if let Some(device) = grenade_device(&e) {
+                p.operator.held = Some(device);
+            }
+            peer::approach(&mut p.operator.raise, 1.0, dt_safe, 14.0);
+            if !was_throwing || smoke_changed || anim_prog + 0.35 < self.throw_progress {
+                self.throw_progress = anim_prog;
+            } else {
+                peer::approach(&mut self.throw_progress, anim_prog, dt_safe, 18.0);
+            }
+            let prog = self.throw_progress.clamp(0.0, 1.0);
+            p.operator.grenade_underhand = false;
+            if prog < 0.30 {
+                p.operator.grenade_pin = true;
+                p.operator.grenade_cook = false;
+                p.operator.grenade_cook_t = 0.0;
+                p.operator.grenade_throw = 0.0;
+            } else if prog < 0.55 {
+                p.operator.grenade_pin = true;
+                p.operator.grenade_cook = true;
+                p.operator.grenade_cook_t = (p.operator.grenade_cook_t + dt_safe).min(5.0);
+                p.operator.grenade_throw = 0.0;
+            } else {
+                p.operator.grenade_pin = false;
+                p.operator.grenade_cook = false;
+                p.operator.grenade_cook_t = 0.0;
+                let throw_u = ((prog - 0.55) / 0.45).clamp(0.0, 1.0);
+                p.operator.grenade_throw = (1.0 - throw_u).max(0.01);
+            }
+            p.operator.advance_grenade_blends(dt_safe);
+        } else if p.treatment.is_some() {
+            p.operator.held = None;
+            p.operator.raise = 0.0;
+            p.operator.grenade_pin = false;
+            p.operator.grenade_cook = false;
+            p.operator.grenade_cook_t = 0.0;
+            p.operator.grenade_throw = 0.0;
+            p.operator.advance_grenade_blends(dt_safe);
+        } else {
+            p.operator.grenade_pin = false;
+            p.operator.grenade_cook = false;
+            p.operator.grenade_cook_t = 0.0;
+            p.operator.grenade_throw = (p.operator.grenade_throw - dt_safe * 3.0).max(0.0);
+            peer::approach(&mut p.operator.raise, 0.0, dt_safe, 14.0);
+            p.operator.advance_grenade_blends(dt_safe);
+            if p.operator.raise < 0.02 && p.operator.grenade_throw <= 0.001 {
+                p.operator.held = None;
+                p.operator.raise = 0.0;
+            }
+        }
+
+        // Reloading with smooth progress tracking and blend-out on completion/cancel.
+        let reloading = !healing && !throwing && e.ai_flags & NPC_AI_FLAG_RELOADING != 0;
+        let was_reloading = self.prev_ai_flags & NPC_AI_FLAG_RELOADING != 0;
+        if reloading {
+            peer::approach(&mut self.reload_blend, 1.0, dt_safe, 12.0);
+            p.action = BODY_ACTION_RELOAD_DRY;
+            if !was_reloading || anim_prog + 0.35 < p.progress {
+                p.progress = anim_prog;
+            } else {
+                peer::approach(&mut p.progress, anim_prog, dt_safe, 18.0);
+            }
+            p.progress = p.progress.clamp(0.0, 1.0);
+        } else {
+            peer::approach(&mut self.reload_blend, 0.0, dt_safe, 14.0);
+            if p.action == BODY_ACTION_RELOAD_DRY {
+                if self.reload_blend < 0.02 || p.treatment.is_some() || p.operator.held.is_some() {
+                    p.action = BODY_ACTION_NONE;
+                    p.progress = 0.0;
+                    self.reload_blend = 0.0;
+                } else {
+                    let exit_target = if p.progress >= 0.5 { 1.0 } else { 0.0 };
+                    peer::approach(&mut p.progress, exit_target, dt_safe, 14.0);
+                }
+            }
+        }
+
+        self.prev_ai_flags = e.ai_flags;
+        self.prev_ai_ext_flags = e.ai_ext_flags;
         self.feet.update(p, self.pos, self.yaw, speed, dt);
     }
 
@@ -386,6 +690,12 @@ impl Actor {
 }
 
 impl Actors {
+    fn skin_for(&self, visual_id: u8) -> Option<&Skin> {
+        self.skins
+            .get(usize::from(visual_id))
+            .or_else(|| self.skins.first())
+    }
+
     fn sync(&mut self, world: &Sector0ClientWorldState, dt: f32, visible: impl Fn(DVec3) -> bool) {
         if self.dimension != world.npc_dimension {
             self.dimension.clone_from(&world.npc_dimension);
@@ -393,8 +703,8 @@ impl Actors {
         }
         self.live
             .retain(|id, _| world.ragdoll_npcs.contains_key(id));
-        if !world.ragdoll_npcs.is_empty() && self.skin.is_none() {
-            self.skin = uniform();
+        if !world.ragdoll_npcs.is_empty() && self.skins.is_empty() {
+            self.skins = uniform_skins();
         }
         for (&id, &e) in &world.ragdoll_npcs {
             let draw = e.destroyed_zones_mask & 128 == 0 && visible(DVec3::from_array(e.pos));
@@ -419,22 +729,39 @@ impl Actors {
         catalog: Option<&ClientWeaponCatalog>,
         out: &mut Vec<PeerDraw>,
     ) {
-        let Some(skin) = &self.skin else {
+        if self.skins.is_empty() {
             return;
-        };
+        }
         for (&id, a) in &self.live {
             if !a.visible {
                 continue;
             }
+            let Some(base_skin) = self.skin_for(a.msg.skin_visual_id) else {
+                continue;
+            };
             let (block, sky) = sample_voxel_light(columns, a.pos.to_array());
             let (gear, held) = display_keys(&a.msg);
             let held = if a.fall.is_some() { "" } else { held };
+            let (weapon, attachments) = if a.fall.is_some() {
+                (String::new(), Default::default())
+            } else if let Some(action) = a.pose.treatment {
+                (format!("medicine:{}", action.id()), Default::default())
+            } else if let Some(device) = a.pose.operator.held {
+                (
+                    format!("{}:{}", device.geo_prefix(), device.id()),
+                    Default::default(),
+                )
+            } else if !held.is_empty() {
+                (format!("weapon:{held}"), weapon_attachments(&a.msg, held))
+            } else {
+                (String::new(), Default::default())
+            };
             let length = catalog
                 .and_then(|c| c.render_spec(held))
                 .map_or(1., |spec| spec.length_m);
             let destroyed_mask = a.msg.destroyed_zones_mask & 0x7F;
             let crushed = a.msg.posture == NpcPosture::DeadCrushed;
-            let mut draw_skin = a.stained_skin.as_ref().unwrap_or(skin).clone();
+            let mut draw_skin = a.stained_skin.as_ref().unwrap_or(base_skin).clone();
             if destroyed_mask != 0 {
                 draw_skin.key.push_str(&format!(":d{destroyed_mask:02x}"));
             }
@@ -455,12 +782,8 @@ impl Actors {
                 entity: 0x0080_0000 | (id & 0x007f_ffff),
                 pos: a.pos.to_array(),
                 yaw: if a.fall.is_some() { 0. } else { a.yaw },
-                weapon: if held.is_empty() {
-                    String::new()
-                } else {
-                    format!("weapon:{held}")
-                },
-                attachments: Default::default(),
+                weapon,
+                attachments,
                 light: [block, sky],
                 length,
                 destroyed_mask,
@@ -482,7 +805,7 @@ impl Actors {
                     "reactions":a.fall.as_ref().map(|f|f.reactions),
                     "voices":a.fall.as_ref().map(|f|f.voices),
                     "joints":a.fall.as_ref().map(|f|f.body.joints().map(|p| (a.pos+p.as_dvec3()).to_array())),
-                    "draw":a.visible && self.skin.is_some(),
+                    "draw":a.visible && !self.skins.is_empty(),
                     "age":a.fall.as_ref().map(|f| f.body.age),
                     "chest":a.palette().map(|p| (a.pos+p[4].w_axis.truncate().lerp(p[2].w_axis.truncate(),0.61).as_dvec3()).to_array()),
                     "settled":a.fall.as_ref().is_some_and(|f|f.body.settled()),
@@ -513,8 +836,9 @@ pub(in crate::render::geo_gbuffer) fn step(
         })
     });
     // Record pixel blood/wound marks onto struck NPCs (living & dead ragdolls) on flesh impacts.
-    if let Some(base_skin) = actors.skin.clone() {
+    if !actors.skins.is_empty() {
         use sector0_protocol::messages::{BodyZone, ServerMessage};
+        let Actors { live, skins, .. } = &mut *actors;
         for ev in server_events.read() {
             let ServerMessage::WeaponBulletImpact(imp) = &ev.message else {
                 continue;
@@ -523,8 +847,7 @@ pub(in crate::render::geo_gbuffer) fn step(
                 continue;
             }
             let hit = DVec3::from_array(imp.pos);
-            let best = actors
-                .live
+            let best = live
                 .iter_mut()
                 .filter_map(|(_, a)| {
                     let dx = hit.x - a.pos.x;
@@ -565,7 +888,11 @@ pub(in crate::render::geo_gbuffer) fn step(
                 let hash = (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
                 let u = 48u8.saturating_add((hash % 160) as u8);
                 let v = 40u8.saturating_add(((hash >> 8) % 168) as u8);
-                if actor.wounds.len() < 16 {
+                if actor.wounds.len() < 16
+                    && let Some(base_skin) = skins
+                        .get(usize::from(actor.msg.skin_visual_id))
+                        .or_else(|| skins.first())
+                {
                     actor.wounds.push((zone, side, u, v));
                     let skin = actor.stained_skin.get_or_insert_with(|| base_skin.clone());
                     super::paint_wound_mark(skin, zone, side, u, v);
@@ -688,6 +1015,8 @@ mod tests {
             vest_visual_id: 0,
             weapon_visual_id: 0,
             ai_flags: 0,
+            ai_ext_flags: 0,
+            skin_visual_id: 0,
         }
     }
 
@@ -1231,5 +1560,177 @@ mod tests {
         });
         let mut late_actor = Actor::new(late_corpse);
         assert!(late_actor.take_gore_event().is_none());
+    }
+
+    #[test]
+    fn living_npc_animations_reload_fire_peek_heal_grenade_flashlight_and_skins() {
+        use sector0_protocol::messages::{
+            NPC_SKIN_VISUAL_BANDIT, NPC_SKIN_VISUAL_DEFAULT, NPC_SKIN_VISUAL_RU_RATNIK,
+        };
+
+        // 1) Reloading maps NPC_AI_FLAG_RELOADING -> BODY_ACTION_RELOAD_DRY + clamped progress,
+        //    and Firing triggers rising-edge kick=1.0 with dt-independent decay.
+        let mut e = entry(1, NpcPosture::Standing);
+        e.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+        e.ai_flags = NPC_AI_FLAG_RELOADING | NPC_AI_FLAG_FIRING;
+        e.anim_progress = 0.42;
+        let mut actor = Actor::new(e);
+        actor.update(e, 0.016, true);
+        assert_eq!(actor.pose.action, BODY_ACTION_RELOAD_DRY);
+        assert!((actor.pose.progress - 0.42).abs() < 1e-4);
+        assert!((actor.pose.kick - 1.0).abs() < 1e-4);
+
+        // NaN anim_progress never corrupts pose.progress.
+        e.anim_progress = f32::NAN;
+        e.ai_flags = NPC_AI_FLAG_RELOADING;
+        actor.update(e, 0.016, true);
+        assert!(actor.pose.progress.is_finite());
+        assert!(actor.pose.kick < 1.0 && actor.pose.kick > 0.5);
+
+        // Clearing reload glides smoothly back to BODY_ACTION_NONE.
+        e.ai_flags = 0;
+        e.anim_progress = 0.0;
+        for _ in 0..40 {
+            actor.update(e, 0.016, true);
+        }
+        assert_eq!(actor.pose.action, BODY_ACTION_NONE);
+        assert!(actor.pose.kick < 0.05);
+
+        // 2) Lateral cover peek damps smoothly left/right with zero 1-frame snap.
+        e.ai_ext_flags = NPC_AI_EXT_PEEK_LEFT;
+        actor.update(e, 0.016, true);
+        assert!(
+            actor.pose.lean_lat < -0.05 && actor.pose.lean_lat > -0.35,
+            "peek left must damp smoothly, got {}",
+            actor.pose.lean_lat
+        );
+        for _ in 0..30 {
+            actor.update(e, 0.016, true);
+        }
+        assert!(actor.pose.lean_lat < -0.95);
+
+        e.ai_ext_flags = NPC_AI_EXT_PEEK_RIGHT;
+        actor.update(e, 0.016, true);
+        let first_step = actor.pose.lean_lat;
+        assert!(first_step < 0.0, "switching peek side must cross smoothly, got {first_step}");
+        for _ in 0..45 {
+            actor.update(e, 0.016, true);
+        }
+        assert!(actor.pose.lean_lat > 0.95);
+
+        // 3) Healing synthesizes pose.treatment and extracts exact medicine:* keys.
+        let mut world = Sector0ClientWorldState::default();
+        let mut actors = Actors::default();
+        for (i, (med_bits, expected_weapon, expected_kind)) in [
+            (
+                NPC_AI_EXT_MED_BANDAGE << NPC_AI_EXT_MED_SHIFT,
+                "medicine:aseptic_bandage",
+                MedItemKind::AsepticBandage,
+            ),
+            (
+                NPC_AI_EXT_MED_TOURNIQUET << NPC_AI_EXT_MED_SHIFT,
+                "medicine:tourniquet_cat",
+                MedItemKind::TourniquetCat,
+            ),
+            (
+                NPC_AI_EXT_MED_PAINKILLER << NPC_AI_EXT_MED_SHIFT,
+                "medicine:analgin_blister",
+                MedItemKind::AnalginBlister,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut heal_e = entry(10 + i as u16, NpcPosture::Standing);
+            heal_e.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+            heal_e.ai_ext_flags = NPC_AI_EXT_HEALING | med_bits;
+            heal_e.anim_progress = 0.5;
+            send(&mut world, heal_e);
+            actors.sync(&world, 0.02, |_| true);
+            let mut draws = Vec::new();
+            actors.extract(None, None, &mut draws);
+            assert_eq!(draws.len(), 1);
+            let treatment = draws[0]
+                .pose
+                .treatment
+                .expect("healing NPC must populate pose.treatment");
+            assert_eq!(treatment.motion.item, expected_kind);
+            assert_eq!(draws[0].weapon, expected_weapon);
+            assert!(draws[0].attachments.iter().all(String::is_empty));
+        }
+
+        // 4) Throwing grenade sets pose.operator.held and extracts ordnance:* (frag + smoke).
+        let mut frag_e = entry(13, NpcPosture::Standing);
+        frag_e.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+        frag_e.ai_ext_flags = NPC_AI_EXT_THROWING_GRENADE;
+        frag_e.anim_progress = 0.65;
+        send(&mut world, frag_e);
+        actors.sync(&world, 0.02, |_| true);
+        let mut draws = Vec::new();
+        actors.extract(None, None, &mut draws);
+        assert_eq!(draws.len(), 1);
+        assert!(draws[0].pose.operator.held.is_some());
+        assert!(draws[0].pose.operator.grenade_throw > 0.0);
+        assert_eq!(draws[0].weapon, "ordnance:f1_frag_grenade");
+
+        let mut smoke_e = entry(14, NpcPosture::Standing);
+        smoke_e.weapon_visual_id = NPC_WEAPON_VISUAL_M4A1;
+        smoke_e.skin_visual_id = NPC_SKIN_VISUAL_NATO_PMC;
+        smoke_e.ai_ext_flags = NPC_AI_EXT_THROWING_GRENADE | NPC_AI_EXT_THROW_SMOKE;
+        smoke_e.anim_progress = 0.4;
+        send(&mut world, smoke_e);
+        actors.sync(&world, 0.02, |_| true);
+        draws.clear();
+        actors.extract(None, None, &mut draws);
+        assert_eq!(draws[0].weapon, "ordnance:m67_frag_grenade");
+        assert!(draws[0].pose.operator.grenade_cook);
+
+        // 5) Tactical flashlight attaches real slot_tactical_side asset on armed NPCs.
+        let mut ru_light = entry(15, NpcPosture::Standing);
+        ru_light.npc_id = 8;
+        ru_light.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+        ru_light.skin_visual_id = NPC_SKIN_VISUAL_RU_RATNIK;
+        ru_light.ai_flags = NPC_AI_FLAG_FLASHLIGHT;
+        let mut pmc_light = entry(16, NpcPosture::Standing);
+        pmc_light.npc_id = 9;
+        pmc_light.weapon_visual_id = NPC_WEAPON_VISUAL_M4A1;
+        pmc_light.skin_visual_id = NPC_SKIN_VISUAL_NATO_PMC;
+        pmc_light.ai_flags = NPC_AI_FLAG_FLASHLIGHT;
+        send(&mut world, ru_light);
+        send(&mut world, pmc_light);
+        actors.sync(&world, 0.02, |_| true);
+        draws.clear();
+        actors.extract(None, None, &mut draws);
+        let ru_draw = draws
+            .iter()
+            .find(|d| (d.entity & 0x007f_ffff) == 8)
+            .expect("RU flashlight NPC draw");
+        assert_eq!(ru_draw.weapon, "weapon:ak12_2023");
+        assert_eq!(ru_draw.attachments[3], "attach:tac_klesh2ps");
+        let pmc_draw = draws
+            .iter()
+            .find(|d| (d.entity & 0x007f_ffff) == 9)
+            .expect("PMC flashlight NPC draw");
+        assert_eq!(pmc_draw.weapon, "weapon:m4a1_block2");
+        assert_eq!(pmc_draw.attachments[3], "attach:tac_peq15");
+        assert!(weapon_attachments(&ru_light, "")[3].is_empty());
+
+        // 6) Faction skins 0..=3 are distinct valid 64x64 skins, and unknown IDs fall back safely.
+        assert_eq!(actors.skins.len(), 4);
+        let mut keys = std::collections::HashSet::new();
+        for id in [
+            NPC_SKIN_VISUAL_DEFAULT,
+            NPC_SKIN_VISUAL_RU_RATNIK,
+            NPC_SKIN_VISUAL_NATO_PMC,
+            NPC_SKIN_VISUAL_BANDIT,
+        ] {
+            let s = actors.skin_for(id).expect("skin variant");
+            assert_eq!(s.pixels.len(), 64 * 64 * 4);
+            assert!(keys.insert(s.key.clone()), "duplicate skin key {}", s.key);
+        }
+        assert_eq!(
+            actors.skin_for(99).expect("fallback").key,
+            actors.skin_for(NPC_SKIN_VISUAL_DEFAULT).expect("default").key
+        );
     }
 }

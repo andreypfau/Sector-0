@@ -1,0 +1,79 @@
+{
+  "id": "bandit",
+  "display_ru": "Бандит",
+  "default_team_id": 3,
+  "hostile_team_mask": 22,
+  "skin_visual_id": 3,
+  "voice_bank": "scav",
+  "courage": 0.35,
+  "aggression": 0.50,
+  "cover_discipline": 0.40,
+  "flank_willingness": 0.30,
+  "max_repeat_peeks": 3,
+  "has_flashlight": false,
+  "walk_speed_mps": 2.75,
+  "sprint_speed_mps": 4.80,
+  "perception": {
+    "vision_range_m": 38.0,
+    "fov_unalerted_cos": 0.46,
+    "fov_alerted_cos": -0.20,
+    "reaction_min_s": 0.40,
+    "reaction_max_s": 0.62,
+    "has_nvg": false,
+    "hearing_mult": 0.90,
+    "memory_s": 12.0
+  },
+  "marksmanship": {
+    "spread_mult": 1.30,
+    "burst_min": 3,
+    "burst_max": 6,
+    "burst_pause_min_s": 0.60,
+    "burst_pause_max_s": 1.25,
+    "suppressed_weapon": false,
+    "target_lead_skill": 0.30
+  },
+  "medkit": {
+    "bandages": 1,
+    "tourniquets": 0,
+    "painkillers": 0,
+    "ifaks": 0,
+    "splints": 0
+  },
+  "grenades": {
+    "frag_count": 0,
+    "frag_id": "f1_frag_grenade",
+    "smoke_count": 0,
+    "smoke_id": "rdg2_smoke_grenade",
+    "throw_cooldown_s": 16.0
+  },
+  "loadouts": [
+    {
+      "armor": "none",
+      "weapon": "ak12",
+      "sidearm": "glock17",
+      "role": "assault",
+      "weight": 45
+    },
+    {
+      "armor": "light",
+      "weapon": "ak12",
+      "sidearm": "glock17",
+      "role": "flanker",
+      "weight": 30
+    },
+    {
+      "armor": "helmet",
+      "weapon": "glock17",
+      "sidearm": null,
+      "role": "assault",
+      "weight": 15
+    },
+    {
+      "armor": "none",
+      "weapon": "svds",
+      "sidearm": "glock17",
+      "role": "marksman",
+      "weight": 10
+    }
+  ]
+}

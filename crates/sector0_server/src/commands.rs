@@ -37,7 +37,9 @@ use sector0_medical::{
     recompute_pain,
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
-use sector0_protocol::messages::{ImpactKind, ModuleDamageDelta, ServerMessage, XRayHitMsg};
+use sector0_protocol::messages::{
+    ImpactKind, ModuleDamageDelta, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage, XRayHitMsg,
+};
 use sector0_radio::{STATION_88_KHZ, is_valid_freq_khz};
 
 use crate::ballistics_plugin::detach_vehicle_turret;
@@ -51,16 +53,18 @@ use crate::equipment_items::{
 };
 use crate::ew_jammer_plugin::EwJammerRegistry;
 use crate::gear_plugin::give_tactical_gear_loadout;
-use crate::intel_plugin::{TEAM_ENEMY, TEAM_FRIENDLY};
+use crate::intel_plugin::{TEAM_BANDIT, TEAM_ENEMY, TEAM_FRIENDLY, TEAM_NEUTRAL, TEAM_PMC};
 use crate::medical_items::give_full_medkit;
 use crate::medical_plugin::{
     PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState, build_detailed_state_msg,
     build_medical_state_msg,
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::profile::parse_team_name;
 use crate::npc_plugin::{
-    NpcAiRole, NpcArmorPreset, NpcWeaponPreset, PROVING_GROUND_NPC_SPAWNS, RagdollNpc,
-    spawn_proving_ground_npcs, spawn_tactical_npc,
+    MAX_WORLD_NPCS, NpcAiMetrics, NpcAiRole, NpcArmorPreset, NpcBrainProfile, NpcProfileRegistry,
+    NpcWeaponPreset, PROVING_GROUND_NPC_SPAWNS, RagdollNpc, resolve_safe_npc_spawn_pos,
+    spawn_profile_npc, spawn_proving_ground_npcs, spawn_tactical_npc,
 };
 use crate::proving_ground::{
     GROUND_SURFACE_Y, PLAYER_ABRAMS_SPAWN, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones,
@@ -108,6 +112,22 @@ const UAV_ALT_ARG: FloatArgument = FloatArgument {
 };
 
 const MED_SEVERITY_ARG: FloatArgument = FloatArgument { min: 0.0, max: 1.0 };
+
+const NPC_PROFILE_PRESETS: &[&str] = &["bandit", "army", "specops", "rusher"];
+
+const NPC_TEAM_PRESETS: &[(&str, u8)] = &[
+    ("friendly", TEAM_FRIENDLY),
+    ("enemy", TEAM_ENEMY),
+    ("bandit", TEAM_BANDIT),
+    ("pmc", TEAM_PMC),
+];
+
+const NPC_SKIRMISH_COUNT_ARG: IntegerArgument = IntegerArgument { min: 1, max: 32 };
+
+const NPC_STRESS_COUNT_ARG: IntegerArgument = IntegerArgument {
+    min: 1,
+    max: MAX_WORLD_NPCS as i32,
+};
 
 const MED_EFFECT_PRESETS: &[&str] = &[
     "light_bleed",
@@ -195,6 +215,29 @@ enum S0Branch {
     },
     NpcSquad,
     NpcClear,
+    NpcProfile {
+        team_override: Option<u8>,
+    },
+    NpcProfilePreset {
+        profile_id: &'static str,
+        team_override: Option<u8>,
+        team_arg: Option<NodeId>,
+    },
+    NpcSkirmish,
+    NpcSkirmishPresetA {
+        profile_a: &'static str,
+        profile_b_arg: NodeId,
+        count_arg: NodeId,
+    },
+    NpcSkirmishPreset {
+        profile_a: &'static str,
+        profile_b: &'static str,
+        count_arg: NodeId,
+    },
+    NpcStress {
+        profile_preset: Option<&'static str>,
+    },
+    NpcDebug,
     Ammo,
     AmmoPreset(&'static str),
     Reset,
@@ -248,6 +291,13 @@ struct S0Command {
     uav_strike_x: ArgumentHandle<FloatArgument>,
     uav_strike_z: ArgumentHandle<FloatArgument>,
     uav_strike_alt: ArgumentHandle<FloatArgument>,
+    npc_profile_id: ArgumentHandle<StringArgument>,
+    npc_profile_team: ArgumentHandle<StringArgument>,
+    npc_skirmish_a: ArgumentHandle<StringArgument>,
+    npc_skirmish_b: ArgumentHandle<StringArgument>,
+    npc_skirmish_count: ArgumentHandle<IntegerArgument>,
+    npc_stress_count: ArgumentHandle<IntegerArgument>,
+    npc_stress_profile: ArgumentHandle<StringArgument>,
 }
 
 pub struct Sector0CommandsPlugin;
@@ -317,6 +367,114 @@ fn build_s0_command(
         .id()?;
     let _ = r.literal(npc_root, "squad").runs(S0Branch::NpcSquad).id()?;
     let _ = r.literal(npc_root, "clear").runs(S0Branch::NpcClear).id()?;
+    let _ = r.literal(npc_root, "debug").runs(S0Branch::NpcDebug).id()?;
+    let npc_profile = r.literal(npc_root, "profile").id()?;
+    let npc_profile_id = r
+        .arg(npc_profile, "profile_id", StringArgument::Word)
+        .runs(S0Branch::NpcProfile {
+            team_override: None,
+        })
+        .id()?;
+    let npc_profile_team = r
+        .arg(npc_profile_id, "team", StringArgument::Word)
+        .runs(S0Branch::NpcProfile {
+            team_override: None,
+        })
+        .id()?;
+    for &(team_lit, team_id) in NPC_TEAM_PRESETS {
+        let _ = r
+            .literal(npc_profile_id, team_lit)
+            .runs(S0Branch::NpcProfile {
+                team_override: Some(team_id),
+            })
+            .id()?;
+    }
+    for &prof in NPC_PROFILE_PRESETS {
+        let prof_node = r
+            .literal(npc_profile, prof)
+            .runs(S0Branch::NpcProfilePreset {
+                profile_id: prof,
+                team_override: None,
+                team_arg: None,
+            })
+            .id()?;
+        for &(team_lit, team_id) in NPC_TEAM_PRESETS {
+            let _ = r
+                .literal(prof_node, team_lit)
+                .runs(S0Branch::NpcProfilePreset {
+                    profile_id: prof,
+                    team_override: Some(team_id),
+                    team_arg: None,
+                })
+                .id()?;
+        }
+        let team_arg = r.arg(prof_node, "team", StringArgument::Word).id()?;
+        let _ = r
+            .arg(prof_node, "team", StringArgument::Word)
+            .runs(S0Branch::NpcProfilePreset {
+                profile_id: prof,
+                team_override: None,
+                team_arg: Some(team_arg.node()),
+            })
+            .id()?;
+    }
+    let npc_skirmish = r.literal(npc_root, "skirmish").id()?;
+    let npc_skirmish_a = r
+        .arg(npc_skirmish, "profile_a", StringArgument::Word)
+        .id()?;
+    let npc_skirmish_b = r
+        .arg(npc_skirmish_a, "profile_b", StringArgument::Word)
+        .id()?;
+    let npc_skirmish_count = r
+        .arg(npc_skirmish_b, "count", NPC_SKIRMISH_COUNT_ARG)
+        .runs(S0Branch::NpcSkirmish)
+        .id()?;
+    for &prof_a in NPC_PROFILE_PRESETS {
+        let a_node = r.literal(npc_skirmish, prof_a).id()?;
+        let b_arg = r.arg(a_node, "profile_b", StringArgument::Word).id()?;
+        let cnt_arg = r.arg(b_arg, "count", NPC_SKIRMISH_COUNT_ARG).id()?;
+        let _ = r
+            .arg(b_arg, "count", NPC_SKIRMISH_COUNT_ARG)
+            .runs(S0Branch::NpcSkirmishPresetA {
+                profile_a: prof_a,
+                profile_b_arg: b_arg.node(),
+                count_arg: cnt_arg.node(),
+            })
+            .id()?;
+        for &prof_b in NPC_PROFILE_PRESETS {
+            let b_node = r.literal(a_node, prof_b).id()?;
+            let count_handle = r.arg(b_node, "count", NPC_SKIRMISH_COUNT_ARG).id()?;
+            let _ = r
+                .arg(b_node, "count", NPC_SKIRMISH_COUNT_ARG)
+                .runs(S0Branch::NpcSkirmishPreset {
+                    profile_a: prof_a,
+                    profile_b: prof_b,
+                    count_arg: count_handle.node(),
+                })
+                .id()?;
+        }
+    }
+    let npc_stress = r.literal(npc_root, "stress").id()?;
+    let npc_stress_count = r
+        .arg(npc_stress, "count", NPC_STRESS_COUNT_ARG)
+        .runs(S0Branch::NpcStress {
+            profile_preset: None,
+        })
+        .id()?;
+    let npc_stress_profile = r
+        .arg(npc_stress_count, "profile", StringArgument::Word)
+        .runs(S0Branch::NpcStress {
+            profile_preset: None,
+        })
+        .id()?;
+    for &prof in NPC_PROFILE_PRESETS {
+        let _ = r
+            .literal(npc_stress_count, prof)
+            .runs(S0Branch::NpcStress {
+                profile_preset: Some(prof),
+            })
+            .id()?;
+    }
     let npc_weapons = [
         ("none", NpcWeaponPreset::None),
         ("ak12", NpcWeaponPreset::Ak12),
@@ -585,6 +743,13 @@ fn build_s0_command(
         uav_strike_x,
         uav_strike_z,
         uav_strike_alt,
+        npc_profile_id,
+        npc_profile_team,
+        npc_skirmish_a,
+        npc_skirmish_b,
+        npc_skirmish_count,
+        npc_stress_count,
+        npc_stress_profile,
     })
 }
 
@@ -616,6 +781,8 @@ struct S0RadioWorld<'w, 's> {
     table: Option<Res<'w, ItemTable>>,
     vanilla_requests: Option<Res<'w, VanillaInventoryRequests>>,
     fallback_source: Option<Res<'w, EquipmentRequestSource>>,
+    npc_profiles: Option<Res<'w, NpcProfileRegistry>>,
+    npc_metrics: Option<Res<'w, NpcAiMetrics>>,
 }
 
 #[derive(SystemParam)]
@@ -636,6 +803,53 @@ struct S0World<'w, 's> {
     sets: MessageWriter<'w, BlockSetRequest>,
     med_damage: MessageWriter<'w, PlayerMedicalDamageEvent>,
     packets: MessageWriter<'w, OutboundPlayerPacket>,
+}
+
+fn team_display_name(team_id: u8) -> &'static str {
+    match team_id {
+        TEAM_FRIENDLY => "friendly",
+        TEAM_ENEMY => "enemy",
+        TEAM_BANDIT => "bandit",
+        TEAM_PMC => "pmc",
+        TEAM_NEUTRAL => "neutral",
+        _ => "custom",
+    }
+}
+
+fn resolve_skirmish_teams(prof_a: &NpcBrainProfile, prof_b: &NpcBrainProfile) -> (u8, u8) {
+    let mut team_a = prof_a.default_team_id;
+    let mut team_b = prof_b.default_team_id;
+    if team_a == TEAM_NEUTRAL {
+        team_a = TEAM_ENEMY;
+    }
+    if team_a == team_b
+        || team_b == TEAM_NEUTRAL
+        || !prof_a.is_hostile_to(team_a, team_b)
+        || !prof_b.is_hostile_to(team_b, team_a)
+    {
+        team_b = if team_a == TEAM_ENEMY {
+            TEAM_PMC
+        } else {
+            TEAM_ENEMY
+        };
+    }
+    (team_a, team_b)
+}
+
+fn broadcast_npc_entries_chunked(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    entries: &[RagdollNpcEntry],
+) {
+    for chunk in entries.chunks(MAX_RAGDOLL_NPCS) {
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg {
+                npcs: chunk.to_vec(),
+            }),
+        );
+    }
 }
 
 fn resolve_ammo_slot_for_spec(spec: &VehicleSpec, arg: &str) -> Option<u8> {
@@ -964,8 +1178,8 @@ fn run_s0_command(
                 .iter()
                 .map(|(e, n)| (e, n.npc_id, n.is_dead()))
                 .collect();
-            if existing.len() >= MAX_RAGDOLL_NPCS {
-                // Evict oldest corpse first (or oldest NPC) so active count stays within wire batch limit.
+            if existing.len() >= MAX_WORLD_NPCS {
+                // Evict oldest corpse first (or oldest NPC) so active count stays within world cap.
                 existing.sort_by_key(|&(_, id, is_dead)| (!is_dead, id));
                 if let Some(&(evict_entity, evict_id, _)) = existing.first() {
                     commands.entity(evict_entity).despawn();
@@ -1108,7 +1322,7 @@ fn run_s0_command(
                 .iter()
                 .map(|(e, n)| (e, n.npc_id, n.is_dead()))
                 .collect();
-            let needed = (existing.len() + squad_spec.len()).saturating_sub(MAX_RAGDOLL_NPCS);
+            let needed = (existing.len() + squad_spec.len()).saturating_sub(MAX_WORLD_NPCS);
             if needed > 0 {
                 existing.sort_by_key(|&(_, id, is_dead)| (!is_dead, id));
                 for &(evict_entity, evict_id, _) in existing.iter().take(needed) {
@@ -1182,6 +1396,403 @@ fn run_s0_command(
                 Feedback::Source,
             );
             Ok(removed)
+        }
+        S0Branch::NpcProfile { .. } | S0Branch::NpcProfilePreset { .. } => {
+            let (profile_id, team_override) = match call.branch {
+                S0Branch::NpcProfilePreset {
+                    profile_id,
+                    team_override,
+                    team_arg,
+                } => {
+                    let resolved_team = if team_override.is_some() {
+                        team_override
+                    } else if let Some(node) = team_arg {
+                        let raw_team: String = context
+                            .arg(&call.invocation, ArgumentHandle::<StringArgument>::from(node))?
+                            .chars()
+                            .collect();
+                        let Some(parsed) = parse_team_name(&raw_team) else {
+                            return Err(CommandFailure(Text::text(format!(
+                                "Неизвестная команда `{raw_team}` (доступно: friendly, enemy, bandit, pmc, neutral)"
+                            ))));
+                        };
+                        Some(parsed)
+                    } else {
+                        None
+                    };
+                    (profile_id.to_owned(), resolved_team)
+                }
+                S0Branch::NpcProfile { team_override } => {
+                    let prof: String = context
+                        .arg(&call.invocation, call.command.npc_profile_id)?
+                        .chars()
+                        .collect();
+                    let resolved_team = if team_override.is_some() {
+                        team_override
+                    } else if let Some(raw_team) = context
+                        .opt(&call.invocation, call.command.npc_profile_team)?
+                        .map(|s| s.chars().collect::<String>())
+                    {
+                        let Some(parsed) = parse_team_name(&raw_team) else {
+                            return Err(CommandFailure(Text::text(format!(
+                                "Неизвестная команда `{raw_team}` (доступно: friendly, enemy, bandit, pmc, neutral)"
+                            ))));
+                        };
+                        Some(parsed)
+                    } else {
+                        None
+                    };
+                    (prof, resolved_team)
+                }
+                _ => return Err(CommandFailure::failed()),
+            };
+            let fallback_reg = NpcProfileRegistry::default();
+            let reg = radio.npc_profiles.as_deref().unwrap_or(&fallback_reg);
+            let Some(profile) = reg.get(&profile_id) else {
+                let avail = reg.ids().join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Неизвестный профиль `{profile_id}` (доступно: {avail})"
+                ))));
+            };
+
+            let mut existing: Vec<(Entity, u32, bool)> = world
+                .npcs
+                .iter()
+                .map(|(e, n)| (e, n.npc_id, n.is_dead()))
+                .collect();
+            if existing.len() >= MAX_WORLD_NPCS {
+                existing.sort_by_key(|&(_, id, is_dead)| (!is_dead, id));
+                if let Some(&(evict_entity, evict_id, _)) = existing.first() {
+                    commands.entity(evict_entity).despawn();
+                    broadcast_sector0(
+                        &mut world.packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::RagdollNpcDespawn(evict_id),
+                    );
+                }
+            }
+
+            let (origin_pos, raw_pos, spawn_yaw) = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || {
+                        let p = glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0);
+                        (p, p, 0.0_f32)
+                    },
+                    |(_, _, tf, _, _, _, _)| {
+                        let origin =
+                            glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+                        let yaw = tf.rotation.yaw().to_radians();
+                        let pos = glam::DVec3::new(
+                            origin.x - f64::from(yaw.sin()) * 5.0,
+                            origin.y,
+                            origin.z + f64::from(yaw.cos()) * 5.0,
+                        );
+                        let face_yaw = (origin.x - pos.x).atan2(origin.z - pos.z) as f32;
+                        (origin, pos, face_yaw)
+                    },
+                );
+            let spawn_pos = world
+                .world_view
+                .get(dimension)
+                .zip(world.blocks.as_deref())
+                .map_or(raw_pos, |(dim_view, blocks_ref)| {
+                    let query = McrsWorldVoxelQuery {
+                        view: &dim_view,
+                        blocks: blocks_ref,
+                        tick_broken: Some(&world.tick_broken.0),
+                    };
+                    resolve_safe_npc_spawn_pos(Some(&query), origin_pos, raw_pos.x, raw_pos.z)
+                });
+            let npc_id = spawn_profile_npc(
+                &mut commands,
+                &mut world.next_ids,
+                &mut world.packets,
+                &sessions,
+                spawn_pos,
+                spawn_yaw,
+                profile,
+                team_override,
+            );
+            let resolved_team = team_override.unwrap_or(profile.default_team_id);
+            output.success(
+                &call.invocation,
+                format!(
+                    "Создан боец #{npc_id} [профиль={} ({}) | команда={}]",
+                    profile.id,
+                    profile.display_ru,
+                    team_display_name(resolved_team),
+                )
+                .into_text(),
+                Feedback::Source,
+            );
+            Ok(npc_id as i32)
+        }
+        S0Branch::NpcSkirmish
+        | S0Branch::NpcSkirmishPresetA { .. }
+        | S0Branch::NpcSkirmishPreset { .. } => {
+            let (prof_a_id, prof_b_id, count_i32) = match call.branch {
+                S0Branch::NpcSkirmishPreset {
+                    profile_a,
+                    profile_b,
+                    count_arg,
+                } => (
+                    profile_a.to_owned(),
+                    profile_b.to_owned(),
+                    context.arg(&call.invocation, ArgumentHandle::<IntegerArgument>::from(count_arg))?,
+                ),
+                S0Branch::NpcSkirmishPresetA {
+                    profile_a,
+                    profile_b_arg,
+                    count_arg,
+                } => (
+                    profile_a.to_owned(),
+                    context
+                        .arg(
+                            &call.invocation,
+                            ArgumentHandle::<StringArgument>::from(profile_b_arg),
+                        )?
+                        .chars()
+                        .collect(),
+                    context.arg(&call.invocation, ArgumentHandle::<IntegerArgument>::from(count_arg))?,
+                ),
+                S0Branch::NpcSkirmish => (
+                    context
+                        .arg(&call.invocation, call.command.npc_skirmish_a)?
+                        .chars()
+                        .collect(),
+                    context
+                        .arg(&call.invocation, call.command.npc_skirmish_b)?
+                        .chars()
+                        .collect(),
+                    context.arg(&call.invocation, call.command.npc_skirmish_count)?,
+                ),
+                _ => return Err(CommandFailure::failed()),
+            };
+            let fallback_reg = NpcProfileRegistry::default();
+            let reg = radio.npc_profiles.as_deref().unwrap_or(&fallback_reg);
+            let Some(prof_a) = reg.get(&prof_a_id) else {
+                let avail = reg.ids().join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Неизвестный профиль `{prof_a_id}` (доступно: {avail})"
+                ))));
+            };
+            let Some(prof_b) = reg.get(&prof_b_id) else {
+                let avail = reg.ids().join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Неизвестный профиль `{prof_b_id}` (доступно: {avail})"
+                ))));
+            };
+
+            let existing_count = world.npcs.iter().count();
+            let remaining = MAX_WORLD_NPCS.saturating_sub(existing_count);
+            let per_side = (count_i32.clamp(1, 32) as usize).min(remaining / 2);
+            if per_side == 0 {
+                return Err(CommandFailure(Text::text(format!(
+                    "Достигнут лимит NPC мира ({existing_count}/{MAX_WORLD_NPCS}). Сначала выполните /s0 npc clear"
+                ))));
+            }
+
+            let (team_a, team_b) = resolve_skirmish_teams(prof_a, prof_b);
+            let (base_pos, fwd_x, fwd_z, right_x, right_z) = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || {
+                        (
+                            glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0),
+                            0.0_f64,
+                            1.0_f64,
+                            1.0_f64,
+                            0.0_f64,
+                        )
+                    },
+                    |(_, _, tf, _, _, _, _)| {
+                        let yaw = tf.rotation.yaw().to_radians();
+                        let fx = -f64::from(yaw.sin());
+                        let fz = f64::from(yaw.cos());
+                        let rx = fz;
+                        let rz = -fx;
+                        (
+                            glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z),
+                            fx,
+                            fz,
+                            rx,
+                            rz,
+                        )
+                    },
+                );
+            let yaw_a = right_x.atan2(right_z) as f32;
+            let yaw_b = (-right_x).atan2(-right_z) as f32;
+            let cols = per_side.clamp(1, 8);
+            let mut entries = Vec::with_capacity(per_side * 2);
+
+            {
+                let dim_view = world.world_view.get(dimension);
+                let voxel_query = match (dim_view.as_ref(), world.blocks.as_deref()) {
+                    (Some(view), Some(blocks_ref)) => Some(McrsWorldVoxelQuery {
+                        view,
+                        blocks: blocks_ref,
+                        tick_broken: Some(&world.tick_broken.0),
+                    }),
+                    _ => None,
+                };
+                for (side, (profile, team_id, yaw)) in
+                    [(prof_a, team_a, yaw_a), (prof_b, team_b, yaw_b)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    for i in 0..per_side {
+                        let row = i / cols;
+                        let col = i % cols;
+                        let row_len = (per_side - row * cols).min(cols);
+                        let fwd_off =
+                            20.0 + ((col as f64) - ((row_len.saturating_sub(1)) as f64) * 0.5) * 2.5;
+                        // Opposing front lines sit 26 m apart; deeper ranks step outward up to ~34 m.
+                        let lat_dist = 13.0 + (row as f64) * 2.2;
+                        let lat_off = if side == 0 { -lat_dist } else { lat_dist };
+                        let raw_x = base_pos.x + fwd_x * fwd_off + right_x * lat_off;
+                        let raw_z = base_pos.z + fwd_z * fwd_off + right_z * lat_off;
+                        let spawn_pos =
+                            resolve_safe_npc_spawn_pos(voxel_query.as_ref(), base_pos, raw_x, raw_z);
+                        let npc_id = world.next_ids.alloc_npc();
+                        let mut npc = RagdollNpc::with_loadout(
+                            npc_id,
+                            spawn_pos,
+                            yaw,
+                            NpcArmorPreset::Medium,
+                            NpcWeaponPreset::Ak12,
+                            None,
+                            true,
+                        );
+                        profile.apply_to_npc(&mut npc, Some(team_id));
+                        entries.push(npc.to_entry());
+                        commands.spawn(npc);
+                    }
+                }
+            }
+            broadcast_npc_entries_chunked(&mut world.packets, &sessions, &entries);
+            let total_spawned = entries.len();
+            output.success(
+                &call.invocation,
+                format!(
+                    "Стычка: {} ({}, {}) vs {} ({}, {}) — по {per_side} бойцов (всего {total_spawned})",
+                    prof_a.id,
+                    prof_a.display_ru,
+                    team_display_name(team_a),
+                    prof_b.id,
+                    prof_b.display_ru,
+                    team_display_name(team_b),
+                )
+                .into_text(),
+                Feedback::Source,
+            );
+            Ok(total_spawned as i32)
+        }
+        S0Branch::NpcStress { profile_preset } => {
+            let count_i32 = context.arg(&call.invocation, call.command.npc_stress_count)?;
+            let profile_id = match profile_preset {
+                Some(p) => p.to_owned(),
+                None => context
+                    .opt(&call.invocation, call.command.npc_stress_profile)?
+                    .map(|s| s.chars().collect::<String>())
+                    .unwrap_or_else(|| "army".to_owned()),
+            };
+            let fallback_reg = NpcProfileRegistry::default();
+            let reg = radio.npc_profiles.as_deref().unwrap_or(&fallback_reg);
+            let Some(profile) = reg.get(&profile_id) else {
+                let avail = reg.ids().join(", ");
+                return Err(CommandFailure(Text::text(format!(
+                    "Неизвестный профиль `{profile_id}` (доступно: {avail})"
+                ))));
+            };
+
+            let existing_count = world.npcs.iter().count();
+            let remaining = MAX_WORLD_NPCS.saturating_sub(existing_count);
+            let target_count = (count_i32.clamp(1, MAX_WORLD_NPCS as i32) as usize).min(remaining);
+            if target_count == 0 {
+                return Err(CommandFailure(Text::text(format!(
+                    "Достигнут лимит NPC мира ({existing_count}/{MAX_WORLD_NPCS}). Сначала выполните /s0 npc clear"
+                ))));
+            }
+
+            let base_pos = caller_session
+                .and_then(|s| world.players.iter().find(|(_, o, _, _, _, _, _)| o.0 == s))
+                .map_or_else(
+                    || glam::DVec3::from_array(PROVING_GROUND_NPC_SPAWNS[0].0),
+                    |(_, _, tf, _, _, _, _)| {
+                        glam::DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z)
+                    },
+                );
+
+            const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653;
+            let denom = target_count.saturating_sub(1).max(1) as f64;
+            let mut entries = Vec::with_capacity(target_count);
+            {
+                let dim_view = world.world_view.get(dimension);
+                let voxel_query = match (dim_view.as_ref(), world.blocks.as_deref()) {
+                    (Some(view), Some(blocks_ref)) => Some(McrsWorldVoxelQuery {
+                        view,
+                        blocks: blocks_ref,
+                        tick_broken: Some(&world.tick_broken.0),
+                    }),
+                    _ => None,
+                };
+                for i in 0..target_count {
+                    let t = (i as f64) / denom;
+                    let radius = (12.0_f64 * 12.0 + (48.0 * 48.0 - 12.0 * 12.0) * t).sqrt();
+                    let angle = (i as f64) * GOLDEN_ANGLE_RAD;
+                    let raw_x = base_pos.x + radius * angle.cos();
+                    let raw_z = base_pos.z + radius * angle.sin();
+                    let spawn_pos =
+                        resolve_safe_npc_spawn_pos(voxel_query.as_ref(), base_pos, raw_x, raw_z);
+                    let face_yaw =
+                        (base_pos.x - spawn_pos.x).atan2(base_pos.z - spawn_pos.z) as f32;
+                    let npc_id = world.next_ids.alloc_npc();
+                    let mut npc = RagdollNpc::with_loadout(
+                        npc_id,
+                        spawn_pos,
+                        face_yaw,
+                        NpcArmorPreset::Medium,
+                        NpcWeaponPreset::Ak12,
+                        None,
+                        true,
+                    );
+                    profile.apply_to_npc(&mut npc, None);
+                    entries.push(npc.to_entry());
+                    commands.spawn(npc);
+                }
+            }
+            broadcast_npc_entries_chunked(&mut world.packets, &sessions, &entries);
+            let spawned = entries.len();
+            output.success(
+                &call.invocation,
+                format!(
+                    "Стресс-тест: создано {spawned} бойцов профиля {} ({}) [в мире: {}/{MAX_WORLD_NPCS}]",
+                    profile.id,
+                    profile.display_ru,
+                    existing_count + spawned,
+                )
+                .into_text(),
+                Feedback::Source,
+            );
+            Ok(spawned as i32)
+        }
+        S0Branch::NpcDebug => {
+            let total_live = world.npcs.iter().count();
+            let summary = if let Some(metrics) = radio.npc_metrics.as_deref() {
+                metrics.format_debug_summary()
+            } else {
+                let alive = world.npcs.iter().filter(|(_, n)| !n.is_dead()).count();
+                let fallback = NpcAiMetrics {
+                    total_npcs: total_live,
+                    alive_npcs: alive,
+                    ..NpcAiMetrics::default()
+                };
+                fallback.format_debug_summary()
+            };
+            bevy_log::info!("{summary}");
+            output.success(&call.invocation, summary.into_text(), Feedback::Source);
+            Ok(total_live as i32)
         }
         S0Branch::Ammo | S0Branch::AmmoPreset(_) => {
             let slot_text: String = match call.branch {
@@ -2529,6 +3140,81 @@ mod tests {
             assert!(
                 parsed.check(&graph).is_ok(),
                 "expected `{cmd}` to parse cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn s0_npc_ai_subcommands_register_tab_complete_and_parse() {
+        let graph = build_s0_graph();
+        let s0 = find_literal_child(&graph, NodeId::ROOT, "s0").expect("/s0 registered");
+        let npc = find_literal_child(&graph, s0, "npc").expect("npc literal registered");
+
+        for sub in ["profile", "skirmish", "stress", "debug"] {
+            assert!(
+                find_literal_child(&graph, npc, sub).is_some(),
+                "/s0 npc {sub} must be registered"
+            );
+        }
+
+        assert_eq!(
+            suggest(&graph, "s0 npc profile "),
+            vec!["army", "bandit", "rusher", "specops"]
+        );
+        assert_eq!(
+            suggest(&graph, "s0 npc profile army "),
+            vec!["bandit", "enemy", "friendly", "pmc"]
+        );
+        assert_eq!(
+            suggest(&graph, "s0 npc skirmish "),
+            vec!["army", "bandit", "rusher", "specops"]
+        );
+        assert_eq!(
+            suggest(&graph, "s0 npc skirmish army "),
+            vec!["army", "bandit", "rusher", "specops"]
+        );
+        assert_eq!(
+            suggest(&graph, "s0 npc stress 100 "),
+            vec!["army", "bandit", "rusher", "specops"]
+        );
+
+        let source = Source::new(CommandLevel::Gamemasters, &NoLookup);
+        let mut scratch = ParseScratch::default();
+        for cmd in [
+            "s0 npc profile bandit",
+            "s0 npc profile army friendly",
+            "s0 npc profile specops pmc",
+            "s0 npc profile rusher scav",
+            "s0 npc profile custom_profile",
+            "s0 npc profile custom_profile enemy",
+            "s0 npc profile custom_profile ally",
+            "s0 npc skirmish army specops 10",
+            "s0 npc skirmish bandit rusher 4",
+            "s0 npc skirmish army custom_b 6",
+            "s0 npc skirmish custom_a custom_b 5",
+            "s0 npc stress 100",
+            "s0 npc stress 100 army",
+            "s0 npc stress 150 specops",
+            "s0 npc stress 50 custom_bot",
+            "s0 npc debug",
+        ] {
+            let parsed = graph.parse(cmd, 0, &source, &mut scratch);
+            assert!(
+                parsed.check(&graph).is_ok(),
+                "expected `{cmd}` to parse cleanly"
+            );
+        }
+
+        for bad_cmd in [
+            "s0 npc skirmish army specops 0",
+            "s0 npc skirmish army specops 33",
+            "s0 npc stress 0",
+            "s0 npc stress 257",
+        ] {
+            let parsed = graph.parse(bad_cmd, 0, &source, &mut scratch);
+            assert!(
+                parsed.check(&graph).is_err(),
+                "expected out-of-range `{bad_cmd}` to be rejected"
             );
         }
     }

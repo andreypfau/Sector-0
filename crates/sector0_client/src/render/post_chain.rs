@@ -15,6 +15,7 @@ use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::depth_copy::Sector0DepthCopy;
+use crate::render::flashlight_glare::FlashlightGlareState;
 use crate::render::geo_gbuffer::{EntityHeatTarget, draw_geo_forward_off};
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::shadow_pass::ShadowAtlasGpu;
@@ -79,6 +80,8 @@ struct PostFinalUniforms {
     grade_params: [f32; 4], // x = exposure, y = gamma_inv, z = saturation, w = cas_sharpness
     grade_tint: [f32; 4],   // rgb = highlight_split_tint, w = toe_lift
     combat_visor: [f32; 4], // x = visor_dirt_01, y = visor_dirt_surface_kind, z = heat_shimmer_01, w = visor_dirt_seed
+    glare_params: [f32; 4], // xy = screen_uv, z = shock_blind_01, w = adapted_glare_01
+    glare_fx: [f32; 4],     // x = afterimage_01, y = beam_radius_uv, z = tint_mode, w = on_screen_01
 }
 
 #[cfg(test)]
@@ -117,6 +120,24 @@ pub(crate) struct ExtractedPostFrame {
     rain_face: f32,
     brightness: f32,
     sharpness_01: f32,
+    pub glare: FlashlightGlareState,
+}
+
+impl ExtractedPostFrame {
+    #[inline]
+    #[must_use]
+    pub(crate) fn glare_active(&self) -> bool {
+        self.glare.glare_active()
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn should_run_post_chain(&self) -> bool {
+        self.world_shown
+            && (self.config.resolve().run_post_chain
+                || self.feed[0] != 0.0
+                || self.glare_active())
+    }
 }
 
 impl Default for ExtractedPostFrame {
@@ -135,6 +156,7 @@ impl Default for ExtractedPostFrame {
             rain_face: 0.0,
             brightness: 0.5,
             sharpness_01: 0.5,
+            glare: FlashlightGlareState::default(),
         }
     }
 }
@@ -264,6 +286,43 @@ pub(crate) fn project_shock_ring(
     let dist_atten = 1.0 / (1.0 + (dist_m / atten_r).powi(2));
     let strength = ((1.0 - frac).powi(2) * dist_atten).clamp(0.0, 1.0);
     Some([ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, radius_uv, strength])
+}
+
+/// Projects a world-space dominant flashlight source into screen UV and smooth edge visibility
+/// `on_screen_01` (`0.0` behind camera or past `|ndc| >= 1.25`, `1.0` inside `|ndc| <= 0.90`).
+#[must_use]
+pub(crate) fn project_glare_source(
+    world_pos: [f64; 3],
+    camera_section: [i32; 3],
+    clip_from_rel: Mat4,
+) -> ([f32; 2], f32) {
+    if !world_pos.iter().all(|v| v.is_finite()) {
+        return ([0.5, 0.5], 0.0);
+    }
+    let rel = Vec3::new(
+        (world_pos[0] - f64::from(camera_section[0]) * 16.0) as f32,
+        (world_pos[1] - f64::from(camera_section[1]) * 16.0) as f32,
+        (world_pos[2] - f64::from(camera_section[2]) * 16.0) as f32,
+    );
+    if !rel.is_finite() {
+        return ([0.5, 0.5], 0.0);
+    }
+    let clip = clip_from_rel * rel.extend(1.0);
+    if !clip.is_finite() || clip.w <= 0.05 {
+        return ([0.5, 0.5], 0.0);
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return ([0.5, 0.5], 0.0);
+    }
+    let uv_x = (ndc_x * 0.5 + 0.5).clamp(-0.5, 1.5);
+    let uv_y = (0.5 - ndc_y * 0.5).clamp(-0.5, 1.5);
+    let max_ndc = ndc_x.abs().max(ndc_y.abs());
+    let edge_t = ((max_ndc - 0.90) / (1.25 - 0.90)).clamp(0.0, 1.0);
+    let smooth_edge = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+    let on_screen_01 = (1.0 - smooth_edge).clamp(0.0, 1.0);
+    ([uv_x, uv_y], on_screen_01)
 }
 
 /// Computes `optics_flags.y` bitmask (`bit0: enable_atm`, `bit1: strategic_map`).
@@ -622,6 +681,10 @@ fn extract_post_frame(
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.atm = atm.clone();
     }
+    extracted.glare = main
+        .get_resource::<FlashlightGlareState>()
+        .copied()
+        .unwrap_or_default();
     let dt = main.get_resource::<Time>().map_or(0.0, Time::delta_secs);
     let uav_live = main
         .get_resource::<UavControlState>()
@@ -1055,10 +1118,10 @@ pub(super) fn run_post_chain(
         commands.insert_resource(create_post_chain_gpu(wgpu_dev, &queue, depth_copy.size));
         return;
     }
-    let plan = extracted.config.resolve();
-    if !extracted.world_shown || (!plan.run_post_chain && extracted.feed[0] == 0.0) {
+    if !extracted.should_run_post_chain() {
         return;
     }
+    let plan = extracted.config.resolve();
     let (Some(mut gpu), Some(frame), Some(frame_view), Some(heat_target)) =
         (gpu_opt, frame, frame_view, heat_target)
     else {
@@ -1392,6 +1455,39 @@ pub(super) fn run_post_chain(
         [0.0; 4]
     };
 
+    let (glare_params, glare_fx) = if extracted.glare_active()
+        && !strategic_map
+        && extracted.feed[0] < 0.5
+        && !extracted.config.optics.is_flir()
+    {
+        let shock = finite_clamp(extracted.glare.shock_blind_01, 0.0, 1.8);
+        let adapted = finite_clamp(extracted.glare.adapted_glare_01, 0.0, 1.8);
+        let afterimage = finite_clamp(extracted.glare.afterimage_01, 0.0, 1.2);
+        let beam_radius = finite_clamp(extracted.glare.beam_radius_uv, 0.04, 0.85);
+        let tint_mode = finite_clamp(extracted.glare.tint_mode, 0.0, 2.0);
+        let (glare_uv, on_screen_01) =
+            extracted
+                .glare
+                .dominant_world_pos
+                .map_or(([0.5, 0.5], 0.0), |world_pos| {
+                    project_glare_source(
+                        world_pos,
+                        [
+                            frame_view.camera_section.x,
+                            frame_view.camera_section.y,
+                            frame_view.camera_section.z,
+                        ],
+                        clip_from_rel,
+                    )
+                });
+        (
+            [glare_uv[0], glare_uv[1], shock, adapted],
+            [afterimage, beam_radius, tint_mode, on_screen_01],
+        )
+    } else {
+        ([0.5, 0.5, 0.0, 0.0], [0.0, 0.08, 0.0, 0.0])
+    };
+
     let use_hdr_src = plan.use_hdr_pipeline && hdr_target.is_some();
     let u = PostFinalUniforms {
         medical: extracted.medical,
@@ -1452,6 +1548,8 @@ pub(super) fn run_post_chain(
         grade_params,
         grade_tint,
         combat_visor,
+        glare_params,
+        glare_fx,
     };
     queue.write_buffer(&gpu.final_u_buf, 0, bytemuck::bytes_of(&u));
 
@@ -1536,7 +1634,7 @@ pub(super) fn run_post_chain(
             sample.finish(ctx.command_encoder());
         }
     } else {
-        // OFF preset with active status/NVG overlay: ping-pong ViewTarget directly.
+        // OFF preset with active status/NVG/glare overlay: ping-pong ViewTarget directly.
         let post = target.post_process_write();
         let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sector0_post_final_off_bg"),
@@ -1772,5 +1870,118 @@ mod tests {
         assert!(!legacy.heading);
         let custom: HudOptions = serde_json::from_str(r#"{"sharpness":80}"#).unwrap();
         assert_eq!(custom.sharpness, 80);
+    }
+
+    #[test]
+    fn glare_active_forces_off_preset_post_chain_and_stays_inactive_when_clear() {
+        let mut frame = ExtractedPostFrame {
+            world_shown: true,
+            config: Sector0RenderConfig {
+                preset: Sector0ShaderPreset::Off,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!frame.glare_active());
+        assert!(!frame.should_run_post_chain());
+
+        frame.glare.shock_blind_01 = 0.72;
+        assert!(frame.glare_active());
+        assert!(frame.should_run_post_chain());
+
+        frame.glare.shock_blind_01 = 0.0;
+        frame.glare.adapted_glare_01 = 0.35;
+        assert!(frame.glare_active());
+        assert!(frame.should_run_post_chain());
+
+        frame.glare.adapted_glare_01 = 0.0;
+        frame.glare.afterimage_01 = 0.20;
+        assert!(frame.glare_active());
+        assert!(frame.should_run_post_chain());
+
+        frame.world_shown = false;
+        assert!(!frame.should_run_post_chain());
+
+        frame.world_shown = true;
+        frame.glare = FlashlightGlareState {
+            shock_blind_01: f32::NAN,
+            ..Default::default()
+        };
+        assert!(!frame.glare_active());
+        assert!(!frame.should_run_post_chain());
+    }
+
+    #[test]
+    fn project_glare_source_gates_behind_camera_and_fades_near_edges() {
+        let proj = Mat4::perspective_infinite_reverse_rh(70.0_f32.to_radians(), 16.0 / 9.0, 0.05);
+        let section = [100, 4, -50];
+        let sec_origin = [
+            f64::from(section[0]) * 16.0,
+            f64::from(section[1]) * 16.0,
+            f64::from(section[2]) * 16.0,
+        ];
+
+        // Centered in front of camera (rel = (0, 0, -10)) -> UV (0.5, 0.5), on_screen_01 == 1.0.
+        let (center_uv, center_on) = project_glare_source(
+            [sec_origin[0], sec_origin[1], sec_origin[2] - 10.0],
+            section,
+            proj,
+        );
+        assert!((center_uv[0] - 0.5).abs() < 1e-4 && (center_uv[1] - 0.5).abs() < 1e-4);
+        assert!((center_on - 1.0).abs() < 1e-5);
+
+        // Behind camera (clip.w <= 0.05) -> on_screen_01 == 0.0.
+        let (_, behind_on) = project_glare_source(
+            [sec_origin[0], sec_origin[1], sec_origin[2] + 10.0],
+            section,
+            proj,
+        );
+        assert_eq!(behind_on, 0.0);
+
+        let (_, too_close_on) = project_glare_source(
+            [sec_origin[0], sec_origin[1], sec_origin[2] - 0.02],
+            section,
+            proj,
+        );
+        assert_eq!(too_close_on, 0.0);
+
+        // Edge smooth fade for |ndc| in 0.90..1.25 and zero past 1.25.
+        let fx = proj.x_axis.x;
+        let edge_x = 1.05 * 10.0 / fx;
+        let (_, edge_on) = project_glare_source(
+            [
+                sec_origin[0] + f64::from(edge_x),
+                sec_origin[1],
+                sec_origin[2] - 10.0,
+            ],
+            section,
+            proj,
+        );
+        assert!(edge_on > 0.05 && edge_on < 0.95, "edge_on={edge_on}");
+
+        let far_x = 1.40 * 10.0 / fx;
+        let (_, far_on) = project_glare_source(
+            [
+                sec_origin[0] + f64::from(far_x),
+                sec_origin[1],
+                sec_origin[2] - 10.0,
+            ],
+            section,
+            proj,
+        );
+        assert_eq!(far_on, 0.0);
+
+        // Non-finite input stays finite and off-screen.
+        let (nan_uv, nan_on) = project_glare_source([f64::NAN, 0.0, 0.0], section, proj);
+        assert!(nan_uv[0].is_finite() && nan_uv[1].is_finite());
+        assert_eq!(nan_on, 0.0);
+    }
+
+    #[test]
+    fn post_final_uniforms_preserves_shafts_prefix_and_appends_glare_at_416() {
+        assert_eq!(POST_FINAL_UNIFORMS_SIZE, 448);
+        assert_eq!(std::mem::offset_of!(PostFinalUniforms, feed_horizon), 128);
+        assert_eq!(std::mem::offset_of!(PostFinalUniforms, glare_params), 416);
+        assert_eq!(std::mem::offset_of!(PostFinalUniforms, glare_fx), 432);
     }
 }

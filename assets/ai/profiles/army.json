@@ -1,0 +1,79 @@
+{
+  "id": "army",
+  "display_ru": "Армия",
+  "default_team_id": 2,
+  "hostile_team_mask": 26,
+  "skin_visual_id": 1,
+  "voice_bank": "ru",
+  "courage": 0.65,
+  "aggression": 0.55,
+  "cover_discipline": 0.75,
+  "flank_willingness": 0.55,
+  "max_repeat_peeks": 2,
+  "has_flashlight": true,
+  "walk_speed_mps": 2.85,
+  "sprint_speed_mps": 4.95,
+  "perception": {
+    "vision_range_m": 46.0,
+    "fov_unalerted_cos": 0.42,
+    "fov_alerted_cos": -0.25,
+    "reaction_min_s": 0.28,
+    "reaction_max_s": 0.44,
+    "has_nvg": false,
+    "hearing_mult": 1.0,
+    "memory_s": 16.0
+  },
+  "marksmanship": {
+    "spread_mult": 1.0,
+    "burst_min": 3,
+    "burst_max": 5,
+    "burst_pause_min_s": 0.50,
+    "burst_pause_max_s": 1.00,
+    "suppressed_weapon": false,
+    "target_lead_skill": 0.55
+  },
+  "medkit": {
+    "bandages": 2,
+    "tourniquets": 1,
+    "painkillers": 1,
+    "ifaks": 1,
+    "splints": 0
+  },
+  "grenades": {
+    "frag_count": 1,
+    "frag_id": "f1_frag_grenade",
+    "smoke_count": 0,
+    "smoke_id": "rdg2_smoke_grenade",
+    "throw_cooldown_s": 14.0
+  },
+  "loadouts": [
+    {
+      "armor": "medium",
+      "weapon": "ak12",
+      "sidearm": "glock17",
+      "role": "assault",
+      "weight": 40
+    },
+    {
+      "armor": "medium",
+      "weapon": "ak12",
+      "sidearm": "glock17",
+      "role": "suppressor",
+      "weight": 30
+    },
+    {
+      "armor": "light",
+      "weapon": "ak12",
+      "sidearm": "glock17",
+      "role": "flanker",
+      "weight": 15
+    },
+    {
+      "armor": "medium",
+      "weapon": "svds",
+      "sidearm": "glock17",
+      "role": "marksman",
+      "weight": 15
+    }
+  ]
+}

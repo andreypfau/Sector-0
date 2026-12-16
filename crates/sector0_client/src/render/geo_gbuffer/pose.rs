@@ -48,6 +48,7 @@ pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::Ba
         airborne: p.airborne,
         vy_mps: p.vy_mps,
         landing_01: p.landing_01,
+        lean_lat: p.lean_lat,
     }
 }
 
@@ -91,13 +92,24 @@ pub(super) fn carrying_device(
     let pivot = body[2].w_axis.truncate();
     let q = Quat::from_mat4(&body[3]) * Quat::from_rotation_x(p.pitch.clamp(-0.5, 0.5) * 0.36);
     let tilt = Mat4::from_rotation_translation(q, pivot - q * pivot);
+    let peek = if p.lean_lat.is_finite() {
+        p.lean_lat.clamp(-1.0, 1.0) * (1.0 - p.prone)
+    } else {
+        0.0
+    };
     let two_handed =
         !device.is_one_handed() || (device.is_grenade() && p.operator.show_grenade_left_hand());
     for (side, wrist, index) in [(1., right, 5), (-1., left, 8)] {
         if side < 0. && !two_handed && p.operator.worn <= 0. {
             continue;
         }
-        let shoulder = pivot + Vec3::X * side * if slim { 0.33 } else { 0.37 };
+        let side_vec = Vec3::X * side * if slim { 0.33 } else { 0.37 };
+        let shoulder = pivot
+            + if peek != 0.0 {
+                Quat::from_rotation_z(-0.30 * peek) * side_vec
+            } else {
+                side_vec
+            };
         let mut tip = tilt.transform_point3(wrist);
         if side < 0. && p.operator.worn > 0. {
             let action = (p.operator.lowered * std::f32::consts::PI).sin().max(0.);
@@ -197,6 +209,16 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
     let run = p.carry_sprint.unwrap_or(p.sprint) * (1. - ads) * (1. - prone) * (1. - ready);
     let down = run * 0.34 + 0.55 * p.lower + p.blocked * 0.31;
     let swing = 0.026 * stride * (1. - ads);
+    let peek = if p.lean_lat.is_finite() {
+        p.lean_lat.clamp(-1.0, 1.0) * (1.0 - prone)
+    } else {
+        0.0
+    };
+    let weapon_roll = if peek != 0.0 {
+        -0.05 - 0.39 * cant - 0.12 * run + swing - 0.24 * peek
+    } else {
+        -0.05 - 0.39 * cant - 0.12 * run + swing
+    };
     let rot = Quat::from_euler(
         EulerRot::YXZ,
         (0.39 - 0.095 * ads + swing + run * 0.23 + 0.09 * cant - 0.11 * prone)
@@ -207,20 +229,25 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
             (pitch * 0.6 + 0.02 + 0.06 * p.kick).clamp(-0.06, 0.62),
             prone,
         ),
-        -0.05 - 0.39 * cant - 0.12 * run + swing,
+        weapon_roll,
     );
     // Socket just outside the shoulder, in front of the chest and to the
     // side of the head even at maximum upward/downward pitch.
+    let socket_offset = Vec3::new(
+        mix(0.323, 0.355, prone) + 0.008 * ads + 0.035 * ease(pitch / 0.85),
+        mix(
+            -0.177 + 0.045 * ads.max(ready * 0.85) - 0.065 * run - 0.044 * cant,
+            0.063 + 0.047 * ads,
+            prone,
+        ) + 0.012 * bounce,
+        -0.11 - 0.125 * prone + 0.030 * p.kick,
+    );
     let socket = neck
-        + Vec3::new(
-            mix(0.323, 0.355, prone) + 0.008 * ads + 0.035 * ease(pitch / 0.85),
-            mix(
-                -0.177 + 0.045 * ads.max(ready * 0.85) - 0.065 * run - 0.044 * cant,
-                0.063 + 0.047 * ads,
-                prone,
-            ) + 0.012 * bounce,
-            -0.11 - 0.125 * prone + 0.030 * p.kick,
-        );
+        + if peek != 0.0 {
+            Quat::from_rotation_z(-0.24 * peek) * socket_offset
+        } else {
+            socket_offset
+        };
     let held = Mat4::from_scale_rotation_translation(
         Vec3::splat(scale),
         rot,

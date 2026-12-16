@@ -450,6 +450,8 @@ pub struct OrdnanceSpec {
     pub display_name: String,
     pub kind: OrdnanceKind,
     #[serde(default)]
+    pub is_smoke: bool,
+    #[serde(default)]
     pub shell_kind: Option<ShellKind>,
     #[serde(default)]
     pub caliber_mm: f32,

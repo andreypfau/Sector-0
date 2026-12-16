@@ -28,9 +28,12 @@ use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
 
 use crate::add_dimension_scoped_plugin;
+use crate::intel_plugin::TEAM_FRIENDLY;
+use crate::npc_plugin::{AiAcousticBus, AiSoundEvent, AiSoundKind};
 
 const INTERACT_REACH_M: f64 = 6.0;
 const INTERACT_SOUND_RANGE_SQ: f64 = 48.0 * 48.0;
+pub const DOOR_TOGGLE_SOUND_RANGE_M: f32 = 16.0;
 const OFF_HAND_SLOT: usize = 40;
 const FIXED_TICK_DT_S: f32 = 0.05;
 const WOOD_BUTTON_HOLD_S: f32 = 1.5;
@@ -70,6 +73,45 @@ fn trapdoor_sound_event(path: &str, open: bool) -> i32 {
     }
 }
 
+fn is_door_or_gate_sound_event(effect: i32) -> bool {
+    matches!(
+        effect,
+        LEVEL_EVENT_IRON_DOOR_OPEN
+            | LEVEL_EVENT_WOOD_DOOR_OPEN
+            | LEVEL_EVENT_WOOD_TRAPDOOR_OPEN
+            | LEVEL_EVENT_FENCE_GATE_OPEN
+            | LEVEL_EVENT_IRON_DOOR_CLOSE
+            | LEVEL_EVENT_WOOD_DOOR_CLOSE
+            | LEVEL_EVENT_WOOD_TRAPDOOR_CLOSE
+            | LEVEL_EVENT_FENCE_GATE_CLOSE
+            | LEVEL_EVENT_IRON_TRAPDOOR_CLOSE
+            | LEVEL_EVENT_IRON_TRAPDOOR_OPEN
+    )
+}
+
+fn send_level_event_if_in_range(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    session: PlayerSession,
+    listener_pos: [f64; 3],
+    pos: BlockPos,
+    effect: i32,
+) {
+    let dx = listener_pos[0] - (f64::from(pos.x) + 0.5);
+    let dy = listener_pos[1] - (f64::from(pos.y) + 0.5);
+    let dz = listener_pos[2] - (f64::from(pos.z) + 0.5);
+    if dx * dx + dy * dy + dz * dz <= INTERACT_SOUND_RANGE_SQ {
+        packets.write(to(
+            session,
+            PacketPayload::LevelEvent(ClientboundLevelEvent {
+                effect,
+                pos,
+                effect_data: 0,
+                global: false,
+            }),
+        ));
+    }
+}
+
 fn broadcast_level_event(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     listeners: &[(PlayerSession, Entity, [f64; 3])],
@@ -77,27 +119,11 @@ fn broadcast_level_event(
     pos: BlockPos,
     effect: i32,
 ) {
-    let cx = f64::from(pos.x) + 0.5;
-    let cy = f64::from(pos.y) + 0.5;
-    let cz = f64::from(pos.z) + 0.5;
     for &(session, dim, p) in listeners {
         if dim != dimension {
             continue;
         }
-        let dx = p[0] - cx;
-        let dy = p[1] - cy;
-        let dz = p[2] - cz;
-        if dx * dx + dy * dy + dz * dz <= INTERACT_SOUND_RANGE_SQ {
-            packets.write(to(
-                session,
-                PacketPayload::LevelEvent(ClientboundLevelEvent {
-                    effect,
-                    pos,
-                    effect_data: 0,
-                    global: false,
-                }),
-            ));
-        }
+        send_level_event_if_in_range(packets, session, p, pos, effect);
     }
 }
 
@@ -132,6 +158,27 @@ impl Plugin for Sector0BlockInteractPlugin {
             );
         });
     }
+}
+
+fn is_openable_door_name(path: &str) -> bool {
+    (path.ends_with("_door") && path != "iron_door") || path.ends_with("_fence_gate")
+}
+
+/// Pure read-only door/gate classifier for parallel NPC navigation: returns
+/// `Some(is_currently_open)` for hand-openable wooden/copper doors and fence gates
+/// (explicitly skipping `iron_door` and trapdoors), or `None` for all other blocks.
+#[must_use]
+pub(crate) fn is_openable_door_block(blocks: &Blocks, state_id: BlockStateId) -> Option<bool> {
+    if state_id == BlockStateId::AIR {
+        return None;
+    }
+    let entry = blocks.0.owner(state_id)?;
+    if !is_openable_door_name(entry.identifier.path()) {
+        return None;
+    }
+    entry
+        .value_of(state_id, "open")
+        .map(|v| v.renders_to("true"))
 }
 
 pub fn is_interactive_block_name(path: &str) -> bool {
@@ -224,6 +271,89 @@ fn toggle_door_pair(
         && let Some(other_next) = other_entry.with_text(other_state, "open", open_txt)
     {
         queue_block_set(sets, dimension, other_pos, other_next);
+    }
+    true
+}
+
+/// Strictly idempotent NPC door/gate opener: if the block at `door_pos` is a closed
+/// hand-openable wooden/copper door or fence gate (explicitly skipping iron doors/trapdoors),
+/// opens it (`open = true`, syncing both halves for doors), broadcasts the block update and
+/// level sound event to nearby players, and emits `AiSoundKind::DoorToggle` (`16 m`) on
+/// `acoustic_bus`. Returns `false` if already open or not an openable door/gate.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn npc_ensure_door_open(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    dimension: Entity,
+    door_pos: BlockPos,
+    npc_pos: glam::DVec3,
+    npc_team_id: Option<u8>,
+    npc_entity: Option<Entity>,
+    listeners: &[(PlayerSession, glam::DVec3)],
+    sets: &mut MessageWriter<BlockSetRequest>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    acoustic_bus: Option<&mut AiAcousticBus>,
+) -> bool {
+    let Ok(state) = view.block(door_pos) else {
+        return false;
+    };
+    if state == BlockStateId::AIR {
+        return false;
+    }
+    let Some(entry) = blocks.0.owner(state) else {
+        return false;
+    };
+    let path = entry.identifier.path();
+    if !is_openable_door_name(path) {
+        return false;
+    }
+    // Strictly idempotent: never accidentally close an already-open door/gate.
+    let Some(is_open) = entry.value_of(state, "open").map(|v| v.renders_to("true")) else {
+        return false;
+    };
+    if is_open {
+        return false;
+    }
+
+    let effect = if path.ends_with("_door") && path != "iron_door" {
+        if !toggle_door_pair(view, blocks, dimension, door_pos, state, entry, true, sets) {
+            return false;
+        }
+        door_sound_event(path, true)
+    } else if path.ends_with("_fence_gate") {
+        let Some(mut next_state) = entry.with_text(state, "open", "true") else {
+            return false;
+        };
+        if npc_pos.is_finite()
+            && let Some(facing) =
+                aligned_gate_facing(entry, next_state, npc_pos.x, npc_pos.z, door_pos)
+            && let Some(aligned) = entry.with_text(next_state, "facing", facing)
+        {
+            next_state = aligned;
+        }
+        queue_block_set(sets, dimension, door_pos, next_state);
+        LEVEL_EVENT_FENCE_GATE_OPEN
+    } else {
+        return false;
+    };
+
+    for &(session, p) in listeners {
+        if p.is_finite() {
+            send_level_event_if_in_range(packets, session, p.to_array(), door_pos, effect);
+        }
+    }
+    if let Some(bus) = acoustic_bus {
+        bus.push_sound(AiSoundEvent {
+            pos: glam::DVec3::new(
+                f64::from(door_pos.x) + 0.5,
+                f64::from(door_pos.y) + 0.5,
+                f64::from(door_pos.z) + 0.5,
+            ),
+            kind: AiSoundKind::DoorToggle,
+            source_team_id: npc_team_id,
+            source_entity: npc_entity,
+            base_range_m: DOOR_TOGGLE_SOUND_RANGE_M,
+        });
     }
     true
 }
@@ -524,6 +654,7 @@ fn handle_block_interactions(
     mut acks: MessageWriter<BlockActionAck>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
     mut buttons: ResMut<PendingButtonReleases>,
+    mut acoustic_bus: Option<ResMut<AiAcousticBus>>,
 ) {
     let unread: Vec<UseItemOnRequest> = cursor.read(&requests).copied().collect();
     if unread.is_empty() {
@@ -618,6 +749,21 @@ fn handle_block_interactions(
             consumed_any = true;
             for (spos, ev) in sound_events.drain(..) {
                 broadcast_level_event(&mut packets, &listeners, in_dim.0, spos, ev);
+                if is_door_or_gate_sound_event(ev)
+                    && let Some(bus) = acoustic_bus.as_deref_mut()
+                {
+                    bus.push_sound(AiSoundEvent {
+                        pos: glam::DVec3::new(
+                            f64::from(spos.x) + 0.5,
+                            f64::from(spos.y) + 0.5,
+                            f64::from(spos.z) + 0.5,
+                        ),
+                        kind: AiSoundKind::DoorToggle,
+                        source_team_id: Some(TEAM_FRIENDLY),
+                        source_entity: Some(req.entity),
+                        base_range_m: DOOR_TOGGLE_SOUND_RANGE_M,
+                    });
+                }
             }
             acks.write(BlockActionAck {
                 session: owner.0,
@@ -721,6 +867,16 @@ mod tests {
                 !is_interactive_block_name(blocked),
                 "{blocked} must NOT be manually toggled by hand"
             );
+        }
+    }
+
+    #[test]
+    fn openable_door_name_classifier_allows_wood_doors_and_gates_but_rejects_iron() {
+        for ok in ["oak_door", "spruce_door", "copper_door", "oak_fence_gate", "dark_oak_fence_gate"] {
+            assert!(is_openable_door_name(ok), "{ok} should be NPC-openable");
+        }
+        for blocked in ["iron_door", "iron_trapdoor", "oak_trapdoor", "stone", "lever"] {
+            assert!(!is_openable_door_name(blocked), "{blocked} must not be NPC-openable");
         }
     }
 }

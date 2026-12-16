@@ -856,9 +856,20 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             })?;
         }
         ServerMessage::RagdollNpcBatch(m) => {
-            let extended = m.npcs.iter().any(|e| e.fall.is_some());
-            w.write_u8(if extended { 0x44 } else { 0x0D });
-            encode_ragdoll_npc_batch(&mut w, m, extended)?;
+            let has_ext = m
+                .npcs
+                .iter()
+                .any(|e| e.ai_ext_flags != 0 || e.skin_visual_id != 0);
+            let has_fall = has_ext || m.npcs.iter().any(|e| e.fall.is_some());
+            let disc = if has_ext {
+                0x45
+            } else if has_fall {
+                0x44
+            } else {
+                0x0D
+            };
+            w.write_u8(disc);
+            encode_ragdoll_npc_batch(&mut w, m, has_fall, has_ext)?;
         }
         ServerMessage::RagdollNpcDespawn(npc_id) => {
             w.write_u8(0x0E);
@@ -1474,9 +1485,11 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
                 })
             })?,
         }),
-        0x0D | 0x44 => {
-            ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(&mut r, disc == 0x44)?)
-        }
+        0x0D | 0x44 | 0x45 => ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(
+            &mut r,
+            disc != 0x0D,
+            disc == 0x45,
+        )?),
         0x0E => ServerMessage::RagdollNpcDespawn(r.read_u32()?),
         0x0F => ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
             vehicle_id: r.read_u32()?,
@@ -2950,7 +2963,8 @@ fn decode_tactical_map_snapshot(
 fn encode_ragdoll_npc_batch(
     w: &mut Writer,
     m: &RagdollNpcBatchMsg,
-    extended: bool,
+    has_fall: bool,
+    has_ext: bool,
 ) -> Result<(), ProtocolError> {
     let len = m.npcs.len();
     if len > MAX_RAGDOLL_NPCS {
@@ -3000,7 +3014,7 @@ fn encode_ragdoll_npc_batch(
         w.write_u8(entry.vest_visual_id);
         w.write_u8(entry.weapon_visual_id);
         w.write_u8(entry.ai_flags);
-        if extended {
+        if has_fall {
             if let Some(f) = entry.fall {
                 if f.generation == 0 || f.stagger.is_some_and(|k| k > 10) {
                     return Err(ProtocolError::OutOfRange { field: "npc_fall" });
@@ -3014,13 +3028,24 @@ fn encode_ragdoll_npc_batch(
                 w.write_u8(0);
             }
         }
+        if has_ext {
+            if entry.skin_visual_id > crate::messages::MAX_NPC_SKIN_VISUAL {
+                return Err(ProtocolError::InvalidTag {
+                    field: "skin_visual_id",
+                    value: entry.skin_visual_id,
+                });
+            }
+            w.write_u8(entry.ai_ext_flags);
+            w.write_u8(entry.skin_visual_id);
+        }
     }
     Ok(())
 }
 
 fn decode_ragdoll_npc_batch(
     r: &mut Reader<'_>,
-    extended: bool,
+    has_fall: bool,
+    has_ext: bool,
 ) -> Result<RagdollNpcBatchMsg, ProtocolError> {
     let count = usize::from(r.read_u8()?);
     if count > MAX_RAGDOLL_NPCS {
@@ -3064,7 +3089,7 @@ fn decode_ragdoll_npc_batch(
             });
         }
         let ai_flags = r.read_u8()?;
-        let fall = if extended {
+        let fall = if has_fall {
             let generation = r.read_u16()?;
             let age_ms = r.read_u16()?;
             let code = r.read_u8()?;
@@ -3078,6 +3103,19 @@ fn decode_ragdoll_npc_batch(
             })
         } else {
             None
+        };
+        let (ai_ext_flags, skin_visual_id) = if has_ext {
+            let ext = r.read_u8()?;
+            let skin = r.read_u8()?;
+            if skin > crate::messages::MAX_NPC_SKIN_VISUAL {
+                return Err(ProtocolError::InvalidTag {
+                    field: "skin_visual_id",
+                    value: skin,
+                });
+            }
+            (ext, skin)
+        } else {
+            (0, 0)
         };
         npcs.push(RagdollNpcEntry {
             fall,
@@ -3095,6 +3133,8 @@ fn decode_ragdoll_npc_batch(
             vest_visual_id,
             weapon_visual_id,
             ai_flags,
+            ai_ext_flags,
+            skin_visual_id,
         });
     }
     Ok(RagdollNpcBatchMsg { npcs })

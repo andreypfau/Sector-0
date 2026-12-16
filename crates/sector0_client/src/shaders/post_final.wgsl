@@ -19,6 +19,8 @@ struct PostFinalUniforms {
     grade_params: vec4<f32>, // x = exposure, y = gamma_inv, z = saturation, w = cas_sharpness
     grade_tint: vec4<f32>,   // rgb = highlight_split_tint, w = toe_lift
     combat_visor: vec4<f32>, // x = visor_dirt_01, y = visor_dirt_surface_kind, z = heat_shimmer_01, w = visor_dirt_seed
+    glare_params: vec4<f32>, // xy = screen_uv, z = shock_blind_01, w = adapted_glare_01
+    glare_fx: vec4<f32>,     // x = afterimage_01, y = beam_radius_uv, z = tint_mode, w = on_screen_01
 };
 
 @group(0) @binding(0) var<uniform> u: PostFinalUniforms;
@@ -454,6 +456,153 @@ fn field_tonemap(rgb: vec3<f32>, uv: vec2<f32>, fg_mode: u32) -> vec3<f32> {
     return clamp(lin, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// 3-layer Tarkov-style tactical flashlight glare:
+// Layer A: Mie veiling glare + midtone contrast compression (+ triangular anti-banding dither)
+// Layer B: Dense hot core + 6-ray aperture diffraction starburst + horizontal lens streak + micro R/B fringe
+// Layer C: Retinal afterimage recovery spot
+// NVG (optics_mode == 3u): P43 phosphor green-white overexposure + peripheral autogating inside circular tube mask.
+fn apply_flashlight_glare(
+    color: vec3<f32>,
+    uv: vec2<f32>,
+    aspect: f32,
+    is_viewmodel: bool,
+    optics_mode: u32,
+    nvg_mask: f32,
+) -> vec3<f32> {
+    // Belt-and-suspenders thermal immunity: FLIR does not see visible flashlight beams.
+    if (optics_mode == 1u || optics_mode == 2u) {
+        return color;
+    }
+
+    let shock = clamp(u.glare_params.z, 0.0, 1.8);
+    let adapted = clamp(u.glare_params.w, 0.0, 1.8);
+    let afterimage = clamp(u.glare_fx.x, 0.0, 1.2);
+    if (shock <= 0.001 && adapted <= 0.001 && afterimage <= 0.001) {
+        return color;
+    }
+
+    let glare_uv = u.glare_params.xy;
+    let beam_radius = max(u.glare_fx.y, 0.04);
+    let tint_mode = clamp(u.glare_fx.z, 0.0, 2.0);
+    let on_screen = clamp(u.glare_fx.w, 0.0, 1.0);
+
+    let orig_perc = sqrt(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var perc = orig_perc;
+
+    let safe_aspect = clamp(aspect, 0.5, 4.0);
+    let d_src = (uv - glare_uv) * vec2<f32>(safe_aspect, 1.0);
+    let r_src = length(d_src);
+    let r_norm = r_src / beam_radius;
+
+    let veil_center = mix(vec2<f32>(0.5, 0.5), clamp(glare_uv, vec2<f32>(0.0), vec2<f32>(1.0)), on_screen);
+    let d_veil = (uv - veil_center) * vec2<f32>(safe_aspect, 1.0);
+    let r_veil = length(d_veil);
+
+    // Triangular-PDF dithering (+/-0.008) prevents 8-bit sRGB banding across smooth bright bloom washes.
+    let dither_seed = uv * vec2<f32>(u.optics_flags.zw) + vec2<f32>(u.camera_world_y_time.z * 37.0, 11.3);
+    let dither = (hash21(dither_seed) - hash21(dither_seed + vec2<f32>(19.7, 43.1))) * 0.008;
+
+    let vm_scale = select(1.0, 0.82, is_viewmodel);
+
+    // Chromaticity: cool-white tactical LED (tint_mode < 0.5) vs warm halogen headlight (~1.0).
+    let warm_t = smoothstep(0.25, 0.85, tint_mode) * (1.0 - smoothstep(1.25, 1.75, tint_mode));
+    let veil_tint = mix(vec3<f32>(0.93, 0.97, 1.0), vec3<f32>(1.0, 0.91, 0.76), warm_t);
+    let core_tint = mix(vec3<f32>(0.98, 0.995, 1.0), vec3<f32>(1.0, 0.96, 0.86), warm_t);
+
+    // 6-ray aperture diffraction starburst + hot core + horizontal anamorphic lens streak + micro R/B fringe.
+    let safe_dx = select(d_src.x, 1e-5, abs(d_src.x) < 1e-5 && abs(d_src.y) < 1e-5);
+    let angle = atan2(d_src.y, safe_dx);
+    let ray_profile = pow(max(abs(cos(3.0 * angle + 0.22)), 0.0001), 14.0);
+    let starburst = ray_profile * exp(-min(r_norm * 0.42, 20.0)) * smoothstep(0.08, 0.45, r_norm);
+    let core_hot = exp(-min(r_norm * r_norm * 1.15, 24.0));
+    let core_halo = exp(-min(r_norm * 0.68, 20.0));
+    let lens_streak = exp(-min(abs(d_src.y) / (beam_radius * 0.22), 20.0))
+        * exp(-min(abs(d_src.x) / (beam_radius * 3.8), 20.0));
+
+    let rim_ring = smoothstep(0.32, 1.05, r_norm) * exp(-min(r_norm * 0.82, 20.0));
+    let fringe_axis = clamp(d_src.x / max(r_src, 0.001), -1.0, 1.0);
+    let chroma_fringe = vec3<f32>(
+        max(0.0, fringe_axis) * 0.14 + 0.05,
+        0.02,
+        max(0.0, -fringe_axis) * 0.16 + 0.06,
+    ) * rim_ring;
+
+    if (optics_mode == 3u) {
+        if (nvg_mask <= 0.001) {
+            return color;
+        }
+        let nvg_veil_drive = clamp(shock * 0.72 + adapted * 0.36, 0.0, 1.15) * vm_scale;
+        let nvg_core_drive = clamp(shock * 0.92 + adapted * 0.56, 0.0, 1.25) * on_screen;
+
+        // Gentle peripheral autogating darkening outside the bloom center.
+        let gate_zone = smoothstep(0.28, 1.25, r_veil / max(beam_radius * 1.4, 0.16));
+        let autogate = clamp(nvg_veil_drive * 0.38 * gate_zone, 0.0, 0.44);
+        perc *= (1.0 - autogate);
+
+        // P43 phosphor green-white overexposure wash.
+        let mie_nvg = exp(-min(r_veil * (1.25 - 0.45 * min(shock, 1.0)), 16.0));
+        let veil_w = clamp(nvg_veil_drive * (0.28 + 0.72 * mie_nvg), 0.0, 0.96);
+        let p43_veil = mix(vec3<f32>(0.36, 1.0, 0.52), vec3<f32>(0.78, 1.0, 0.84), clamp(veil_w, 0.0, 1.0));
+        let luma_n = dot(perc, vec3<f32>(0.2126, 0.7152, 0.0722));
+        perc = mix(perc, vec3<f32>(luma_n * 0.42, luma_n * 0.95, luma_n * 0.52), veil_w * 0.55);
+        perc = mix(perc, p43_veil, veil_w * 0.88);
+
+        let nvg_burst = (core_hot * 1.15 + core_halo * 0.42 + starburst * 0.58 + lens_streak * 0.28) * nvg_core_drive;
+        let p43_core = mix(vec3<f32>(0.55, 1.0, 0.68), vec3<f32>(0.92, 1.0, 0.94), clamp(core_hot + shock * 0.4, 0.0, 1.0));
+        perc += p43_core * (nvg_burst * vm_scale);
+
+        if (afterimage > 0.001) {
+            let spot = exp(-min(r_veil * r_veil * 4.5, 20.0)) * clamp(afterimage, 0.0, 1.0);
+            perc = mix(perc, perc * vec3<f32>(0.45, 0.52, 0.48), spot * 0.45);
+        }
+
+        perc = clamp(perc + vec3<f32>(dither * clamp(nvg_veil_drive + nvg_core_drive, 0.0, 1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+        perc = mix(orig_perc, perc, clamp(nvg_mask, 0.0, 1.0));
+        return perc * perc;
+    }
+
+    let shock_n = clamp(shock, 0.0, 1.5);
+    let adapt_n = clamp(adapted, 0.0, 1.5);
+    let veil_drive = clamp(shock_n * 0.82 + adapt_n * 0.34, 0.0, 1.0);
+    let core_drive = clamp(shock_n * 1.05 + adapt_n * 0.58, 0.0, 1.25) * on_screen;
+
+    // Layer A: Mie veiling glare + midtone contrast compression + shadow lift.
+    if (veil_drive > 0.001) {
+        let mie_falloff = mix(1.85, 0.95, clamp(shock_n, 0.0, 1.0));
+        let mie_scatter = 0.24 + 0.76 * exp(-min(r_veil * mie_falloff, 16.0));
+        let veil_strength = clamp(veil_drive * mie_scatter * vm_scale, 0.0, 0.92);
+        let mid_luma = dot(perc, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let compressed = mix(perc, vec3<f32>(mix(mid_luma, 0.78, 0.58)), veil_strength * 0.62);
+        let shadow_lift = veil_tint * (veil_strength * 0.58 + veil_strength * veil_strength * 0.36);
+        perc = mix(compressed, max(compressed, veil_tint * 0.94), veil_strength * 0.66)
+            + shadow_lift * (vec3<f32>(1.0) - compressed * 0.65);
+    }
+
+    // Layer B: Dense hot white core + 6-ray starburst + horizontal lens streak + micro R/B chromatic fringe.
+    if (core_drive > 0.001) {
+        let burst_energy = (core_hot * 1.10 + core_halo * 0.36 + starburst * 0.62 + lens_streak * 0.24)
+            * core_drive
+            * vm_scale;
+        perc += core_tint * burst_energy + chroma_fringe * (core_drive * 0.45 * vm_scale);
+    }
+
+    // Layer C: Retinal afterimage — soft dark-violet/magenta complementary spot while recovering.
+    if (afterimage > 0.001) {
+        let ai = clamp(afterimage, 0.0, 1.0);
+        let after_rad = max(beam_radius * 1.35, 0.14);
+        let r_ai = r_veil / after_rad;
+        let spot_core = exp(-min(r_ai * r_ai * 1.35, 20.0));
+        let spot_outer = exp(-min(r_ai * 1.15, 20.0)) * 0.32;
+        let spot_w = clamp((spot_core + spot_outer) * ai * 0.52 * vm_scale, 0.0, 0.58);
+        let retinal_violet = vec3<f32>(0.14, 0.06, 0.20);
+        perc = mix(perc, min(perc * 0.55 + retinal_violet * 0.55, retinal_violet + perc * 0.30), spot_w);
+    }
+
+    let dither_w = clamp(veil_drive + core_drive + afterimage * 0.5, 0.0, 1.0);
+    perc = clamp(perc + vec3<f32>(dither * dither_w), vec3<f32>(0.0), vec3<f32>(1.0));
+    return perc * perc;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u.optics_flags.z), i32(u.optics_flags.w));
@@ -627,6 +776,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     color += atmos_add;
 
     // 4. Optics: FLIR (White-Hot / Black-Hot) or P43 NVG (encode perceptual -> linear for sRGB ViewTarget).
+    var nvg_mask = 1.0;
     if (optics == 1u || optics == 2u) {
         let flir_lin = max(color, vec3<f32>(0.0));
         let luma = dot(flir_lin / (vec3<f32>(1.0) + flir_lin), vec3<f32>(0.299, 0.587, 0.114));
@@ -660,6 +810,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let g = clamp(amp + grain, 0.0, 1.0);
         let rad = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.55, 1.0));
         let tube = 1.0 - smoothstep(0.70, 1.02, rad);
+        nvg_mask = tube;
         let perc = clamp(vec3<f32>(g * 0.16, g * 0.98, g * 0.34) * tube, vec3<f32>(0.0), vec3<f32>(1.0));
         color = pow(perc, vec3<f32>(2.2));
     }
@@ -828,6 +979,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color = mix(color, max(color, wash), flash * 0.36) + wash * (flash * flash * 0.24);
             color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
         }
+    }
+    if (!strategic_map && u.feed.x < 0.5) {
+        let glare_aspect = f32(dims.x) / max(1.0, f32(dims.y));
+        let is_viewmodel = raw_scene_a >= 2.0;
+        color = apply_flashlight_glare(
+            color,
+            in.uv,
+            glare_aspect,
+            is_viewmodel,
+            optics,
+            nvg_mask,
+        );
     }
     // Java medical colors and falloff operate in display space. Keep the
     // capillary pattern independent of lens filtering and camera motion.

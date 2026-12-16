@@ -872,6 +872,26 @@ pub const NPC_AI_FLAG_RELOADING: u8 = 1 << 4;
 pub const NPC_AI_FLAG_LIMPING: u8 = 1 << 5;
 /// Distinguishes a medical downed state from an ordinary recoverable fall.
 pub const NPC_AI_FLAG_DOWNED: u8 = 1 << 6;
+/// Tactical weapon flashlight active on this NPC (drives 3P spotlight & Tarkov glare).
+pub const NPC_AI_FLAG_FLASHLIGHT: u8 = 1 << 7;
+
+/// Extended AI action/peek bits serialized in `0x45` (`RagdollNpcBatch`).
+pub const NPC_AI_EXT_HEALING: u8 = 1 << 0;
+pub const NPC_AI_EXT_THROWING_GRENADE: u8 = 1 << 1;
+pub const NPC_AI_EXT_PEEK_LEFT: u8 = 1 << 2;
+pub const NPC_AI_EXT_PEEK_RIGHT: u8 = 1 << 3;
+pub const NPC_AI_EXT_MED_SHIFT: u8 = 4;
+pub const NPC_AI_EXT_MED_MASK: u8 = 0b11 << 4;
+pub const NPC_AI_EXT_MED_BANDAGE: u8 = 0;
+pub const NPC_AI_EXT_MED_TOURNIQUET: u8 = 1;
+pub const NPC_AI_EXT_MED_PAINKILLER: u8 = 2;
+pub const NPC_AI_EXT_THROW_SMOKE: u8 = 1 << 4;
+
+pub const NPC_SKIN_VISUAL_DEFAULT: u8 = 0;
+pub const NPC_SKIN_VISUAL_RU_RATNIK: u8 = 1;
+pub const NPC_SKIN_VISUAL_NATO_PMC: u8 = 2;
+pub const NPC_SKIN_VISUAL_BANDIT: u8 = 3;
+pub const MAX_NPC_SKIN_VISUAL: u8 = NPC_SKIN_VISUAL_BANDIT;
 
 /// Stable across follow-up impulses and Downed -> Dead. Age saturates at u16::MAX.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -898,6 +918,8 @@ pub struct RagdollNpcEntry {
     pub vest_visual_id: u8,
     pub weapon_visual_id: u8,
     pub ai_flags: u8,
+    pub ai_ext_flags: u8,
+    pub skin_visual_id: u8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2093,7 +2115,15 @@ pub const VOCAL_PAIN_BURN: u8 = 3;
 pub const VOCAL_PAIN_STOMACH_NAUSEA: u8 = 4;
 pub const VOCAL_EXERTION_BREATH: u8 = 5;
 pub const VOCAL_JUMP_EFFORT: u8 = 6;
-pub const MAX_VOCAL_KIND: u8 = VOCAL_JUMP_EFFORT;
+pub const VOCAL_COMBAT_CONTACT: u8 = 7;
+pub const VOCAL_COMBAT_RELOADING: u8 = 8;
+pub const VOCAL_COMBAT_GRENADE_OUT: u8 = 9;
+pub const VOCAL_COMBAT_SMOKE_OUT: u8 = 10;
+pub const VOCAL_COMBAT_FLANKING: u8 = 11;
+pub const VOCAL_COMBAT_SUPPRESSING: u8 = 12;
+pub const VOCAL_COMBAT_MAN_DOWN: u8 = 13;
+pub const VOCAL_COMBAT_HEALING: u8 = 14;
+pub const MAX_VOCAL_KIND: u8 = VOCAL_COMBAT_HEALING;
 
 /// 3D spatialized Russian pain/exertion vocal event broadcast within 18 m (`0x3A`).
 #[derive(Debug, Clone, Copy, PartialEq)]

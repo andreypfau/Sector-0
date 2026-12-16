@@ -492,6 +492,8 @@ fn roundtrips_every_server_message_variant() {
                     vest_visual_id: 0,
                     weapon_visual_id: 1,
                     ai_flags: NPC_AI_FLAG_AIMING,
+                    ai_ext_flags: 0,
+                    skin_visual_id: 0,
                 },
                 RagdollNpcEntry {
                     fall: None,
@@ -509,6 +511,8 @@ fn roundtrips_every_server_message_variant() {
                     vest_visual_id: 1,
                     weapon_visual_id: 2,
                     ai_flags: NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_FIRING,
+                    ai_ext_flags: 0,
+                    skin_visual_id: 0,
                 },
                 RagdollNpcEntry {
                     fall: None,
@@ -526,6 +530,8 @@ fn roundtrips_every_server_message_variant() {
                     vest_visual_id: 2,
                     weapon_visual_id: 0,
                     ai_flags: 0,
+                    ai_ext_flags: 0,
+                    skin_visual_id: 0,
                 },
             ],
         }),
@@ -794,6 +800,8 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
             vest_visual_id: 1,
             weapon_visual_id: 1,
             ai_flags: NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_AIMING,
+            ai_ext_flags: 0,
+            skin_visual_id: 0,
         }],
     }))
     .unwrap();
@@ -825,11 +833,22 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     extended.extend([0, 7, 0x12, 0x34, 3]);
     let restored = decode_server(&extended).unwrap();
     assert_eq!(encode_server(&restored).unwrap(), extended);
-    for (i, v) in [(77, 0), (80, 4)] {
+    for (i, v) in [(77, 0), (80, 12)] {
         let mut bad = extended.clone();
         bad[i] = v;
         assert!(decode_server(&bad).is_err());
     }
+    let mut ext_v45 = extended.clone();
+    ext_v45[2] = 0x45;
+    ext_v45.extend([
+        NPC_AI_EXT_HEALING | (NPC_AI_EXT_MED_TOURNIQUET << NPC_AI_EXT_MED_SHIFT),
+        NPC_SKIN_VISUAL_NATO_PMC,
+    ]);
+    let restored_v45 = decode_server(&ext_v45).unwrap();
+    assert_eq!(encode_server(&restored_v45).unwrap(), ext_v45);
+    let mut bad_skin = ext_v45.clone();
+    *bad_skin.last_mut().unwrap() = MAX_NPC_SKIN_VISUAL + 1;
+    assert!(decode_server(&bad_skin).is_err());
 
     // Server VehicleHitDecal(0x0F): version=2, disc=0x0F, vid=9, bone="tu", pos=[1,2,-3], norm=[0,0,-1], cal=120.0, kind=Ricochet(1), local_dir=[0.5,0,-0.866], shell_style=0
     let decal_bytes = encode_server(&ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
@@ -911,6 +930,8 @@ fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
         vest_visual_id: 0,
         weapon_visual_id: 0,
         ai_flags: 0,
+        ai_ext_flags: 0,
+        skin_visual_id: 0,
     };
 
     // Every NpcPosture discriminant 0..=6 roundtrips cleanly

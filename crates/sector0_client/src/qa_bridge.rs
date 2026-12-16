@@ -59,6 +59,7 @@ use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_messag
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::decal_pass::Sector0DecalStore;
+use crate::render::flashlight_glare::FlashlightGlareState;
 use crate::render::light_cluster::{DynamicLightInput, MAX_DYNAMIC_LIGHTS, Sector0DynamicLights};
 use crate::render::vfx_pass::Sector0VfxPool;
 use crate::tactical::artillery::{ArtilleryMapState, sample_qa_artillery_preview};
@@ -230,6 +231,20 @@ enum QaCommand {
         count: usize,
         #[serde(default = "default_light_radius")]
         radius: f32,
+    },
+    SpawnTestSpotlight {
+        pos: [f64; 3],
+        dir: [f32; 3],
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        intensity: Option<f32>,
+        #[serde(default)]
+        outer_deg: Option<f32>,
+        #[serde(default)]
+        inner_deg: Option<f32>,
+        #[serde(default)]
+        clear: Option<bool>,
     },
     ClearTestLights,
     TriggerBlast {
@@ -560,6 +575,18 @@ struct QaHotbarSlotSummary {
 }
 
 #[derive(Serialize)]
+struct QaFlashlightGlareReport {
+    shock_blind_01: f32,
+    adapted_glare_01: f32,
+    afterimage_01: f32,
+    pupil_dilation_01: f32,
+    adaptation_01: f32,
+    total_irradiance: f32,
+    los_clear: bool,
+    tint_mode: f32,
+}
+
+#[derive(Serialize)]
 struct QaStateResponse {
     ok: bool,
     connected: bool,
@@ -675,6 +702,7 @@ struct QaStateResponse {
     medical_total_hp: Option<f32>,
     xray_active: bool,
     flashlight_active: bool,
+    flashlight_glare: Option<QaFlashlightGlareReport>,
     uav_count: usize,
     bench_battery: Option<String>,
     uav_owners: Vec<(u32, u32, String)>,
@@ -927,6 +955,7 @@ struct QaRenderParams<'w> {
     clocks: Option<Res<'w, mcrs_minecraft_environment::WorldClocks>>,
     render_cfg: ResMut<'w, Sector0RenderConfig>,
     lights: ResMut<'w, Sector0DynamicLights>,
+    flashlight_glare: Option<Res<'w, FlashlightGlareState>>,
     decals: ResMut<'w, Sector0DecalStore>,
     vfx: ResMut<'w, Sector0VfxPool>,
     weather: Res<'w, weather::WeatherProbe>,
@@ -1387,6 +1416,18 @@ fn process_qa_requests(
                         .map(|d| d.zones.iter().map(|z| z.hp.max(0.0)).sum::<f32>()),
                     xray_active: world_state.latest_xray_hit.is_some(),
                     flashlight_active: lights.infantry_flashlight.is_some(),
+                    flashlight_glare: render.flashlight_glare.as_deref().map(|g| {
+                        QaFlashlightGlareReport {
+                            shock_blind_01: g.shock_blind_01,
+                            adapted_glare_01: g.adapted_glare_01,
+                            afterimage_01: g.afterimage_01,
+                            pupil_dilation_01: g.pupil_dilation_01,
+                            adaptation_01: g.adaptation_01,
+                            total_irradiance: g.total_irradiance,
+                            los_clear: g.los_clear,
+                            tint_mode: g.tint_mode,
+                        }
+                    }),
                     uav_count: world_state.uavs.len(),
                     bench_battery: world_state.bench_snapshot.as_ref().map(|s| {
                         if s.battery_installed {
@@ -1627,6 +1668,69 @@ fn process_qa_requests(
                         r#"{{"ok":true,"total_test_lights":{}}}"#,
                         lights.test_lights.len()
                     )
+                }
+            }
+            QaCommand::SpawnTestSpotlight {
+                pos,
+                dir,
+                radius,
+                intensity,
+                outer_deg,
+                inner_deg,
+                clear,
+            } => {
+                let floats_ok = pos.iter().all(|v| v.is_finite())
+                    && dir.iter().all(|v| v.is_finite())
+                    && radius.is_none_or(f32::is_finite)
+                    && intensity.is_none_or(f32::is_finite)
+                    && outer_deg.is_none_or(f32::is_finite)
+                    && inner_deg.is_none_or(f32::is_finite);
+                if !floats_ok {
+                    qa_err("non-finite spotlight parameters")
+                } else {
+                    if clear == Some(true) {
+                        lights.test_lights.clear();
+                    }
+                    let raw_intensity = intensity.unwrap_or(2.6);
+                    if raw_intensity <= 0.0 {
+                        lights.test_lights.clear();
+                        format!(
+                            r#"{{"ok":true,"total_test_lights":{}}}"#,
+                            lights.test_lights.len()
+                        )
+                    } else {
+                        let d = glam::Vec3::from_array(dir).normalize_or_zero();
+                        if d.length_squared() < 0.25 {
+                            qa_err("zero spotlight direction")
+                        } else if lights.test_lights.len() >= MAX_DYNAMIC_LIGHTS {
+                            qa_err("dynamic light limit reached")
+                        } else {
+                            let r = radius.unwrap_or(28.0).clamp(2.0, 90.0);
+                            let inten = raw_intensity.clamp(0.01, 64.0);
+                            let outer_d = outer_deg.unwrap_or(26.0).clamp(2.0, 85.0);
+                            let inner_d = inner_deg
+                                .unwrap_or((outer_d * 0.54).min(14.0))
+                                .clamp(1.0, outer_d);
+                            lights.test_lights.push(DynamicLightInput {
+                                pos_world: pos,
+                                radius: r,
+                                dir: [d.x, d.y, d.z],
+                                cos_outer: outer_d.to_radians().cos(),
+                                cos_inner: inner_d.to_radians().cos(),
+                                color_hdr: [0.933, 0.961, 1.0],
+                                intensity: inten,
+                                volumetric_strength: 0.45,
+                                cast_shadow: true,
+                                exclude_caster_id: crate::render::shadow_pass::NO_EXCLUDED_CASTER,
+                                ttl_sec: None,
+                                initial_ttl: 0.0,
+                            });
+                            format!(
+                                r#"{{"ok":true,"total_test_lights":{}}}"#,
+                                lights.test_lights.len()
+                            )
+                        }
+                    }
                 }
             }
             QaCommand::ClearTestLights => {
@@ -3215,6 +3319,8 @@ mod tests {
             r#"{"op":"set_optics","optics":"flir_whot"}"#,
             r#"{"op":"force_headlights","enabled":true}"#,
             r#"{"op":"spawn_test_lights","pos":[0.0,-59.0,8.0],"count":48}"#,
+            r#"{"op":"spawn_test_spotlight","pos":[0.0,-58.5,10.0],"dir":[0.0,0.0,-1.0]}"#,
+            r#"{"op":"spawn_test_spotlight","pos":[0.0,-58.5,10.0],"dir":[0.0,0.0,-1.0],"radius":28.0,"intensity":2.6,"outer_deg":26.0,"inner_deg":14.0,"clear":true}"#,
             r#"{"op":"trigger_blast","pos":[0.0,-60.0,6.0],"radius":5.0}"#,
             r#"{"op":"set_status_fx","concussion":0.5,"medical_desat":0.3,"uav_signal":0.2}"#,
         ];

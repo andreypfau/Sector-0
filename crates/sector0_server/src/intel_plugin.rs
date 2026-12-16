@@ -13,6 +13,8 @@ use crate::add_dimension_scoped_plugin;
 pub const TEAM_NEUTRAL: u8 = 0;
 pub const TEAM_FRIENDLY: u8 = 1;
 pub const TEAM_ENEMY: u8 = 2;
+pub const TEAM_BANDIT: u8 = 3;
+pub const TEAM_PMC: u8 = 4;
 
 pub const UNIT_KIND_MBT: u8 = 0;
 pub const UNIT_KIND_SPG: u8 = 1;

@@ -96,13 +96,16 @@ use crate::ballistics_plugin::{
 };
 use crate::destruct_plugin::{ExplosionRequest, SectorRestoreJournalRes, TickBrokenBlocks};
 use crate::equipment_items::{EquipmentRequestSource, replace_slot_stack};
+use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
     PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
     apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage, is_invulnerable_gamemode,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
-use crate::npc_plugin::{RagdollNpc, angle_of_xz};
+use crate::npc_plugin::{
+    AiAcousticBus, AiSoundEvent, AiSoundKind, BulletWhizSegment, RagdollNpc, angle_of_xz,
+};
 use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs_detailed};
 use crate::vehicle_plugin::{
     NextIds, Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones,
@@ -2252,6 +2255,7 @@ pub(crate) fn process_weapon_client_packets(
     mut commands: Commands,
     mut packets: MessageWriter<OutboundPlayerPacket>,
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
+    mut acoustic_bus: Option<ResMut<AiAcousticBus>>,
 ) {
     let catalog = registry.catalog();
     let view = dimension.as_deref().and_then(|dim| world.get(*dim));
@@ -2303,6 +2307,7 @@ pub(crate) fn process_weapon_client_packets(
                     &peer_positions,
                     &mut commands,
                     &mut packets,
+                    acoustic_bus.as_deref_mut(),
                 );
             }
             ClientMessage::WeaponActionRequest(req) => {
@@ -2320,6 +2325,7 @@ pub(crate) fn process_weapon_client_packets(
                     &peer_positions,
                     &mut commands,
                     &mut packets,
+                    acoustic_bus.as_deref_mut(),
                 );
             }
             ClientMessage::WeaponAttachSwapRequest(req) => {
@@ -2551,6 +2557,7 @@ fn handle_weapon_fire_request(
     peer_positions: &[(PlayerSession, DVec3)],
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
+    acoustic_bus: Option<&mut AiAcousticBus>,
 ) {
     let Ok((_, _, gm, tf, _, med, posture, occ, slots, selected, mut runtime, stance)) =
         players.get_mut(sender_entity)
@@ -2851,6 +2858,26 @@ fn handle_weapon_fire_request(
         peer_positions,
         &shot_msg,
     );
+    if let Some(bus) = acoustic_bus {
+        let is_rifle = weapon_class != WeaponClass::Pistol;
+        let base_range_m = if stats.suppressed {
+            18.0
+        } else if is_rifle {
+            75.0
+        } else {
+            48.0
+        };
+        bus.push_sound(AiSoundEvent {
+            pos: safe_muzzle,
+            kind: AiSoundKind::Gunshot {
+                suppressed: stats.suppressed,
+                is_rifle,
+            },
+            source_team_id: Some(TEAM_FRIENDLY),
+            source_entity: Some(sender_entity),
+            base_range_m,
+        });
+    }
 
     send_sector0_to_player(
         packets,
@@ -2893,6 +2920,7 @@ fn handle_weapon_action_request(
     peer_positions: &[(PlayerSession, DVec3)],
     commands: &mut Commands,
     packets: &mut MessageWriter<OutboundPlayerPacket>,
+    acoustic_bus: Option<&mut AiAcousticBus>,
 ) {
     let Ok((_, _, gm, tf, _, med, posture, occ, slots, selected, mut runtime, _)) =
         players.get_mut(sender_entity)
@@ -3030,6 +3058,15 @@ fn handle_weapon_action_request(
                     creative_infinite,
                 });
                 runtime.start_body_action(stage.body_action_kind(), stage_s);
+                if let Some(bus) = acoustic_bus {
+                    bus.push_sound(AiSoundEvent {
+                        pos: actor_pos,
+                        kind: AiSoundKind::Reload,
+                        source_team_id: Some(TEAM_FRIENDLY),
+                        source_entity: Some(sender_entity),
+                        base_range_m: 12.0,
+                    });
+                }
                 send_sector0_to_player(
                     packets,
                     sender_session,
@@ -3134,6 +3171,15 @@ fn handle_weapon_action_request(
                 },
                 remaining_s,
             );
+            if let Some(bus) = acoustic_bus {
+                bus.push_sound(AiSoundEvent {
+                    pos: actor_pos,
+                    kind: AiSoundKind::Reload,
+                    source_team_id: Some(TEAM_FRIENDLY),
+                    source_entity: Some(sender_entity),
+                    base_range_m: 12.0,
+                });
+            }
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -6283,6 +6329,7 @@ pub(crate) fn step_small_arms_bullets(
     mut med_damage: MessageWriter<PlayerMedicalDamageEvent>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
     mut smoke_ripples: Option<ResMut<crate::net_bridge::environment::PendingSmokeRipples>>,
+    mut acoustic_bus: Option<ResMut<AiAcousticBus>>,
     mut commands: Commands,
 ) {
     if bullets.is_empty() {
@@ -6356,6 +6403,7 @@ pub(crate) fn step_small_arms_bullets(
         let pre_step_speed = bullet.state.current_speed_mps();
         let (mut seg_start, mut seg_end) = bullet.state.step(FIXED_TICK_DT_S);
         let tick_origin = seg_start;
+        let mut whiz_end = seg_end;
         let mut remaining_dt = FIXED_TICK_DT_S;
         let mut solid_substeps = 0usize;
         let mut foliage_passes = 0usize;
@@ -7287,6 +7335,7 @@ pub(crate) fn step_small_arms_bullets(
                             &peer_positions,
                             &msg,
                         );
+                        whiz_end = vhit.pos;
                         break;
                     }
                     MaterialImpactOutcome::Penetrated {
@@ -7363,6 +7412,21 @@ pub(crate) fn step_small_arms_bullets(
 
         if let Some(ripples) = smoke_ripples.as_deref_mut() {
             ripples.push_streak(tick_origin, bullet.state.proj.pos);
+        }
+        if let Some(bus) = acoustic_bus.as_deref_mut() {
+            let end_pos = if bullet.state.proj.alive {
+                bullet.state.proj.pos
+            } else {
+                whiz_end
+            };
+            let shooter_team_id = npc_src.map_or(TEAM_FRIENDLY, |src| src.team_id);
+            let shooter_entity = Some(npc_src.map_or(bullet.shooter, |src| src.npc_entity));
+            bus.push_bullet_segment(BulletWhizSegment {
+                start: tick_origin,
+                end: end_pos,
+                shooter_team_id,
+                shooter_entity,
+            });
         }
         if !bullet.state.proj.alive || bullet.age_s >= bullet.max_age_s {
             commands.entity(bullet_entity).despawn();

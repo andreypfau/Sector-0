@@ -28,7 +28,8 @@ use sector0_data::uav::{OrdnanceKind, OrdnanceSpec, parse_ordnance_spec};
 use sector0_data::vehicle::VehicleSpec;
 use sector0_medical::LifeState;
 use sector0_protocol::messages::{
-    BLAST_SOURCE_GRENADE_BLAST, ClientMessage, GrenadeEventMsg, ServerMessage, ThrowGrenadeMsg,
+    BLAST_SOURCE_GRENADE_BLAST, ClientMessage, GrenadeEventMsg, ServerMessage, SmokeCloudMsg,
+    ThrowGrenadeMsg,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -44,8 +45,10 @@ use crate::equipment_items::{
 use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::medical_plugin::PlayerMedical;
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
+use crate::npc_plugin::{AiAcousticBus, AiSoundEvent, AiSoundKind};
 use crate::vehicle_plugin::{
-    NextIds, Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones,
+    NextIds, SmokeCloudEntry, SmokeClouds, Vehicle, VehicleCatalog, VehicleOccupant,
+    compute_vehicle_bones,
 };
 
 pub const GRENADE_ACTION_START_PIN_PULL: u8 = 0;
@@ -71,7 +74,13 @@ pub const GRENADE_FRICTION_MEDIUM: f32 = 0.42;
 pub const GRENADE_FRICTION_SOFT: f32 = 0.62;
 
 const FIXED_TICK_DT_S: f32 = 0.05;
-const GRENADE_GRAVITY_MPS2: f32 = 9.81;
+pub const GRENADE_GRAVITY_MPS2: f32 = 9.81;
+pub const ITEM_ID_RDG2_SMOKE_GRENADE: &str = "rdg2_smoke_grenade";
+pub const SMOKE_GRENADE_FUZE_S: f32 = 2.2;
+pub const SMOKE_GRENADE_CLOUD_RADIUS_M: f32 = 6.5;
+pub const SMOKE_GRENADE_CLOUD_DURATION_S: f32 = 18.0;
+pub const SMOKE_GRENADE_BLOCKS_THERMAL: bool = true;
+const GRENADE_BOUNCE_ACOUSTIC_RANGE_M: f32 = 14.0;
 const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 0.85;
 const GRENADE_EYE_TOLERANCE_M: f64 = 2.5;
 const GRENADE_HIGH_THROW_LOFT_RAD: f32 = 5.0_f32.to_radians();
@@ -83,6 +92,23 @@ const M67_SPEC_FALLBACK: &str =
     include_str!("../../../assets/ordnance/m67_frag_grenade/m67_frag_grenade.ordnance.json");
 const F1_SPEC_FALLBACK: &str =
     include_str!("../../../assets/ordnance/f1_frag_grenade/f1_frag_grenade.ordnance.json");
+const RDG2_SMOKE_SPEC_FALLBACK: &str = r#"{
+  "id": "rdg2_smoke_grenade",
+  "display_name": "RDG-2B Smoke Grenade",
+  "kind": "frag_grenade",
+  "is_smoke": true,
+  "caliber_mm": 56.0,
+  "explosive_mass_kg": 0.0,
+  "blast_energy_frac": 0.0,
+  "blast_power": 0.0,
+  "blast_radius_m": 0.0,
+  "fuze_time_s": 2.2,
+  "throw_speed_high_mps": 18.0,
+  "throw_speed_underhand_mps": 9.2,
+  "drag_coeff": 0.0052,
+  "mass_kg": 0.50,
+  "max_drops_per_sortie": 1
+}"#;
 
 #[derive(Resource, Clone, Debug)]
 pub struct OrdnanceCatalog {
@@ -111,10 +137,18 @@ impl OrdnanceCatalog {
                 let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let spec_path = path.join(format!("{dir_name}.ordnance.json"));
-                if !spec_path.is_file() {
-                    continue;
-                }
+                let spec_path = {
+                    let named = path.join(format!("{dir_name}.ordnance.json"));
+                    if named.is_file() {
+                        named
+                    } else {
+                        let generic = path.join("ordnance.json");
+                        if !generic.is_file() {
+                            continue;
+                        }
+                        generic
+                    }
+                };
                 if let Ok(raw) = std::fs::read_to_string(&spec_path)
                     && let Ok(spec) = parse_ordnance_spec(&raw)
                 {
@@ -123,7 +157,11 @@ impl OrdnanceCatalog {
             }
         }
 
-        for fallback in [M67_SPEC_FALLBACK, F1_SPEC_FALLBACK] {
+        for fallback in [
+            M67_SPEC_FALLBACK,
+            F1_SPEC_FALLBACK,
+            RDG2_SMOKE_SPEC_FALLBACK,
+        ] {
             if let Ok(spec) = parse_ordnance_spec(fallback) {
                 entries.entry(spec.id.clone()).or_insert(spec);
             }
@@ -164,7 +202,7 @@ pub struct HeldGrenadeState {
 #[derive(Resource, Default, Debug)]
 pub struct PlayerGrenadeHands(pub HashMap<Entity, HeldGrenadeState>);
 
-/// Active in-flight or resting live frag grenade stepped at 20 Hz.
+/// Active in-flight or resting live frag or smoke grenade stepped at 20 Hz.
 #[derive(Debug, Clone)]
 pub struct ActiveGrenade {
     pub id: u32,
@@ -172,6 +210,7 @@ pub struct ActiveGrenade {
     pub thrower_net_id: u32,
     pub team_id: u8,
     pub grenade_id: String,
+    pub is_smoke: bool,
     pub pos: DVec3,
     pub vel: Vec3,
     pub remaining_fuze_s: f32,
@@ -241,6 +280,25 @@ struct GrenadePacketContext<'w, 's> {
     counts: Query<'w, 's, &'static Count>,
     next_ids: ResMut<'w, NextIds>,
     packets: MessageWriter<'w, OutboundPlayerPacket>,
+}
+
+fn is_smoke_grenade_id(id: &str) -> bool {
+    id == ITEM_ID_RDG2_SMOKE_GRENADE || id.contains("smoke")
+}
+
+fn normalize_npc_grenade_id(raw: &str, is_smoke: bool) -> String {
+    if is_smoke {
+        match raw {
+            "" | "smoke" | "rdg2" | "rdg2_smoke" => ITEM_ID_RDG2_SMOKE_GRENADE.to_owned(),
+            other => other.to_owned(),
+        }
+    } else {
+        match raw {
+            "" | "f1" | "f1_grenade" => ITEM_ID_F1_FRAG_GRENADE.to_owned(),
+            "m67" | "m67_grenade" => ITEM_ID_M67_FRAG_GRENADE.to_owned(),
+            other => other.to_owned(),
+        }
+    }
 }
 
 fn canonical_grenade_id(raw: &str) -> Option<&'static str> {
@@ -644,6 +702,7 @@ fn handle_throw_grenade_packet(
                 thrower_net_id: net_id,
                 team_id: TEAM_FRIENDLY,
                 grenade_id: canonical.to_owned(),
+                is_smoke: spec.is_smoke,
                 pos: eye,
                 vel,
                 remaining_fuze_s,
@@ -705,6 +764,7 @@ fn spawn_dropped_cooked_grenade(
         thrower_net_id: held.thrower_net_id,
         team_id: held.team_id,
         grenade_id: held.grenade_id.clone(),
+        is_smoke: is_smoke_grenade_id(&held.grenade_id),
         pos: drop_pos,
         vel: drop_vel,
         remaining_fuze_s: remaining_fuze_s.max(0.0),
@@ -724,6 +784,143 @@ fn spawn_dropped_cooked_grenade(
         drop_vel,
         Vec3::Y,
         remaining_fuze_s.max(0.0),
+    );
+}
+
+/// Spawns a live frag or smoke grenade thrown by an NPC, tagging `thrower_net_id` with bit 31
+/// (`0x8000_0000 | npc_id`) so client audio/FX never confuse an NPC throw with the local player.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_npc_grenade(
+    active: &mut ActiveGrenades,
+    ordnance: Option<&OrdnanceCatalog>,
+    next_ids: &mut NextIds,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    thrower_entity: Option<Entity>,
+    npc_id: u32,
+    team_id: u8,
+    grenade_id: &str,
+    is_smoke: bool,
+    origin: DVec3,
+    vel: DVec3,
+) -> Option<u32> {
+    if !origin.is_finite() || !vel.is_finite() || vel.length_squared() <= 1e-6 {
+        return None;
+    }
+    let canonical_id = normalize_npc_grenade_id(grenade_id, is_smoke);
+    let spec = ordnance.and_then(|cat| cat.get(&canonical_id));
+    let effective_is_smoke =
+        is_smoke || spec.is_some_and(|s| s.is_smoke) || is_smoke_grenade_id(&canonical_id);
+    let remaining_fuze_s = if effective_is_smoke {
+        spec.map_or(SMOKE_GRENADE_FUZE_S, grenade_fuze_s)
+    } else {
+        spec.map_or(3.8, grenade_fuze_s)
+    };
+    let thrower_net_id = crate::npc_plugin::utility_actions::tagged_npc_net_id(npc_id);
+    let grenade_entity_id = next_ids.alloc_projectile();
+    let vel_f32 = vel.as_vec3();
+    let dir = vel_f32.normalize_or(Vec3::Y);
+
+    active.0.push(ActiveGrenade {
+        id: grenade_entity_id,
+        thrower_entity,
+        thrower_net_id,
+        team_id,
+        grenade_id: canonical_id.clone(),
+        is_smoke: effective_is_smoke,
+        pos: origin,
+        vel: vel_f32,
+        remaining_fuze_s,
+        last_surface_normal: Vec3::Y,
+        resting: false,
+        in_water: false,
+        bounce_count: 0,
+    });
+    emit_grenade_event(
+        packets,
+        sessions,
+        grenade_entity_id,
+        thrower_net_id,
+        &canonical_id,
+        GRENADE_EVENT_SPAWN_THROWN,
+        origin,
+        vel_f32,
+        dir,
+        remaining_fuze_s,
+    );
+    Some(grenade_entity_id)
+}
+
+fn build_smoke_grenade_cloud(
+    next_ids: &mut NextIds,
+    pos: DVec3,
+) -> Option<(SmokeCloudEntry, SmokeCloudMsg)> {
+    if !pos.is_finite() {
+        return None;
+    }
+    let cloud_id = next_ids.alloc_smoke();
+    let velocity = Vec3::new(0.0, 0.35, 0.0);
+    let msg = SmokeCloudMsg {
+        cloud_id,
+        vehicle_id: 0,
+        center: pos.to_array(),
+        velocity: velocity.to_array(),
+        radius_m: SMOKE_GRENADE_CLOUD_RADIUS_M,
+        duration_s: SMOKE_GRENADE_CLOUD_DURATION_S,
+        blocks_thermal: SMOKE_GRENADE_BLOCKS_THERMAL,
+    };
+    let entry = SmokeCloudEntry {
+        cloud_id,
+        vehicle_id: 0,
+        center: pos,
+        velocity,
+        radius_m: msg.radius_m,
+        remaining_s: msg.duration_s,
+        blocks_thermal: msg.blocks_thermal,
+    };
+    Some((entry, msg))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trigger_smoke_grenade(
+    id: u32,
+    thrower_net_id: u32,
+    grenade_id: &str,
+    pos: DVec3,
+    surface_normal: Vec3,
+    sessions: &[PlayerSession],
+    next_ids: &mut NextIds,
+    smoke_clouds: Option<&mut SmokeClouds>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+) {
+    let norm = if surface_normal.is_finite() && surface_normal.length_squared() > 1e-8 {
+        surface_normal.normalize()
+    } else {
+        Vec3::Y
+    };
+    // Smoke grenades emit DESPAWN (5), NEVER DETONATE (4), so clients do not render a fiery blast.
+    emit_grenade_event(
+        packets,
+        sessions,
+        id,
+        thrower_net_id,
+        grenade_id,
+        GRENADE_EVENT_DESPAWN,
+        pos,
+        Vec3::ZERO,
+        norm,
+        0.0,
+    );
+    let Some((entry, msg)) = build_smoke_grenade_cloud(next_ids, pos) else {
+        return;
+    };
+    if let Some(clouds) = smoke_clouds {
+        clouds.0.push(entry);
+    }
+    broadcast_sector0(
+        packets,
+        sessions.iter().copied(),
+        &ServerMessage::SmokeCloud(msg),
     );
 }
 
@@ -841,6 +1038,8 @@ fn step_grenades(
     players: StepGrenadePlayerQuery<'_, '_>,
     custom_data: Query<&CustomData>,
     mut sim: GrenadeSimContext<'_, '_>,
+    mut smoke_clouds: Option<ResMut<SmokeClouds>>,
+    mut acoustic_bus: Option<ResMut<AiAcousticBus>>,
 ) {
     let dt = FIXED_TICK_DT_S;
     let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, ..)| o.0).collect();
@@ -907,7 +1106,21 @@ fn step_grenades(
                 }
                 let next_fuze = remaining_fuze_s - dt;
                 if next_fuze <= FUZE_DETONATE_EPS_S {
-                    if let Some(spec) = sim.ordnance.get(&held.grenade_id) {
+                    let spec = sim.ordnance.get(&held.grenade_id);
+                    if spec.is_some_and(|s| s.is_smoke) || is_smoke_grenade_id(&held.grenade_id) {
+                        let gid = sim.next_ids.alloc_projectile();
+                        trigger_smoke_grenade(
+                            gid,
+                            held.thrower_net_id,
+                            &held.grenade_id,
+                            live_pos,
+                            Vec3::Y,
+                            &sessions,
+                            &mut sim.next_ids,
+                            smoke_clouds.as_deref_mut(),
+                            &mut sim.packets,
+                        );
+                    } else if let Some(spec) = spec {
                         let gid = sim.next_ids.alloc_projectile();
                         let airborne = is_pos_airborne(
                             live_pos,
@@ -984,6 +1197,7 @@ fn step_grenades(
             &cached_vehicles,
             &sessions,
             &mut sim.packets,
+            acoustic_bus.as_deref_mut(),
         );
         for gpos in shattered_glass {
             if let (Some(dv), Some(j)) = (view.as_ref(), sim.restore_journal.as_deref_mut())
@@ -1003,7 +1217,20 @@ fn step_grenades(
         active.0[idx].remaining_fuze_s -= dt;
         if active.0[idx].remaining_fuze_s <= FUZE_DETONATE_EPS_S {
             let g = active.0.swap_remove(idx);
-            if let Some(spec) = sim.ordnance.get(&g.grenade_id) {
+            let spec = sim.ordnance.get(&g.grenade_id);
+            if g.is_smoke || spec.is_some_and(|s| s.is_smoke) {
+                trigger_smoke_grenade(
+                    g.id,
+                    g.thrower_net_id,
+                    &g.grenade_id,
+                    g.pos,
+                    g.last_surface_normal,
+                    &sessions,
+                    &mut sim.next_ids,
+                    smoke_clouds.as_deref_mut(),
+                    &mut sim.packets,
+                );
+            } else if let Some(spec) = spec {
                 let airborne = is_pos_airborne(
                     g.pos,
                     g.resting,
@@ -1380,6 +1607,18 @@ fn raycast_subvoxel_grenade(
     best
 }
 
+fn emit_grenade_bounce_sound(bus: Option<&mut AiAcousticBus>, g: &ActiveGrenade) {
+    if let Some(bus) = bus {
+        bus.push_sound(AiSoundEvent {
+            pos: g.pos,
+            kind: AiSoundKind::GrenadeBounce,
+            source_team_id: Some(g.team_id),
+            source_entity: g.thrower_entity,
+            base_range_m: GRENADE_BOUNCE_ACOUSTIC_RANGE_M,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_active_grenade_kinematics(
     g: &mut ActiveGrenade,
@@ -1397,6 +1636,7 @@ fn step_active_grenade_kinematics(
     )],
     sessions: &[PlayerSession],
     packets: &mut MessageWriter<OutboundPlayerPacket>,
+    mut acoustic_bus: Option<&mut AiAcousticBus>,
 ) {
     // Check water immersion (strong hydrodynamic drag + sinking buoyancy + entry splash event).
     let water_now = view
@@ -1418,6 +1658,7 @@ fn step_active_grenade_kinematics(
             Vec3::Y,
             g.remaining_fuze_s,
         );
+        emit_grenade_bounce_sound(acoustic_bus.as_deref_mut(), g);
     } else if !water_now {
         g.in_water = false;
     }
@@ -1545,6 +1786,7 @@ fn step_active_grenade_kinematics(
                 hit.normal,
                 g.remaining_fuze_s,
             );
+            emit_grenade_bounce_sound(acoustic_bus.as_deref_mut(), g);
             rem_dt *= (1.0 - frac).max(0.0);
             continue;
         }
@@ -1583,6 +1825,7 @@ fn step_active_grenade_kinematics(
                     hit.normal,
                     g.remaining_fuze_s,
                 );
+                emit_grenade_bounce_sound(acoustic_bus.as_deref_mut(), g);
             }
             if settled_now {
                 break;
@@ -1706,6 +1949,59 @@ mod tests {
         let f1 = cat.get(ITEM_ID_F1_FRAG_GRENADE).expect("F-1 loaded");
         assert_eq!(f1.fuze_time_s, Some(3.8));
         assert_eq!(f1.fragments.as_ref().map(|f| f.ground_count), Some(72));
+        assert!(!f1.is_smoke);
+
+        let smoke = cat
+            .get(ITEM_ID_RDG2_SMOKE_GRENADE)
+            .expect("RDG-2 smoke grenade loaded");
+        assert_eq!(smoke.fuze_time_s, Some(SMOKE_GRENADE_FUZE_S));
+        assert!(smoke.is_smoke);
+    }
+
+    #[test]
+    fn smoke_grenade_cloud_and_bounce_acoustics_match_spec() {
+        let mut ids = NextIds::default();
+        let pos = DVec3::new(12.0, 64.0, -8.0);
+        let (entry, msg) = build_smoke_grenade_cloud(&mut ids, pos).expect("valid cloud");
+        assert!((entry.radius_m - 6.5).abs() < 1e-4);
+        assert!((entry.remaining_s - 18.0).abs() < 1e-4);
+        assert!(entry.blocks_thermal);
+        assert_eq!(msg.cloud_id, entry.cloud_id);
+        assert!(msg.blocks_thermal);
+        assert!((msg.duration_s - 18.0).abs() < 1e-4);
+
+        let mut bus = AiAcousticBus::default();
+        let g = ActiveGrenade {
+            id: 7,
+            thrower_entity: None,
+            thrower_net_id: crate::npc_plugin::utility_actions::tagged_npc_net_id(42),
+            team_id: 2,
+            grenade_id: ITEM_ID_RDG2_SMOKE_GRENADE.to_owned(),
+            is_smoke: true,
+            pos,
+            vel: Vec3::ZERO,
+            remaining_fuze_s: 1.5,
+            last_surface_normal: Vec3::Y,
+            resting: false,
+            in_water: false,
+            bounce_count: 1,
+        };
+        emit_grenade_bounce_sound(Some(&mut bus), &g);
+        assert_eq!(bus.sounds.len(), 1);
+        assert_eq!(bus.sounds[0].kind, AiSoundKind::GrenadeBounce);
+        assert!((bus.sounds[0].base_range_m - 14.0).abs() < 1e-4);
+        assert_eq!(
+            normalize_npc_grenade_id("f1_grenade", false),
+            ITEM_ID_F1_FRAG_GRENADE
+        );
+        assert_eq!(
+            normalize_npc_grenade_id("m67_grenade", false),
+            ITEM_ID_M67_FRAG_GRENADE
+        );
+        assert_eq!(
+            normalize_npc_grenade_id("rdg2_smoke_grenade", true),
+            ITEM_ID_RDG2_SMOKE_GRENADE
+        );
     }
 
     #[test]

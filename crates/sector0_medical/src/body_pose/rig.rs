@@ -79,6 +79,8 @@ pub struct BaseMotion {
     pub airborne: f32,
     pub vy_mps: f32,
     pub landing_01: f32,
+    /// Lateral cover peek lean (`-1.0` left, `+1.0` right).
+    pub lean_lat: f32,
 }
 
 pub fn frame(center: Vec3, rotation: Quat) -> Mat4 {
@@ -90,6 +92,14 @@ pub fn limb(root: Vec3, mid: Vec3, tip: Vec3) -> [Mat4; 3] {
 }
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+fn peek_lean(p: BaseMotion, brace: f32) -> f32 {
+    if p.lean_lat.is_finite() {
+        p.lean_lat.clamp(-1.0, 1.0) * (1.0 - p.prone) * (1.0 - brace)
+    } else {
+        0.0
+    }
 }
 
 /// Analytic law-of-cosines 2-bone IK solver for a joint chain (`shoulder -> elbow -> hand`).
@@ -332,11 +342,17 @@ fn body_pose(p: BaseMotion) -> Frames {
     let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.24 * vault_lat;
     let twist = (0.049 + 0.019 * run) * phase.sin();
     let roll = 0.046 * transfer + 0.055 * stride * prone + 0.36 * vault_lat;
+    let peek = peek_lean(p, brace);
+    let spine_roll = if peek != 0.0 {
+        mix(roll, 0.005 * phase.cos(), travel) - 0.30 * peek
+    } else {
+        mix(roll, 0.005 * phase.cos(), travel)
+    };
     let mut spine = Quat::from_euler(
         EulerRot::YXZ,
         mix(yaw, twist, travel),
         mix(lean, -0.051 - 0.146 * run, travel),
-        mix(roll, 0.005 * phase.cos(), travel),
+        spine_roll,
     );
     let mut pelvis = Vec3::new(
         (0.032 + prone * 0.032) * transfer - 0.08 * vault_lat,
@@ -351,6 +367,9 @@ fn body_pose(p: BaseMotion) -> Frames {
     let crossing = phase.sin().powi(2);
     let elevation = mix(0.731 - 0.029 * crossing, 0.687 + 0.028 * crossing, run);
     pelvis.x = mix(pelvis.x, (0.007 - 0.003 * run) * phase.cos(), travel);
+    if peek != 0.0 {
+        pelvis.x = (pelvis.x + 0.14 * peek).clamp(-0.16, 0.16);
+    }
     pelvis.y = mix(pelvis.y, elevation, travel);
     // Apply weighted landing shock-absorption AFTER locomotion blend so walking/sprinting
     // landings still visibly compress the knees and dip the torso (matching Java ArticulatedPlayerPose).
@@ -459,8 +478,18 @@ fn body_pose(p: BaseMotion) -> Frames {
     // Give both planted boots the same pelvis correction. Cap the dip
     // for stale anchors and leave the torso on its path over a ledge.
     let mut drop = 0_f32;
+    let hip_tilt = if peek != 0.0 {
+        Quat::from_rotation_z(-0.105 * peek)
+    } else {
+        Quat::IDENTITY
+    };
     for (side, _, _, foot) in legs {
-        let hip = pelvis + Vec3::X * (0.125 * side);
+        let hip_off = if peek != 0.0 {
+            hip_tilt * (Vec3::X * (0.125 * side))
+        } else {
+            Vec3::X * (0.125 * side)
+        };
+        let hip = pelvis + hip_off;
         let span = (foot - hip).with_y(0.).length();
         let height = horizontal(EXTENSION - 0.001, span);
         drop = drop.max(hip.y - foot.y - height);
@@ -479,11 +508,17 @@ fn body_pose(p: BaseMotion) -> Frames {
     );
     let head_yaw = p.head_yaw_rel.clamp(-1.15, 1.15);
     let head_pitch = pitch * mix(0.74, 0.36, prone) + 0.22 * prone - 0.12 * fall_w;
-    let head_rot = follow * Quat::from_euler(EulerRot::YXZ, head_yaw, head_pitch, 0.0);
+    let head_roll = if peek != 0.0 { -0.24 * peek } else { 0.0 };
+    let head_rot = follow * Quat::from_euler(EulerRot::YXZ, head_yaw, head_pitch, head_roll);
     // Keep the neck-to-head base solidly seated on the collar in standing, crouch, and prone
     // (no sideways -0.115 or forward -0.245 detachment when crawling).
     let collar = neck + Vec3::new(-0.035 * ads * (1. - prone), 0.035 * prone, -0.025 * prone);
-    let head = collar + (follow * Vec3::Y) * 0.215;
+    let head_up = if peek != 0.0 {
+        follow * Quat::from_rotation_z(head_roll) * Vec3::Y
+    } else {
+        follow * Vec3::Y
+    };
+    let head = collar + head_up * 0.215;
     body[0] = frame(head + head_rot * Vec3::Y * 0.25, head_rot);
     body[1] = frame(head - head_rot * Vec3::Y * 0.25, head_rot);
     body[2] = frame(neck, spine);
@@ -497,6 +532,8 @@ fn body_pose(p: BaseMotion) -> Frames {
     for (side, start, stride, foot) in legs {
         let hip_offset = if p.parkour_kind == 2 && brace > 0.01 {
             Vec3::X.lerp(pelvis_rot * Vec3::X, brace) * (0.125 * side)
+        } else if peek != 0.0 {
+            hip_tilt * (Vec3::X * (0.125 * side))
         } else {
             Vec3::X * (0.125 * side)
         };
@@ -553,6 +590,12 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
     let loose =
         p.moving * (1. - p.prone) * (1. - p.crouch) * (1. - p.ads) * (1. - reach(p)) * (1. - air_arm);
     let run = p.sprint;
+    let brace = if p.climbing {
+        ease(p.progress / 0.18) * ease((1. - p.progress) / 0.24)
+    } else {
+        0.
+    };
+    let peek = peek_lean(p, brace);
     for (i, (side, start)) in [(1., 5), (-1., 8)].into_iter().enumerate() {
         let mut offset = Vec3::X * side * if slim { 0.344 } else { 0.375 };
         let presented = if side > 0. { raise } else { 0. };
@@ -565,6 +608,9 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
             let turn = (0.395 + 0.065 * p.moving * p.phase.sin()) * run * raise;
             offset = Quat::from_rotation_y(turn) * offset;
         }
+        if peek != 0.0 {
+            offset = Quat::from_rotation_z(-0.30 * peek) * offset;
+        }
         let shoulder = neck + offset;
         let reach_z = (p.steps[i].z / 0.30).clamp(-1., 1.);
         let bend = 0.13 + run * 0.88 + air_arm * 0.45 + land_arm * 0.42;
@@ -576,8 +622,14 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
         let upper = mix(-0.085 + 0.30 * swing, -0.48 + 0.525 * swing, run) + 0.22 * land_arm;
         let lower = mix(0.145 + 0.34 * swing, 0.695 + 0.64 * swing, run) + 0.40 * land_arm;
         let air_flare = ((0.28 + 0.48 * fall_arm) * air_arm + 0.20 * land_arm) * (1. - presented);
+        let peek_arm_roll = if peek != 0.0 {
+            Quat::from_rotation_z(-0.24 * peek)
+        } else {
+            Quat::IDENTITY
+        };
         let segment = |angle, flare| {
-            Quat::from_rotation_z((flare * swing_arm + air_flare) * side)
+            peek_arm_roll
+                * Quat::from_rotation_z((flare * swing_arm + air_flare) * side)
                 * Quat::from_rotation_x(angle)
                 * Vec3::NEG_Y
                 * SEGMENT
@@ -1813,5 +1865,117 @@ mod tests {
             drop >= 0.16,
             "moving landing squat too weak: pelvis drop={drop:.3}m"
         );
+    }
+
+    #[test]
+    fn lateral_peek_lean_zero_matches_rest_pose_and_tilts_cleanly_left_right() {
+        let rest = BaseMotion::default().solve(None);
+        for neutral in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let body = BaseMotion {
+                lean_lat: neutral,
+                ..Default::default()
+            }
+            .solve(None);
+            assert_eq!(body, rest, "neutral lean_lat={neutral:?} must match rest pose bit-for-bit");
+        }
+
+        let right = BaseMotion {
+            lean_lat: 1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        let left = BaseMotion {
+            lean_lat: -1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        // Out-of-range inputs clamp cleanly to [-1, 1].
+        assert_eq!(
+            BaseMotion {
+                lean_lat: 5.0,
+                ..Default::default()
+            }
+            .solve(None),
+            right
+        );
+        assert_eq!(
+            BaseMotion {
+                lean_lat: -5.0,
+                ..Default::default()
+            }
+            .solve(None),
+            left
+        );
+
+        // Pelvis shifts symmetrically ±0.14 while keeping legs anchored to the ground.
+        assert!((right[4].w_axis.x - 0.14).abs() < 1e-5, "right pelvis.x={}", right[4].w_axis.x);
+        assert!((left[4].w_axis.x + 0.14).abs() < 1e-5, "left pelvis.x={}", left[4].w_axis.x);
+        assert!((right[4].w_axis.y - left[4].w_axis.y).abs() < 1e-5);
+
+        // Torso rolls -0.30 right / +0.30 left; head tilts -0.24 / +0.24 without detaching from neck.
+        let (_, _, rest_roll) = Quat::from_mat4(&rest[2]).to_euler(EulerRot::YXZ);
+        let (_, _, right_roll) = Quat::from_mat4(&right[2]).to_euler(EulerRot::YXZ);
+        let (_, _, left_roll) = Quat::from_mat4(&left[2]).to_euler(EulerRot::YXZ);
+        assert!((right_roll - (rest_roll - 0.30)).abs() < 1e-4, "right_roll={right_roll}");
+        assert!((left_roll - (rest_roll + 0.30)).abs() < 1e-4, "left_roll={left_roll}");
+
+        let (_, _, right_head_roll) = Quat::from_mat4(&right[0]).to_euler(EulerRot::YXZ);
+        let (_, _, left_head_roll) = Quat::from_mat4(&left[0]).to_euler(EulerRot::YXZ);
+        assert!((right_head_roll + 0.24).abs() < 1e-4, "right_head_roll={right_head_roll}");
+        assert!((left_head_roll - 0.24).abs() < 1e-4, "left_head_roll={left_head_roll}");
+
+        let dx_right = right[2].w_axis.x - rest[2].w_axis.x;
+        let dx_left = left[2].w_axis.x - rest[2].w_axis.x;
+        assert!(dx_right > 0.30, "right peek neck shift too small: {dx_right}");
+        assert!(dx_left < -0.30, "left peek neck shift too small: {dx_left}");
+        assert!((dx_right + dx_left).abs() < 0.01, "asymmetric neck peek: {dx_right} vs {dx_left}");
+
+        // Smooth continuous sweep from -1.0 to +1.0 with finite orthonormal frames and zero cracks.
+        let mut prev: Option<Frames> = None;
+        for step in 0..=40 {
+            let lean_lat = -1.0 + 2.0 * (step as f32 / 40.0);
+            let body = BaseMotion {
+                lean_lat,
+                ..Default::default()
+            }
+            .solve(None);
+            check_segments(&body, lean_lat);
+            for (idx, m) in body.iter().enumerate() {
+                assert!(
+                    m.is_finite() && (m.determinant() - 1.0).abs() < 1e-4,
+                    "lean_lat={lean_lat} frame={idx} invalid"
+                );
+                if let Some(last) = prev {
+                    let delta = m.w_axis.truncate().distance(last[idx].w_axis.truncate());
+                    assert!(
+                        delta < 0.03,
+                        "lean_lat={lean_lat} frame={idx} discontinuous step {delta}"
+                    );
+                }
+            }
+            assert!(
+                body[1].w_axis.truncate().distance(body[2].w_axis.truncate()) < 0.06,
+                "head detached from neck at lean_lat={lean_lat}"
+            );
+            for hip in [11, 14] {
+                let d = body[hip].w_axis.truncate().distance(body[4].w_axis.truncate());
+                assert!(d < 0.13, "hip socket {hip} detached ({d}) at lean_lat={lean_lat}");
+            }
+            for shoulder in [5, 8] {
+                let d = body[shoulder]
+                    .w_axis
+                    .truncate()
+                    .distance(body[2].w_axis.truncate());
+                assert!(d < 0.38, "shoulder {shoulder} detached ({d}) at lean_lat={lean_lat}");
+            }
+            for boot in [13, 16] {
+                assert!(
+                    (body[boot].w_axis.y - 0.016).abs() < 0.002,
+                    "boot {boot} lifted at lean_lat={lean_lat}: y={}",
+                    body[boot].w_axis.y
+                );
+            }
+            prev = Some(body);
+        }
     }
 }
