@@ -76,7 +76,7 @@ use sector0_protocol::messages::{
     ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_FRACTURE,
     WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
     WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg, WeaponObstructionSyncMsg,
-    WeaponShotBroadcastMsg, WeaponStateSyncMsg, mutilation_stage, pack_body_action_cycle,
+    WeaponShotBroadcastMsg, WeaponStateSyncMsg, pack_body_action_cycle,
     pack_reload_state,
 };
 use sector0_weapons::{
@@ -108,6 +108,7 @@ use crate::medical_plugin::{
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
     AiAcousticBus, AiSoundEvent, AiSoundKind, BulletWhizSegment, RagdollNpc, angle_of_xz,
+    wrap_angle_rad,
 };
 use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs_detailed};
 use crate::vehicle_plugin::{
@@ -538,6 +539,15 @@ pub fn s0_yaw_from_mc_yaw_deg(mc_yaw_deg: f32) -> f32 {
         return 0.0;
     }
     std::f32::consts::PI - mc_yaw_deg.to_radians()
+}
+
+/// Converts NPC yaw radians (`0 = +Z`, `fwd = (sin y, 0, cos y)`) to Sector-0 yaw radians (`0 = -Z`).
+#[inline]
+pub(crate) fn npc_s0_yaw(npc_yaw_rad: f32) -> f32 {
+    if !npc_yaw_rad.is_finite() {
+        return 0.0;
+    }
+    wrap_angle_rad(npc_yaw_rad + std::f32::consts::PI)
 }
 
 /// Quantizes `[0.0, 1.0]` into `0..=255`.
@@ -1241,6 +1251,67 @@ pub fn resolve_safe_muzzle_origin(
     Some(muzzle_world)
 }
 
+/// Validates a muzzle origin that may include tactical `Q`/`E` lateral leaning around cover corners.
+/// If the direct diagonal `eye_pos -> muzzle_world` clips a corner block, verifies a legal L-path
+/// (`eye_pos -> leaned_eye` unobstructed within `0.44 m` lateral, then `leaned_eye -> muzzle_world`),
+/// allowing honest corner peeks while strictly blocking wall-leaning or shooting through cover.
+pub fn resolve_safe_muzzle_origin_with_aim(
+    query: Option<&dyn SmallArmsVoxelQuery>,
+    eye_pos: DVec3,
+    muzzle_world: DVec3,
+    aim_dir: DVec3,
+) -> Option<DVec3> {
+    const MAX_LEAN_LATERAL_M: f64 = 0.44;
+    const MAX_LEAN_VERT_M: f64 = 0.22;
+
+    if !eye_pos.is_finite() || !muzzle_world.is_finite() {
+        return None;
+    }
+    let delta = muzzle_world - eye_pos;
+    let dist = delta.length();
+    if !dist.is_finite() || dist > MAX_MUZZLE_EYE_DIST_M {
+        return None;
+    }
+    let Some(q) = query else {
+        return Some(muzzle_world);
+    };
+    if dist <= 1e-5 {
+        return Some(muzzle_world);
+    }
+
+    // Fast path: direct line-of-sight from un-leaned eye to muzzle is completely clear.
+    let dir = delta / dist;
+    if raycast_small_arms_voxels(q, eye_pos, dir, dist, true, None).is_none()
+        && !q.is_point_in_solid_collider(muzzle_world)
+    {
+        return Some(muzzle_world);
+    }
+
+    // Corner-peek L-path: decompose `delta` into forward along `aim_dir` and perpendicular lean offset.
+    if aim_dir.is_finite() && aim_dir.length_squared() > 1e-8 {
+        let aim_unit = aim_dir.normalize();
+        let fwd_len = delta.dot(aim_unit);
+        let lateral = delta - aim_unit * fwd_len;
+        let lat_len = lateral.length();
+        if fwd_len >= -0.10
+            && lat_len > 0.04
+            && lat_len <= MAX_LEAN_LATERAL_M
+            && lateral.y.abs() <= MAX_LEAN_VERT_M
+        {
+            let leaned_eye = eye_pos + lateral;
+            let lat_dir = lateral / lat_len;
+            let lean_clear =
+                raycast_small_arms_voxels(q, eye_pos, lat_dir, lat_len, true, None).is_none()
+                    && !q.is_point_in_solid_collider(leaned_eye);
+            if lean_clear {
+                return resolve_safe_muzzle_origin(Some(q), leaned_eye, muzzle_world);
+            }
+        }
+    }
+
+    resolve_safe_muzzle_origin(Some(q), eye_pos, muzzle_world)
+}
+
 /// 6-ray acoustic enclosure probe around `muzzle_world` (`0..=255`).
 pub fn compute_enclosure_q(query: Option<&dyn SmallArmsVoxelQuery>, muzzle_world: DVec3) -> u8 {
     let Some(q) = query else {
@@ -1424,9 +1495,9 @@ pub fn resolve_corpse_anatomical_hit(
     let along = rel.dot(dir);
     let lat = rel.dot(right);
 
-    let zone = if along >= 0.45 {
+    let zone = if along >= 0.38 {
         BodyZone::Head
-    } else if (-0.05..0.45).contains(&along) {
+    } else if (-0.05..0.38).contains(&along) {
         if lat.abs() > 0.24 {
             if lat >= 0.0 {
                 BodyZone::RightArm
@@ -1449,9 +1520,16 @@ pub fn resolve_corpse_anatomical_hit(
     } else {
         Vec3::ZERO
     };
-    let q_along = u8::from(safe_dir.dot(dir) >= 0.0);
+    // In avatar.rs head coordinates, bit 1 == 0 (`-Z`) is the FRONT FACE and bit 1 == 1 (`+Z`) is
+    // the BACK OF THE HEAD. Downward shots onto a face-up lying corpse (or shots arriving from
+    // feet -> head into the face/chin) therefore open the FRONT quadrant (`q_face = 0`).
+    let q_face = if safe_dir.y < -0.25 {
+        0u8
+    } else {
+        u8::from(safe_dir.dot(dir) < 0.0)
+    };
     let q_right = u8::from(safe_dir.dot(right) >= 0.0);
-    (zone, (q_along << 1) | q_right)
+    (zone, (q_face << 1) | q_right)
 }
 
 fn corpse_anatomical_hit(
@@ -1520,13 +1598,46 @@ fn standing_hit_quadrant(yaw_rad: f32, seg_dir: Vec3) -> u8 {
 
 #[inline]
 fn is_corpse_zone_destroyed(
-    mutilation_mask: u16,
+    _mutilation_mask: u16,
     destroyed_zones_mask: u8,
-    zone: BodyZone,
+    _zone: BodyZone,
 ) -> bool {
-    mutilation_stage(mutilation_mask, crate::medical_plugin::to_proto_zone(zone))
-        >= MUTILATION_STAGE_DESTROYED
-        || (destroyed_zones_mask & zone.bit()) != 0
+    // Stage 2 heads & limbs retain visible gnawed skulls and skeletonized bones (never vanishing),
+    // so only full blast obliteration removes the corpse hitbox.
+    (destroyed_zones_mask & crate::npc_plugin::ZONE_BIT_OBLITERATED) != 0
+}
+
+fn ray_aabb_interval(
+    o: [f64; 3],
+    d: [f64; 3],
+    seg_len: f64,
+    b_min: [f64; 3],
+    b_max: [f64; 3],
+) -> Option<(f64, f64)> {
+    let mut tmin = 0.0_f64;
+    let mut tmax = seg_len;
+    for axis in 0..3 {
+        let da = d[axis];
+        let oa = o[axis];
+        if da.abs() < 1e-12 {
+            if oa < b_min[axis] || oa > b_max[axis] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / da;
+            let mut t1 = (b_min[axis] - oa) * inv;
+            let mut t2 = (b_max[axis] - oa) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some((tmin, tmax))
 }
 
 fn ray_segment_corpse_obb_interval(
@@ -1547,43 +1658,37 @@ fn ray_segment_corpse_obb_interval(
     }
     let (sin_y, cos_y) = f64::from(lean_dir_rad).sin_cos();
     let rel = origin - foot_pos;
+    // Match `resolve_corpse_anatomical_hit`: axis 0 = right, axis 1 = up, axis 2 = +along (head = +).
     let o_local = [
-        rel.x * cos_y - rel.z * sin_y,
+        -rel.x * cos_y + rel.z * sin_y,
         rel.y,
-        -rel.x * sin_y - rel.z * cos_y,
+        rel.x * sin_y + rel.z * cos_y,
     ];
     let d_local = [
-        dir.x * cos_y - dir.z * sin_y,
+        -dir.x * cos_y + dir.z * sin_y,
         dir.y,
-        -dir.x * sin_y - dir.z * cos_y,
+        dir.x * sin_y + dir.z * cos_y,
     ];
-    let b_min = [-0.52_f64, 0.0_f64, -0.95_f64];
-    let b_max = [0.52_f64, 0.50_f64, 0.95_f64];
-
-    let mut tmin = 0.0_f64;
-    let mut tmax = seg_len;
-    for axis in 0..3 {
-        let d = d_local[axis];
-        let o = o_local[axis];
-        if d.abs() < 1e-12 {
-            if o < b_min[axis] || o > b_max[axis] {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / d;
-            let mut t1 = (b_min[axis] - o) * inv;
-            let mut t2 = (b_max[axis] - o) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
+    // Two-tier anatomical lying hitbox: full 0.54 m head box at +along, lower 0.28 m body/limbs box
+    // so downward shots aimed at a lying corpse's face never clip invisible empty air over the chest.
+    let head_hit = ray_aabb_interval(
+        o_local,
+        d_local,
+        seg_len,
+        [-0.34, 0.0, 0.39],
+        [0.34, 0.54, 1.02],
+    );
+    let body_hit = ray_aabb_interval(
+        o_local,
+        d_local,
+        seg_len,
+        [-0.54, 0.0, -0.96],
+        [0.54, 0.28, 0.39],
+    );
+    match (head_hit, body_hit) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
     }
-    Some((tmin, tmax))
 }
 
 /// Ray-segment intersection against a horizontal lying corpse / downed-NPC OBB
@@ -2986,13 +3091,14 @@ fn handle_weapon_fire_request(
     // rejecting WALL_OBSTRUCTED (never bypassing anti-cheat forged-reach or non-transition wall clips).
     let in_stance_transition = stance.controller.transition_duration_s > 0.0
         && stance.controller.transition_elapsed_s < stance.controller.transition_duration_s;
-    let safe_muzzle = resolve_safe_muzzle_origin(voxel_query, eye_pos, muzzle).or_else(|| {
-        if !in_stance_transition || muzzle.distance(eye_pos) > MAX_MUZZLE_EYE_DIST_M {
-            return None;
-        }
-        let fallback_muzzle = eye_pos + aim.normalize() * 0.55;
-        resolve_safe_muzzle_origin(voxel_query, eye_pos, fallback_muzzle)
-    });
+    let safe_muzzle =
+        resolve_safe_muzzle_origin_with_aim(voxel_query, eye_pos, muzzle, aim).or_else(|| {
+            if !in_stance_transition || muzzle.distance(eye_pos) > MAX_MUZZLE_EYE_DIST_M {
+                return None;
+            }
+            let fallback_muzzle = eye_pos + aim.normalize() * 0.55;
+            resolve_safe_muzzle_origin(voxel_query, eye_pos, fallback_muzzle)
+        });
     let Some(safe_muzzle) = safe_muzzle else {
         send_sector0_to_player(
             packets,
@@ -6807,6 +6913,7 @@ pub(crate) fn step_small_arms_bullets(
                 if p_entity == bullet.shooter
                     || med.0.life_state == LifeState::Dead
                     || is_invulnerable_gamemode(gm)
+                    || npc_src.is_some_and(|src| src.team_id == TEAM_FRIENDLY)
                 {
                     continue;
                 }
@@ -6872,7 +6979,7 @@ pub(crate) fn step_small_arms_bullets(
                         let hp = seg_start + seg_dir * t;
                         let zone = resolve_anatomical_hit_for_stance(
                             npc.pos.to_array(),
-                            npc.yaw_rad,
+                            npc_s0_yaw(npc.yaw_rad),
                             PlayerStance::Standing,
                             hp.to_array(),
                             seg_dir.as_vec3().to_array(),
@@ -6901,7 +7008,7 @@ pub(crate) fn step_small_arms_bullets(
                                 let hp = seg_start + seg_dir * t;
                                 let zone = resolve_anatomical_hit_for_stance(
                                     npc.pos.to_array(),
-                                    npc.yaw_rad,
+                                    npc_s0_yaw(npc.yaw_rad),
                                     PlayerStance::Standing,
                                     hp.to_array(),
                                     seg_dir.as_vec3().to_array(),
@@ -7329,17 +7436,18 @@ pub(crate) fn step_small_arms_bullets(
                         || npc.is_staggering_upright()
                         || tick_upright_capsule.is_some();
                     let (anat, quadrant, body_yaw) = if is_standing {
+                        let s0_yaw = npc_s0_yaw(npc.yaw_rad);
                         let anat = resolve_anatomical_hit_for_stance(
                             npc.pos.to_array(),
-                            npc.yaw_rad,
+                            s0_yaw,
                             PlayerStance::Standing,
                             hit_pos.to_array(),
                             seg_dir.as_vec3().to_array(),
                         );
                         (
                             anat,
-                            standing_hit_quadrant(npc.yaw_rad, seg_dir.as_vec3()),
-                            npc.yaw_rad,
+                            standing_hit_quadrant(s0_yaw, seg_dir.as_vec3()),
+                            s0_yaw,
                         )
                     } else {
                         let (anat, quadrant) = corpse_anatomical_hit(
@@ -7376,16 +7484,36 @@ pub(crate) fn step_small_arms_bullets(
                             graze_deg,
                             rng_ric,
                         );
+                        // Repeated shots into a dead NPC's helmet wear it down and knock it off so
+                        // follow-up headshots reliably chip & gnaw the skull underneath.
+                        let mut corpse_dmg = eval.effective_damage;
+                        if anat.zone == BodyZone::Head {
+                            if eval.surface == ArmorSurfaceResult::StoppedByArmor {
+                                if let Some(h) = npc.armor.helmet.as_mut() {
+                                    h.durability = (h.durability - 24.0).max(0.0);
+                                }
+                                corpse_dmg = corpse_dmg.max(22.0);
+                            }
+                            let helmet_broken = npc
+                                .armor
+                                .helmet
+                                .as_ref()
+                                .is_some_and(|h| h.durability <= 0.0);
+                            if helmet_broken || eval.surface == ArmorSurfaceResult::PenetratedArmor {
+                                npc.armor.helmet = None;
+                                npc.helmet_visual_id = sector0_protocol::NPC_HELMET_VISUAL_NONE;
+                            }
+                        }
                         let unhelmeted_head_pop = bullet.head_pop_unhelmeted
                             && anat.zone == BodyZone::Head
                             && npc.armor.helmet.is_none()
                             && eval.surface == ArmorSurfaceResult::Unarmored;
                         if eval.surface != ArmorSurfaceResult::RicochetedOffArmor
-                            && eval.effective_damage > 0.0
+                            && corpse_dmg > 0.0
                         {
                             let _ = npc.accumulate_corpse_zone_damage(
                                 anat.zone,
-                                eval.effective_damage,
+                                corpse_dmg,
                                 eval.effective_caliber_mm,
                                 ammo.pellet_count,
                                 close_shotgun,
@@ -7576,6 +7704,8 @@ pub(crate) fn step_small_arms_bullets(
                             }
                         }
                         if outcome.life_state == LifeState::Alive {
+                            npc.brain.last_attacker_team_id =
+                                Some(npc_src.map_or(TEAM_FRIENDLY, |s| s.team_id));
                             npc.notify_incoming_fire(hit_pos - seg_dir * 10.0);
                         }
                         npc.bump_event();
@@ -9313,9 +9443,9 @@ mod tests {
             "unarmored NPC hit must broadcast Flesh WeaponBulletImpact with through-and-through exit"
         );
 
-        // 2) Armored NPC (Class 4 front thorax plate) hit by 5.45 PP (pen < 40) -> MetalArmor impact ONLY, zero Flesh, zero bleed!
+        // 2) Armored NPC (Class 4 front thorax plate, facing -Z toward incoming +Z shot) hit by 5.45 PP -> MetalArmor impact ONLY, zero Flesh, zero bleed!
         let thorax_mask = 1u8 << BodyZone::Thorax.wire_index();
-        let mut armored_npc_comp = RagdollNpc::new(702, DVec3::new(10.0, 0.0, 0.0), 0.0);
+        let mut armored_npc_comp = RagdollNpc::new(702, DVec3::new(10.0, 0.0, 0.0), std::f32::consts::PI);
         armored_npc_comp.armor.front_plate = Some(ArmorZonePlate {
             zone_mask: thorax_mask,
             armor_class: 4,
@@ -9462,6 +9592,54 @@ mod tests {
         assert!(
             resolve_safe_muzzle_origin(Some(&WallAtZ1), eye, forged_muzzle).is_none(),
             "deep wall-clipped forged muzzle must still be rejected"
+        );
+
+        // Tactical Q/E lean corner peek: wall occupies Z==1 for X < 1; player at X=0.85 leans right
+        // (+0.28 m -> X=1.13) and aims straight +Z past the corner. L-path accepts exact leaned muzzle!
+        struct CornerWall;
+        impl SmallArmsVoxelQuery for CornerWall {
+            fn sample_ballistic(&self, voxel: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                if voxel[2] == 1 && voxel[0] < 1 {
+                    Some((VoxelMaterialClass::StoneConcrete, 1.0))
+                } else {
+                    None
+                }
+            }
+        }
+        let corner_eye = DVec3::new(0.85, 1.62, 0.70);
+        let leaned_muzzle = DVec3::new(1.13, 1.595, 1.35);
+        let accepted = resolve_safe_muzzle_origin_with_aim(
+            Some(&CornerWall),
+            corner_eye,
+            leaned_muzzle,
+            DVec3::Z,
+        )
+        .expect("unobstructed corner lean peek must be accepted");
+        assert!(
+            (accepted - leaned_muzzle).length() < 1e-6,
+            "corner peek must fire from exact leaned muzzle {leaned_muzzle:?}, got {accepted:?}"
+        );
+
+        // Leaning through a solid side wall at X==1 (Z==0) must NOT bypass cover.
+        struct SideWallAtX1;
+        impl SmallArmsVoxelQuery for SideWallAtX1 {
+            fn sample_ballistic(&self, voxel: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                if voxel[0] == 1 {
+                    Some((VoxelMaterialClass::StoneConcrete, 1.0))
+                } else {
+                    None
+                }
+            }
+        }
+        assert!(
+            resolve_safe_muzzle_origin_with_aim(
+                Some(&SideWallAtX1),
+                DVec3::new(0.85, 1.62, 0.50),
+                DVec3::new(1.15, 1.60, 1.15),
+                DVec3::Z,
+            )
+            .is_none_or(|p| p.x < 1.0),
+            "leaning through a solid side wall must never place muzzle past X=1"
         );
     }
 
@@ -10466,7 +10644,7 @@ mod tests {
             .world_mut()
             .spawn(RagdollNpc::new(9001, DVec3::new(20.0, 0.0, 0.0), 0.0))
             .id();
-        let mut helm_npc_comp = RagdollNpc::new(9002, DVec3::new(30.0, 0.0, 0.0), 0.0);
+        let mut helm_npc_comp = RagdollNpc::new(9002, DVec3::new(30.0, 0.0, 0.0), std::f32::consts::PI);
         helm_npc_comp.armor = helmet_loadout;
         let helm_npc = app.world_mut().spawn(helm_npc_comp).id();
 
@@ -10511,7 +10689,8 @@ mod tests {
         );
 
         // 4) Helmeted NPC hit in lower open front face (y=1.56, v<=0.68) still must NOT explode skull/hide 3D helmet!
-        let mut face_helm_npc_comp = RagdollNpc::new(9003, DVec3::new(40.0, 0.0, 0.0), 0.0);
+        let mut face_helm_npc_comp =
+            RagdollNpc::new(9003, DVec3::new(40.0, 0.0, 0.0), std::f32::consts::PI);
         face_helm_npc_comp.armor = ArmorLoadout {
             helmet: Some(ArmorZonePlate::from_gear_id("helmet_6b47", None).unwrap()),
             ..ArmorLoadout::default()
@@ -11747,12 +11926,34 @@ mod tests {
             BodyZone::RightLeg
         );
 
-        // All 4 quadrants (0..=3) are distinct across the 4 horizontal entry signs.
-        let q0 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(1.0, 0.0, -1.0)).1;
-        let q1 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(-1.0, 0.0, -1.0)).1;
-        let q2 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(1.0, 0.0, 1.0)).1;
-        let q3 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(-1.0, 0.0, 1.0)).1;
+        // All 4 quadrants (0..=3) are distinct across the 4 horizontal entry signs, and shooting
+        // downward at a lying corpse's face always opens the front face quadrant (bit 1 == 0).
+        let q0 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(1.0, 0.0, 1.0)).1;
+        let q1 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(-1.0, 0.0, 1.0)).1;
+        let q2 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(1.0, 0.0, -1.0)).1;
+        let q3 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(-1.0, 0.0, -1.0)).1;
         assert_eq!([q0, q1, q2, q3], [0, 1, 2, 3]);
+        let q_down_face = resolve_corpse_anatomical_hit(
+            foot,
+            0.0,
+            foot + DVec3::new(0.0, 0.25, 0.72),
+            Vec3::new(0.0, -0.8, 0.6).normalize(),
+        )
+        .1;
+        assert_eq!(q_down_face & 0b10, 0, "downward shot onto corpse face must open front face (-Z)");
+
+        // Downward shot from feet side aimed at lying head (y=0.25, along=+0.72) hits Head, NOT Thorax.
+        let aim_from = foot + DVec3::new(0.0, 1.62, -1.0);
+        let head_target = foot + DVec3::new(0.0, 0.25, 0.72);
+        let aim_d = (head_target - aim_from).normalize();
+        let t_hit = ray_segment_corpse_obb_hit(aim_from, aim_d, 5.0, foot, 0.0)
+            .expect("downward shot at corpse head must hit");
+        let hp = aim_from + aim_d * t_hit;
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, hp, aim_d.as_vec3()).0,
+            BodyZone::Head,
+            "downward shot aimed at lying head must not clip empty air above thorax"
+        );
     }
 
     #[test]
@@ -11761,6 +11962,7 @@ mod tests {
         use sector0_medical::armor_hook::ArmorLoadout;
         use sector0_protocol::messages::{
             BodyZone as ProtoZone, MUTILATION_STAGE_INTACT, MUTILATION_STAGE_PARTIAL,
+            mutilation_stage,
         };
 
         let (mut app, shooter, shooter_session) = setup_inventory_test_app();
@@ -11844,9 +12046,9 @@ mod tests {
             runner_after.vel
         );
 
-        // 3) Cumulative unhelmeted dead NPC headshots: 1st 5.45 (46 < 50) -> Stage 0;
-        //    2nd 5.45 (92 >= 50) -> Stage 1; 3rd 5.45 (138 >= 120) -> Stage 2;
-        //    4th shot strictly through severed Head passes through (event_seq unchanged!).
+        // 3) Cumulative unhelmeted dead NPC headshots: 1st 5.45 (46 < 55) -> Stage 0;
+        //    2nd 5.45 (92 >= 55) -> Stage 1; 5th 5.45 (230 >= 200) -> Stage 2 gnawed skull;
+        //    follow-up shot into visible Stage 2 skull still registers impact/jolt (never ghosts through!).
         let mut bare_dead = RagdollNpc::new(503, DVec3::new(20.0, 0.0, 5.0), 0.0);
         bare_dead.medical.life_state = LifeState::Dead;
         bare_dead.posture = NpcPosture::DeadIntact;
@@ -11887,6 +12089,16 @@ mod tests {
             MUTILATION_STAGE_PARTIAL
         );
         shoot_head(&mut app, 20.0, ammo_pp, 5203);
+        shoot_head(&mut app, 20.0, ammo_pp, 5204);
+        assert_eq!(
+            mutilation_stage(
+                app.world().get::<RagdollNpc>(bare_ent).unwrap().mutilation_mask,
+                ProtoZone::Head
+            ),
+            MUTILATION_STAGE_PARTIAL,
+            "4 rifle hits (184 < 200) must stay at Stage 1 before gnawing to Stage 2"
+        );
+        shoot_head(&mut app, 20.0, ammo_pp, 5205);
         let stage2_seq = {
             let n = app.world().get::<RagdollNpc>(bare_ent).unwrap();
             assert_eq!(
@@ -11895,13 +12107,13 @@ mod tests {
             );
             n.event_seq
         };
-        // Shoot transversely across ONLY the severed head (+Z = 5.70) -> bullet passes through!
+        // Follow-up shot into visible Stage 2 gnawed skull still jolts the corpse (never ghosts through).
         app.world_mut().spawn(ActiveSmallArmsBullet {
             shooter,
             shooter_session,
             shooter_net_id: shooter_net,
             state: BulletFlightState::spawn(DVec3::new(18.0, 0.22, 5.70), DVec3::X, ammo_pp, 1.0),
-            seed: 5204,
+            seed: 5206,
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
             last_penetrated_voxel: None,
@@ -11910,13 +12122,12 @@ mod tests {
         app.world_mut()
             .run_system_cached(step_small_arms_bullets)
             .unwrap();
-        assert_eq!(
-            app.world().get::<RagdollNpc>(bare_ent).unwrap().event_seq,
-            stage2_seq,
-            "bullet aimed strictly through severed Head must pass through without hitting corpse"
+        assert!(
+            app.world().get::<RagdollNpc>(bare_ent).unwrap().event_seq > stage2_seq,
+            "Stage 2 gnawed skull remains physically present and must register follow-up hits"
         );
 
-        // 4) Helmeted dead NPC head requires >= 110 cumulative damage to reach Stage 1.
+        // 4) Helmeted dead NPC head: penetrating round knocks helmet off, and follow-up reaches Stage 1.
         let mut helm_dead = RagdollNpc::new(504, DVec3::new(30.0, 0.0, 5.0), 0.0);
         helm_dead.medical.life_state = LifeState::Dead;
         helm_dead.posture = NpcPosture::DeadIntact;
@@ -11929,12 +12140,9 @@ mod tests {
         let helm_ent = app.world_mut().spawn(helm_dead).id();
         shoot_head(&mut app, 30.0, ammo_snb, 5301);
         assert_eq!(
-            mutilation_stage(
-                app.world().get::<RagdollNpc>(helm_ent).unwrap().mutilation_mask,
-                ProtoZone::Head
-            ),
-            MUTILATION_STAGE_INTACT,
-            "single penetrating rifle round (< 110 dmg) must not yet reach Stage 1 through helmet"
+            app.world().get::<RagdollNpc>(helm_ent).unwrap().helmet_visual_id,
+            sector0_protocol::messages::NPC_HELMET_VISUAL_NONE,
+            "penetrating sniper shot into dead NPC head must knock off the helmet"
         );
         shoot_head(&mut app, 30.0, ammo_snb, 5302);
         assert!(
@@ -11942,7 +12150,210 @@ mod tests {
                 app.world().get::<RagdollNpc>(helm_ent).unwrap().mutilation_mask,
                 ProtoZone::Head
             ) >= MUTILATION_STAGE_PARTIAL,
-            "cumulative >= 110 dmg through helmet must reach at least Head Stage 1"
+            "follow-up shot after knocking off helmet must chip dead NPC head to Stage 1+"
+        );
+    }
+
+    #[test]
+    fn friendly_npc_bullet_skips_survival_player_and_npc_front_plate_uses_pi_flipped_yaw() {
+        use sector0_medical::ArmorZonePlate;
+
+        let (mut app, player, shooter_session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).expect("545_pp");
+
+        // 1) TEAM_FRIENDLY NPC bullet passing straight through Survival player at (0.5, 0.0, 0.5) MUST be skipped.
+        let friendly_npc = app
+            .world_mut()
+            .spawn(RagdollNpc::new(801, DVec3::new(0.5, 0.0, 5.0), std::f32::consts::PI))
+            .id();
+        app.world_mut().spawn((
+            ActiveSmallArmsBullet {
+                shooter: friendly_npc,
+                shooter_session: PlayerSession(u64::MAX),
+                shooter_net_id: 801,
+                state: BulletFlightState::spawn(DVec3::new(0.5, 1.20, 3.0), DVec3::NEG_Z, ammo_pp, 1.0),
+                seed: 6101,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            },
+            NpcBulletSource {
+                npc_entity: friendly_npc,
+                team_id: TEAM_FRIENDLY,
+            },
+        ));
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let friendly_dmg: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert!(
+            friendly_dmg.is_empty(),
+            "TEAM_FRIENDLY NPC bullet must NEVER damage Survival player, got {friendly_dmg:?}"
+        );
+
+        // Contrast: TEAM_ENEMY NPC bullet on exact same trajectory DOES hit the Survival player.
+        let enemy_npc = app
+            .world_mut()
+            .spawn(RagdollNpc::new(802, DVec3::new(0.5, 0.0, 6.0), std::f32::consts::PI))
+            .id();
+        app.world_mut().spawn((
+            ActiveSmallArmsBullet {
+                shooter: enemy_npc,
+                shooter_session: PlayerSession(u64::MAX),
+                shooter_net_id: 802,
+                state: BulletFlightState::spawn(DVec3::new(0.5, 1.20, 3.0), DVec3::NEG_Z, ammo_pp, 1.0),
+                seed: 6102,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            },
+            NpcBulletSource {
+                npc_entity: enemy_npc,
+                team_id: crate::intel_plugin::TEAM_ENEMY,
+            },
+        ));
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let enemy_dmg: Vec<PlayerMedicalDamageEvent> = app
+            .world_mut()
+            .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+            .drain()
+            .collect();
+        assert!(
+            enemy_dmg.iter().any(|ev| ev.player == player),
+            "TEAM_ENEMY NPC bullet must still damage Survival player"
+        );
+
+        // 2) NPC yaw_rad = 0.0 faces +Z; npc_s0_yaw(0.0) maps a frontal (-Z) shot to surface_side == 0
+        //    and a rear (+Z) shot to surface_side == 1.
+        let front_anat = resolve_anatomical_hit_for_stance(
+            [0.0, 0.0, 0.0],
+            npc_s0_yaw(0.0),
+            PlayerStance::Standing,
+            [0.0, 1.20, 0.15],
+            [0.0, 0.0, -1.0],
+        );
+        assert_eq!(front_anat.zone, BodyZone::Thorax);
+        assert_eq!(
+            front_anat.surface_side, 0,
+            "frontal shot onto npc.yaw_rad=0 (+Z facing) must resolve to surface_side == 0"
+        );
+        let back_anat = resolve_anatomical_hit_for_stance(
+            [0.0, 0.0, 0.0],
+            npc_s0_yaw(0.0),
+            PlayerStance::Standing,
+            [0.0, 1.20, -0.15],
+            [0.0, 0.0, 1.0],
+        );
+        assert_eq!(back_anat.surface_side, 1);
+        let (front_graze, front_n) = estimate_armor_graze_angle_deg(
+            BodyZone::Thorax,
+            0,
+            0.5,
+            0.5,
+            npc_s0_yaw(0.0),
+            Vec3::NEG_Z,
+        );
+        assert!(front_graze > 80.0 && front_n.z > 0.9);
+
+        // End-to-end plate test: NPC facing +Z (yaw_rad = 0.0) with ONLY a Class 4 front plate.
+        let thorax_mask = 1u8 << BodyZone::Thorax.wire_index();
+        let mut front_only = RagdollNpc::new(803, DVec3::new(15.0, 0.0, 0.0), 0.0);
+        front_only.armor.front_plate = Some(ArmorZonePlate {
+            zone_mask: thorax_mask,
+            armor_class: 4,
+            durability: 60.0,
+            max_durability: 60.0,
+            blunt_throughput: 0.15,
+            ..ArmorZonePlate::default()
+        });
+        let armored_ent = app.world_mut().spawn(front_only).id();
+        let _ = decode_outbound_sector0(&mut app);
+
+        // Frontal shot from +Z heading -Z hits the Class 4 front plate -> StoppedByArmor, zero Flesh.
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter: player,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(15.0, 1.20, 2.5), DVec3::NEG_Z, ammo_pp, 1.0),
+            seed: 6103,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let front_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            front_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::ArmorImpactEvent(imp)
+                    if Some(imp.outcome) == ArmorSurfaceResult::StoppedByArmor.wire_outcome()
+            )),
+            "frontal shot on +Z-facing NPC must hit front plate (StoppedByArmor)"
+        );
+        assert!(
+            !front_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp) if imp.material_class == MATERIAL_CLASS_FLESH
+            )),
+            "stopped frontal shot must not emit Flesh impact"
+        );
+
+        // Rear shot from -Z heading +Z bypasses front plate and hits unarmored back -> Flesh impact.
+        let hp_before_back = app
+            .world()
+            .get::<RagdollNpc>(armored_ent)
+            .unwrap()
+            .medical
+            .zone(BodyZone::Thorax)
+            .hp;
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter: player,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(15.0, 1.20, -2.5), DVec3::Z, ammo_pp, 1.0),
+            seed: 6104,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let back_msgs = decode_outbound_sector0(&mut app);
+        assert!(
+            back_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponBulletImpact(imp) if imp.material_class == MATERIAL_CLASS_FLESH
+            )),
+            "rear shot on +Z-facing NPC with front-only plate must hit unarmored back (Flesh)"
+        );
+        let hp_after_back = app
+            .world()
+            .get::<RagdollNpc>(armored_ent)
+            .unwrap()
+            .medical
+            .zone(BodyZone::Thorax)
+            .hp;
+        assert!(
+            hp_after_back < hp_before_back - 25.0,
+            "unarmored back shot must deal full flesh thorax damage ({hp_before_back} -> {hp_after_back})"
         );
     }
 }

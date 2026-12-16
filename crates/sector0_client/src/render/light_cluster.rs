@@ -27,6 +27,9 @@ use sector0_weapons::TacticalMode;
 pub const MAX_DYNAMIC_LIGHTS: usize = 256;
 pub const TILE_SIZE: u32 = 16;
 pub const MAX_LIGHTS_PER_TILE: u32 = 64;
+/// Top-byte tag in `exclude_caster_id` that matches any peer/NPC part tag in `inst.info.w`
+/// sharing the same low 24-bit entity key (including bit 23 `0x0080_0000` for NPCs).
+pub const PEER_CASTER_EXCLUDE_TAG: u32 = 0xFE00_0000;
 
 #[derive(Clone, Debug)]
 pub struct DynamicLightInput {
@@ -345,7 +348,7 @@ pub fn pack_dynamic_lights(
 }
 
 /// Builds a shadow-casting tactical weapon spotlight for an alive upright NPC with active flashlight.
-/// Offset `>= 0.70 m` forward from torso avoids self-shadowing from own gun/arm.
+/// Spawns right at the weapon bezel (`0.36 m` forward) with slight downward tilt and excludes own peer parts.
 #[must_use]
 pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
     if (e.ai_flags & NPC_AI_FLAG_FLASHLIGHT) == 0
@@ -361,6 +364,7 @@ pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
     if fwd.length_squared() < 0.5 {
         return None;
     }
+    let dir = Vec3::new(e.yaw_rad.sin(), -0.06, e.yaw_rad.cos()).normalize();
     let right = Vec3::new(-e.yaw_rad.cos(), 0.0, e.yaw_rad.sin());
     let eye_y = if (e.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
         1.22_f64
@@ -368,21 +372,21 @@ pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
         1.50_f64
     };
     let pos_world = [
-        e.pos[0] + f64::from(fwd.x * 0.70 + right.x * 0.14),
+        e.pos[0] + f64::from(fwd.x * 0.36 + right.x * 0.14),
         e.pos[1] + eye_y,
-        e.pos[2] + f64::from(fwd.z * 0.70 + right.z * 0.14),
+        e.pos[2] + f64::from(fwd.z * 0.36 + right.z * 0.14),
     ];
     Some(DynamicLightInput {
         pos_world,
-        radius: 28.0,
-        dir: [fwd.x, fwd.y, fwd.z],
+        radius: 36.0,
+        dir: [dir.x, dir.y, dir.z],
         cos_outer: 26.0_f32.to_radians().cos(),
         cos_inner: 14.0_f32.to_radians().cos(),
         color_hdr: [0.933, 0.961, 1.0],
-        intensity: 2.6,
-        volumetric_strength: 0.45,
+        intensity: 5.2,
+        volumetric_strength: 0.65,
         cast_shadow: true,
-        exclude_caster_id: 0x0080_0000 | (e.npc_id & 0x007F_FFFF),
+        exclude_caster_id: PEER_CASTER_EXCLUDE_TAG | 0x0080_0000 | (e.npc_id & 0x007F_FFFF),
         ttl_sec: None,
         initial_ttl: 0.0,
     })
@@ -476,13 +480,13 @@ pub fn sync_remote_and_npc_flashlights(
                 _ => 1.52_f64,
             };
             let pos_world = [
-                base_pos[0] + f64::from(dir.x * 0.72 + right.x * 0.14),
-                base_pos[1] + eye_y + f64::from(dir.y * 0.72),
-                base_pos[2] + f64::from(dir.z * 0.72 + right.z * 0.14),
+                base_pos[0] + f64::from(dir.x * 0.40 + right.x * 0.14),
+                base_pos[1] + eye_y + f64::from(dir.y * 0.40),
+                base_pos[2] + f64::from(dir.z * 0.40 + right.z * 0.14),
             ];
             lights.remote_flashlights.push(DynamicLightInput {
                 pos_world,
-                radius: 28.0,
+                radius: 36.0,
                 dir: [dir.x, dir.y, dir.z],
                 cos_outer: 26.0_f32.to_radians().cos(),
                 cos_inner: 14.0_f32.to_radians().cos(),
@@ -491,10 +495,10 @@ pub fn sync_remote_and_npc_flashlights(
                 } else {
                     [0.933, 0.961, 1.0]
                 },
-                intensity: if is_ir { 2.2 } else { 2.6 },
-                volumetric_strength: if is_ir { 0.30 } else { 0.45 },
+                intensity: if is_ir { 2.2 } else { 5.2 },
+                volumetric_strength: if is_ir { 0.30 } else { 0.65 },
                 cast_shadow: true,
-                exclude_caster_id: eid & 0x007F_FFFF,
+                exclude_caster_id: PEER_CASTER_EXCLUDE_TAG | (eid & 0x007F_FFFF),
                 ttl_sec: None,
                 initial_ttl: 0.0,
             });
@@ -976,20 +980,73 @@ mod tests {
         e.ai_flags = NPC_AI_FLAG_FLASHLIGHT;
         let spot = npc_flashlight_input(&e).unwrap();
         assert!(spot.is_spotlight());
-        assert_eq!(spot.radius, 28.0);
-        assert_eq!(spot.intensity, 2.6);
-        assert_eq!(spot.volumetric_strength, 0.45);
-        assert_eq!(spot.exclude_caster_id, 0x0080_0000 | 42);
-        // yaw=0 -> fwd=(0,0,1), right=(-1,0,0) -> pos=(10 - 0.14, -60 + 1.50, 20 + 0.70)
+        assert_eq!(spot.radius, 36.0);
+        assert_eq!(spot.intensity, 5.2);
+        assert_eq!(spot.volumetric_strength, 0.65);
+        assert_eq!(spot.exclude_caster_id, PEER_CASTER_EXCLUDE_TAG | 0x0080_0000 | 42);
+        assert_eq!(spot.exclude_caster_id >> 24, 0xFE);
+        // yaw=0 -> fwd=(0,0,1), right=(-1,0,0) -> pos=(10 - 0.14, -60 + 1.50, 20 + 0.36)
         assert!((spot.pos_world[0] - (10.0 - 0.14)).abs() < 1e-4);
         assert!((spot.pos_world[1] - (-60.0 + 1.50)).abs() < 1e-4);
-        assert!((spot.pos_world[2] - (20.0 + 0.70)).abs() < 1e-4);
-        assert!((spot.dir[2] - 1.0).abs() < 1e-5);
+        assert!((spot.pos_world[2] - (20.0 + 0.36)).abs() < 1e-4);
+        let expected_dir = Vec3::new(0.0, -0.06, 1.0).normalize();
+        assert!((spot.dir[0] - expected_dir.x).abs() < 1e-5);
+        assert!((spot.dir[1] - expected_dir.y).abs() < 1e-5);
+        assert!((spot.dir[2] - expected_dir.z).abs() < 1e-5);
 
         e.posture = NpcPosture::DeadIntact;
         assert!(npc_flashlight_input(&e).is_none());
         e.posture = NpcPosture::Standing;
         e.ai_flags = NPC_AI_FLAG_FLASHLIGHT | NPC_AI_FLAG_DOWNED;
         assert!(npc_flashlight_input(&e).is_none());
+    }
+
+    #[test]
+    fn peer_caster_exclude_id_matches_all_own_part_tags_without_cross_collision() {
+        let shadow_excludes = |ex: u32, inst_w: u32| -> bool {
+            let ex_exact = ex != crate::render::shadow_pass::NO_EXCLUDED_CASTER && inst_w == ex;
+            let ex_peer = (ex >> 24) == (PEER_CASTER_EXCLUDE_TAG >> 24)
+                && (inst_w >> 24) != 0
+                && (inst_w & 0x00FF_FFFF) == (ex & 0x00FF_FFFF);
+            ex_exact || ex_peer
+        };
+
+        let npc_ex = PEER_CASTER_EXCLUDE_TAG | 0x0080_0000 | 42;
+        let player_ex = PEER_CASTER_EXCLUDE_TAG | 42;
+        assert_eq!(npc_ex >> 24, 0xFE);
+        assert_eq!(player_ex >> 24, 0xFE);
+
+        // Matches body (0x81), gun (0x72), flashlight (0x86), and armor/gear (0x73..75).
+        for part in [
+            0x8100_0000_u32,
+            0x7200_0000,
+            0x8600_0000,
+            0x7300_0000,
+            0x7400_0000,
+            0x7500_0000,
+        ] {
+            assert!(shadow_excludes(npc_ex, part | 0x0080_0000 | 42));
+            assert!(shadow_excludes(player_ex, part | 42));
+            assert!(!shadow_excludes(npc_ex, part | 42));
+            assert!(!shadow_excludes(player_ex, part | 0x0080_0000 | 42));
+            assert!(!shadow_excludes(npc_ex, part | 0x0080_0000 | 43));
+        }
+
+        // Vehicles (top byte 0x00), local player shadow, and sentinel remain unaffected.
+        assert!(!shadow_excludes(npc_ex, 42));
+        assert!(!shadow_excludes(player_ex, 42));
+        assert!(shadow_excludes(42, 42));
+        assert!(!shadow_excludes(
+            npc_ex,
+            crate::infantry::state::LOCAL_PLAYER_CASTER_ID,
+        ));
+        assert!(shadow_excludes(
+            crate::infantry::state::LOCAL_PLAYER_CASTER_ID,
+            crate::infantry::state::LOCAL_PLAYER_CASTER_ID,
+        ));
+        assert!(!shadow_excludes(
+            crate::render::shadow_pass::NO_EXCLUDED_CASTER,
+            0x8180_002A,
+        ));
     }
 }

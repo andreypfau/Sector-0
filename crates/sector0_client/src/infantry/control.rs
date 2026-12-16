@@ -347,6 +347,34 @@ pub(crate) fn compute_lean_wall_clamped_offset(
     (dir * allowed_mag, eff_lean)
 }
 
+/// Computes the player's world-space eye origin including tactical `Q`/`E` lateral lean offset
+/// and subtle lean head-drop (`-0.025 * lean_01^2`), matching the 1P camera & weapon viewmodel.
+#[must_use]
+pub(crate) fn leaned_eye_world(
+    foot_pos: [f64; 3],
+    smooth_eye_offset_m: f32,
+    lean_01: f32,
+    lean_offset_world: [f32; 3],
+) -> DVec3 {
+    let lean_off = Vec3::from_array(lean_offset_world);
+    let safe_lean = if lean_off.is_finite() {
+        lean_off
+    } else {
+        Vec3::ZERO
+    };
+    let safe_lean_01 = if lean_01.is_finite() {
+        lean_01.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let lean_drop = 0.025 * safe_lean_01 * safe_lean_01;
+    DVec3::new(
+        foot_pos[0] + f64::from(safe_lean.x),
+        foot_pos[1] + 1.62 + f64::from(smooth_eye_offset_m - lean_drop),
+        foot_pos[2] + f64::from(safe_lean.z),
+    )
+}
+
 /// Smoothly interpolates hold-breath micro-zoom FOV delta (`0.0°` -> `-2.5°` in ADS).
 #[must_use]
 pub(crate) fn step_hold_breath_fov_delta_deg(
@@ -2080,6 +2108,50 @@ pub fn poll_infantry_controls(
         inf.ads_wobble_01 = 0.0;
     }
 
+    // Tactical `Q`/`E` spring lean runs before obstruction/mount/fire so peeking around corners
+    // clears barrel obstruction and shifts bullet muzzle origin 1:1 with the leaned camera & sights.
+    let allow_lean = interactive
+        && focused
+        && active_ws.is_some()
+        && !local_dead
+        && !modal
+        && world.medical.held.is_none()
+        && world_state.active_medical_session.is_none()
+        && inf.parkour.is_none()
+        && inf.roll.is_none()
+        && inf.stance != PlayerStance::Prone
+        && !run;
+    let lean_target = if allow_lean {
+        f32::from(keys.pressed(KeyCode::KeyE)) - f32::from(keys.pressed(KeyCode::KeyQ))
+    } else {
+        0.0
+    };
+    inf.step_lean_spring(lean_target, dt);
+    if inf.lean_01.abs() > 1e-4
+        && let Some((ptf, _)) = player_info
+    {
+        let (_, cam_right) = mc_cam_horizontal_basis(ptf.rotation.yaw());
+        let right_v = cam_right.as_vec3().normalize_or(Vec3::X);
+        let lean_dir = right_v * inf.lean_01.signum();
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+            ptf.translation.z,
+        );
+        let wall_hit = world
+            .columns
+            .as_deref()
+            .zip(world.blocks.as_deref())
+            .and_then(|(cols, blks)| raycast_solid_voxels(eye, lean_dir, 0.52, cols, blks))
+            .map(|h| h.distance(eye) as f32);
+        let (offset_w, eff_lean) = compute_lean_wall_clamped_offset(right_v, inf.lean_01, wall_hit);
+        inf.lean_offset_world = offset_w.to_array();
+        inf.lean_roll_deg = -eff_lean * 9.0;
+    } else {
+        inf.lean_offset_world = [0.0; 3];
+        inf.lean_roll_deg = 0.0;
+    }
+
     // Two-stage physical wall obstruction 3-ray + overhead clearance probe (`Retracted -> HighReady / SideTuck`).
     let (target_obstruction, up_clearance_m, is_compact_weapon) = if let (
         Some((ptf, _)),
@@ -2092,10 +2164,11 @@ pub fn poll_infantry_controls(
         world.columns.as_deref(),
         world.blocks.as_deref(),
     ) {
-        let eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
+        let eye = leaned_eye_world(
+            ptf.translation.to_array(),
+            inf.smooth_eye_offset_m,
+            inf.lean_01,
+            inf.lean_offset_world,
         );
         let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
         let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
@@ -2163,10 +2236,11 @@ pub fn poll_infantry_controls(
             (player_info, world.columns.as_deref(), world.blocks.as_deref())
         && ptf.rotation.pitch().abs() < 45.0
     {
-        let eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
+        let eye = leaned_eye_world(
+            ptf.translation.to_array(),
+            inf.smooth_eye_offset_m,
+            inf.lean_01,
+            inf.lean_offset_world,
         );
         let fwd_horiz = mc_look_dir(ptf.rotation.yaw(), 0.0);
         let chest_origin = DVec3::new(eye.x, eye.y - 0.35, eye.z);
@@ -2193,50 +2267,6 @@ pub fn poll_infantry_controls(
                 relative_path: "weapon/rest_touch.ogg".to_owned(),
             });
         }
-    }
-
-    // Tactical `Q`/`E` spring lean when holding a firearm (strictly disabled during active medical
-    // hold / vehicle / UI / prone / sprint so medical cancel keys and empty-hand inventory work normally).
-    let allow_lean = interactive
-        && focused
-        && active_ws.is_some()
-        && !local_dead
-        && !modal
-        && world.medical.held.is_none()
-        && world_state.active_medical_session.is_none()
-        && inf.parkour.is_none()
-        && inf.roll.is_none()
-        && inf.stance != PlayerStance::Prone
-        && !run;
-    let lean_target = if allow_lean {
-        f32::from(keys.pressed(KeyCode::KeyE)) - f32::from(keys.pressed(KeyCode::KeyQ))
-    } else {
-        0.0
-    };
-    inf.step_lean_spring(lean_target, dt);
-    if inf.lean_01.abs() > 1e-4
-        && let Some((ptf, _)) = player_info
-    {
-        let (_, cam_right) = mc_cam_horizontal_basis(ptf.rotation.yaw());
-        let right_v = cam_right.as_vec3().normalize_or(Vec3::X);
-        let lean_dir = right_v * inf.lean_01.signum();
-        let eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
-        );
-        let wall_hit = world
-            .columns
-            .as_deref()
-            .zip(world.blocks.as_deref())
-            .and_then(|(cols, blks)| raycast_solid_voxels(eye, lean_dir, 0.52, cols, blks))
-            .map(|h| h.distance(eye) as f32);
-        let (offset_w, eff_lean) = compute_lean_wall_clamped_offset(right_v, inf.lean_01, wall_hit);
-        inf.lean_offset_world = offset_w.to_array();
-        inf.lean_roll_deg = -eff_lean * 9.0;
-    } else {
-        inf.lean_offset_world = [0.0; 3];
-        inf.lean_roll_deg = 0.0;
     }
 
     // ADS interpolation (QA force_ads overrides RMB; severe barrel obstruction cancels ADS).
@@ -3017,10 +3047,11 @@ pub fn poll_infantry_controls(
                     inf.fire_cooldown_s = 60.0 / rpm;
                     inf.shot_seq = inf.shot_seq.wrapping_add(1);
                     let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
-                    let eye = DVec3::new(
-                        ptf.translation.x,
-                        ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-                        ptf.translation.z,
+                    let eye = leaned_eye_world(
+                        ptf.translation.to_array(),
+                        inf.smooth_eye_offset_m,
+                        inf.lean_01,
+                        inf.lean_offset_world,
                     );
                     // Retract muzzle safely from any tight center-ray wall hit; use 0.42 m when prone
                     // (< server 0.45 m pen_depth cap) so slabs/curbs/slopes never trigger wall rejects.
@@ -3483,10 +3514,11 @@ pub fn sync_infantry_visuals_and_fx(
     {
         let look_dir =
             mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or(Vec3::NEG_Z);
-        let eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
+        let eye = leaned_eye_world(
+            ptf.translation.to_array(),
+            inf.smooth_eye_offset_m,
+            inf.lean_01,
+            inf.lean_offset_world,
         );
         let (mut origin, barrel_dir) = live_muzzle_pose
             .filter(|(p, d)| p.is_finite() && d.is_finite() && d.length_squared() > 1e-4)
@@ -5561,6 +5593,18 @@ mod medical_input_tests {
         let (blocked, eff_b) = compute_lean_wall_clamped_offset(right, 1.0, Some(0.20));
         assert_eq!(blocked, Vec3::ZERO);
         assert_eq!(eff_b, 0.0);
+
+        // Leaned eye origin shifts laterally with `lean_offset_world` and drops by 0.025*lean^2.
+        let base_eye = leaned_eye_world([1.0, 64.0, 2.0], 0.0, 0.0, [0.0; 3]);
+        let right_eye = leaned_eye_world(
+            [1.0, 64.0, 2.0],
+            0.0,
+            1.0,
+            off_r.to_array(),
+        );
+        assert!((right_eye.x - (base_eye.x + 0.28)).abs() < 1e-5);
+        assert!((right_eye.y - (base_eye.y - 0.025)).abs() < 1e-5);
+        assert!((right_eye.z - base_eye.z).abs() < 1e-5);
     }
 
     #[test]

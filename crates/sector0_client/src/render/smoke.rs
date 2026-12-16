@@ -1039,7 +1039,9 @@ fn draw(
         dst.ray_mask_lo = ray_mask_lo;
         dst.ray_mask_hi = ray_mask_hi;
         dst.sphere_mask = sphere_mask;
-        dst._pad = 0;
+        // Mark heavy explosion blast-smoke lobes (`cloud_id` bit 31, `vehicle_id == 0`) so
+        // `smoke.wgsl` shades them as dark charcoal explosion soot instead of white smoke grenades.
+        dst._pad = u32::from((m.cloud_id & 0x8000_0000) != 0 && m.vehicle_id == 0);
         count += 1;
     }
     if count == 0 {

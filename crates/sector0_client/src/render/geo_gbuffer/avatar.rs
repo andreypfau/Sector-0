@@ -443,7 +443,7 @@ fn build_skin(
                 add_head_stage1(&mut mesh, quad);
             }
             MUTILATION_STAGE_DESTROYED => {
-                add_head_stage2(&mut mesh);
+                add_head_stage2(&mut mesh, quad);
             }
             MUTILATION_STAGE_CRUSHED => {
                 add_part(&mut mesh, 0, [8., 8., 8.], [0., 0.], 0.);
@@ -513,10 +513,10 @@ fn build_skin(
             MUTILATION_STAGE_PARTIAL => {
                 add_part_upper_only(&mut mesh, first, dim, uv, 0.);
                 add_part_upper_only(&mut mesh, first, dim, overlay, 0.25);
-                add_limb_stage1_stump(&mut mesh, first, dim);
+                add_limb_stage1_gnawed_lower(&mut mesh, first, dim);
             }
             MUTILATION_STAGE_DESTROYED => {
-                add_limb_stage2_socket(&mut mesh, first);
+                add_limb_stage2_skeletonized(&mut mesh, first, dim);
             }
             MUTILATION_STAGE_CRUSHED => {
                 add_part(&mut mesh, first, dim, uv, 0.);
@@ -756,8 +756,9 @@ fn add_head_stage1(mesh: &mut BakedGeoMesh, quadrant: u8) {
     ordered_box(mesh, 1, [-0.3 * sx, 3.2, -2.3 * sz], [3.2 * sx, 6.4, 3.3 * sz], UV_BRAIN);
     // Protruding brain lobe (2.2 x 2.0 x 2.6 px)
     ordered_box(mesh, 1, [1.6 * sx, 3.8, 1.3 * sz], [3.8 * sx, 5.8, 3.9 * sz], UV_BRAIN);
-    // Bloody cavity base inside blown quadrant
+    // Bloody cavity base + lower jaw/chin bone remnant inside the bullet-gnawed quadrant
     ordered_box(mesh, 1, [0.1 * sx, 0.2, 0.1 * sz], [3.5 * sx, 2.5, 3.5 * sz], UV_MEAT);
+    ordered_box(mesh, 1, [0.0, 0.1, 0.0], [2.7 * sx, 1.5, 2.7 * sz], UV_BONE);
     // Jagged 0.7 px ivory skull rim strips
     ordered_box(mesh, 1, [0.0, 2.5, 0.3 * sz], [0.7 * sx, 7.6, 3.6 * sz], UV_BONE);
     ordered_box(mesh, 1, [0.3 * sx, 2.9, 0.0], [3.6 * sx, 7.4, 0.7 * sz], UV_BONE);
@@ -765,10 +766,30 @@ fn add_head_stage1(mesh: &mut BakedGeoMesh, quadrant: u8) {
     ordered_box(mesh, 1, [0.0, 2.2, 0.0], [2.9 * sx, 2.9, 2.8 * sz], UV_BONE);
 }
 
-fn add_head_stage2(mesh: &mut BakedGeoMesh) {
-    // Ragged crimson neck collar (4.2 x 1.2 x 4.2 px) + protruding white vertebra (1.5 x 2.0 x 1.5 px) on bone 2.
-    push_gore_box(mesh, 2, [-2.1, -0.2, -2.1], [2.1, 1.0, 2.1], UV_MEAT);
-    push_gore_box(mesh, 2, [-0.75, 0.2, -0.75], [0.75, 2.2, 0.75], UV_BONE);
+fn add_head_stage2(mesh: &mut BakedGeoMesh, quadrant: u8) {
+    // Heavily bullet-gnawed skull on head bone 1 (never vanishes completely!):
+    // intact lower jawbone + slightly chipped ivory cranium + ragged meat strips + exposed brain.
+    let blown = quadrant & 0b11;
+    let sx = if (blown & 1) != 0 { 1.0_f32 } else { -1.0_f32 };
+    let sz = if (blown & 2) != 0 { 1.0_f32 } else { -1.0_f32 };
+    // Bloody neck collar on upper torso bone 2
+    push_gore_box(mesh, 2, [-2.2, -0.2, -2.2], [2.2, 0.9, 2.2], UV_MEAT);
+    push_gore_box(mesh, 2, [-0.8, 0.2, -0.8], [0.8, 1.8, 0.8], UV_BONE);
+    // Lower jaw & mandible (ivory bone + ragged crimson chin/cheek tissue)
+    push_gore_box(mesh, 1, [-2.5, 0.2, -3.2], [2.5, 1.9, 2.2], UV_BONE);
+    ordered_box(mesh, 1, [-3.3 * sx, 0.3, -3.3 * sz], [1.6 * sx, 2.3, 2.6 * sz], UV_MEAT);
+    // Core bullet-chipped ivory cranium (carved deeper on the hit quadrant `(sx, sz)`)
+    push_gore_box(mesh, 1, [-2.8, 1.8, -2.8], [2.8, 5.4, 2.8], UV_BONE);
+    ordered_box(mesh, 1, [-3.0 * sx, 4.6, -3.0 * sz], [1.2 * sx, 7.1, 1.4 * sz], UV_BONE);
+    // Jagged cranium rim ridges around the chewed cavity
+    ordered_box(mesh, 1, [-0.2 * sx, 4.8, 0.4 * sz], [0.9 * sx, 7.0, 3.1 * sz], UV_BONE);
+    ordered_box(mesh, 1, [0.4 * sx, 4.5, -0.2 * sz], [3.1 * sx, 6.8, 0.9 * sz], UV_BONE);
+    // Exposed pink brain chunks nested inside the gnawed cavity
+    ordered_box(mesh, 1, [-0.4 * sx, 4.2, -0.4 * sz], [2.9 * sx, 6.7, 2.9 * sz], UV_BRAIN);
+    ordered_box(mesh, 1, [1.2 * sx, 3.6, 1.0 * sz], [3.2 * sx, 5.5, 3.2 * sz], UV_BRAIN);
+    // Ragged dark-crimson meat shreds clinging to opposite temple/back of skull
+    ordered_box(mesh, 1, [-3.5 * sx, 1.4, -3.4 * sz], [-1.8 * sx, 6.2, 2.4 * sz], UV_MEAT);
+    ordered_box(mesh, 1, [-2.8 * sx, 1.2, -3.5 * sz], [2.4 * sx, 5.6, -1.9 * sz], UV_MEAT);
 }
 
 fn add_head_stage3(mesh: &mut BakedGeoMesh) {
@@ -1099,39 +1120,164 @@ fn add_part_upper_only(
     );
 }
 
-fn add_limb_stage1_stump(mesh: &mut BakedGeoMesh, first: u32, [w, _, d]: [f32; 3]) {
+/// Emits an outward-CCW skinned rectangular prism connecting `ring_top` to `ring_bot` (e.g. an
+/// intact articulated bone shaft or torn flesh strip that bends cleanly with ragdoll limb joints).
+fn add_skinned_prism(
+    mesh: &mut BakedGeoMesh,
+    ring_top: u32,
+    ring_bot: u32,
+    center_xz_px: [f32; 2],
+    half_xz_px: [f32; 2],
+    uv_rect_px: [f32; 4],
+) {
+    let cx = center_xz_px[0] / 16.0;
+    let cz = center_xz_px[1] / 16.0;
+    let hx = half_xz_px[0] / 16.0;
+    let hz = half_xz_px[1] / 16.0;
+    if hx <= 0.0 || hz <= 0.0 {
+        return;
+    }
+    let p = [
+        Vec3::new(cx + hx, 0.0, cz + hz),
+        Vec3::new(cx + hx, 0.0, cz - hz),
+        Vec3::new(cx - hx, 0.0, cz - hz),
+        Vec3::new(cx - hx, 0.0, cz + hz),
+    ];
+    let [l, t, r, b] = uv_rect_px.map(|v| v / 64.0);
+    let uvs = [[l, t], [r, t], [r, b], [l, b]];
+    let mut quad = |points: [(Vec3, u32); 4], normal: Vec3| {
+        let start = mesh.vertices.len() as u32;
+        for ((pos, bone_idx), uv) in points.into_iter().zip(uvs) {
+            mesh.vertices.push(GeoVertex {
+                pos: pos.to_array(),
+                normal: normal.to_array(),
+                uv,
+                bone_idx,
+                deco_bit: -1,
+                heat: 0.76,
+                _pad: 0.0,
+            });
+        }
+        mesh.indices.extend([0, 3, 2, 0, 2, 1].map(|i| start + i));
+    };
+    for (a, b_idx, normal) in [
+        (0, 1, Vec3::X),
+        (1, 2, Vec3::NEG_Z),
+        (2, 3, Vec3::NEG_X),
+        (3, 0, Vec3::Z),
+    ] {
+        quad(
+            [
+                (p[a], ring_top),
+                (p[b_idx], ring_top),
+                (p[b_idx], ring_bot),
+                (p[a], ring_bot),
+            ],
+            normal,
+        );
+    }
+    quad(
+        [
+            (p[0], ring_top),
+            (p[3], ring_top),
+            (p[2], ring_top),
+            (p[1], ring_top),
+        ],
+        Vec3::Y,
+    );
+    quad(
+        [
+            (p[1], ring_bot),
+            (p[2], ring_bot),
+            (p[3], ring_bot),
+            (p[0], ring_bot),
+        ],
+        Vec3::NEG_Y,
+    );
+}
+
+fn add_limb_stage1_gnawed_lower(mesh: &mut BakedGeoMesh, first: u32, [w, _, d]: [f32; 3]) {
     let joint = first + 1;
-    // Crimson meat cap closing the elbow/knee cut end + protruding ivory humerus/femur (1.3 x 2.2 x 1.3 px).
+    let tip = first + 2;
+    let is_leg = matches!(first, 11 | 14);
+    let bone_r = if is_leg { 0.88 } else { 0.72 };
+    // Torn crimson flesh cuff at the elbow/knee transition
     push_gore_box(
         mesh,
         joint,
-        [-w * 0.5, -0.6, -d * 0.5],
+        [-w * 0.5, -0.7, -d * 0.5],
         [w * 0.5, 0.4, d * 0.5],
         UV_MEAT,
     );
-    push_gore_box(mesh, joint, [-0.65, -2.4, -0.65], [0.65, -0.2, 0.65], UV_BONE);
+    // Intact continuous ivory lower-limb bone shaft (radius/tibia) spanning joint -> tip
+    add_skinned_prism(mesh, joint, tip, [0.0, 0.0], [bone_r, bone_r], UV_BONE);
+    // Surviving gnawed crimson meat strip clinging along the back/side of the lower bone
+    add_skinned_prism(
+        mesh,
+        joint,
+        tip,
+        [0.45, 0.45],
+        [w * 0.30, d * 0.30],
+        UV_MEAT,
+    );
+    // Ragged hand/foot remnant at the tip ring so the lower limb never disappears
+    push_gore_box(
+        mesh,
+        tip,
+        [-w * 0.38, -0.5, -d * 0.38],
+        [w * 0.38, 1.3, d * 0.38],
+        UV_MEAT,
+    );
+    push_gore_box(
+        mesh,
+        tip,
+        [-bone_r, -0.7, -bone_r],
+        [bone_r, 0.5, bone_r],
+        UV_BONE,
+    );
 }
 
-fn add_limb_stage2_socket(mesh: &mut BakedGeoMesh, first: u32) {
-    match first {
-        5 => {
-            ordered_box(mesh, 2, [3.6, -4.0, -1.9], [4.8, -0.2, 1.9], UV_MEAT);
-            ordered_box(mesh, 2, [4.4, -2.6, -0.6], [5.8, -1.4, 0.6], UV_BONE);
-        }
-        8 => {
-            ordered_box(mesh, 2, [-3.6, -4.0, -1.9], [-4.8, -0.2, 1.9], UV_MEAT);
-            ordered_box(mesh, 2, [-4.4, -2.6, -0.6], [-5.8, -1.4, 0.6], UV_BONE);
-        }
-        11 => {
-            ordered_box(mesh, 4, [0.2, -1.0, -1.8], [3.8, 0.2, 1.8], UV_MEAT);
-            ordered_box(mesh, 4, [1.35, -2.2, -0.65], [2.65, -0.7, 0.65], UV_BONE);
-        }
-        14 => {
-            ordered_box(mesh, 4, [-0.2, -1.0, -1.8], [-3.8, 0.2, 1.8], UV_MEAT);
-            ordered_box(mesh, 4, [-1.35, -2.2, -0.65], [-2.65, -0.7, 0.65], UV_BONE);
-        }
-        _ => {}
-    }
+fn add_limb_stage2_skeletonized(mesh: &mut BakedGeoMesh, first: u32, [w, _, d]: [f32; 3]) {
+    let joint = first + 1;
+    let tip = first + 2;
+    let is_leg = matches!(first, 11 | 14);
+    let upper_r = if is_leg { 0.86 } else { 0.70 };
+    let lower_r = if is_leg { 0.74 } else { 0.60 };
+    let knob_r = if is_leg { 1.18 } else { 1.00 };
+    // Torn crimson meat collar at the shoulder/hip root
+    push_gore_box(
+        mesh,
+        first,
+        [-w * 0.46, -1.6, -d * 0.46],
+        [w * 0.46, 0.2, d * 0.46],
+        UV_MEAT,
+    );
+    // Continuous slightly-chipped upper bone (humerus/femur) + elbow/knee joint condyle
+    add_skinned_prism(mesh, first, joint, [0.0, 0.0], [upper_r, upper_r], UV_BONE);
+    push_gore_box(
+        mesh,
+        joint,
+        [-knob_r, -0.9, -knob_r],
+        [knob_r, 0.9, knob_r],
+        UV_BONE,
+    );
+    // Sparse ragged meat scrap clinging around the joint & upper shaft
+    push_gore_box(
+        mesh,
+        joint,
+        [-0.5, -1.4, -knob_r - 0.3],
+        [knob_r + 0.35, 1.1, 0.6],
+        UV_MEAT,
+    );
+    // Continuous slightly-chipped lower bone (radius/tibia) + bony hand/foot tip
+    add_skinned_prism(mesh, joint, tip, [0.0, 0.0], [lower_r, lower_r], UV_BONE);
+    push_gore_box(
+        mesh,
+        tip,
+        [-knob_r * 0.9, -0.6, -knob_r * 0.9],
+        [knob_r * 0.9, 0.9, knob_r * 0.9],
+        UV_BONE,
+    );
 }
 
 fn add_limb_stage3_shards(mesh: &mut BakedGeoMesh, first: u32) {
@@ -1412,21 +1558,30 @@ mod tests {
     }
 
     #[test]
-    fn dismembered_skin_omits_destroyed_head_and_paints_bloody_neck_stump() {
+    fn dismembered_skin_keeps_gnawed_skull_and_skeletonized_bones_without_vanishing() {
         let mut pixels = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
         let mesh = dismembered_skin(false, 0x01 | 0x40, 0, false, &mut pixels);
-        assert!(mesh.vertices.iter().all(|v| v.bone_idx >= 2));
-        assert!(mesh.vertices.iter().all(|v| !(11..=13).contains(&v.bone_idx)));
+        // Gnawed head keeps skull geometry on bone 1 (never vanishes completely)
+        assert!(mesh.vertices.iter().any(|v| v.bone_idx == 1 && uv_in_rect(v.uv, UV_BONE)));
+        // Skeletonized right leg keeps continuous bone across all 3 rings (11..=13)
+        for ring in 11..=13u32 {
+            assert!(
+                mesh.vertices.iter().any(|v| v.bone_idx == ring && uv_in_rect(v.uv, UV_BONE)),
+                "skeletonized right leg must retain bone ring {ring}"
+            );
+        }
         assert!(mesh.vertices.iter().any(|v| (14..=16).contains(&v.bone_idx)));
         // Neck stump crimson + pale bone center
         assert!(pixels.get_pixel(21, 16).0[0] >= 80 && pixels.get_pixel(21, 16).0[1] <= 30);
         assert!(pixels.get_pixel(24, 18).0[0] >= 180 && pixels.get_pixel(24, 18).0[2] >= 150);
-        // Fully torn-open corpse (all 7 zones 0x7F, non-crushed) keeps a non-empty mangled torso
-        // remnant so GPU buffer upload never panics on a zero-sized vertex/index buffer.
+        // Fully torn-open corpse (all 7 zones 0x7F, non-crushed) keeps non-empty gnawed skull,
+        // torso spine, and skeletonized limbs so corpse never vanishes or uploads empty buffers.
         let mut full_px = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
         let torn = dismembered_skin(false, 0x7F, 0, false, &mut full_px);
         assert!(!torn.vertices.is_empty() && !torn.indices.is_empty());
-        assert!(torn.vertices.iter().all(|v| (2..=4).contains(&v.bone_idx)));
+        assert!(torn.vertices.iter().any(|v| v.bone_idx == 1));
+        assert!(torn.vertices.iter().any(|v| (2..=4).contains(&v.bone_idx)));
+        assert!(torn.vertices.iter().any(|v| (5..=16).contains(&v.bone_idx)));
     }
 
     #[test]
@@ -1457,10 +1612,10 @@ mod tests {
         assert!(uniform_kept >= 100, "expected intact uniform shading, got {uniform_kept}/192");
         assert!(blood_stained >= 16, "expected crimson crush splatters, got {blood_stained}/192");
 
-        // Crushed body with popped head (0x7F): omit head only; torso, arms, legs stay present.
+        // Crushed body with Stage 2 gnawed head (0x7F): keeps gnawed skull on bone 1 + crushed torso/limbs.
         let mut headless_px = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
         let headless = dismembered_skin(false, 0x7F, 0, true, &mut headless_px);
-        assert!(headless.vertices.iter().all(|v| v.bone_idx >= 2));
+        assert!(headless.vertices.iter().any(|v| v.bone_idx == 1 && uv_in_rect(v.uv, UV_BONE)));
         for range in [2..=4, 5..=7, 8..=10, 11..=13, 14..=16] {
             assert!(
                 headless.vertices.iter().any(|v| range.contains(&v.bone_idx)),
@@ -1580,17 +1735,23 @@ mod tests {
             );
         }
 
-        // Head Stage 2 omits head bones 0..=1 and emits 3D vertebra + meat collar on bone 2.
+        // Head Stage 2 retains heavily bullet-gnawed skull + brain on bone 1 AND neck collar on bone 2.
         let decap_mask = set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_DESTROYED);
         let mut px = image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 90, 70, 255]));
         let decap = dismembered_skin(false, 0x01, decap_mask, false, &mut px);
-        assert!(decap.vertices.iter().all(|v| v.bone_idx >= 2));
         assert!(
             decap
                 .vertices
                 .iter()
-                .any(|v| v.bone_idx == 2 && uv_in_rect(v.uv, UV_BONE) && v.pos[1] > 0.05),
-            "Head Stage 2 must emit protruding vertebra on bone 2"
+                .any(|v| v.bone_idx == 1 && uv_in_rect(v.uv, UV_BONE)),
+            "Head Stage 2 must keep chipped ivory skull on bone 1 instead of deleting head"
+        );
+        assert!(
+            decap
+                .vertices
+                .iter()
+                .any(|v| v.bone_idx == 1 && uv_in_rect(v.uv, UV_BRAIN)),
+            "Head Stage 2 must expose 3D brain chunks inside the gnawed cavity"
         );
         assert!(
             decap
@@ -1645,7 +1806,7 @@ mod tests {
             "Stomach Stage 1 must emit protruding 3D intestine loops"
         );
 
-        // Limb Stage 1: omits lower segment (ring 1) and emits protruding bone on elbow/knee bone.
+        // Limb Stage 1: keeps intact upper segment AND gnawed lower bone shaft spanning elbow -> tip.
         for (zone, elbow_bone, tip_bone) in [
             (BodyZone::RightArm, 6u32, 7u32),
             (BodyZone::LeftArm, 9u32, 10u32),
@@ -1661,22 +1822,25 @@ mod tests {
                 &mut px,
             );
             assert!(
-                limb_mesh.vertices.iter().all(|v| v.bone_idx != tip_bone),
-                "{zone:?} Stage 1 must omit lower segment bone {tip_bone}"
+                limb_mesh
+                    .vertices
+                    .iter()
+                    .any(|v| v.bone_idx == elbow_bone && uv_in_rect(v.uv, UV_BONE)),
+                "{zone:?} Stage 1 must emit exposed bone at joint {elbow_bone}"
             );
             assert!(
                 limb_mesh
                     .vertices
                     .iter()
-                    .any(|v| v.bone_idx == elbow_bone && uv_in_rect(v.uv, UV_BONE) && v.pos[1] < -0.1),
-                "{zone:?} Stage 1 must emit protruding bone on joint {elbow_bone}"
+                    .any(|v| v.bone_idx == tip_bone && uv_in_rect(v.uv, UV_BONE)),
+                "{zone:?} Stage 1 must keep intact lower bone shaft to tip {tip_bone}"
             );
             assert!(
                 limb_mesh
                     .vertices
                     .iter()
                     .any(|v| v.bone_idx == elbow_bone && uv_in_rect(v.uv, UV_MEAT)),
-                "{zone:?} Stage 1 must cap cut end with meat on joint {elbow_bone}"
+                "{zone:?} Stage 1 must emit torn flesh collar on joint {elbow_bone}"
             );
         }
     }
@@ -1701,7 +1865,7 @@ mod tests {
             "Torso Stage 2 must emit central 3D spine column on bone 3"
         );
 
-        // Limb Stage 2 (RightArm=2, LeftLeg=2): omit limbs, emit socket stumps on bones 2 & 4.
+        // Limb Stage 2 (RightArm=2, LeftLeg=2): skeletonized bone across all 3 rings (never vanishes!).
         let mut px = image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 90, 70, 255]));
         let limb2_mask = set_mutilation_stage(
             set_mutilation_stage(0, BodyZone::RightArm, MUTILATION_STAGE_DESTROYED),
@@ -1709,21 +1873,28 @@ mod tests {
             MUTILATION_STAGE_DESTROYED,
         );
         let limb2 = dismembered_skin(false, 0x10 | 0x20, limb2_mask, false, &mut px);
-        assert!(limb2.vertices.iter().all(|v| !(5..=7).contains(&v.bone_idx)));
-        assert!(limb2.vertices.iter().all(|v| !(14..=16).contains(&v.bone_idx)));
+        for ring in (5..=7u32).chain(14..=16u32) {
+            assert!(
+                limb2
+                    .vertices
+                    .iter()
+                    .any(|v| v.bone_idx == ring && uv_in_rect(v.uv, UV_BONE)),
+                "Stage 2 limb must keep skeletonized ivory bone across ring {ring}"
+            );
+        }
         assert!(
             limb2
                 .vertices
                 .iter()
-                .any(|v| v.bone_idx == 2 && uv_in_rect(v.uv, UV_BONE) && v.pos[0] > 4.5 / 16.0),
-            "RightArm Stage 2 must emit shoulder bone nub on bone 2"
+                .any(|v| v.bone_idx == 5 && uv_in_rect(v.uv, UV_MEAT)),
+            "RightArm Stage 2 must keep ragged crimson shoulder cuff on bone 5"
         );
         assert!(
             limb2
                 .vertices
                 .iter()
-                .any(|v| v.bone_idx == 4 && uv_in_rect(v.uv, UV_BONE) && v.pos[1] < -1.5 / 16.0),
-            "LeftLeg Stage 2 must emit hip bone nub on bone 4"
+                .any(|v| v.bone_idx == 14 && uv_in_rect(v.uv, UV_MEAT)),
+            "LeftLeg Stage 2 must keep ragged crimson hip cuff on bone 14"
         );
 
         // Stage 3 (Track-Crushed Thorax + Stomach + LeftLeg): keep zones + extruded lateral gore.

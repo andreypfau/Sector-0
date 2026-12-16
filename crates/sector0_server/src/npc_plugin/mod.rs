@@ -92,7 +92,7 @@ const HIGH_SPEED_KNOCKDOWN_MPS: f32 = 5.2;
 const HIGH_SPEED_RAM_LETHAL_MPS: f32 = 9.0;
 const KNOCKDOWN_GET_UP_DELAY_S: f32 = 4.0;
 const GET_UP_DURATION_S: f32 = 1.1;
-const CORPSE_LIFETIME_S: f32 = 90.0;
+const CORPSE_LIFETIME_S: f32 = 600.0;
 const TRACK_CRUSH_MIN_SPEED_MPS: f32 = 0.35;
 const HEAD_OFFSET_ALONG_LEAN_M: f32 = 0.72;
 const TORSO_OFFSET_ALONG_LEAN_M: f32 = 0.10;
@@ -809,8 +809,10 @@ impl RagdollNpc {
             crate::medical_plugin::to_proto_zone(zone),
             clamped_stage,
         );
-        if next_mask != self.mutilation_mask
-            && let Some(q) = quadrant
+        // Update impact quadrant on stage escalation OR repeated dead-head shots so shooting the face
+        // always opens the face quadrant even if an earlier glancing shot grazed another side.
+        if let Some(q) = quadrant
+            && (next_mask != self.mutilation_mask || zone == BodyZone::Head)
         {
             next_mask = set_mutilation_quadrant(next_mask, q);
         }
@@ -863,8 +865,11 @@ impl RagdollNpc {
             self.mutilation_mask,
             crate::medical_plugin::to_proto_zone(zone),
         );
-        let has_helmet =
-            self.armor.helmet.is_some() || self.helmet_visual_id != NPC_HELMET_VISUAL_NONE;
+        let has_helmet = self
+            .armor
+            .helmet
+            .as_ref()
+            .is_some_and(|h| h.durability > 0.0);
         let stage = evaluate_corpse_mutilation_stage(
             zone,
             total_dmg,
@@ -947,6 +952,9 @@ impl RagdollNpc {
                     // Back-shot sprint trip & skid carries ~85% of sprint momentum forward.
                     let speed = self.pre_fall_speed_mps.clamp(1.8, 4.5) * 0.85;
                     self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
+                    self.lean_dir_rad = self.yaw_rad;
+                } else if matches!(k, 0 | 1 | 2 | 5 | 9 | 11 | 13 | 14) {
+                    // Forward-pitching staggers land with the head along facing `yaw_rad`.
                     self.lean_dir_rad = self.yaw_rad;
                 }
             }
@@ -1054,31 +1062,34 @@ pub(crate) fn evaluate_corpse_mutilation_stage(
 ) -> u8 {
     match zone {
         BodyZone::Head => {
-            if head_pop_unhelmeted
-                || (close_shotgun && total_dmg >= 135.0)
-                || caliber_mm >= 20.0
-                || (cur_stage >= MUTILATION_STAGE_PARTIAL && total_dmg >= 120.0)
+            // Stage 1 chews a quadrant into the skull; Stage 2 gnaws the head down to a chipped skull
+            // (never vanishing completely on small arms).
+            if caliber_mm >= 20.0
+                || (close_shotgun && total_dmg >= 175.0)
+                || (head_pop_unhelmeted && total_dmg >= 145.0)
+                || (cur_stage >= MUTILATION_STAGE_PARTIAL && total_dmg >= 200.0)
             {
                 MUTILATION_STAGE_DESTROYED
-            } else if total_dmg >= if has_helmet { 110.0 } else { 50.0 } {
+            } else if total_dmg >= if has_helmet { 105.0 } else { 55.0 } {
                 MUTILATION_STAGE_PARTIAL
             } else {
                 MUTILATION_STAGE_INTACT
             }
         }
         BodyZone::Thorax | BodyZone::Stomach => {
-            if total_dmg >= 230.0 || caliber_mm >= 30.0 {
+            if total_dmg >= 340.0 || caliber_mm >= 30.0 {
                 MUTILATION_STAGE_DESTROYED
-            } else if total_dmg >= 105.0 {
+            } else if total_dmg >= 150.0 {
                 MUTILATION_STAGE_PARTIAL
             } else {
                 MUTILATION_STAGE_INTACT
             }
         }
         BodyZone::LeftArm | BodyZone::RightArm | BodyZone::LeftLeg | BodyZone::RightLeg => {
-            if total_dmg >= 175.0 || caliber_mm >= 30.0 {
+            // Gradual flesh stripping down to intact bone (higher thresholds prevent rapid vanishing).
+            if total_dmg >= 300.0 || caliber_mm >= 30.0 {
                 MUTILATION_STAGE_DESTROYED
-            } else if total_dmg >= 85.0 {
+            } else if total_dmg >= 135.0 {
                 MUTILATION_STAGE_PARTIAL
             } else {
                 MUTILATION_STAGE_INTACT
@@ -1202,7 +1213,7 @@ pub struct Sector0NpcPlugin;
 impl Plugin for Sector0NpcPlugin {
     fn build(&self, app: &mut App) {
         add_dimension_scoped_plugin(app, self.clone(), |sub_app| {
-            let profiles = NpcProfileRegistry::load_from_dir(std::path::Path::new("assets/ai/profiles"));
+            let profiles = NpcProfileRegistry::load_default();
             sub_app.insert_resource(profiles);
             sub_app.init_resource::<NpcSpatialIndex>();
             sub_app.init_resource::<NpcAiMetrics>();
@@ -1714,7 +1725,7 @@ pub fn apply_projectile_hit_to_npc(
     // dismemberment rules (NEVER severs limbs on 7.62/12.7 mm; kills cleanly into `DeadIntact`).
     let anat_hit = resolve_anatomical_hit(
         npc.pos.to_array(),
-        npc.yaw_rad,
+        wrap_angle_rad(npc.yaw_rad + std::f32::consts::PI),
         hit_world.to_array(),
         seg_dir.as_vec3().to_array(),
     );
@@ -1879,9 +1890,9 @@ pub fn apply_shrapnel_hit_to_npc_armored(
     let effective_dmg = safe_dmg * zone_mult;
 
     let body_yaw = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
-        npc.yaw_rad
+        wrap_angle_rad(npc.yaw_rad + std::f32::consts::PI)
     } else {
-        npc.lean_dir_rad
+        wrap_angle_rad(npc.lean_dir_rad + std::f32::consts::PI)
     };
     let anat_hit = resolve_anatomical_hit(
         npc.pos.to_array(),
@@ -2634,17 +2645,23 @@ pub fn resolve_safe_npc_spawn_pos(
     let Some(q) = query else {
         return glam::DVec3::new(target_x, origin.y, target_z);
     };
+    let grounded_origin = npc_ground_height_below(q, origin.x, origin.y + 1.25, origin.z, 24.0);
+    let anchor_y = grounded_origin.unwrap_or(origin.y);
     for frac in [1.0_f64, 0.75, 0.50, 0.25, 0.0] {
         let cx = origin.x + (target_x - origin.x) * frac;
         let cz = origin.z + (target_z - origin.z) * frac;
-        if let Some(gy) = npc_ground_height_below(q, cx, origin.y + 1.25, cz, 4.5)
+        let gy = npc_ground_height_below(q, cx, anchor_y + 2.0, cz, 4.5)
+            .or_else(|| npc_ground_height_below(q, cx, anchor_y + 10.0, cz, 24.0));
+        if let Some(gy) = gy
             && !is_npc_footprint_blocked(q, cx, gy + 0.02, cz, 0.36)
         {
             return glam::DVec3::new(cx, gy, cz);
         }
     }
-    let gy = npc_ground_height_below(q, origin.x, origin.y + 1.25, origin.z, 4.5).unwrap_or(origin.y);
-    glam::DVec3::new(origin.x, gy, origin.z)
+    let fallback_y = grounded_origin
+        .or_else(|| npc_ground_height_below(q, origin.x, origin.y + 10.0, origin.z, 24.0))
+        .unwrap_or(origin.y);
+    glam::DVec3::new(origin.x, fallback_y, origin.z)
 }
 
 fn integrate_npc_ground_motion(
@@ -2862,13 +2879,16 @@ pub(crate) fn is_point_in_solid_block(q: &McrsWorldVoxelQuery<'_>, p: glam::DVec
     let lx = (p.x - f64::from(bx)) as f32;
     let ly = (p.y - f64::from(by)) as f32;
     let lz = (p.z - f64::from(bz)) as f32;
+    let pad = 1e-4_f32;
+    let in_axis = |v: f32, lo: f32, hi: f32| {
+        let above_lo = if lo <= 0.0 { v >= 0.0 } else { v > lo + pad };
+        let below_hi = if hi >= 1.0 { v < 1.0 } else { v < hi - pad };
+        above_lo && below_hi
+    };
     boxes.iter().any(|b| {
-        lx >= b.min.x
-            && lx <= b.max.x
-            && ly >= b.min.y
-            && ly <= b.max.y
-            && lz >= b.min.z
-            && lz <= b.max.z
+        in_axis(lx, b.min.x, b.max.x)
+            && in_axis(ly, b.min.y, b.max.y)
+            && in_axis(lz, b.min.z, b.max.z)
     })
 }
 
@@ -4687,7 +4707,7 @@ mod tests {
         npc.mutilation_mask = 0;
         npc.destroyed_zones_mask = 0;
 
-        // Once dead, unhelmeted head escalates Stage 1 (>= 50) -> Stage 2 (>= 120 after St1).
+        // Once dead, unhelmeted head escalates Stage 1 (>= 55) -> Stage 2 (>= 200 after St1).
         npc.medical.life_state = LifeState::Dead;
         npc.posture = NpcPosture::DeadIntact;
         assert!(npc.accumulate_corpse_zone_damage(BodyZone::Head, 55.0, 7.62, 1, false, false, 3));
@@ -4699,14 +4719,20 @@ mod tests {
         assert_eq!(npc.posture, NpcPosture::DeadTornOpen);
         assert_eq!(npc.to_entry().mutilation_mask, npc.mutilation_mask);
 
-        assert!(npc.accumulate_corpse_zone_damage(BodyZone::Head, 70.0, 7.62, 1, false, false, 3));
+        // Two extra rifle hits (125 total) keep Stage 1; sustained fire (205 total) reaches Stage 2 gnawed skull.
+        assert!(!npc.accumulate_corpse_zone_damage(BodyZone::Head, 70.0, 7.62, 1, false, false, 3));
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_PARTIAL
+        );
+        assert!(npc.accumulate_corpse_zone_damage(BodyZone::Head, 80.0, 7.62, 1, false, false, 0));
         assert_eq!(
             mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Head)),
             MUTILATION_STAGE_DESTROYED
         );
         assert_ne!(npc.destroyed_zones_mask & ZONE_BIT_HEAD, 0);
 
-        // Helmeted dead NPC requires >= 110 dmg for Head Stage 1.
+        // Helmeted dead NPC requires >= 105 dmg for Head Stage 1.
         let mut helmeted =
             RagdollNpc::with_armor_preset(902, glam::DVec3::ZERO, 0.0, NpcArmorPreset::Helmet);
         helmeted.medical.life_state = LifeState::Dead;
@@ -4940,5 +4966,37 @@ mod tests {
         assert_eq!(far_dead.mutilation_mask, 0);
         assert_eq!(far_dead.destroyed_zones_mask, 0);
         assert!(far_dead.impulse.length() >= 4.5);
+    }
+
+    #[test]
+    fn standing_npc_front_plate_blocks_frontal_shrapnel_not_rear() {
+        let mut front_only = RagdollNpc::new(922, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        front_only.armor = ArmorLoadout {
+            helmet: None,
+            soft_aramid: None,
+            front_plate: ArmorZonePlate::from_gear_id("plate_steel_5", None),
+            back_plate: None,
+        };
+        // NPC faces +Z at yaw_rad=0; projectile moving -Z strikes front chest plate.
+        let (front_zone, front_surf) = apply_shrapnel_hit_to_npc_armored(
+            &mut front_only,
+            glam::DVec3::new(0.0, -58.8, 0.0),
+            glam::DVec3::NEG_Z,
+            12.0,
+            2.0,
+        );
+        assert_eq!(front_zone, BodyZone::Thorax);
+        assert_eq!(front_surf, ArmorSurfaceResult::StoppedByArmor);
+
+        // Projectile moving +Z strikes unarmored back.
+        let (rear_zone, rear_surf) = apply_shrapnel_hit_to_npc_armored(
+            &mut front_only,
+            glam::DVec3::new(0.0, -58.8, 0.0),
+            glam::DVec3::Z,
+            12.0,
+            2.0,
+        );
+        assert_eq!(rear_zone, BodyZone::Thorax);
+        assert_eq!(rear_surf, ArmorSurfaceResult::Unarmored);
     }
 }

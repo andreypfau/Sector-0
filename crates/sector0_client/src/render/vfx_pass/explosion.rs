@@ -400,6 +400,7 @@ pub struct CraterEmberEmitter {
     pub smoke_tint: [f32; 3],
     pub smoke_lift: f32,
     pub is_cookoff: bool,
+    pub emit_smoke: bool,
 }
 
 /// Computes canonical horizontal wind velocity `(wx, wz)` in m/s from Sector-0's shared `wind::clock`
@@ -1166,56 +1167,64 @@ pub(crate) fn spawn_parametric_explosion(
     }
 
     // --- Phase 4 (0.3..9.0 s): Wind-advected smoke plume with fireball underglow + CraterEmberEmitter ---
-    for i in 0..params.smoke_count {
-        let var = 0.72 + pool.next_rand() * 0.52;
-        let y_off = 0.65 + pool.next_rand() * 1.25 * s;
-        // Lower-stem smoke born during the initial fireball flash picks up warm orange underglow.
-        let underglow = if surface == SurfaceMaterial::Water {
-            0.0
-        } else {
-            let low_frac = (1.0 - y_off / (2.2 * s).max(1.0)).clamp(0.0, 1.0);
-            if i < params.smoke_count / 2 {
-                (0.28 + 0.36 * low_frac) * if is_cookoff { 1.35 } else { 1.0 }
+    // Heavy ordnance / UAV warheads (blast_power >= 3.0) already receive the server's 3D volumetric
+    // blast-smoke column; skip duplicate rising 2D billboard smoke plumes so drones never show two smoke types.
+    let has_volumetric_blast_smoke = matches!(
+        profile,
+        ExplosionProfile::HeatFpv | ExplosionProfile::He125 | ExplosionProfile::Arty152
+    );
+    if !has_volumetric_blast_smoke {
+        for i in 0..params.smoke_count {
+            let var = 0.72 + pool.next_rand() * 0.52;
+            let y_off = 0.65 + pool.next_rand() * 1.25 * s;
+            // Lower-stem smoke born during the initial fireball flash picks up warm orange underglow.
+            let underglow = if surface == SurfaceMaterial::Water {
+                0.0
             } else {
-                0.08 * low_frac
+                let low_frac = (1.0 - y_off / (2.2 * s).max(1.0)).clamp(0.0, 1.0);
+                if i < params.smoke_count / 2 {
+                    (0.28 + 0.36 * low_frac) * if is_cookoff { 1.35 } else { 1.0 }
+                } else {
+                    0.08 * low_frac
+                }
             }
+            .clamp(0.0, 0.72);
+            let base_col = [
+                (spec.smoke_tint[0] * var).clamp(0.04, 0.95),
+                (spec.smoke_tint[1] * var).clamp(0.04, 0.95),
+                (spec.smoke_tint[2] * var).clamp(0.04, 0.98),
+            ];
+            let col = [
+                base_col[0] + (1.35 - base_col[0]) * underglow,
+                base_col[1] + (0.46 - base_col[1]) * underglow,
+                base_col[2] + (0.12 - base_col[2]) * underglow,
+            ];
+            let wind_gain = 0.65 + pool.next_rand() * 0.55;
+            let part = Particle {
+                pos_world: [
+                    pos[0] + f64::from(pool.rand_signed() * 0.92 * s),
+                    pos[1] + f64::from(y_off),
+                    pos[2] + f64::from(pool.rand_signed() * 0.92 * s),
+                ],
+                vel: [
+                    pool.rand_signed() * 1.45 * s + wind_xz[0] * wind_gain,
+                    params.smoke_lift * (0.55 + pool.next_rand() * 0.75),
+                    pool.rand_signed() * 1.45 * s + wind_xz[1] * wind_gain,
+                ],
+                size: (0.72 + pool.next_rand() * 0.50) * s,
+                grow_rate: 1.42 * s,
+                color_hdr: col,
+                alpha: 0.86,
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: if spec.water_geyser { 0.45 } else { -0.34 },
+                drag: 0.98,
+                age: 0.0,
+                lifetime: params.smoke_lifetime_s * (0.72 + pool.next_rand() * 0.55),
+                soft_fade: 0.48,
+            };
+            pool.push(part);
         }
-        .clamp(0.0, 0.72);
-        let base_col = [
-            (spec.smoke_tint[0] * var).clamp(0.04, 0.95),
-            (spec.smoke_tint[1] * var).clamp(0.04, 0.95),
-            (spec.smoke_tint[2] * var).clamp(0.04, 0.98),
-        ];
-        let col = [
-            base_col[0] + (1.35 - base_col[0]) * underglow,
-            base_col[1] + (0.46 - base_col[1]) * underglow,
-            base_col[2] + (0.12 - base_col[2]) * underglow,
-        ];
-        let wind_gain = 0.65 + pool.next_rand() * 0.55;
-        let part = Particle {
-            pos_world: [
-                pos[0] + f64::from(pool.rand_signed() * 0.92 * s),
-                pos[1] + f64::from(y_off),
-                pos[2] + f64::from(pool.rand_signed() * 0.92 * s),
-            ],
-            vel: [
-                pool.rand_signed() * 1.45 * s + wind_xz[0] * wind_gain,
-                params.smoke_lift * (0.55 + pool.next_rand() * 0.75),
-                pool.rand_signed() * 1.45 * s + wind_xz[1] * wind_gain,
-            ],
-            size: (0.72 + pool.next_rand() * 0.50) * s,
-            grow_rate: 1.42 * s,
-            color_hdr: col,
-            alpha: 0.86,
-            kind: ParticleKind::Smoke,
-            rot_rad: pool.next_rand() * std::f32::consts::TAU,
-            gravity: if spec.water_geyser { 0.45 } else { -0.34 },
-            drag: 0.98,
-            age: 0.0,
-            lifetime: params.smoke_lifetime_s * (0.72 + pool.next_rand() * 0.55),
-            soft_fade: 0.48,
-        };
-        pool.push(part);
     }
 
     if params.ember_duration_s > 0.1 {
@@ -1230,6 +1239,7 @@ pub(crate) fn spawn_parametric_explosion(
             smoke_tint: spec.smoke_tint,
             smoke_lift: params.smoke_lift * 0.52,
             is_cookoff,
+            emit_smoke: !has_volumetric_blast_smoke,
         });
     }
 }
@@ -1515,6 +1525,7 @@ pub(crate) fn step_blast_emitters(pool: &mut Sector0VfxPool, dt: f32, wind_xz_ra
         smoke_tint: [f32; 3],
         smoke_lift: f32,
         is_cookoff: bool,
+        emit_smoke: bool,
     }
     let mut ember_jobs: Vec<EmberJob> = Vec::new();
     pool.crater_embers.retain_mut(|em| {
@@ -1538,6 +1549,7 @@ pub(crate) fn step_blast_emitters(pool: &mut Sector0VfxPool, dt: f32, wind_xz_ra
                 smoke_tint: em.smoke_tint,
                 smoke_lift: em.smoke_lift,
                 is_cookoff: em.is_cookoff,
+                emit_smoke: em.emit_smoke,
             });
         }
         true
@@ -1586,37 +1598,39 @@ pub(crate) fn step_blast_emitters(pool: &mut Sector0VfxPool, dt: f32, wind_xz_ra
             }
         }
 
-        // Wispy dark crater smoke advected by wind; smoke born within first 1.4 s keeps warm fireball underglow.
-        let underglow = if job.surface == SurfaceMaterial::Water {
-            0.0
-        } else {
-            ((1.0 - job.elapsed_s / 1.4).clamp(0.0, 1.0)) * if job.is_cookoff { 0.65 } else { 0.48 }
-        };
-        let smoke_col = [
-            job.smoke_tint[0] + (1.40 - job.smoke_tint[0]) * underglow,
-            job.smoke_tint[1] + (0.48 - job.smoke_tint[1]) * underglow,
-            job.smoke_tint[2] + (0.14 - job.smoke_tint[2]) * underglow,
-        ];
-        let part = Particle {
-            pos_world: [emit_pos[0], emit_pos[1] + 0.14, emit_pos[2]],
-            vel: [
-                wind_xz[0] * (0.75 + pool.next_rand() * 0.40) + pool.rand_signed() * 0.35,
-                (0.75 + job.smoke_lift * 0.35) * (0.75 + pool.next_rand() * 0.45),
-                wind_xz[1] * (0.75 + pool.next_rand() * 0.40) + pool.rand_signed() * 0.35,
-            ],
-            size: 0.28 + pool.next_rand() * 0.22,
-            grow_rate: 0.58,
-            color_hdr: smoke_col,
-            alpha: (0.46 * job.fade).clamp(0.08, 0.52),
-            kind: ParticleKind::Smoke,
-            rot_rad: pool.next_rand() * std::f32::consts::TAU,
-            gravity: -0.26,
-            drag: 1.15,
-            age: 0.0,
-            lifetime: 2.2 + pool.next_rand() * 1.8,
-            soft_fade: 0.55,
-        };
-        pool.push(part);
+        if job.emit_smoke {
+            // Wispy dark crater smoke advected by wind; smoke born within first 1.4 s keeps warm fireball underglow.
+            let underglow = if job.surface == SurfaceMaterial::Water {
+                0.0
+            } else {
+                ((1.0 - job.elapsed_s / 1.4).clamp(0.0, 1.0)) * if job.is_cookoff { 0.65 } else { 0.48 }
+            };
+            let smoke_col = [
+                job.smoke_tint[0] + (1.40 - job.smoke_tint[0]) * underglow,
+                job.smoke_tint[1] + (0.48 - job.smoke_tint[1]) * underglow,
+                job.smoke_tint[2] + (0.14 - job.smoke_tint[2]) * underglow,
+            ];
+            let part = Particle {
+                pos_world: [emit_pos[0], emit_pos[1] + 0.14, emit_pos[2]],
+                vel: [
+                    wind_xz[0] * (0.75 + pool.next_rand() * 0.40) + pool.rand_signed() * 0.35,
+                    (0.75 + job.smoke_lift * 0.35) * (0.75 + pool.next_rand() * 0.45),
+                    wind_xz[1] * (0.75 + pool.next_rand() * 0.40) + pool.rand_signed() * 0.35,
+                ],
+                size: 0.28 + pool.next_rand() * 0.22,
+                grow_rate: 0.58,
+                color_hdr: smoke_col,
+                alpha: (0.46 * job.fade).clamp(0.08, 0.52),
+                kind: ParticleKind::Smoke,
+                rot_rad: pool.next_rand() * std::f32::consts::TAU,
+                gravity: -0.26,
+                drag: 1.15,
+                age: 0.0,
+                lifetime: 2.2 + pool.next_rand() * 1.8,
+                soft_fade: 0.55,
+            };
+            pool.push(part);
+        }
     }
 }
 
@@ -1819,5 +1833,58 @@ mod tests {
         }
         assert!(saw_zero_left, "spark should reach bounces_left == 0 after 2nd bounce");
         assert!(sparks.is_empty(), "spark should expire cleanly on 3rd solid hit");
+    }
+
+    #[test]
+    fn heavy_blast_profiles_skip_duplicate_rising_billboard_smoke_while_frag_keeps_it() {
+        let wind = [1.0, 0.6];
+        for heavy in [
+            ExplosionProfile::HeatFpv,
+            ExplosionProfile::He125,
+            ExplosionProfile::Arty152,
+        ] {
+            let mut pool = Sector0VfxPool::default();
+            spawn_parametric_explosion(
+                &mut pool,
+                [0.0, 64.0, 0.0],
+                heavy,
+                None,
+                None,
+                None,
+                wind,
+                None,
+                None,
+            );
+            assert!(
+                !pool
+                    .particles
+                    .iter()
+                    .any(|p| p.kind == ParticleKind::Smoke && p.gravity < 0.0),
+                "{heavy:?} uses volumetric server blast smoke and must not duplicate rising 2D smoke"
+            );
+            assert_eq!(pool.crater_embers.len(), 1);
+            assert!(!pool.crater_embers[0].emit_smoke);
+        }
+
+        let mut frag_pool = Sector0VfxPool::default();
+        spawn_parametric_explosion(
+            &mut frag_pool,
+            [0.0, 64.0, 0.0],
+            ExplosionProfile::Frag,
+            None,
+            None,
+            None,
+            wind,
+            None,
+            None,
+        );
+        assert!(
+            frag_pool
+                .particles
+                .iter()
+                .any(|p| p.kind == ParticleKind::Smoke && p.gravity < 0.0),
+            "Frag grenade has no server volumetric smoke cloud and must keep rising 2D smoke"
+        );
+        assert!(frag_pool.crater_embers[0].emit_smoke);
     }
 }

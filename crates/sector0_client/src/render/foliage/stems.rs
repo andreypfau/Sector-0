@@ -40,8 +40,18 @@ struct Face {
 struct Batch {
     start: u64,
     end: u64,
+    hash: u64,
     shown: bool,
     faces: Vec<Face>,
+}
+
+fn vertices_hash(vertices: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &w in vertices {
+        h ^= u64::from(w);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 #[derive(Resource, Default)]
@@ -155,7 +165,7 @@ impl Stream {
         }
     }
 
-    fn observe(&mut self, p: &Placement, classify: impl Fn(IVec3) -> Plant) {
+    fn observe(&mut self, p: &Placement, relaid: bool, classify: impl Fn(IVec3) -> Plant) {
         // Our sparse updates and the renderer's draw-table refreshes don't
         // carry a section record. They must never be treated as a new mesh.
         let [desc] = p.sections.1.as_slice() else {
@@ -171,12 +181,14 @@ impl Stream {
             self.forget(at);
             return;
         }
-        // While a large upload is draining the exact same entry may be
-        // observed again. A genuine remesh is invalidated by SectionDrawn.
-        if self
-            .sections
-            .get(&at)
-            .is_some_and(|b| b.start == start && b.end == end)
+        let hash = vertices_hash(vertices);
+        // While a large upload is draining the exact same entry may be observed again.
+        // A genuine remesh changes vertex content or arrives with SectionDrawn::Laid.
+        if !relaid
+            && self
+                .sections
+                .get(&at)
+                .is_some_and(|b| b.start == start && b.end == end && b.hash == hash)
         {
             return;
         }
@@ -231,6 +243,7 @@ impl Stream {
                 Batch {
                     start,
                     end,
+                    hash,
                     shown: false,
                     faces,
                 },
@@ -336,7 +349,12 @@ pub(super) fn extract(
     for _ in 0..queue.waiting() {
         let Some(upload) = queue.pop() else { break };
         if let Upload::Geometry(p) = &upload {
-            stream.observe(p, |pos| {
+            let relaid = p
+                .sections
+                .1
+                .first()
+                .is_some_and(|d| cache.laid.contains(&IVec3::from_array(d.section)));
+            stream.observe(p, relaid, |pos| {
                 columns
                     .block(BlockPos::new(pos.x, pos.y, pos.z))
                     .ok()
@@ -415,7 +433,7 @@ mod tests {
         let q = Uploads::default();
         let at = IVec3::new(-1, -3, 0);
         let mesh = placement(at, 0, quad(15, 0, 1).to_vec());
-        stream.observe(&mesh, |_| {
+        stream.observe(&mesh, false, |_| {
             super::super::growth::plant("minecraft:wheat", false, false)
         });
         stream.select(Some(at * 16 + IVec3::splat(8)), 44.0, &q);
@@ -482,7 +500,7 @@ mod tests {
         let at = IVec3::new(-1, -4, 7);
         let words = [quad(1, 1, 1), quad(2, 2, 2), quad(3, 3, 3), quad(4, 4, 4)].concat();
         let p = placement(at, 192, words.clone());
-        stream.observe(&p, |c| match c.x.rem_euclid(16) {
+        stream.observe(&p, false, |c| match c.x.rem_euclid(16) {
             2 => Plant::Grass,
             3 => Plant::Wheat,
             _ => Plant::Other,
@@ -523,17 +541,17 @@ mod tests {
         let at = IVec3::new(0, -4, 0);
         let eye = at * 16 + IVec3::splat(8);
         let p = placement(at, 0, quad(4, 0, 15).to_vec());
-        stream.observe(&p, |_| Plant::Lower);
+        stream.observe(&p, false, |_| Plant::Lower);
         stream.select(Some(eye), 56.0, &q);
         assert_eq!(q.waiting(), 1);
         let _ = update(&q);
-        stream.observe(&placement(at + IVec3::X, 0, quad(1, 2, 3).to_vec()), |_| {
+        stream.observe(&placement(at + IVec3::X, 0, quad(1, 2, 3).to_vec()), false, |_| {
             Plant::Leaf
         });
         stream.select(None, 0.0, &q);
         assert_eq!(q.waiting(), 0, "a different section already owns this span");
         assert!(stream.active.is_empty());
-        stream.observe(&p, |_| Plant::Tall);
+        stream.observe(&p, false, |_| Plant::Tall);
         stream.select(Some(eye), 56.0, &q);
         let _ = update(&q);
         stream.forget(at);
@@ -547,10 +565,10 @@ mod tests {
         let q = Uploads::default();
         let mut p = placement(IVec3::ZERO, 0, quad(1, 2, 3).to_vec());
         p.sections.1[0].scale = 2;
-        s.observe(&p, |_| Plant::Grass);
+        s.observe(&p, false, |_| Plant::Grass);
         p.sections.1[0].scale = 1;
         p.vertices.1.push(8);
-        s.observe(&p, |_| Plant::Wheat);
+        s.observe(&p, false, |_| Plant::Wheat);
         s.select(Some(IVec3::splat(8)), 56.0, &q);
         assert!(s.active.is_empty() && q.waiting() == 0);
     }
@@ -607,7 +625,7 @@ mod tests {
             fence_post,
         ]
         .concat();
-        stream.observe(&placement(at, 0, non_plants), |p| {
+        stream.observe(&placement(at, 0, non_plants), false, |p| {
             if p == world_b {
                 Plant::Other
             } else {
@@ -648,7 +666,7 @@ mod tests {
         }
 
         let plants = [diag_grass, wheat_x8, wheat_x24, wheat_z8, wheat_z24].concat();
-        stream.observe(&placement(at, 0, plants), |p| {
+        stream.observe(&placement(at, 0, plants), false, |p| {
             if p == at * 16 + grass_pos {
                 Plant::Grass
             } else if p == at * 16 + wheat_pos {
@@ -659,6 +677,44 @@ mod tests {
         });
         stream.select(Some(world_b), 56.0, &uploads);
         assert_eq!(stream.active.len(), 5);
+    }
+
+    #[test]
+    fn same_range_remesh_replacing_grass_with_slab_never_marks_slab_vertices() {
+        let mut stream = Stream::default();
+        let uploads = Uploads::default();
+        let at = IVec3::new(-2, 0, 2);
+        let b = IVec3::new(6, 0, 7);
+        let eye = at * 16 + b;
+
+        let grass = [
+            make_quad(b, [[4, 0, 4], [4, 32, 4], [28, 32, 28], [28, 0, 28]]),
+            make_quad(b, [[28, 0, 4], [28, 32, 4], [4, 32, 28], [4, 0, 28]]),
+        ]
+        .concat();
+        stream.observe(&placement(at, 0, grass), false, |_| Plant::Grass);
+        stream.select(Some(eye), 56.0, &uploads);
+        assert_eq!(stream.active.len(), 2);
+        let _ = update(&uploads);
+
+        // Remesh reuses the exact same [0..96) vertex slice, now containing oak_slab quads.
+        let slab = [
+            make_quad(b, [[0, 16, 0], [0, 16, 32], [32, 16, 32], [32, 16, 0]]),
+            make_quad(b, [[32, 16, 32], [32, 0, 32], [32, 0, 0], [32, 16, 0]]),
+        ]
+        .concat();
+        stream.observe(&placement(at, 0, slab), false, |_| Plant::Other);
+        stream.select(Some(eye), 56.0, &uploads);
+        assert!(stream.active.is_empty());
+        assert_eq!(
+            uploads.waiting(),
+            0,
+            "remeshed slab quads at a reused arena span must never receive stale grass MARK/restore"
+        );
+        // Moving out of range and back must also leave the slab untouched.
+        stream.select(None, 0.0, &uploads);
+        stream.select(Some(eye), 56.0, &uploads);
+        assert_eq!(uploads.waiting(), 0);
     }
 
     #[test]

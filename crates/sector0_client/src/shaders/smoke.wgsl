@@ -423,6 +423,16 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             let cool_shadow = vec3<f32>(0.42, 0.46, 0.52) * mix(0.18, 0.72, u.info.y) * u.sun_col.w;
             let warm_sun = u.sun_col.rgb * mix(0.24, 1.18, u.info.y);
             var sample_col = mix(cool_shadow, warm_sun, band);
+            // Heavy explosion blast-smoke lobes (`_pad != 0`) shade as dark charcoal soot with
+            // warm early fireball underglow instead of bright white smoke-grenade clouds.
+            if c._pad != 0u {
+                let soot_dark = vec3<f32>(0.24, 0.22, 0.20);
+                let soot_lit = vec3<f32>(0.40, 0.36, 0.32);
+                sample_col *= mix(soot_dark, soot_lit, band);
+                let early_glow = max(1.0 - c.shape.z / 2.2, 0.0);
+                let base_glow = early_glow * early_glow * clamp(1.0 - top_hemi * 0.75, 0.0, 1.0);
+                sample_col += vec3<f32>(1.35, 0.48, 0.12) * (base_glow * 0.55);
+            }
 
             // 4-step warm amber-orange dynamic light scattering (muzzle flashes, fires, burning vehicles).
             if light_count > 0u {

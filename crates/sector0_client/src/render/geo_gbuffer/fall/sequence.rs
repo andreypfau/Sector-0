@@ -6,7 +6,7 @@ use super::{
 use sector0_protocol::messages::CorpsePostMortemUpdateMsg as Update;
 
 const PAIR_TIMEOUT: f32 = 5.;
-const LIFETIME: f32 = 60.;
+const LIFETIME: f32 = 600.;
 const REMOVED: u8 = 0x80;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,7 +663,7 @@ mod tests {
             bodies.spawn_ready(&mut Sector0VfxPool::default());
         }
         assert_eq!(draw(&mut bodies, "first").len(), LIMIT);
-        bodies.age(60.);
+        bodies.age(600.);
         for id in [1, 3 * LIMIT as u32] {
             bodies.receive(&rag(1.), &world);
             bodies.receive(&update(id, 1, 1., false), &world);
@@ -702,7 +702,7 @@ mod tests {
         }
         let draws = draw(&mut bodies, "wrapped");
         assert_eq!(draws.last().unwrap().entity, 2);
-        bodies.age(60.);
+        bodies.age(600.);
         bodies.receive(&rag(1.), &world);
         bodies.receive(&update(u32::MAX - LIMIT as u32, 1, 1., false), &world);
         assert!(draw(&mut bodies, "old").is_empty());

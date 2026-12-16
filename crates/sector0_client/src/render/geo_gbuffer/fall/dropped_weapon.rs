@@ -10,7 +10,8 @@ use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 const MAX_DROPPED_WEAPONS: usize = 32;
-const DROPPED_WEAPON_TTL_S: f32 = 60.0;
+/// Seconds a dropped weapon persists on the ground before despawning (5 minutes).
+const DROPPED_WEAPON_TTL_S: f32 = 300.0;
 const GRAVITY: f32 = 9.81;
 const RADIUS: f32 = 0.075;
 const RESTITUTION: f32 = 0.34;
@@ -411,8 +412,8 @@ mod tests {
         assert_eq!(draws.first().unwrap().id, 9);
         assert_eq!(draws.last().unwrap().id, 40);
 
-        // TTL expires all entries after 60.0 s.
-        for _ in 0..605 {
+        // TTL expires all entries after 300.0 s.
+        for _ in 0..3005 {
             dropped.step_with_solids(0.1, |_| true, flat_floor, &mut audio);
         }
         assert_eq!(dropped.iter_draws().count(), 0);

@@ -60,6 +60,11 @@ impl Plugin for Sector0InfantryPlugin {
                     .after(bevy::input::InputSystems),
             )
             .add_systems(
+                RunFixedMainLoop,
+                world_interact::read_sector0_hand_keys
+                    .in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+            )
+            .add_systems(
                 Update,
                 (
                     handle_infantry_server_events,

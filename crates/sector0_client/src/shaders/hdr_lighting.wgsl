@@ -100,14 +100,126 @@ fn unproject_relative(uv: vec2<f32>, rev_depth: f32) -> vec3<f32> {
 // Shadow evaluation functions (eval_sun_shadow, eval_spot_shadow, eval_spot_shadow_fast,
 // eval_contact_shadow) are provided by hdr_lighting_shadows.wgsl.
 
-fn eval_single_light(
+fn eval_spot_volumetric(
+    l: DynamicLightGpu,
+    cam_pos: vec3<f32>,
+    ray_dir: vec3<f32>,
+    max_dist: f32,
+    ign: f32,
+) -> vec3<f32> {
+    if (l.dir_cos_outer.w <= -1.5 || l.extra.z <= 0.01) {
+        return vec3<f32>(0.0);
+    }
+    let radius = l.pos_radius.w;
+    let oc = cam_pos - l.pos_radius.xyz;
+    let b_sph = dot(oc, ray_dir);
+    let c_sph = dot(oc, oc) - radius * radius;
+    let disc_sph = b_sph * b_sph - c_sph;
+    if (disc_sph <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let sqrt_sph = sqrt(disc_sph);
+    var t_enter = max(-b_sph - sqrt_sph, 0.0);
+    var t_exit = min(-b_sph + sqrt_sph, max_dist);
+    if (t_exit - t_enter <= 0.01) {
+        return vec3<f32>(0.0);
+    }
+
+    let spot_dir = normalize(l.dir_cos_outer.xyz);
+    let cos_outer = l.dir_cos_outer.w;
+    let cos_inner = max(l.extra.x, cos_outer + 0.001);
+
+    // Narrow [t_enter, t_exit] to the spotlight's forward cone so all 10 steps focus inside the beam.
+    if (cos_outer > 0.01) {
+        let dv = dot(ray_dir, spot_dir);
+        let dc = dot(oc, spot_dir);
+        if (abs(dv) > 1e-5) {
+            let t_plane = -dc / dv;
+            if (dv > 0.0) {
+                t_enter = max(t_enter, t_plane);
+            } else {
+                t_exit = min(t_exit, t_plane);
+            }
+        } else if (dc < 0.0) {
+            return vec3<f32>(0.0);
+        }
+        if (t_exit - t_enter <= 0.01) {
+            return vec3<f32>(0.0);
+        }
+
+        let cos_clip = max(cos_outer - 0.005, 0.0);
+        let cos2 = cos_clip * cos_clip;
+        let qa = dv * dv - cos2;
+        let qb = dv * dc - cos2 * b_sph;
+        let qc = dc * dc - cos2 * dot(oc, oc);
+        if (qa < -1e-5) {
+            let qdisc = qb * qb - qa * qc;
+            if (qdisc <= 0.0) {
+                return vec3<f32>(0.0);
+            }
+            let qsqrt = sqrt(qdisc);
+            t_enter = max(t_enter, (-qb + qsqrt) / qa);
+            t_exit = min(t_exit, (-qb - qsqrt) / qa);
+        } else if (qa > 1e-5) {
+            let qdisc = max(qb * qb - qa * qc, 0.0);
+            let qsqrt = sqrt(qdisc);
+            if (dv > 0.0) {
+                t_enter = max(t_enter, (-qb + qsqrt) / qa);
+            } else {
+                t_exit = min(t_exit, (-qb - qsqrt) / qa);
+            }
+        } else if (abs(qb) > 1e-5) {
+            let t_lin = -qc / (2.0 * qb);
+            if (qb > 0.0) {
+                t_enter = max(t_enter, t_lin);
+            } else {
+                t_exit = min(t_exit, t_lin);
+            }
+        } else if (qc < 0.0) {
+            return vec3<f32>(0.0);
+        }
+    }
+
+    let seg_len = t_exit - t_enter;
+    if (seg_len <= 0.01) {
+        return vec3<f32>(0.0);
+    }
+
+    let steps = 14u;
+    let dt = seg_len / f32(steps);
+    let shadow_tile = i32(floor(l.extra.y + 0.5));
+    let jitter = clamp(ign, 0.0, 1.0);
+    var vol = 0.0;
+    for (var s = 0u; s < steps; s = s + 1u) {
+        let t = t_enter + (f32(s) + jitter) * dt;
+        let sample_p = cam_pos + ray_dir * t;
+        let v_to = sample_p - l.pos_radius.xyz;
+        let vd = length(v_to);
+        if (vd > 0.04 && vd < radius) {
+            let vcos = dot(v_to / vd, spot_dir);
+            let vspot = smoothstep(cos_outer, cos_inner, vcos);
+            if (vspot > 0.01) {
+                let vsh = eval_spot_shadow_fast(shadow_tile, sample_p);
+                let vr = 1.0 - vd / radius;
+                // Inverse-distance beam density keeps side-viewed beams bright right at the bezel
+                // (where cone chord is narrow) instead of appearing detached meters downrange.
+                let inv_dist = 1.0 / (0.28 + 0.42 * vd + 0.045 * vd * vd);
+                vol = vol + vspot * vsh * vr * vr * inv_dist * dt;
+            }
+        }
+    }
+    let phase = mix(1.05, 1.48, clamp(0.5 - 0.5 * dot(ray_dir, spot_dir), 0.0, 1.0));
+    let vol_gain = min(vol * 0.072, 1.05);
+    return l.color_intensity.rgb * l.color_intensity.w * vol_gain * l.extra.z * phase;
+}
+
+fn eval_single_light_surface(
     l: DynamicLightGpu,
     world_pos: vec3<f32>,
     n: vec3<f32>,
     view_dir: vec3<f32>,
     albedo: vec3<f32>,
     wetness: f32,
-    cam_pos: vec3<f32>,
     rot_angle: f32,
 ) -> vec3<f32> {
     let to_light = l.pos_radius.xyz - world_pos;
@@ -142,35 +254,7 @@ fn eval_single_light(
     let spec_pow = mix(16.0, 48.0, wetness);
     let spec = pow(max(dot(n, half_v), 0.0), spec_pow) * mix(0.05, 0.24, wetness);
 
-    var contrib = l.color_intensity.rgb * l.color_intensity.w * atten * shadow * (albedo * ndotl + vec3<f32>(spec));
-
-    // Short shadow-occluded volumetric beam for bright spotlights (1-tap + jitter: 9x fewer shadow taps!).
-    if (l.dir_cos_outer.w > -1.5 && l.extra.z > 0.01) {
-        let ray = world_pos - cam_pos;
-        let max_t = min(length(ray), 36.0);
-        let ray_dir = ray / max(length(ray), 1e-4);
-        let jitter = fract(rot_angle * 0.15915494);
-        var vol = 0.0;
-        let steps = 6u;
-        for (var s = 0u; s < steps; s = s + 1u) {
-            let t = ((f32(s) + jitter) / f32(steps)) * max_t;
-            let sample_p = cam_pos + ray_dir * t;
-            let v_to = sample_p - l.pos_radius.xyz;
-            let vd = length(v_to);
-            if (vd > 0.2 && vd < radius) {
-                let vcos = dot(v_to / vd, normalize(l.dir_cos_outer.xyz));
-                let vspot = smoothstep(l.dir_cos_outer.w, max(l.extra.x, l.dir_cos_outer.w + 0.001), vcos);
-                if (vspot > 0.01) {
-                    let vsh = eval_spot_shadow_fast(shadow_tile, sample_p);
-                    let vr = 1.0 - vd / radius;
-                    vol = vol + vspot * vsh * vr * vr;
-                }
-            }
-        }
-        contrib = contrib + l.color_intensity.rgb * l.color_intensity.w * (vol / f32(steps)) * l.extra.z * 0.09;
-    }
-
-    return contrib;
+    return l.color_intensity.rgb * l.color_intensity.w * atten * shadow * (albedo * ndotl + vec3<f32>(spec));
 }
 
 // The cell lives on a cube around the celestial sphere. No frame counter,
@@ -478,6 +562,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (u.stars.z > 0.0001 && !strategic_map) {
             sky_lin += night_emission(in.uv);
         }
+        let total_lights = u.light_flags.x;
+        if (total_lights > 0u && !strategic_map) {
+            let cam_pos = u.camera_offset_time.xyz;
+            let ray_dir = normalize(unproject_relative(in.uv, 0.0001) - cam_pos);
+            let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+            if (u.light_flags.y > 0u) {
+                let tx = min(u32(px.x) / 16u, max(u.viewport_tiles.z, 1u) - 1u);
+                let ty = min(u32(px.y) / 16u, max(u.viewport_tiles.w, 1u) - 1u);
+                let max_per_tile = u.light_flags.z;
+                let tile_idx = ty * u.viewport_tiles.z + tx;
+                let count = min(tile_counts[tile_idx], max_per_tile);
+                let base = tile_idx * max_per_tile;
+                for (var i = 0u; i < count; i = i + 1u) {
+                    let l_idx = tile_indices[base + i];
+                    if (l_idx < total_lights) {
+                        sky_lin = sky_lin + eval_spot_volumetric(lights[l_idx], cam_pos, ray_dir, 48.0, ign);
+                    }
+                }
+            } else {
+                let count = min(total_lights, 32u);
+                for (var i = 0u; i < count; i = i + 1u) {
+                    sky_lin = sky_lin + eval_spot_volumetric(lights[i], cam_pos, ray_dir, 48.0, ign);
+                }
+            }
+        }
         return vec4<f32>(sky_lin, 1.0);
     }
 
@@ -649,7 +758,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // Accumulate dynamic lights (tiled compute list on MEDIUM/HIGH, direct loop on LOW).
     let total_lights = u.light_flags.x;
+    var vol_hdr = vec3<f32>(0.0);
     if (total_lights > 0u) {
+        let ray_dir = -view_dir;
         if (u.light_flags.y > 0u) {
             let tx = min(u32(px.x) / 16u, max(u.viewport_tiles.z, 1u) - 1u);
             let ty = min(u32(px.y) / 16u, max(u.viewport_tiles.w, 1u) - 1u);
@@ -660,31 +771,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             for (var i = 0u; i < count; i = i + 1u) {
                 let l_idx = tile_indices[base + i];
                 if (l_idx < total_lights) {
-                    hdr = hdr + eval_single_light(
-                        lights[l_idx],
+                    let l = lights[l_idx];
+                    hdr = hdr + eval_single_light_surface(
+                        l,
                         world_pos,
                         n,
                         view_dir,
                         albedo,
                         wetness,
-                        cam_pos,
                         rot_angle,
                     );
+                    if (!strategic_map && l.dir_cos_outer.w > -1.5 && l.extra.z > 0.01) {
+                        vol_hdr = vol_hdr + eval_spot_volumetric(l, cam_pos, ray_dir, dist_cam, ign);
+                    }
                 }
             }
         } else {
             let count = min(total_lights, 32u);
             for (var i = 0u; i < count; i = i + 1u) {
-                hdr = hdr + eval_single_light(
-                    lights[i],
+                let l = lights[i];
+                hdr = hdr + eval_single_light_surface(
+                    l,
                     world_pos,
                     n,
                     view_dir,
                     albedo,
                     wetness,
-                    cam_pos,
                     rot_angle,
                 );
+                if (!strategic_map && l.dir_cos_outer.w > -1.5 && l.extra.z > 0.01) {
+                    vol_hdr = vol_hdr + eval_spot_volumetric(l, cam_pos, ray_dir, dist_cam, ign);
+                }
             }
         }
     }
@@ -714,6 +831,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.fog_color_density.w > 0.00001 && dist_cam > 1.25) {
         hdr = eval_atmosphere_fog(hdr, world_pos, cam_pos, to_cam, dist_cam);
     }
+
+    hdr = hdr + max(vol_hdr, vec3<f32>(0.0));
 
     return vec4<f32>(hdr, 1.0);
 }

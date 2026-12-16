@@ -20,9 +20,11 @@ use mcrs_minecraft_entity::entity_type_keys::EntityType;
 use mcrs_minecraft_entity_visual::{HostEntity, dimensions};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_gui_screen::ScreenStack;
+use mcrs_minecraft_inventory_client::HandInput;
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_network::client::ClientConnection;
 use mcrs_minecraft_network::event::Received;
+use mcrs_minecraft_player_holders::HandAction;
 use mcrs_minecraft_protocol::{VarInt, WritePacket};
 use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_protocol_game::player::PlayerAction;
@@ -638,11 +640,10 @@ pub(crate) fn poll_world_block_interact(
         return;
     }
 
-    // 2a-bis. Suppress native inventory (`E`) and item-drop (`Q`) while holding an active firearm
-    // so tactical `Q`/`E` lean never opens the inventory screen or drops the equipped weapon.
+    // 2a-bis. Suppress native inventory (`E`) while holding an active firearm so tactical `E` lean
+    // never opens the inventory screen (`Q` item-drop is disabled globally and rebound to `Backspace`).
     if active_weapon {
         keys.clear_just_pressed(KeyCode::KeyE);
-        keys.clear_just_pressed(KeyCode::KeyQ);
     }
 
     // 2b. RMB block placement & single-click interactive block use (never auto-repeat toggles).
@@ -1028,6 +1029,44 @@ pub(crate) fn tick_world_block_breaking(
     }
 }
 
+/// Resolves Sector-0 in-world hand key actions (`Backspace` / `Ctrl+Backspace` to drop, `F` to swap
+/// offhand). `Q` is intentionally unbound from item drop so tactical `Q`/`E` lean never drops weapons.
+pub(crate) fn sector0_hand_actions_for_keys(keys: &ButtonInput<KeyCode>) -> Vec<HandAction> {
+    let mut actions = Vec::new();
+    if keys.just_pressed(KeyCode::Backspace) {
+        let drop_all = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+        actions.push(if drop_all {
+            HandAction::DropStack
+        } else {
+            HandAction::DropOne
+        });
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        actions.push(HandAction::SwapHands);
+    }
+    actions
+}
+
+/// Replaces vanilla `HandKeysPlugin::read_hand_keys` so `Q` leans cleanly without dropping weapons
+/// and `Backspace` (`Ctrl+Backspace` for stack) drops the held item during normal on-foot gameplay.
+pub(crate) fn read_sector0_hand_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    guard: InteractUiGuard,
+    inf: Res<InfantryControlState>,
+    player: Query<Entity, With<Player>>,
+    mut inputs: MessageWriter<HandInput>,
+) {
+    if !guard.cursor_ready(&inf) {
+        return;
+    }
+    let Some(viewer) = player.iter().next() else {
+        return;
+    };
+    for action in sector0_hand_actions_for_keys(&keys) {
+        inputs.write(HandInput { viewer, action });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1062,5 +1101,37 @@ mod tests {
         let mid = punch_swing_offset(PUNCH_SWING_DUR_S * 0.5);
         assert!(mid.z < -0.18, "expected forward thrust, got {mid:?}");
         assert!(mid.x < -0.10, "expected inward swing, got {mid:?}");
+    }
+
+    #[test]
+    fn sector0_hand_keys_rebind_drop_to_backspace_and_never_drop_on_q() {
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyQ);
+        assert!(
+            sector0_hand_actions_for_keys(&keys).is_empty(),
+            "Q must never trigger item/weapon drop"
+        );
+
+        let mut drop_one = ButtonInput::<KeyCode>::default();
+        drop_one.press(KeyCode::Backspace);
+        assert_eq!(
+            sector0_hand_actions_for_keys(&drop_one),
+            vec![HandAction::DropOne]
+        );
+
+        let mut drop_stack = ButtonInput::<KeyCode>::default();
+        drop_stack.press(KeyCode::ControlLeft);
+        drop_stack.press(KeyCode::Backspace);
+        assert_eq!(
+            sector0_hand_actions_for_keys(&drop_stack),
+            vec![HandAction::DropStack]
+        );
+
+        let mut swap = ButtonInput::<KeyCode>::default();
+        swap.press(KeyCode::KeyF);
+        assert_eq!(
+            sector0_hand_actions_for_keys(&swap),
+            vec![HandAction::SwapHands]
+        );
     }
 }
