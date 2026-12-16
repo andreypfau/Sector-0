@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
@@ -8,7 +8,7 @@ use bevy::render::render_resource::PipelineCache;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_block::fluid_keys::Fluid;
 use mcrs_minecraft_client_world::clock_sync::ClientGameTime;
@@ -55,6 +55,173 @@ pub(crate) mod rain;
 
 pub const MAX_PARTICLES: usize = 16_384;
 pub const MAX_BLOCK_CHIPS: usize = 2_048;
+pub(crate) const SMOKE_MAX_RADIUS_EXPLOSION_M: f32 = 4.5;
+pub(crate) const SMOKE_MAX_RADIUS_TRAIL_M: f32 = 2.2;
+const VFX_HORIZON_NIGHT: [f32; 3] = [0.0028, 0.0046, 0.0085];
+
+/// Hard upper radius cap for `ParticleKind::Smoke`: gently expanding rocket/exhaust trails
+/// (`grow_rate <= 0.85` and `size <= 2.2 m`) cap at `2.2 m`; explosion accents cap at `4.5 m`.
+#[inline]
+pub(crate) fn smoke_max_radius_m(p: &Particle) -> f32 {
+    if p.grow_rate <= 0.85 && p.size <= SMOKE_MAX_RADIUS_TRAIL_M {
+        SMOKE_MAX_RADIUS_TRAIL_M
+    } else {
+        SMOKE_MAX_RADIUS_EXPLOSION_M
+    }
+}
+
+#[inline]
+fn particle_evict_tier(kind: ParticleKind) -> u8 {
+    match kind {
+        ParticleKind::Smoke
+        | ParticleKind::Rain
+        | ParticleKind::Snow
+        | ParticleKind::Splash
+        | ParticleKind::Ripple => 2,
+        ParticleKind::VoxelClod | ParticleKind::GlassShard | ParticleKind::ShockRing => 1,
+        ParticleKind::Fireball
+        | ParticleKind::Spark
+        | ParticleKind::FlameJet
+        | ParticleKind::Tracer
+        | ParticleKind::Lightning
+        | ParticleKind::Laser
+        | ParticleKind::LaserDot => 0,
+    }
+}
+
+/// Blends `ParticleKind::Smoke` lighting toward unattenuated self-emission (`1.0`) for
+/// warm fire-lit blast smoke so explosion smoke glows warmly at night instead of being
+/// crushed ~6x by ambient skylight, cooling smoothly back to `base_tint` as embers fade.
+#[inline]
+fn smoke_lighting_tint(color_hdr: [f32; 3], base_tint: [f32; 3]) -> [f32; 3] {
+    let self_lit = ((color_hdr[0] - color_hdr[2] * 2.35) / 0.55).clamp(0.0, 1.0);
+    [
+        base_tint[0] + (1.0 - base_tint[0]) * self_lit,
+        base_tint[1] + (1.0 - base_tint[1]) * self_lit,
+        base_tint[2] + (1.0 - base_tint[2]) * self_lit,
+    ]
+}
+
+/// Computes linear particle fog color aligned with `hdr_lighting::HORIZON_NIGHT` at night
+/// so smoke particles never pick up a bright daytime-grey floor or haze tint after dark.
+#[inline]
+fn vfx_fog_rgb(
+    sky_fog_srgb: Option<[f32; 3]>,
+    daylight: f32,
+    combat_haze: f32,
+    blizzard_haze: f32,
+) -> [f32; 3] {
+    let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
+        if v.is_finite() { v.clamp(lo, hi) } else { fb }
+    };
+    let srgb_to_lin = |c: f32| {
+        let x = c.clamp(0.0, 1.0);
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            ((x + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let day = clamp_f(daylight, 0.0, 1.0, 1.0);
+    if let Some(sky_fog) = sky_fog_srgb {
+        let raw_base = [
+            srgb_to_lin(clamp_f(sky_fog[0], 0.005, 1.0, 0.72)),
+            srgb_to_lin(clamp_f(sky_fog[1], 0.006, 1.0, 0.83)),
+            srgb_to_lin(clamp_f(sky_fog[2], 0.010, 1.0, 0.96)),
+        ];
+        let base = if day < 0.25 && blizzard_haze < 0.01 {
+            let t = (day / 0.25).clamp(0.0, 1.0);
+            let s = t * t * (3.0 - 2.0 * t);
+            [
+                VFX_HORIZON_NIGHT[0] + (raw_base[0] - VFX_HORIZON_NIGHT[0]) * s,
+                VFX_HORIZON_NIGHT[1] + (raw_base[1] - VFX_HORIZON_NIGHT[1]) * s,
+                VFX_HORIZON_NIGHT[2] + (raw_base[2] - VFX_HORIZON_NIGHT[2]) * s,
+            ]
+        } else {
+            raw_base
+        };
+        let haze = clamp_f(combat_haze, 0.0, 1.0, 0.0) * 0.55;
+        let haze_target = [
+            VFX_HORIZON_NIGHT[0] + (0.42 - VFX_HORIZON_NIGHT[0]) * day,
+            VFX_HORIZON_NIGHT[1] + (0.40 - VFX_HORIZON_NIGHT[1]) * day,
+            VFX_HORIZON_NIGHT[2] + (0.37 - VFX_HORIZON_NIGHT[2]) * day,
+        ];
+        [
+            base[0] + (haze_target[0] - base[0]) * haze,
+            base[1] + (haze_target[1] - base[1]) * haze,
+            base[2] + (haze_target[2] - base[2]) * haze,
+        ]
+    } else {
+        [
+            VFX_HORIZON_NIGHT[0] + (0.52 - VFX_HORIZON_NIGHT[0]) * day,
+            VFX_HORIZON_NIGHT[1] + (0.68 - VFX_HORIZON_NIGHT[1]) * day,
+            VFX_HORIZON_NIGHT[2] + (0.86 - VFX_HORIZON_NIGHT[2]) * day,
+        ]
+    }
+}
+
+/// Normalized Gribb-Hartmann frustum planes extracted from `clip_from_relative` (handles
+/// infinite reverse-Z, finite reverse-Z, standard perspective, and orthographic matrices).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParticleFrustum {
+    planes: [Vec4; 6],
+    count: usize,
+}
+
+impl ParticleFrustum {
+    #[must_use]
+    pub(crate) fn from_clip_from_rel(m: Mat4) -> Self {
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
+        let raw = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2, r2];
+        let mut planes = [Vec4::ZERO; 6];
+        let mut count = 0usize;
+        for p in raw {
+            let len = p.truncate().length();
+            if len.is_finite() && len > 1e-6 && p.w.is_finite() {
+                planes[count] = p / len;
+                count += 1;
+            }
+        }
+        Self { planes, count }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn intersects_sphere(&self, center: Vec3, radius: f32) -> bool {
+        if !center.is_finite() {
+            return false;
+        }
+        let r = if radius.is_finite() && radius > 0.0 {
+            radius
+        } else {
+            0.0
+        };
+        for &pl in &self.planes[..self.count] {
+            if pl.x * center.x + pl.y * center.y + pl.z * center.z + pl.w < -r {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn particle_cull_radius(p: &Particle) -> f32 {
+    let base = p.size.max(0.04) * 1.45;
+    match p.kind {
+        ParticleKind::Lightning => base + Vec3::from_array(p.vel).length().clamp(0.35, 24.0),
+        ParticleKind::Tracer => base + Vec3::from_array(p.vel).length().clamp(0.25, 6.0),
+        ParticleKind::FlameJet => base + (Vec3::from_array(p.vel).length() * 1.35).clamp(0.25, 3.2),
+        ParticleKind::Rain => base + p.vel[1].abs().min(8.0),
+        ParticleKind::Snow if p.soft_fade > 0.05 => base + p.grow_rate.clamp(0.20, 1.25),
+        ParticleKind::Spark => base + 0.45,
+        ParticleKind::VoxelClod => base + 0.40,
+        _ => base,
+    }
+}
 
 const LOCAL_1P_MUZZLE_PRUNE_S: f64 = 1.0;
 const LOCAL_1P_MUZZLE_SEQ_WINDOW_S: f64 = 0.8;
@@ -896,7 +1063,7 @@ impl Sector0VfxPool {
         self.block_chips.push(chip);
     }
 
-    pub fn push(&mut self, p: Particle) {
+    pub fn push(&mut self, mut p: Particle) {
         if !p.pos_world.iter().all(|v| v.is_finite())
             || !p.vel.iter().all(|v| v.is_finite())
             || !p.size.is_finite()
@@ -905,8 +1072,36 @@ impl Sector0VfxPool {
         {
             return;
         }
+        if p.kind == ParticleKind::Smoke {
+            p.size = p.size.min(SMOKE_MAX_RADIUS_EXPLOSION_M);
+        }
         if self.particles.len() >= MAX_PARTICLES {
-            self.particles.swap_remove(0);
+            // Prefer evicting oldest Smoke before debris/clods and before fresh Fireball/Spark.
+            let incoming_tier = particle_evict_tier(p.kind);
+            let mut victim_idx = 0usize;
+            let mut victim_tier = 0u8;
+            let mut victim_age_frac = -1.0_f32;
+            let mut victim_age = -1.0_f32;
+            for (i, existing) in self.particles.iter().enumerate() {
+                let tier = particle_evict_tier(existing.kind);
+                if tier < victim_tier {
+                    continue;
+                }
+                let age_frac = (existing.age / existing.lifetime).clamp(0.0, 1.0);
+                if tier > victim_tier
+                    || age_frac > victim_age_frac
+                    || (age_frac == victim_age_frac && existing.age > victim_age)
+                {
+                    victim_idx = i;
+                    victim_tier = tier;
+                    victim_age_frac = age_frac;
+                    victim_age = existing.age;
+                }
+            }
+            if incoming_tier > victim_tier {
+                return;
+            }
+            self.particles.swap_remove(victim_idx);
         }
         self.particles.push(p);
     }
@@ -2907,7 +3102,12 @@ impl Sector0VfxPool {
             } else {
                 0.04
             };
-            p.size = (p.size + p.grow_rate * grow_scale * dt).max(min_size);
+            let next_size = (p.size + p.grow_rate * grow_scale * dt).max(min_size);
+            p.size = if p.kind == ParticleKind::Smoke {
+                next_size.min(smoke_max_radius_m(p))
+            } else {
+                next_size
+            };
             true
         });
         self.block_chips.retain_mut(|c| {
@@ -3343,10 +3543,27 @@ struct BlockChipInstanceGpu {
     crop_world_xz: [f32; 4],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PlacementKey {
+    sections_offset: u64,
+    quads_offset: u64,
+    quads_len: usize,
+    quads_ptr: usize,
+    vertices_offset: u64,
+    vertices_len: usize,
+    vertices_ptr: usize,
+    faces_offset: u64,
+    section: [i32; 3],
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct BlockSpriteCache {
     /// `BlockStateId::number() as u16 -> (sprite_id, tint_idx, face_priority)`.
     by_state: HashMap<u16, (u16, u8, u8)>,
+    /// Fingerprints of `Upload::Geometry(Placement)` entries already inspected in `Uploads`,
+    /// swapped with `next_seen_placements` each extract so extraction is O(new uploads) with zero allocs.
+    seen_placements: HashSet<PlacementKey>,
+    next_seen_placements: HashSet<PlacementKey>,
     last_reset_epoch: u64,
     last_dimension_key: Option<String>,
 }
@@ -3361,9 +3578,67 @@ impl BlockSpriteCache {
         };
         if epoch_changed || dim_changed {
             self.by_state.clear();
+            self.seen_placements.clear();
+            self.next_seen_placements.clear();
         }
         self.last_reset_epoch = reset_epoch;
         self.last_dimension_key = dim_key.map(str::to_owned);
+    }
+
+    fn placement_key(p: &Placement) -> Option<PlacementKey> {
+        let [desc] = p.sections.1.as_slice() else {
+            return None;
+        };
+        if desc.scale != 1 || (p.quads.1.is_empty() && p.vertices.1.is_empty()) {
+            return None;
+        }
+        Some(PlacementKey {
+            sections_offset: p.sections.0,
+            quads_offset: p.quads.0,
+            quads_len: p.quads.1.len(),
+            quads_ptr: p.quads.1.as_ptr() as usize,
+            vertices_offset: p.vertices.0,
+            vertices_len: p.vertices.1.len(),
+            vertices_ptr: p.vertices.1.as_ptr() as usize,
+            faces_offset: p.faces.0,
+            section: desc.section,
+        })
+    }
+
+    fn observe_uploads(&mut self, queue: &Uploads, columns: &ColumnStore) -> usize {
+        self.observe_uploads_with(queue, |cache, p| cache.observe_placement(p, columns))
+    }
+
+    fn observe_uploads_with(
+        &mut self,
+        queue: &Uploads,
+        mut on_new: impl FnMut(&mut Self, &Placement),
+    ) -> usize {
+        let waiting = queue.waiting();
+        if waiting == 0 {
+            self.seen_placements.clear();
+            return 0;
+        }
+        self.next_seen_placements.clear();
+        let mut newly_inspected = 0usize;
+        for _ in 0..waiting {
+            let Some(upload) = queue.pop() else { break };
+            if let Upload::Geometry(p) = &upload
+                && let Some(key) = Self::placement_key(p)
+            {
+                if self.seen_placements.contains(&key) {
+                    self.next_seen_placements.insert(key);
+                } else {
+                    on_new(self, p);
+                    self.next_seen_placements.insert(key);
+                    newly_inspected += 1;
+                }
+            }
+            queue.push(upload);
+        }
+        std::mem::swap(&mut self.seen_placements, &mut self.next_seen_placements);
+        self.next_seen_placements.clear();
+        newly_inspected
     }
 
     fn observe_placement(&mut self, p: &Placement, columns: &ColumnStore) {
@@ -3519,6 +3794,29 @@ pub(crate) struct BlockChipGpuPipeline {
     instances_buf: wgpu::Buffer,
 }
 
+#[derive(Default)]
+struct VfxScratch {
+    opaque_parts: Vec<ParticleInstanceGpu>,
+    weather_parts: Vec<ParticleInstanceGpu>,
+    glass_parts: Vec<(f32, ParticleInstanceGpu)>,
+    smoke_parts: Vec<(f32, ParticleInstanceGpu)>,
+    additive_parts: Vec<ParticleInstanceGpu>,
+    flat: Vec<ParticleInstanceGpu>,
+    chip_gpu: Vec<BlockChipInstanceGpu>,
+}
+
+impl VfxScratch {
+    fn clear(&mut self) {
+        self.opaque_parts.clear();
+        self.weather_parts.clear();
+        self.glass_parts.clear();
+        self.smoke_parts.clear();
+        self.additive_parts.clear();
+        self.flat.clear();
+        self.chip_gpu.clear();
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct VfxGpuPipeline {
     opaque_pipeline: wgpu::RenderPipeline,
@@ -3532,6 +3830,7 @@ pub(crate) struct VfxGpuPipeline {
     _fallback_occl_tex: wgpu::Texture,
     fallback_occl_view: wgpu::TextureView,
     fallback_occl_samp: wgpu::Sampler,
+    scratch: VfxScratch,
 }
 
 #[derive(SystemParam)]
@@ -4118,9 +4417,9 @@ fn consume_server_vfx_events(
                 }
             }
             ServerMessage::SmokeCloud(smoke) => {
-                if authoritative.is_none() || (cfg!(debug_assertions) && smoke.cloud_id >= 0x8000_0000) {
-                    super::smoke::receive(&mut pool.smoke_clouds, smoke);
-                }
+                // Accept instant smoke cloud broadcasts in both debug and release builds;
+                // `smoke::receive` deduplicates by `cloud_id` and snapshots reconcile in-place.
+                super::smoke::receive(&mut pool.smoke_clouds, smoke);
             }
             ServerMessage::BlockDecalBatch(batch) => {
                 for d in &batch.decals {
@@ -5353,6 +5652,8 @@ fn extract_vfx(
     sprite_cache.clear_if_reset(pool_epoch, dim_key);
     if main.get_resource::<ColumnStore>().is_none() {
         sprite_cache.by_state.clear();
+        sprite_cache.seen_placements.clear();
+        sprite_cache.next_seen_placements.clear();
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         extracted.config = *cfg;
@@ -5377,16 +5678,10 @@ fn extract_vfx(
         );
         extracted.block_chips.extend(pool.block_chips.iter().cloned());
     }
-    // Peek newly meshed terrain placements once to populate BlockStateId -> (sprite_id, tint_idx)
-    // without perturbing mcrs's upload queue order or backpressure.
+    // Inspect only newly queued terrain placements once (O(new uploads)) to populate
+    // BlockStateId -> (sprite_id, tint_idx) without perturbing mcrs's FIFO upload queue.
     if let (Some(queue), Some(columns)) = (uploads.as_deref(), main.get_resource::<ColumnStore>()) {
-        for _ in 0..queue.waiting() {
-            let Some(upload) = queue.pop() else { break };
-            if let Upload::Geometry(p) = &upload {
-                sprite_cache.observe_placement(p, columns);
-            }
-            queue.push(upload);
-        }
+        sprite_cache.observe_uploads(queue, columns);
     }
     // Live 3D vehicle projectile tracers, client small-arms tracers, and caliber shell casings.
     if let Some(ws) = main.get_resource::<Sector0ClientWorldState>() {
@@ -5647,6 +5942,7 @@ fn create_vfx_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> VfxGpuPipe
         _fallback_occl_tex: fallback_occl_tex,
         fallback_occl_view,
         fallback_occl_samp,
+        scratch: VfxScratch::default(),
     }
 }
 
@@ -5765,7 +6061,7 @@ pub(crate) fn run_vfx_pass(
     extracted_laser: Option<Res<super::viewmodel_pass::ExtractedLaserBeam>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
-    pipe_opt: Option<Res<VfxGpuPipeline>>,
+    pipe_opt: Option<ResMut<VfxGpuPipeline>>,
     terrain: Option<Res<Terrain>>,
     pipeline_cache: Res<PipelineCache>,
     sprite_cache: Res<BlockSpriteCache>,
@@ -5784,9 +6080,10 @@ pub(crate) fn run_vfx_pass(
         commands.insert_resource(create_vfx_pipeline(wgpu_dev, wgpu_queue));
         return;
     }
-    let Some(pipe) = pipe_opt else {
+    let Some(mut pipe) = pipe_opt else {
         return;
     };
+    let pipe = &mut *pipe;
     if chip_pipe_opt.is_none()
         && let Some(t) = terrain.as_deref()
     {
@@ -5815,22 +6112,31 @@ pub(crate) fn run_vfx_pass(
         frame_view.camera_offset.y,
         frame_view.camera_offset.z,
     );
-    let mut opaque_parts: Vec<ParticleInstanceGpu> = Vec::new();
-    let mut weather_parts: Vec<ParticleInstanceGpu> = Vec::new();
-    let mut glass_parts: Vec<(f32, ParticleInstanceGpu)> = Vec::new();
-    let mut smoke_parts: Vec<(f32, ParticleInstanceGpu)> = Vec::new();
-    let mut additive_parts: Vec<ParticleInstanceGpu> = Vec::new();
+    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
+    let frustum = ParticleFrustum::from_clip_from_rel(clip_from_rel);
+    pipe.scratch.clear();
 
     let daylight = sky.as_deref().map_or(1., |sky| {
         super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
     });
+    let flir_active = matches!(
+        extracted.config.optics,
+        OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot
+    );
     let particle_limit = MAX_PARTICLES.saturating_sub(if live_laser.is_some() { 2 } else { 0 });
-    for (idx, p) in extracted.particles.iter().take(particle_limit).enumerate() {
+    let mut emitted = 0usize;
+    for (idx, p) in extracted.particles.iter().enumerate() {
+        if emitted >= particle_limit {
+            break;
+        }
         let rel = Vec3::new(
             (p.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
             (p.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
             (p.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
         );
+        if !frustum.intersects_sphere(rel, particle_cull_radius(p)) {
+            continue;
+        }
         let age_01 = (p.age / p.lifetime).clamp(0.0, 1.0);
         // Java Sector0VfxRenderer lifecycle curves: smooth fade-in & gradual organic fade-out.
         let fade = match p.kind {
@@ -5930,10 +6236,6 @@ pub(crate) fn run_vfx_pass(
             }
             _ => [0.0, 0.0, 0.0, 0.0],
         };
-        let flir_active = matches!(
-            extracted.config.optics,
-            OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot
-        );
         // Light dust/exhaust plumes stay partially transparent in FLIR while dense multispectral
         // smoke screens (alpha >= 0.80) stay opaque and block thermal signatures.
         let flir_alpha_scale = if flir_active && p.kind == ParticleKind::Smoke && p.alpha < 0.80 {
@@ -5962,7 +6264,7 @@ pub(crate) fn run_vfx_pass(
             }
             ParticleKind::VoxelClod => voxel_rgb(0.18, 0.35),
             ParticleKind::GlassShard => voxel_rgb(0.28, 0.30),
-            ParticleKind::Smoke => voxel_rgb(0.14, 1.0),
+            ParticleKind::Smoke => smoke_lighting_tint(p.color_hdr, voxel_rgb(0.14, 1.0)),
             _ => [1.0, 1.0, 1.0],
         };
         let inst = ParticleInstanceGpu {
@@ -5990,13 +6292,21 @@ pub(crate) fn run_vfx_pass(
             axis_len,
         };
         match p.kind {
-            ParticleKind::VoxelClod => opaque_parts.push(inst),
-            ParticleKind::GlassShard => glass_parts.push((rel.distance_squared(cam_off), inst)),
-            ParticleKind::Smoke => smoke_parts.push((rel.distance_squared(cam_off), inst)),
+            ParticleKind::VoxelClod => pipe.scratch.opaque_parts.push(inst),
+            ParticleKind::GlassShard => {
+                pipe.scratch
+                    .glass_parts
+                    .push((rel.distance_squared(cam_off), inst));
+            }
+            ParticleKind::Smoke => {
+                pipe.scratch
+                    .smoke_parts
+                    .push((rel.distance_squared(cam_off), inst));
+            }
             ParticleKind::Rain
             | ParticleKind::Ripple
             | ParticleKind::Splash
-            | ParticleKind::Snow => weather_parts.push(inst),
+            | ParticleKind::Snow => pipe.scratch.weather_parts.push(inst),
             ParticleKind::Fireball
             | ParticleKind::ShockRing
             | ParticleKind::Spark
@@ -6004,8 +6314,9 @@ pub(crate) fn run_vfx_pass(
             | ParticleKind::FlameJet
             | ParticleKind::Lightning
             | ParticleKind::Laser
-            | ParticleKind::LaserDot => additive_parts.push(inst),
+            | ParticleKind::LaserDot => pipe.scratch.additive_parts.push(inst),
         }
+        emitted += 1;
     }
     // Emit live 1-frame ephemeral tactical laser beam (+ surface hit dot) directly into the GPU
     // additive list with 0-frame lag (bypassing `step_vfx_pool` completely).
@@ -6016,39 +6327,43 @@ pub(crate) fn run_vfx_pass(
             [cam_sec.x, cam_sec.y, cam_sec.z],
             extracted.rain_level,
             haze_01,
-            &mut additive_parts,
+            &mut pipe.scratch.additive_parts,
         );
     }
-    // Sort translucent smoke puffs & glass shards back-to-front; keep weather particles unsorted.
-    if glass_parts.len() > 1 {
-        glass_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Sort frustum-culled translucent smoke & glass shards back-to-front in-place (zero heap alloc).
+    if pipe.scratch.glass_parts.len() > 1 {
+        pipe.scratch
+            .glass_parts
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     }
-    if smoke_parts.len() > 1 {
-        smoke_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if pipe.scratch.smoke_parts.len() > 1 {
+        pipe.scratch
+            .smoke_parts
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     }
 
-    let opaque_count = opaque_parts.len() as u32;
-    let weather_count = weather_parts.len() as u32;
-    let glass_count = glass_parts.len() as u32;
-    let smoke_count = smoke_parts.len() as u32;
-    let additive_count = additive_parts.len() as u32;
+    let opaque_count = pipe.scratch.opaque_parts.len() as u32;
+    let weather_count = pipe.scratch.weather_parts.len() as u32;
+    let glass_count = pipe.scratch.glass_parts.len() as u32;
+    let smoke_count = pipe.scratch.smoke_parts.len() as u32;
+    let additive_count = pipe.scratch.additive_parts.len() as u32;
     let total = opaque_count + weather_count + glass_count + smoke_count + additive_count;
 
-    let mut chip_gpu: Vec<BlockChipInstanceGpu> = Vec::new();
-    let flir_active = matches!(
-        extracted.config.optics,
-        OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot
-    );
     if chip_pipe_opt.is_some() && terrain.is_some() && !extracted.block_chips.is_empty() {
         let origin_x = (cam_sec.x * 16) as u32;
         let origin_z = (cam_sec.z * 16) as u32;
-        chip_gpu.reserve(extracted.block_chips.len().min(MAX_BLOCK_CHIPS));
-        for (idx, c) in extracted.block_chips.iter().take(MAX_BLOCK_CHIPS).enumerate() {
+        for (idx, c) in extracted.block_chips.iter().enumerate() {
+            if pipe.scratch.chip_gpu.len() >= MAX_BLOCK_CHIPS {
+                break;
+            }
             let rel = Vec3::new(
                 (c.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
                 (c.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
                 (c.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
             );
+            if !frustum.intersects_sphere(rel, c.size.max(0.04) * 1.5) {
+                continue;
+            }
             let age_01 = (c.age / c.lifetime).clamp(0.0, 1.0);
             let alpha = (1.0 - age_01 * age_01 * 0.65).clamp(0.0, 1.0);
             let packed_light = extracted.block_chip_lights.get(idx).copied().unwrap_or(0x0F);
@@ -6078,7 +6393,7 @@ pub(crate) fn run_vfx_pass(
             } else {
                 [light_rgb[0], light_rgb[1], light_rgb[2], alpha]
             };
-            chip_gpu.push(BlockChipInstanceGpu {
+            pipe.scratch.chip_gpu.push(BlockChipInstanceGpu {
                 pos_size: [rel.x, rel.y, rel.z, c.size],
                 light_alpha: color_light,
                 atlas_origin: [sprite_id, tint_idx, origin_x, origin_z],
@@ -6086,25 +6401,32 @@ pub(crate) fn run_vfx_pass(
             });
         }
     }
-    let chip_count = chip_gpu.len() as u32;
+    let chip_count = pipe.scratch.chip_gpu.len() as u32;
     if total == 0 && chip_count == 0 {
         return;
     }
 
     if total > 0 {
-        let mut flat: Vec<ParticleInstanceGpu> = Vec::with_capacity(total as usize);
-        flat.extend(opaque_parts);
-        flat.extend(weather_parts);
-        flat.extend(glass_parts.into_iter().map(|(_, g)| g));
-        flat.extend(smoke_parts.into_iter().map(|(_, g)| g));
-        flat.extend(additive_parts);
-        queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&flat));
+        let scratch = &mut pipe.scratch;
+        scratch.flat.extend_from_slice(&scratch.opaque_parts);
+        scratch.flat.extend_from_slice(&scratch.weather_parts);
+        scratch
+            .flat
+            .extend(scratch.glass_parts.iter().map(|&(_, g)| g));
+        scratch
+            .flat
+            .extend(scratch.smoke_parts.iter().map(|&(_, g)| g));
+        scratch.flat.extend_from_slice(&scratch.additive_parts);
+        queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&scratch.flat));
     }
     if let (Some(cp), true) = (chip_pipe_opt.as_deref(), chip_count > 0) {
-        queue.write_buffer(&cp.instances_buf, 0, bytemuck::cast_slice(&chip_gpu));
+        queue.write_buffer(
+            &cp.instances_buf,
+            0,
+            bytemuck::cast_slice(&pipe.scratch.chip_gpu),
+        );
     }
 
-    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let rel_from_clip = clip_from_rel.inverse();
     // Extract camera right/up vectors from inverse view-projection at screen center.
     let c0 = rel_from_clip.project_point3(Vec3::new(0.0, 0.0, 0.5));
@@ -6113,32 +6435,13 @@ pub(crate) fn run_vfx_pass(
     let cam_right = (cr - c0).normalize_or_zero();
     let cam_up = (cu - c0).normalize_or_zero();
 
-    let fog_rgb = if let Some(sky) = sky.as_deref() {
-        let clamp_f = |v: f32, lo: f32, hi: f32, fb: f32| {
-            if v.is_finite() { v.clamp(lo, hi) } else { fb }
-        };
-        let srgb_to_lin = |c: f32| {
-            let x = c.clamp(0.0, 1.0);
-            if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let base = [
-            srgb_to_lin(clamp_f(sky.uniform.fog[0], 0.05, 1.0, 0.72)),
-            srgb_to_lin(clamp_f(sky.uniform.fog[1], 0.06, 1.0, 0.83)),
-            srgb_to_lin(clamp_f(sky.uniform.fog[2], 0.08, 1.0, 0.96)),
-        ];
-        let haze = extracted.combat_haze.clamp(0.0, 1.0) * 0.55;
-        [
-            base[0] + (0.42 - base[0]) * haze,
-            base[1] + (0.40 - base[1]) * haze,
-            base[2] + (0.37 - base[2]) * haze,
-        ]
-    } else {
-        [0.52, 0.68, 0.86]
-    };
+    let fog_rgb = vfx_fog_rgb(
+        sky.as_deref()
+            .map(|s| [s.uniform.fog[0], s.uniform.fog[1], s.uniform.fog[2]]),
+        daylight,
+        extracted.combat_haze,
+        extracted.blizzard_haze,
+    );
     let fog_density = if plan.enable_atmosphere && extracted.config.optics == OpticsMode::None {
         0.0032
             * (1.0
@@ -6360,8 +6663,9 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
+        let vfx_src = include_str!("../shaders/vfx_particle.wgsl");
         for (name, src) in [
-            ("vfx_particle.wgsl", include_str!("../shaders/vfx_particle.wgsl")),
+            ("vfx_particle.wgsl", vfx_src),
             ("vfx_block_chip.wgsl", include_str!("../shaders/vfx_block_chip.wgsl")),
             ("viewmodel.wgsl", include_str!("../shaders/viewmodel.wgsl")),
             ("decal.wgsl", include_str!("../shaders/decal.wgsl")),
@@ -6372,6 +6676,12 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
         }
+        // Preserve Wave 2.2 animated FlameJet (kind == 6u), smooth FBM smoke without Bayer
+        // checkerboard dither, screen-space smoke radius clamp, and Fireball occlusion offset.
+        assert!(vfx_src.contains("kind == 6u") && vfx_src.contains("mach_diamond"));
+        assert!(!vfx_src.contains("bayer4"), "Bayer checkerboard dither must be removed from smoke");
+        assert!(vfx_src.contains("smoke_r"), "Smoke vertex path must clamp screen-space radius");
+        assert!(vfx_src.contains("occ.r + 3.0"), "Fireball occlusion must offset occ.r by +3.0 m");
     }
 
     #[test]
@@ -7188,5 +7498,211 @@ mod tests {
         cache.by_state.insert(99, (12, 0, 2));
         cache.clear_if_reset(1, Some("minecraft:the_nether"));
         assert!(cache.by_state.is_empty());
+    }
+
+    #[test]
+    fn smoke_radius_enforces_hard_caps_for_trails_and_explosion_accents() {
+        let mut pool = Sector0VfxPool::default();
+        let make_smoke = |size: f32, grow_rate: f32| Particle {
+            pos_world: [0.0, 66.0, 0.0],
+            vel: [0.0, 1.0, 0.0],
+            size,
+            grow_rate,
+            color_hdr: [0.45, 0.45, 0.45],
+            alpha: 0.7,
+            kind: ParticleKind::Smoke,
+            rot_rad: 0.0,
+            gravity: 0.0,
+            drag: 1.0,
+            age: 0.0,
+            lifetime: 12.0,
+            soft_fade: 0.5,
+        };
+        pool.push(make_smoke(0.35, 0.65)); // rocket trail
+        pool.push(make_smoke(1.10, 2.20)); // explosion accent
+        pool.push(make_smoke(9.50, 1.50)); // oversized smoke clamped immediately on push
+        assert!(pool.particles[2].size <= SMOKE_MAX_RADIUS_EXPLOSION_M + 1e-5);
+
+        for _ in 0..100 {
+            pool.step(0.1, |_| false);
+        }
+        assert_eq!(pool.particles.len(), 3);
+        assert!(
+            pool.particles[0].size <= SMOKE_MAX_RADIUS_TRAIL_M + 1e-5
+                && pool.particles[0].size > 1.8,
+            "rocket trail smoke must cap at <= 2.2 m, got {}",
+            pool.particles[0].size
+        );
+        assert!(
+            pool.particles[1].size <= SMOKE_MAX_RADIUS_EXPLOSION_M + 1e-5
+                && pool.particles[1].size > 3.5,
+            "explosion accent smoke must cap at <= 4.5 m, got {}",
+            pool.particles[1].size
+        );
+        assert!(
+            pool.particles[2].size <= SMOKE_MAX_RADIUS_EXPLOSION_M + 1e-5,
+            "oversized smoke must remain <= 4.5 m, got {}",
+            pool.particles[2].size
+        );
+    }
+
+    #[test]
+    fn particle_eviction_prefers_old_smoke_over_fresh_fireball_and_spark() {
+        let mut pool = Sector0VfxPool::default();
+        let make = |kind: ParticleKind, age: f32, lifetime: f32| Particle {
+            pos_world: [0.0, 65.0, 0.0],
+            vel: [0.0, 1.0, 0.0],
+            size: 0.4,
+            grow_rate: 0.2,
+            color_hdr: [1.0, 0.8, 0.4],
+            alpha: 0.9,
+            kind,
+            rot_rad: 0.0,
+            gravity: 0.0,
+            drag: 1.0,
+            age,
+            lifetime,
+            soft_fade: 0.4,
+        };
+        for _ in 0..16 {
+            pool.push(make(ParticleKind::Fireball, 0.0, 1.0));
+        }
+        for _ in 0..16 {
+            pool.push(make(ParticleKind::Spark, 0.0, 1.0));
+        }
+        for _ in 0..10 {
+            pool.push(make(ParticleKind::Smoke, 4.5, 5.0));
+        }
+        for _ in 0..(MAX_PARTICLES - 42) {
+            pool.push(make(ParticleKind::Smoke, 0.5, 5.0));
+        }
+        assert_eq!(pool.particles.len(), MAX_PARTICLES);
+
+        // Push 10 fresh Fireballs + 10 fresh Sparks: must evict old Smoke, never Fireball/Spark.
+        for _ in 0..10 {
+            pool.push(make(ParticleKind::Fireball, 0.0, 1.0));
+            pool.push(make(ParticleKind::Spark, 0.0, 1.0));
+        }
+        assert_eq!(pool.particles.len(), MAX_PARTICLES);
+        assert_eq!(
+            pool.particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Fireball)
+                .count(),
+            26
+        );
+        assert_eq!(
+            pool.particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Spark)
+                .count(),
+            26
+        );
+        assert_eq!(
+            pool.particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Smoke && p.age >= 4.0)
+                .count(),
+            0,
+            "all 10 oldest Smoke particles should have been evicted first"
+        );
+
+        // When pool is 100% Fireballs, an incoming Smoke must NOT evict any Fireball.
+        pool.particles.clear();
+        for _ in 0..MAX_PARTICLES {
+            pool.push(make(ParticleKind::Fireball, 0.0, 1.0));
+        }
+        pool.push(make(ParticleKind::Smoke, 0.0, 5.0));
+        assert_eq!(
+            pool.particles
+                .iter()
+                .filter(|p| p.kind == ParticleKind::Fireball)
+                .count(),
+            MAX_PARTICLES
+        );
+    }
+
+    #[test]
+    fn particle_frustum_culls_behind_camera_and_offscreen_keeps_visible() {
+        let proj_rev = Mat4::perspective_infinite_reverse_rh(70_f32.to_radians(), 16.0 / 9.0, 0.1);
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let frustum = ParticleFrustum::from_clip_from_rel(proj_rev * view);
+
+        assert!(frustum.intersects_sphere(Vec3::new(0.0, 0.0, -15.0), 1.0));
+        assert!(!frustum.intersects_sphere(Vec3::new(0.0, 0.0, 10.0), 1.0));
+        assert!(!frustum.intersects_sphere(Vec3::new(45.0, 0.0, -10.0), 1.0));
+        assert!(!frustum.intersects_sphere(Vec3::new(-45.0, 0.0, -10.0), 1.0));
+        assert!(!frustum.intersects_sphere(Vec3::new(0.0, 35.0, -10.0), 1.0));
+
+        // Standard finite perspective also culls behind-camera and far-beyond particles.
+        let proj_std = Mat4::perspective_rh(70_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let frustum_std = ParticleFrustum::from_clip_from_rel(proj_std * view);
+        assert!(frustum_std.intersects_sphere(Vec3::new(0.0, 0.0, -25.0), 1.0));
+        assert!(!frustum_std.intersects_sphere(Vec3::new(0.0, 0.0, 8.0), 1.0));
+        assert!(!frustum_std.intersects_sphere(Vec3::new(0.0, 0.0, -150.0), 1.0));
+    }
+
+    #[test]
+    fn night_fog_and_firelit_smoke_lighting_preserve_glow_without_daytime_grey() {
+        let night_fog = vfx_fog_rgb(Some([0.72, 0.83, 0.96]), 0.0, 1.0, 0.0);
+        for (got, expected) in night_fog.into_iter().zip(VFX_HORIZON_NIGHT) {
+            assert!(
+                (got - expected).abs() < 1e-5,
+                "night particle fog must align with HORIZON_NIGHT, got {night_fog:?}"
+            );
+        }
+        let night_tint = [0.16, 0.16, 0.18];
+        let fire_lit = smoke_lighting_tint([1.55, 0.50, 0.14], night_tint);
+        assert!(
+            fire_lit[0] > 0.99 && fire_lit[1] > 0.99,
+            "self-luminous orange blast smoke must not be crushed 6x at night: {fire_lit:?}"
+        );
+        let cold_smoke = smoke_lighting_tint([0.44, 0.46, 0.50], night_tint);
+        assert_eq!(cold_smoke, night_tint);
+    }
+
+    #[test]
+    fn block_sprite_cache_skips_already_inspected_uploads_in_queue() {
+        use mcrs_minecraft_render::SectionDesc;
+
+        let queue = Uploads::default();
+        queue.push(Upload::Geometry(Placement {
+            sections: (
+                0,
+                vec![SectionDesc {
+                    section: [1, 4, 2],
+                    scale: 1,
+                    face_base: 0,
+                }],
+            ),
+            quads: (64, vec![[1, 2]]),
+            ..Default::default()
+        }));
+        let mut cache = BlockSpriteCache::default();
+        let mut visits = 0usize;
+        assert_eq!(cache.observe_uploads_with(&queue, |_, _| visits += 1), 1);
+        assert_eq!(visits, 1);
+        assert_eq!(queue.waiting(), 1);
+
+        // Second frame with same queued placement: zero re-inspection.
+        assert_eq!(cache.observe_uploads_with(&queue, |_, _| visits += 1), 0);
+        assert_eq!(visits, 1);
+
+        // Push a second new placement: inspects ONLY the 1 new placement.
+        queue.push(Upload::Geometry(Placement {
+            sections: (
+                16,
+                vec![SectionDesc {
+                    section: [2, 4, 2],
+                    scale: 1,
+                    face_base: 0,
+                }],
+            ),
+            quads: (128, vec![[3, 4]]),
+            ..Default::default()
+        }));
+        assert_eq!(cache.observe_uploads_with(&queue, |_, _| visits += 1), 1);
+        assert_eq!(visits, 2);
+        assert_eq!(queue.waiting(), 2);
     }
 }

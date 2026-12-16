@@ -21,12 +21,16 @@ use crate::audio::SpatialSound;
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
-use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
+use crate::render::hdr_lighting::{
+    ExtractedHdrEnv, HORIZON_NIGHT, Sector0HdrTarget, SurfaceFogUniforms, compute_surface_fog,
+    run_hdr_lighting,
+};
 use crate::render::shadow_pass::compute_sky_light_dir;
 use crate::render::vfx_pass::{Sector0VfxPool, run_vfx_pass};
 use crate::render::water_pass::run_water_pass;
 
 const MAX_GLASS_VERTS: usize = 131_072;
+const MAX_GLASS_REBUILDS_PER_FRAME: usize = 4;
 const GLASS_IMPULSE_TTL_S: f64 = 0.6;
 const MAX_RECENT_GLASS_IMPULSES: usize = 64;
 const GLASS_IMPACT_CLIP: &str = "weapon/impact_glass.ogg";
@@ -91,6 +95,7 @@ struct GlassUniforms {
     camera_offset_day: [f32; 4],
     sun_dir_rain: [f32; 4],
     sky_color: [f32; 4],
+    fog: SurfaceFogUniforms,
 }
 
 #[derive(Default)]
@@ -197,6 +202,23 @@ impl GlassColumnCache {
         if had_quads {
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    fn take_dirty_budget(&mut self, cam_col: ColumnPos, budget: usize) -> Vec<ColumnPos> {
+        if self.dirty_columns.is_empty() || budget == 0 {
+            return Vec::new();
+        }
+        let mut ordered: Vec<ColumnPos> = self.dirty_columns.iter().copied().collect();
+        ordered.sort_unstable_by_key(|&c| {
+            let dx = i64::from(c.x) - i64::from(cam_col.x);
+            let dz = i64::from(c.z) - i64::from(cam_col.z);
+            (dx * dx + dz * dz, c.x, c.z)
+        });
+        ordered.truncate(budget);
+        for &c in &ordered {
+            self.dirty_columns.remove(&c);
+        }
+        ordered
     }
     /// Records a directional ballistic impulse on a glass block, pruning entries older than `0.6 s`.
     pub fn record_glass_impulse(
@@ -756,6 +778,7 @@ fn emit_box_faces(
 fn rebuild_dirty_glass_columns(
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    cam_origin: Option<Res<CameraOrigin>>,
     mut cache: ResMut<GlassColumnCache>,
 ) {
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
@@ -766,7 +789,10 @@ fn rebuild_dirty_glass_columns(
     }
     let cache = &mut *cache;
     cache.state_lut.ensure(&blocks);
-    let dirty = std::mem::take(&mut cache.dirty_columns);
+    let cam_col = cam_origin
+        .as_deref()
+        .map_or(ColumnPos::new(0, 0), |o| ColumnPos::new(o.section.x, o.section.z));
+    let dirty = cache.take_dirty_budget(cam_col, MAX_GLASS_REBUILDS_PER_FRAME);
     const DIRS: [(i32, i32, i32); 6] = [
         (0, 1, 0),
         (0, -1, 0),
@@ -1082,6 +1108,7 @@ fn create_glass_pipeline(device: &wgpu::Device) -> GlassGpuPipeline {
 pub(crate) fn run_glass_pass(
     mut commands: Commands,
     extracted: Res<ExtractedGlass>,
+    hdr_env: Option<Res<ExtractedHdrEnv>>,
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
@@ -1173,9 +1200,9 @@ pub(crate) fn run_glass_pass(
             compute_sky_light_dir(Some(sky)),
             day,
             [
-                0.42 * sky_scale + 0.022,
-                0.54 * sky_scale + 0.030,
-                0.76 * sky_scale + 0.048,
+                0.42 * sky_scale + HORIZON_NIGHT[0],
+                0.54 * sky_scale + HORIZON_NIGHT[1],
+                0.76 * sky_scale + HORIZON_NIGHT[2],
             ],
         )
     } else {
@@ -1187,6 +1214,7 @@ pub(crate) fn run_glass_pass(
         OpticsMode::FlirBlackHot => 2.0,
         OpticsMode::Nvg => 3.0,
     };
+    let fog = compute_surface_fog(hdr_env.as_deref(), sky.as_deref());
     let u = GlassUniforms {
         clip_from_relative: clip_from_rel.to_cols_array_2d(),
         camera_offset_day: [
@@ -1197,6 +1225,7 @@ pub(crate) fn run_glass_pass(
         ],
         sun_dir_rain: [sun_dir.x, sun_dir.y, sun_dir.z, extracted.rain_level],
         sky_color: [sky_rgb[0], sky_rgb[1], sky_rgb[2], optics_code],
+        fog,
     };
     queue.write_buffer(&pipe.uniform_buf, 0, bytemuck::bytes_of(&u));
 
@@ -1445,5 +1474,67 @@ mod tests {
         // Second clear on already-empty cache does not bump revision.
         cache.clear_all();
         assert_eq!(cache.revision(), 3);
+    }
+
+    #[test]
+    fn glass_shader_validates_with_naga_and_uniform_layout_is_16_byte_aligned() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+
+        assert_eq!(std::mem::size_of::<GlassUniforms>(), 192);
+        assert_eq!(std::mem::size_of::<GlassUniforms>() % 16, 0);
+
+        let src = include_str!("../shaders/glass_surface.wgsl");
+        let module = wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("glass_surface.wgsl:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("glass_surface.wgsl:\n{}", e.emit_to_string(src)));
+        assert!(src.contains("eval_surface_fog"));
+        assert!(src.contains("rim_fade"));
+    }
+
+    #[test]
+    fn glass_dirty_column_budget_caps_per_frame_prioritizes_nearest_and_drains() {
+        let mut cache = GlassColumnCache::default();
+        let cam = ColumnPos::new(10, -5);
+        for d in 0..10 {
+            cache.dirty_columns.insert(ColumnPos::new(cam.x + d, cam.z));
+        }
+
+        let f1 = cache.take_dirty_budget(cam, MAX_GLASS_REBUILDS_PER_FRAME);
+        assert_eq!(f1.len(), MAX_GLASS_REBUILDS_PER_FRAME);
+        assert_eq!(
+            f1,
+            vec![
+                ColumnPos::new(10, -5),
+                ColumnPos::new(11, -5),
+                ColumnPos::new(12, -5),
+                ColumnPos::new(13, -5),
+            ]
+        );
+        assert_eq!(cache.dirty_columns.len(), 6);
+
+        let f2 = cache.take_dirty_budget(cam, MAX_GLASS_REBUILDS_PER_FRAME);
+        assert_eq!(f2.len(), MAX_GLASS_REBUILDS_PER_FRAME);
+        assert_eq!(
+            f2,
+            vec![
+                ColumnPos::new(14, -5),
+                ColumnPos::new(15, -5),
+                ColumnPos::new(16, -5),
+                ColumnPos::new(17, -5),
+            ]
+        );
+        assert_eq!(cache.dirty_columns.len(), 2);
+
+        let f3 = cache.take_dirty_budget(cam, MAX_GLASS_REBUILDS_PER_FRAME);
+        assert_eq!(
+            f3,
+            vec![ColumnPos::new(18, -5), ColumnPos::new(19, -5)]
+        );
+        assert!(cache.dirty_columns.is_empty());
     }
 }

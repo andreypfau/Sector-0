@@ -1320,13 +1320,13 @@ impl PcmClipCache {
 /// Six persistent LPF band buses shared by all 3D `SpatialSound` and weather thunder layers so
 /// busy firefights never spawn transient Kira sub-tracks per sound.
 #[derive(Default)]
-pub(super) struct SpatialLpfBuses {
+struct SpatialLpfBuses {
     buses: Option<[kira::track::TrackHandle; 6]>,
     with_room: bool,
 }
 
 impl SpatialLpfBuses {
-    pub(super) fn ensure<B: kira::backend::Backend>(
+    fn ensure<B: kira::backend::Backend>(
         &mut self,
         mgr: &mut AudioManager<B>,
         room: Option<&environment::Bus>,
@@ -2206,17 +2206,19 @@ impl Plugin for Sector0AudioPlugin {
 fn sync_audio_volumes(
     menu: Option<Res<crate::menu::Sector0MenuState>>,
     audio_res: Res<KiraAudioState>,
+    mut frame_seq: Local<u64>,
 ) {
-    let Some(menu) = menu else {
-        return;
-    };
-    let hud = menu.settings.as_ref().map_or(menu.hud, |draft| draft.hud);
-    let mix = AudioVolumeMix::from_hud(hud);
+    *frame_seq = frame_seq.wrapping_add(1);
     if let Ok(mut inner) = audio_res.0.lock() {
-        inner.volumes = mix;
-        inner
-            .master_gain_atomic
-            .store(mix.master.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        inner.ballistics.cover_cache.begin_frame(*frame_seq);
+        if let Some(menu) = menu {
+            let hud = menu.settings.as_ref().map_or(menu.hud, |draft| draft.hud);
+            let mix = AudioVolumeMix::from_hud(hud);
+            inner.volumes = mix;
+            inner
+                .master_gain_atomic
+                .store(mix.master.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -4214,13 +4216,12 @@ fn watch_tactical_and_medical_loops(
                 p.rpm,
             );
         }
-        field.listen(
-            now,
-            ear,
-            yaw,
-            ears.seated(),
-            |a, b| terrain.cover(a, b),
-        )
+        field.listen(now, ear, yaw, ears.seated(), |a, b| {
+            inner
+                .ballistics
+                .cover_cache
+                .get_or_trace(a, b, |a, b| terrain.cover(a, b))
+        })
     } else {
         *field = propagation::Field::default();
         Vec::new()
@@ -4475,6 +4476,7 @@ fn drain_sound_requests(
             stream.clear();
         }
         audio.radio_pcm = None;
+        audio.ballistics.reset_active_state();
         metrics.npc_voices_active = 0;
         for _ in spatial.read() {}
         for _ in crew_voices.read() {}
@@ -4523,7 +4525,10 @@ fn drain_sound_requests(
         }
         let pan = propagation::pan(offset, yaw);
         let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
-        let cover = terrain.cover(ear, event.pos);
+        let cover = audio
+            .ballistics
+            .cover_cache
+            .get_or_trace(ear, event.pos, |a, b| terrain.cover(a, b));
         let mix = propagation::path(d, cover, ears.seated());
         // Real-time cotton-ears LPF + ear-ducking runs on `audio::output::Output`.
         let gain = event.gain

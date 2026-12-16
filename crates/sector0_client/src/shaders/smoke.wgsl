@@ -1,10 +1,11 @@
 // Volumetric Minecraft pixel-art tactical smoke:
 // - Half-res MRT output: premultiplied smoke color + 3D occlusion buffer (front_t, transmittance, rear_t, half_depth)
-// - All 4 full-res depth taps sampled per 2x2 quad (closest occluder) for zero edge bleed
-// - 0.22 m voxel quantization BEFORE silhouette & Worley voxel-billow evaluation
-// - High-opacity volumetric core (16/12 steps, 2.15 extinction, <0.02 tail cutoff)
-// - 5-step Bayer tonal lighting + 4-step warm amber-orange dynamic light scattering (top-16 lights)
-// - Instant 0 ms CS2 GPU bullet/explosion carving with compressed outer rims, inner wall glow, and 2x step density near rays
+// - Checkerboard min/max depth downsample paired with full-res depth-aware bilateral bilinear upsample
+// - 16x8 screen-tile cloud binning (max 6 clouds/tile) + distance LOD steps (16/10/6)
+// - Precomputed 32^3 tileable 3D Worley/FBM texture (1 hardware trilinear lookup per step)
+// - Dense Beer-powder volumetric core (3.7 extinction, 1 - exp(-2*tau) self-shadowing, natural night tint)
+// - Hoisted per-cloud top-4 dynamic light scattering evaluated once at the ray's optical-density centroid
+// - Instant 0 ms CS2 GPU bullet/explosion carving with smooth closing, +15% rim, and self-blowout protection
 
 struct Layer {
     sphere: vec4<f32>,
@@ -12,7 +13,7 @@ struct Layer {
     ray_mask_lo: u32,
     ray_mask_hi: u32,
     sphere_mask: u32,
-    _pad: u32,
+    flags_lights: u32, // bit 0 = blast_smoke, bits 16..31 = per-cloud top-4 light bitmask
 }
 
 struct SmokeLight {
@@ -31,12 +32,13 @@ struct Scene {
     counts: vec4<u32>,   // .x = ray_count, .y = sphere_count, .z = light_count, .w = pad
     clouds: array<Layer, 48>,
     lights: array<SmokeLight, 16>,
+    tiles: array<vec4<u32>, 128>, // 16x8 screen tiles: .x = cloud_mask_lo, .y = cloud_mask_hi
 }
 
 struct SmokeCarveRay {
     p0_radius: vec4<f32>, // .xyz = p0_rel, .w = radius_m
     p1_age: vec4<f32>,    // .xyz = p1_rel, .w = age_s
-    params: vec4<f32>,      // .x = max_age_s, .y = flash_strength, .z = seed, .w = flags
+    params: vec4<f32>,    // .x = max_age_s, .y = flash_strength, .z = seed, .w = flags
 }
 
 struct SmokeCarveSphere {
@@ -59,6 +61,8 @@ struct FsOut {
 @group(0) @binding(2) var volumes: texture_3d<f32>;
 @group(0) @binding(3) var lattice: sampler;
 @group(0) @binding(4) var<uniform> carve: CarveData;
+@group(0) @binding(5) var worley_tex: texture_3d<f32>;
+@group(0) @binding(6) var worley_samp: sampler;
 
 // Interleaved Gradient Noise for banding-free ray jitter without temporal swimming.
 fn ign(px: vec2<f32>) -> f32 {
@@ -75,45 +79,6 @@ fn bayer4(px: vec2<f32>) -> f32 {
     let b2 = (((x ^ y) >> 1u) & 1u) << 1u;
     let b3 = (y >> 1u) & 1u;
     return (f32(b0 | b1 | b2 | b3) + 0.5) / 16.0;
-}
-
-fn hash3u(p: vec3<f32>, seed: f32) -> u32 {
-    let c = vec3<u32>(vec3<i32>(floor(p)));
-    var h = (c.x * 295075153u) ^ (c.y * 536870909u) ^ (c.z * 668265263u) ^ u32(max(seed, 0.0));
-    h = (h ^ (h >> 16u)) * 2246822519u;
-    h = (h ^ (h >> 13u)) * 3266489917u;
-    return h ^ (h >> 16u);
-}
-
-fn hash3(p: vec3<f32>, seed: f32) -> f32 {
-    return f32(hash3u(p, seed) & 255u) / 255.0;
-}
-
-fn hash3v(cell: vec3<f32>, seed: f32) -> vec3<f32> {
-    let h = hash3u(cell, seed);
-    return vec3<f32>(
-        f32(h & 255u),
-        f32((h >> 8u) & 255u),
-        f32((h >> 16u) & 255u),
-    ) / 255.0;
-}
-
-// Quantized 2x2x2 Worley cellular billow field evaluated on voxel-snapped coordinates.
-// Feature points stay inside [0.25, 0.75] of each cell so the nearest lobe is always in the 2x2x2 block.
-fn worley_billow(x: vec3<f32>, seed: f32) -> f32 {
-    let base = floor(x - vec3<f32>(0.5));
-    var min_d2 = 4.0;
-    for (var dz = 0; dz <= 1; dz++) {
-        for (var dy = 0; dy <= 1; dy++) {
-            for (var dx = 0; dx <= 1; dx++) {
-                let cell = base + vec3<f32>(f32(dx), f32(dy), f32(dz));
-                let feat = cell + vec3<f32>(0.25) + 0.5 * hash3v(cell, seed);
-                let diff = x - feat;
-                min_d2 = min(min_d2, dot(diff, diff));
-            }
-        }
-    }
-    return 1.0 - clamp(sqrt(min_d2) * 1.15, 0.0, 1.0);
 }
 
 fn dist_point_segment(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
@@ -178,6 +143,34 @@ fn multiplier(p: vec3<f32>, slot: f32, growth: f32, warp: vec3<f32>) -> f32 {
     return smoothstep(0.08, 0.86, raw);
 }
 
+// Evaluates one CS2 bullet carve ray at `world_p`.
+// Returns vec3(carved_out_flag, density_mult, carve_glow_add) with +15% oblique-legible rim boost.
+fn eval_carve_ray(ray_idx: u32, world_p: vec3<f32>) -> vec3<f32> {
+    let cr = carve.rays[ray_idx];
+    let r_age = cr.p1_age.w;
+    let r_max = max(cr.params.x, 0.001);
+    let shrink = 1.0 - smoothstep(0.45, 1.0, clamp(r_age / r_max, 0.0, 1.0));
+    let r_cut = cr.p0_radius.w * shrink;
+    if r_cut <= 0.01 {
+        return vec3<f32>(0.0, 1.0, 0.0);
+    }
+    let d = dist_point_segment(world_p, cr.p0_radius.xyz, cr.p1_age.xyz);
+    if d < r_cut {
+        return vec3<f32>(1.0, 1.0, 0.0);
+    }
+    if d < r_cut * 1.55 {
+        let rim_t = 1.0 - smoothstep(1.0, 1.55, d / r_cut);
+        let d_mult = 1.0 + 0.15 * rim_t;
+        var glow = 0.0;
+        if r_age < 0.24 {
+            let flash_t = (1.0 - r_age / 0.24) * max(cr.params.y, 0.5);
+            glow = flash_t * rim_t * 1.35;
+        }
+        return vec3<f32>(0.0, d_mult, glow);
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
 @vertex
 fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
     let v = vec2<f32>(f32((n << 1u) & 2u), f32(n & 2u));
@@ -191,8 +184,10 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
     let uv = pixel.xy / out_dims;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
 
-    // Sample ALL 4 full-res depth pixels of the 2x2 quad; max() in reverse-Z picks the
-    // nearest foreground occluder (minimum linear depth) to eliminate 2x2 edge leaks.
+    // Checkerboard min/max depth downsample across the 2x2 full-res quad: even half-res pixels
+    // capture the nearest foreground occluder (max in reverse-Z) and odd pixels capture the
+    // farthest background (min in reverse-Z) so thin leaves, twigs, grass, and window frames
+    // never dilate holes through smoke while still preventing foreground bleed in bilateral upsample.
     let max_px = vec2<i32>(dims) - vec2<i32>(1);
     let scale = dims / out_dims;
     let base_px = vec2<i32>(floor((pixel.xy - vec2<f32>(0.5)) * scale));
@@ -200,7 +195,11 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
     let d10 = textureLoad(depth_tex, clamp(base_px + vec2<i32>(1, 0), vec2<i32>(0), max_px), 0);
     let d01 = textureLoad(depth_tex, clamp(base_px + vec2<i32>(0, 1), vec2<i32>(0), max_px), 0);
     let d11 = textureLoad(depth_tex, clamp(base_px + vec2<i32>(1, 1), vec2<i32>(0), max_px), 0);
-    let z = max(max(d00, d10), max(d01, d11));
+    let z_near = max(max(d00, d10), max(d01, d11));
+    let z_far = min(min(d00, d10), min(d01, d11));
+    let half_i = vec2<u32>(max(floor(pixel.xy), vec2<f32>(0.0)));
+    let use_far = ((half_i.x ^ half_i.y) & 1u) != 0u;
+    let z = select(z_near, z_far, use_far);
 
     let h = u.inverse * vec4<f32>(ndc, max(z, 0.00001), 1.0);
     let ray = h.xyz / h.w - u.eye.xyz;
@@ -221,11 +220,35 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
     var has_rear = false;
 
     let count = min(u32(u.info.x), 48u);
-    let base_steps = select(12u, 16u, u.info.w > 0.75);
     let light_count = min(u.counts.z, 16u);
+    let day_f = clamp(u.info.y, 0.0, 1.0);
+    let night_shadow = u.fog_col.rgb * 1.8;
+    let day_shadow = vec3<f32>(0.42, 0.46, 0.52) * 0.72 * u.sun_col.w;
+    let cool_shadow = mix(night_shadow, day_shadow, day_f);
+    let night_moon = (u.fog_col.rgb * 3.2 + vec3<f32>(0.014, 0.018, 0.026)) * u.sun_col.w;
+    let day_sun = u.sun_col.rgb * 1.18;
+    let warm_sun = mix(night_moon, day_sun, day_f);
 
-    for (var i = 0u; i < count; i++) {
+    let tx = min(u32(max(uv.x, 0.0) * 16.0), 15u);
+    let ty = min(u32(max(uv.y, 0.0) * 8.0), 7u);
+    let tile = u.tiles[ty * 16u + tx];
+    var cm_lo = tile.x;
+    var cm_hi = tile.y;
+
+    for (var slot = 0u; slot < 8u; slot++) {
         if transmittance <= 0.0 { break; }
+        var i = 0u;
+        if cm_lo != 0u {
+            i = countTrailingZeros(cm_lo);
+            cm_lo = cm_lo & (cm_lo - 1u);
+        } else if cm_hi != 0u {
+            i = countTrailingZeros(cm_hi) + 32u;
+            cm_hi = cm_hi & (cm_hi - 1u);
+        } else {
+            break;
+        }
+        if i >= count { break; }
+
         let c = u.clouds[i];
         let to = c.sphere.xyz - u.eye.xyz;
         let r = c.sphere.w;
@@ -238,11 +261,16 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
         let last = min(mid + half_len, limit);
         if last <= first { continue; }
 
-        // 2x step density when the view ray passes within 1.5 m of an active bullet carve ray
-        // so narrow 0.55-0.68 m CS2 tunnels are never stepped over.
-        var steps = base_steps;
+        // Distance-based LOD raymarch steps (16 < 40 m, 10 in 40..100 m, 6 > 100 m),
+        // with only a modest local +4 step bump when this pixel's ray directly intersects a close carve tunnel.
+        var steps = 6u;
+        if first < 40.0 {
+            steps = select(12u, 16u, u.info.w > 0.5);
+        } else if first <= 100.0 {
+            steps = 10u;
+        }
         let has_rays = (c.ray_mask_lo | c.ray_mask_hi) != 0u;
-        if has_rays {
+        if has_rays && first < 45.0 {
             let span_a = u.eye.xyz + dir * first;
             let span_b = u.eye.xyz + dir * last;
             var near_ray = false;
@@ -251,7 +279,7 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
                 let bit = countTrailingZeros(m_lo);
                 m_lo = m_lo & (m_lo - 1u);
                 let cr = carve.rays[bit];
-                if dist_segment_segment(span_a, span_b, cr.p0_radius.xyz, cr.p1_age.xyz) <= 1.5 {
+                if dist_segment_segment(span_a, span_b, cr.p0_radius.xyz, cr.p1_age.xyz) <= cr.p0_radius.w * 1.35 {
                     near_ray = true;
                     break;
                 }
@@ -262,26 +290,35 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
                     let bit = countTrailingZeros(m_hi);
                     m_hi = m_hi & (m_hi - 1u);
                     let cr = carve.rays[bit + 32u];
-                    if dist_segment_segment(span_a, span_b, cr.p0_radius.xyz, cr.p1_age.xyz) <= 1.5 {
+                    if dist_segment_segment(span_a, span_b, cr.p0_radius.xyz, cr.p1_age.xyz) <= cr.p0_radius.w * 1.35 {
                         near_ray = true;
                         break;
                     }
                 }
             }
             if near_ray {
-                steps = base_steps * 2u;
+                steps = min(steps + 4u, 20u);
             }
         }
 
         let step_len = (last - first) / f32(steps);
-        let growth = 1.0 - 0.65 * exp(-1.6 * c.shape.z);
-        let age = c.shape.z;
+        let age = max(c.shape.z, 0.0);
+        let growth = 0.50 + 0.50 * (1.0 - exp(-2.8 * age));
         let phase = c.shape.y + age * 0.65;
         let wind_phase = u.eye.w + dot(c.sphere.xz, vec2<f32>(4.0, 3.0)) * (6.2831853 / 128.0);
         let gust = 0.48 + 0.40 * sin(wind_phase);
         let lean = vec2<f32>(0.8, 0.6) * (0.075 + 0.145 * gust);
         let drift_vec = vec3<f32>(lean.x, 0.22, lean.y) * (age * 0.42);
         let has_spheres = c.sphere_mask != 0u;
+        let is_blast = (c.flags_lights & 1u) != 0u;
+        let seed_off = vec3<f32>(
+            fract(c.shape.y * 0.3183099),
+            fract(c.shape.y * 0.6180340),
+            fract(c.shape.y * 0.4142136),
+        );
+
+        var cloud_weight_sum = 0.0;
+        var cloud_centroid = vec3<f32>(0.0);
 
         for (var j = 0u; j < steps; j++) {
             let at = first + (f32(j) + jitter) * step_len;
@@ -294,9 +331,11 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             let q_local = (floor((local_m - drift_vec) / 0.22) + vec3<f32>(0.5)) * 0.22;
             let q_p = q_local / r;
 
-            let billow_worley = worley_billow(q_p * 2.5 + vec3<f32>(0.0, -age * 0.14, 0.0), c.shape.y);
-            let cell_grain = hash3(floor(q_local / 0.22), c.shape.y + 17.0);
-            let billow = billow_worley * 0.78 + cell_grain * 0.22;
+            // 1 hardware trilinear lookup in the precomputed 32^3 tileable Worley/FBM 3D texture.
+            let noise_uvw = q_p * 0.625 + vec3<f32>(0.0, -age * 0.035, 0.0) + seed_off;
+            let worley_s = textureSampleLevel(worley_tex, worley_samp, noise_uvw, 0.0);
+            let billow_worley = worley_s.r;
+            let billow = worley_s.a * 0.80 + worley_s.g * 0.20;
 
             let curl_a = sin(dot(q_p, vec3<f32>(4.2, 2.6, -3.4)) - phase);
             let curl_b = cos(dot(q_p, vec3<f32>(-3.6, 4.8, 2.7)) + phase * 0.72);
@@ -324,50 +363,26 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
                 while r_lo != 0u {
                     let bit = countTrailingZeros(r_lo);
                     r_lo = r_lo & (r_lo - 1u);
-                    let cr = carve.rays[bit];
-                    let r_age = cr.p1_age.w;
-                    let r_max = max(cr.params.x, 0.001);
-                    let shrink = 1.0 - smoothstep(0.65, 1.0, clamp(r_age / r_max, 0.0, 1.0));
-                    let r_cut = cr.p0_radius.w * shrink;
-                    if r_cut > 0.01 {
-                        let d = dist_point_segment(world_p, cr.p0_radius.xyz, cr.p1_age.xyz);
-                        if d < r_cut {
-                            carved_out = true;
-                            break;
-                        } else if d < r_cut * 1.65 {
-                            let rim_t = 1.0 - smoothstep(1.0, 1.65, d / r_cut);
-                            density_mult = max(density_mult, 1.0 + 0.38 * rim_t);
-                            if r_age < 0.24 {
-                                let flash_t = (1.0 - r_age / 0.24) * max(cr.params.y, 0.5);
-                                carve_glow += flash_t * rim_t * 1.4;
-                            }
-                        }
+                    let res = eval_carve_ray(bit, world_p);
+                    if res.x > 0.5 {
+                        carved_out = true;
+                        break;
                     }
+                    density_mult = max(density_mult, res.y);
+                    carve_glow += res.z;
                 }
                 if !carved_out {
                     var r_hi = c.ray_mask_hi;
                     while r_hi != 0u {
                         let bit = countTrailingZeros(r_hi);
                         r_hi = r_hi & (r_hi - 1u);
-                        let cr = carve.rays[bit + 32u];
-                        let r_age = cr.p1_age.w;
-                        let r_max = max(cr.params.x, 0.001);
-                        let shrink = 1.0 - smoothstep(0.65, 1.0, clamp(r_age / r_max, 0.0, 1.0));
-                        let r_cut = cr.p0_radius.w * shrink;
-                        if r_cut > 0.01 {
-                            let d = dist_point_segment(world_p, cr.p0_radius.xyz, cr.p1_age.xyz);
-                            if d < r_cut {
-                                carved_out = true;
-                                break;
-                            } else if d < r_cut * 1.65 {
-                                let rim_t = 1.0 - smoothstep(1.0, 1.65, d / r_cut);
-                                density_mult = max(density_mult, 1.0 + 0.38 * rim_t);
-                                if r_age < 0.24 {
-                                    let flash_t = (1.0 - r_age / 0.24) * max(cr.params.y, 0.5);
-                                    carve_glow += flash_t * rim_t * 1.4;
-                                }
-                            }
+                        let res = eval_carve_ray(bit + 32u, world_p);
+                        if res.x > 0.5 {
+                            carved_out = true;
+                            break;
                         }
+                        density_mult = max(density_mult, res.y);
+                        carve_glow += res.z;
                     }
                 }
             }
@@ -377,9 +392,14 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
                     let bit = countTrailingZeros(s_mask);
                     s_mask = s_mask & (s_mask - 1u);
                     let cs = carve.spheres[bit];
+                    // Client self-blowout protection: never carve freshly spawned blast smoke
+                    // out of the same detonation's carve sphere.
+                    if is_blast && c.shape.z <= cs.timing.x + 0.35 {
+                        continue;
+                    }
                     let s_age = cs.timing.x;
                     let s_max = max(cs.timing.y, 0.001);
-                    let shrink = 1.0 - smoothstep(0.65, 1.0, clamp(s_age / s_max, 0.0, 1.0));
+                    let shrink = 1.0 - smoothstep(0.55, 1.0, clamp(s_age / s_max, 0.0, 1.0));
                     let r_cut = cs.center_radius.w * shrink;
                     if r_cut > 0.01 {
                         let d = length(world_p - cs.center_radius.xyz);
@@ -388,7 +408,7 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
                             break;
                         } else if d < r_cut * 1.65 {
                             let rim_t = 1.0 - smoothstep(1.0, 1.65, d / r_cut);
-                            density_mult = max(density_mult, 1.0 + 0.50 * rim_t);
+                            density_mult = max(density_mult, 1.0 + 0.45 * rim_t);
                             if s_age < 0.45 {
                                 let flash_t = (1.0 - s_age / 0.45) * max(cs.timing.z, 0.6);
                                 carve_glow += flash_t * rim_t * 2.1;
@@ -407,56 +427,34 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
                 has_rear = true;
                 rear_t_max = max(rear_t_max, at);
             }
-            let seg_tau = c.shape.x * density * step_len * 2.15;
+            let seg_tau = c.shape.x * density * step_len * 3.7;
             if seg_tau <= 0.0005 { continue; }
 
-            // 5-step Bayer tonal lighting: cool shadow -> warm sun highlight.
+            // 5-step Bayer tonal lighting with Beer-powder self-shadowing (1 - exp(-2*tau)).
             let sun_side = clamp(dot(q_p, sun) * 0.55 + 0.52, 0.0, 1.0);
             let top_hemi = clamp(q_p.y * 0.5 + 0.55, 0.0, 1.0);
-            let core_ao = mix(0.56, 1.0, smoothstep(0.0, 0.85, radial));
+            let core_ao = mix(0.46, 1.0, smoothstep(0.0, 0.88, radial));
+            let sun_depth = max(edge - dot(puffy, sun), 0.0);
+            let tau_sun = sun_depth * c.shape.x * (0.55 + 0.90 * density) * clamp(r * 0.36, 0.6, 2.2);
+            let beer = exp(-tau_sun * 0.85);
+            let powder = 1.0 - exp(-2.0 * max(tau_sun, seg_tau * 1.4));
+            let self_shadow = mix(0.24, 1.0, beer) * (0.65 + 0.50 * powder);
             let lit = clamp(
-                (sun_side * 0.62 + top_hemi * 0.28 + mie * 0.50) * core_ao * (0.84 + 0.28 * billow),
+                (sun_side * 0.58 + top_hemi * 0.24 + mie * 0.45) * core_ao * self_shadow * (0.82 + 0.30 * billow),
                 0.0,
                 1.0,
             );
             let band = floor(clamp(lit * 5.0 + (bayer - 0.5) * 0.35, 0.0, 5.0)) / 5.0;
-            let cool_shadow = vec3<f32>(0.42, 0.46, 0.52) * mix(0.18, 0.72, u.info.y) * u.sun_col.w;
-            let warm_sun = u.sun_col.rgb * mix(0.24, 1.18, u.info.y);
             var sample_col = mix(cool_shadow, warm_sun, band);
-            // Heavy explosion blast-smoke lobes (`_pad != 0`) shade as dark charcoal soot with
-            // warm early fireball underglow instead of bright white smoke-grenade clouds.
-            if c._pad != 0u {
+            // Heavy explosion blast-smoke lobes (`flags_lights & 1`) shade as dark charcoal soot
+            // with warm early fireball underglow instead of bright white smoke-grenade clouds.
+            if is_blast {
                 let soot_dark = vec3<f32>(0.24, 0.22, 0.20);
                 let soot_lit = vec3<f32>(0.40, 0.36, 0.32);
                 sample_col *= mix(soot_dark, soot_lit, band);
                 let early_glow = max(1.0 - c.shape.z / 2.2, 0.0);
                 let base_glow = early_glow * early_glow * clamp(1.0 - top_hemi * 0.75, 0.0, 1.0);
                 sample_col += vec3<f32>(1.35, 0.48, 0.12) * (base_glow * 0.55);
-            }
-
-            // 4-step warm amber-orange dynamic light scattering (muzzle flashes, fires, burning vehicles).
-            if light_count > 0u {
-                var dyn_glow = vec3<f32>(0.0);
-                for (var li = 0u; li < light_count; li++) {
-                    let l = u.lights[li];
-                    let l_vec = l.pos_radius.xyz - world_p;
-                    let l_dist2 = dot(l_vec, l_vec);
-                    let l_r = l.pos_radius.w;
-                    if l_dist2 >= l_r * l_r { continue; }
-                    let l_dist = sqrt(l_dist2);
-                    let att = pow(max(1.0 - l_dist / max(l_r, 0.001), 0.0), 1.8);
-                    let raw_e = att * l.color_intensity.w * 0.42;
-                    let q_e = floor(clamp(raw_e * 4.0 + (bayer - 0.5) * 0.25, 0.0, 4.0)) / 4.0;
-                    if q_e > 0.0 {
-                        let warm_tint = mix(
-                            vec3<f32>(1.0, 0.58, 0.20),
-                            l.color_intensity.rgb * vec3<f32>(1.0, 0.72, 0.38),
-                            0.45,
-                        );
-                        dyn_glow += warm_tint * (q_e * 1.35);
-                    }
-                }
-                sample_col += dyn_glow;
             }
 
             // Warm orange-amber inner tunnel wall glow along fresh bullet/blast carve rims.
@@ -470,7 +468,10 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             sample_col = mix(sample_col, u.fog_col.rgb, clamp(fog_f, 0.0, 0.72));
 
             let seg_alpha = 1.0 - exp(-seg_tau);
-            accum_rgb += transmittance * seg_alpha * sample_col;
+            let step_w = transmittance * seg_alpha;
+            accum_rgb += step_w * sample_col;
+            cloud_weight_sum += step_w;
+            cloud_centroid += world_p * step_w;
             transmittance *= (1.0 - seg_alpha);
             if transmittance < 0.02 {
                 transmittance = 0.0;
@@ -481,6 +482,40 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             if transmittance <= 0.0 {
                 break;
             }
+        }
+
+        // Hoisted dynamic light scattering: evaluate ONLY this cloud's top-4 CPU-selected lights
+        // ONCE at the ray's optical-density centroid instead of 16 lights * N steps.
+        let cloud_lmask = c.flags_lights >> 16u;
+        if cloud_weight_sum > 0.001 && cloud_lmask != 0u && light_count > 0u {
+            let lit_p = cloud_centroid / cloud_weight_sum;
+            var dyn_glow = vec3<f32>(0.0);
+            var lm = cloud_lmask;
+            while lm != 0u {
+                let li = countTrailingZeros(lm);
+                lm = lm & (lm - 1u);
+                if li >= light_count { break; }
+                let l = u.lights[li];
+                let l_vec = l.pos_radius.xyz - lit_p;
+                let l_dist2 = dot(l_vec, l_vec);
+                let l_r = l.pos_radius.w;
+                if l_dist2 >= l_r * l_r { continue; }
+                let l_dist = sqrt(l_dist2);
+                let att = pow(max(1.0 - l_dist / max(l_r, 0.001), 0.0), 1.8);
+                let raw_e = att * l.color_intensity.w * 0.42;
+                let q_e = floor(clamp(raw_e * 4.0 + (bayer - 0.5) * 0.25, 0.0, 4.0)) / 4.0;
+                if q_e > 0.0 {
+                    let warm_tint = mix(
+                        vec3<f32>(1.0, 0.58, 0.20),
+                        l.color_intensity.rgb * vec3<f32>(1.0, 0.72, 0.38),
+                        0.45,
+                    );
+                    dyn_glow += warm_tint * (q_e * 1.35);
+                }
+            }
+            let cent_dist = length(lit_p - u.eye.xyz);
+            let cent_fog = clamp(1.0 - exp(-cent_dist * u.fog_col.w), 0.0, 0.72);
+            accum_rgb += cloud_weight_sum * dyn_glow * (1.0 - cent_fog);
         }
     }
 

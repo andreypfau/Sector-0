@@ -126,9 +126,24 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
         }
         world_rel = p.pos_size.xyz + (u.cam_right.xyz * c.x + u.cam_up.xyz * c.y) * dot_r;
     } else if (p.info.x < 0.5) {
-        // Keep ParticleKind::Smoke screen-aligned so pixel grid texels never blur diagonally;
-        // internal lobes rotate by info.y inside fs_main.
-        world_rel = p.pos_size.xyz + (u.cam_right.xyz * c.x + u.cam_up.xyz * c.y) * p.pos_size.w;
+        // Screen-aligned smoke billboard with screen-space radius clamp so nearby puffs
+        // can never bloat across the entire viewport or spike fillrate overdraw.
+        var smoke_r = p.pos_size.w;
+        let center_clip = u.clip_from_relative * vec4<f32>(p.pos_size.xyz, 1.0);
+        if (center_clip.w > 0.05) {
+            let right_clip = u.clip_from_relative * vec4<f32>(u.cam_right.xyz, 0.0);
+            let inv_w = 1.0 / center_clip.w;
+            let d_ndc = (right_clip.xy - center_clip.xy * (right_clip.w * inv_w)) * inv_w;
+            let vp = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
+            let px_per_m = length(d_ndc * (0.5 * vp));
+            if (px_per_m > 0.001) {
+                let max_px = 0.28 * min(vp.x, vp.y);
+                smoke_r = min(smoke_r, max_px / px_per_m);
+            }
+        } else {
+            smoke_r = 0.0;
+        }
+        world_rel = p.pos_size.xyz + (u.cam_right.xyz * c.x + u.cam_up.xyz * c.y) * smoke_r;
     } else {
         let ca = cos(p.info.y);
         let sa = sin(p.info.y);
@@ -174,15 +189,6 @@ fn voxel_fbm(p: vec2<f32>) -> f32 {
         + voxel_noise(p * 12.0 + vec2<f32>(4.7, 19.2)) * 0.15;
 }
 
-fn bayer4(cell: vec2<f32>) -> f32 {
-    let p = vec2<u32>(vec2<i32>(floor(cell)) & vec2<i32>(3i));
-    let b0 = ((p.x ^ p.y) & 1u) << 3u;
-    let b1 = (p.y & 1u) << 2u;
-    let b2 = (((p.x >> 1u) ^ (p.y >> 1u)) & 1u) << 1u;
-    let b3 = (p.y >> 1u) & 1u;
-    return (f32(b0 | b1 | b2 | b3) + 0.5) / 16.0;
-}
-
 fn glass_shard_mask(px: vec2<i32>, variant: u32) -> bool {
     if (px.x < 0i || px.x > 7i || px.y < 0i || px.y > 7i) {
         return false;
@@ -217,7 +223,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var shape = 0.0;
     var col = in.color_alpha.rgb;
-    var smoke_cell_px = vec2<f32>(0.0);
 
     if (kind == 7u) {
         // Minecraft / Sector-0 pixel-art raindrop streak: crisp stepped vertical pixels with brighter lower head.
@@ -320,45 +325,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shape = max(core, corona) * end_taper * flicker;
         col = mix(col * vec3<f32>(0.55, 0.72, 1.25), col * vec3<f32>(1.35, 1.38, 1.48), core);
     } else if (kind == 0u) {
-        // Pixel-art Minecraft-parity smoke puff: size-scaled unrotated pixel grid,
-        // internally rotated lobes, world sun_dir 5-step directional shading, and
-        // 5-step Bayer alpha quantization performed AFTER soft_fade below.
-        let g = clamp(round(in.extra.y * 10.0), 6.0, 20.0);
-        let cell_px = floor(in.uv * g);
-        smoke_cell_px = cell_px;
-        let cell_uv = (cell_px + vec2<f32>(0.5)) / g;
-        let q = (cell_uv - vec2<f32>(0.5)) * 2.0;
-        let qd = length(q);
-        let ca = cos(rot);
-        let sa = sin(rot);
-        let qr = vec2<f32>(q.x * ca - q.y * sa, q.x * sa + q.y * ca);
-        let ang = atan2(qr.y, qr.x);
+        // Smooth multi-octave billowy smoke puff with soft radial/edge alpha falloff
+        // (zero coarse 20x20 pixel grid snapping or 5-step Bayer checkerboard dithering).
+        if (d >= 1.0) {
+            discard;
+        }
+        let swirl = rot + age_01 * 0.35;
+        let ca = cos(swirl);
+        let sa = sin(swirl);
+        let pr = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+        let ang = atan2(pr.y, pr.x);
         let seed_off = vec2<f32>(sin(rot * 3.7) * 4.3, cos(rot * 2.9) * 4.3);
-        let n = voxel_fbm(qr * 0.5 + vec2<f32>(0.5) + seed_off);
+        let base_p = pr * 0.55 + vec2<f32>(0.5) + seed_off;
+        let n_coarse = voxel_fbm(base_p);
+        let n_fine = voxel_fbm(base_p * 1.9 + vec2<f32>(n_coarse * 0.65, -n_coarse * 0.55));
+        let n = n_coarse * 0.62 + n_fine * 0.38;
         let lobe = clamp(
-            0.72
-                + 0.14 * sin(ang * 3.0 + rot * 1.3)
-                + 0.09 * cos(ang * 5.0 - rot * 1.9)
-                + (n - 0.5) * 0.26,
-            0.48,
-            0.94,
+            0.74
+                + 0.12 * sin(ang * 3.0 + rot * 1.3)
+                + 0.07 * cos(ang * 5.0 - rot * 1.9)
+                + (n - 0.5) * 0.28,
+            0.46,
+            0.96,
         );
-        let rd = qd / lobe;
+        let rd = d / lobe;
         if (rd >= 1.0) {
             discard;
         }
-        shape = clamp(smoothstep(1.0, 0.14, rd) * (0.74 + 0.36 * n), 0.0, 0.92);
+        let radial = smoothstep(1.0, 0.12, rd);
+        let edge_guard = smoothstep(1.0, 0.80, d);
+        let wisp = clamp(0.60 + 0.52 * n - 0.22 * rd * rd, 0.0, 1.0);
+        shape = clamp(radial * (0.45 + 0.55 * radial) * edge_guard * wisp, 0.0, 0.90);
 
-        // World sun_dir projected onto camera basis for crisp 5-step Bayer shading.
+        // Smooth directional lighting along world sun_dir + FBM puff depth self-shadowing.
         let sun_r = dot(u.sun_dir.xyz, u.cam_right.xyz);
         let sun_u = dot(u.sun_dir.xyz, u.cam_up.xyz);
         let sun_f = dot(u.sun_dir.xyz, cross(u.cam_right.xyz, u.cam_up.xyz));
-        let z_hem = sqrt(max(0.0, 1.0 - min(qd * qd, 1.0)));
-        let ndotl = q.x * sun_r + q.y * sun_u + z_hem * abs(sun_f) * 0.40;
-        let bayer_l = (bayer4(cell_px) - 0.5) * 0.35;
-        let raw_lit = clamp(0.56 + ndotl * 0.42 + (n - 0.5) * 0.22, 0.0, 1.0);
-        let q_lit = floor(clamp(raw_lit * 5.0 + bayer_l, 0.0, 5.0)) / 5.0;
-        let shade_tint = mix(vec3<f32>(0.48, 0.52, 0.58), vec3<f32>(1.08, 1.05, 1.01), q_lit);
+        let z_hem = sqrt(max(0.0, 1.0 - min(d * d, 1.0)));
+        let ndotl = p.x * sun_r + p.y * sun_u + z_hem * abs(sun_f) * 0.40;
+        let lit = clamp(0.56 + ndotl * 0.40 + (n - 0.5) * 0.28, 0.0, 1.0);
+        let shade_tint = mix(vec3<f32>(0.50, 0.53, 0.58), vec3<f32>(1.08, 1.05, 1.01), lit);
         col = col * shade_tint;
 
         // Analytical per-particle atmospheric fog (continuous across horizon & terrain).
@@ -610,6 +616,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (part_dist_m > occ.b + 0.5) {
             smoke_vis = occ.g;
         }
+    } else if (kind == 1u) {
+        // Offset Fireball occlusion by +3.0 m so a blast's own fresh fireball punches through
+        // its surrounding volumetric blast smoke instead of self-occluding.
+        let fb_occ_r = occ.r + 3.0;
+        if (part_dist_m > fb_occ_r) {
+            smoke_vis = mix(1.0, occ.g, smoothstep(fb_occ_r, max(occ.b + 3.0, fb_occ_r + 0.35), part_dist_m));
+        }
     } else if (part_dist_m > occ.r) {
         smoke_vis = mix(1.0, occ.g, smoothstep(occ.r, max(occ.b, occ.r + 0.35), part_dist_m));
     }
@@ -621,18 +634,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         col = col * smoke_vis;
     }
 
-    var alpha = clamp(shape * in.color_alpha.w * soft * near_fade * smoke_vis, 0.0, 1.0);
+    let alpha = clamp(shape * in.color_alpha.w * soft * near_fade * smoke_vis, 0.0, 1.0);
     let alpha_min = select(0.012, 0.002, is_laser);
     if (alpha < alpha_min) {
         discard;
-    }
-    if (kind == 0u) {
-        // 5-step Bayer alpha quantization AFTER soft_fade and smoke occlusion.
-        let dither = bayer4(smoke_cell_px) * 0.94 + 0.03;
-        alpha = floor(clamp(alpha * 5.0 + dither, 0.0, 5.0)) / 5.0;
-        if (alpha < 0.012) {
-            discard;
-        }
     }
     return vec4<f32>(col, alpha);
 }

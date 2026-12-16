@@ -2424,6 +2424,7 @@ mod tests {
             ricochet_glow_s: 0.0,
             age_s: 0.01,
             flyby_emitted: false,
+            carve_seed: 0.0,
         });
         let mut out = Vec::new();
         emit_bullet_tracers(&phys, &mut out);
@@ -2459,6 +2460,7 @@ mod tests {
             ricochet_glow_s: 0.0,
             age_s: 0.003,
             flyby_emitted: false,
+            carve_seed: 0.0,
         });
         let mut out = Vec::new();
         emit_bullet_tracers(&phys, &mut out);

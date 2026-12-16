@@ -907,10 +907,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 3. True HDR Dual-Kawase bloom composite (dim halo over dense smoke silhouettes).
+    // 3. True HDR Dual-Kawase bloom composite (strongly occluded behind dense smoke).
     if (u.weather_combat.w > 0.001 && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let bloom = textureSampleLevel(bloom_tex, linear_sampler, sensor_uv, 0.0).rgb;
-        let bloom_vis = mix(0.25, 1.0, smoke_trans);
+        let bloom_vis = mix(0.02, 1.0, smoke_trans * smoke_trans);
         let fire_bloom_boost = 1.0 + clamp(u.tank_fire_fx.w, 0.0, 1.0) * 1.45;
         atmos_add += bloom * (u.weather_combat.w * bloom_vis * fire_bloom_boost);
     }

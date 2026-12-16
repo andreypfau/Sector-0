@@ -3,6 +3,11 @@ struct GlassUniforms {
     camera_offset_day: vec4<f32>, // xyz = cam_off, w = day_factor
     sun_dir_rain: vec4<f32>,      // xyz = sun_dir, w = rain_level
     sky_color: vec4<f32>,         // rgb = linear sky tint, w = optics_code
+    fog_color_density: vec4<f32>, // rgb = linear fog horizon tint, w = base fog density (0 = off)
+    fog_horizon_tint: vec4<f32>,  // rgb = linear Rayleigh horizon tint, w = snow_veil (0..1)
+    fog_params: vec4<f32>,        // x = cam_world_y, y = ground_mist_base_y, z = combat_haze, w = live_feed
+    fog_rim_mist: vec4<f32>,      // x = rim_start, y = rim_end, z = eff_ground_mist, w = eff_altitude_mist
+    fog_scatter: vec4<f32>,       // rgb = pre-scaled Mie halo tint, w = Mie g
 };
 
 @group(0) @binding(0) var<uniform> u: GlassUniforms;
@@ -72,10 +77,120 @@ fn glass_spiderweb_crack(px: vec2<i32>, crack_seed: u32, crack_level: u32) -> ve
     return vec2<f32>(select(0.0, 1.0, on_crack), clamp(core + 0.45 * edge_glint, 0.0, 1.0));
 }
 
+fn height_fog_integral(y0: f32, y1: f32, base_y: f32, k: f32, path_len: f32) -> f32 {
+    if (path_len <= 0.0 || k <= 0.0) {
+        return 0.0;
+    }
+    let h0 = max(y0 - base_y, 0.0);
+    let h1 = max(y1 - base_y, 0.0);
+    let kdy = k * (h1 - h0);
+    if (abs(kdy) < 0.001) {
+        return path_len * exp(-min(k * 0.5 * (h0 + h1), 60.0));
+    }
+    let e0 = exp(-min(k * h0, 60.0));
+    let e1 = exp(-min(k * h1, 60.0));
+    return max(path_len * (e0 - e1) / kdy, 0.0);
+}
+
+fn eval_aerial_color(ray: vec3<f32>, sun_dir: vec3<f32>, dist_m: f32) -> vec3<f32> {
+    let ray_len = length(ray);
+    let dir = select(vec3<f32>(0.0, 0.0, 1.0), ray / max(ray_len, 1e-5), ray_len > 1e-5);
+    let g = clamp(u.fog_scatter.w, 0.2, 0.88);
+    let cos_theta = clamp(dot(dir, sun_dir), -1.0, 1.0);
+    let denom = max(1.0 + g * g - 2.0 * g * cos_theta, 0.02);
+    let mie_phase = (1.0 - g * g) / (12.56637 * pow(denom, 1.5));
+
+    let inv_y = max(1.0 - clamp(abs(dir.y), 0.0, 1.0), 0.0);
+    let horiz = inv_y * inv_y * inv_y;
+
+    let base_fog = max(u.fog_color_density.rgb, vec3<f32>(0.0));
+    let tint_rgb = max(u.fog_horizon_tint.rgb, vec3<f32>(0.0));
+    var col = base_fog;
+    if (dot(tint_rgb, tint_rgb) > 0.000001) {
+        col = mix(base_fog, tint_rgb, 0.55 + 0.35 * horiz);
+    }
+
+    let mie = max(u.fog_scatter.rgb, vec3<f32>(0.0))
+        * min(mie_phase, 1.8)
+        * (0.35 + 0.65 * horiz)
+        * smoothstep(28.0, 140.0, max(dist_m, 0.0));
+    col += mie;
+
+    let snow_veil = clamp(u.fog_horizon_tint.w, 0.0, 1.0);
+    if (snow_veil > 0.001) {
+        col = mix(col, base_fog, smoothstep(0.0, 0.85, snow_veil));
+    }
+    return max(col, vec3<f32>(0.0));
+}
+
+fn eval_surface_fog(
+    hdr_in: vec3<f32>,
+    pos_rel: vec3<f32>,
+    cam_pos: vec3<f32>,
+    to_cam: vec3<f32>,
+    dist_cam: f32,
+    sun_dir: vec3<f32>,
+    day_factor: f32,
+    rain: f32,
+) -> vec3<f32> {
+    if (u.fog_color_density.w <= 0.00001 || dist_cam <= 1.25) {
+        return hdr_in;
+    }
+
+    let y0 = u.fog_params.x;
+    let y1 = y0 + (pos_rel.y - cam_pos.y);
+    let base_y = u.fog_params.y;
+    let combat = clamp(u.fog_params.z, 0.0, 1.0);
+    let is_live_feed = u.fog_params.w > 0.5;
+    let snow_veil = clamp(u.fog_horizon_tint.w, 0.0, 1.0);
+    let storm = clamp((snow_veil - 0.42) / 0.58, 0.0, 1.0);
+
+    let fog_path = select(dist_cam, length(to_cam * vec3<f32>(1.0, 0.44, 1.0)), is_live_feed);
+
+    let opt1 = height_fog_integral(y0, y1, base_y, 0.095, max(fog_path - 14.0, 0.0))
+        * max(u.fog_rim_mist.z, 0.0);
+    let opt2 = height_fog_integral(y0, y1, base_y, 0.022, max(fog_path - 24.0, 0.0))
+        * max(u.fog_rim_mist.w, 0.0);
+
+    let weather = clamp(max(rain * 0.85 + combat * 0.55, snow_veil), 0.0, 1.0);
+    let fog_start = mix(28.0, mix(9.0, 3.2, snow_veil), weather);
+    let opt_base = max(fog_path - fog_start, 0.0) * max(u.fog_color_density.w, 0.0);
+
+    var opt_snow = 0.0;
+    if (snow_veil > 0.001) {
+        let snow_path = max(fog_path - mix(14.0, 3.5, snow_veil), 0.0);
+        let snow_col = height_fog_integral(y0, y1, base_y, 0.045, snow_path);
+        opt_snow = mix(snow_col, snow_path, 0.35 + 0.50 * storm)
+            * snow_veil
+            * (0.006 + 0.014 * snow_veil + 0.010 * storm);
+    }
+
+    let opt_total = clamp(opt_base + opt1 + opt2 + opt_snow, 0.0, 20.0);
+    let atmos_fog = 1.0 - exp(-opt_total);
+    let dust = (1.0 - exp(-min(max(dist_cam - 5.0, 0.0) * 0.014 * combat, 20.0))) * 0.44 * combat;
+    let fog_amt = clamp(atmos_fog + dust, 0.0, mix(0.76, 0.93, snow_veil));
+
+    let ray_len = length(to_cam);
+    let ray = -to_cam / max(ray_len, 1e-5);
+    let aerial_col = eval_aerial_color(ray, sun_dir, dist_cam);
+    let combat_col = mix(vec3<f32>(0.008, 0.009, 0.012), vec3<f32>(0.42, 0.40, 0.37), clamp(day_factor, 0.0, 1.0));
+    let fog_col = mix(aerial_col, combat_col, combat * 0.55);
+    var hdr = mix(hdr_in, fog_col, fog_amt);
+
+    if (u.fog_rim_mist.y > 0.0) {
+        let fade_end = max(u.fog_rim_mist.y, u.fog_rim_mist.x + 1.0);
+        let rim_fade = smoothstep(u.fog_rim_mist.x, fade_end, length(to_cam.xz));
+        hdr = mix(hdr, eval_aerial_color(ray, sun_dir, u.fog_rim_mist.y), rim_fade);
+    }
+    return hdr;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let view_dir = normalize(u.camera_offset_day.xyz - in.rel_pos);
+    let to_cam = u.camera_offset_day.xyz - in.rel_pos;
+    let dist_cam = length(to_cam);
+    let view_dir = to_cam / max(dist_cam, 1e-5);
     let ndotv = abs(dot(n, view_dir));
     let fresnel = pow(clamp(1.0 - ndotv, 0.0, 1.0), 3.0);
 
@@ -174,6 +289,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         + refl
         + vec3<f32>(1.0, 0.97, 0.90) * spec
         + vec3<f32>(0.90, 0.96, 1.0) * crack_spec_boost;
+
+    color = eval_surface_fog(
+        color,
+        in.rel_pos,
+        u.camera_offset_day.xyz,
+        to_cam,
+        dist_cam,
+        sun_dir,
+        day,
+        rain,
+    );
 
     // In FLIR optics, glass reads as cool/opaque thermal reflector matching real thermal cameras.
     if (u.sky_color.w > 0.5 && u.sky_color.w < 2.5) {

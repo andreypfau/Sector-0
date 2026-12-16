@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
+use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
 use mcrs_minecraft_client_world::column_change::ColumnChange;
@@ -16,11 +17,12 @@ use mcrs_minecraft_entity_render::PlayerModel;
 use mcrs_minecraft_entity_visual::Motion as EntityMotion;
 use mcrs_minecraft_render::{DeferredFrame, FrameView, WorldPass};
 use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::BlockPos;
+use mcrs_voxel::{BlockPos, ColumnPos};
 
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
+use crate::render::geo_gbuffer::sphere_in_frustum;
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::vfx_pass::rain::is_snowy_block;
 use crate::render::water_pass::run_water_pass;
@@ -71,10 +73,147 @@ impl DecalEntry {
     }
 }
 
+#[inline]
+fn mat4_from_mat3_translation(m: Mat3, t: Vec3) -> Mat4 {
+    Mat4::from_cols(
+        m.x_axis.extend(0.0),
+        m.y_axis.extend(0.0),
+        m.z_axis.extend(0.0),
+        t.extend(1.0),
+    )
+}
+
+/// Cached decal linear basis + inverse (`Mat4::inverse()` computed once on creation/update)
+/// and section-relative `model`/`inv_model` updated via one 3x3 multiply on section crossings.
+#[derive(Clone, Copy, Debug)]
+struct CachedDecalMatrix {
+    linear: Mat3,
+    inv_linear: Mat3,
+    bound_radius: f32,
+    cached_section: Option<IVec3>,
+    cached_rel: Vec3,
+    model: Mat4,
+    inv_model: Mat4,
+}
+
+impl CachedDecalMatrix {
+    fn from_entry(d: &DecalEntry) -> Self {
+        let scale = Vec3::new(
+            d.half_extents[0] * 2.0,
+            d.half_extents[1] * 2.0,
+            d.half_extents[2] * 2.0,
+        );
+        let n = Vec3::from_array(d.normal).normalize_or_zero();
+        let align = if n.length_squared() > 0.25 {
+            Quat::from_rotation_arc(Vec3::Y, n)
+        } else {
+            Quat::IDENTITY
+        };
+        let rs = Mat4::from_scale_rotation_translation(
+            scale,
+            align * Quat::from_rotation_y(d.yaw_rad),
+            Vec3::ZERO,
+        );
+        let inv_rs = rs.inverse();
+        let linear = Mat3::from_cols(
+            rs.x_axis.truncate(),
+            rs.y_axis.truncate(),
+            rs.z_axis.truncate(),
+        );
+        let inv_linear = Mat3::from_cols(
+            inv_rs.x_axis.truncate(),
+            inv_rs.y_axis.truncate(),
+            inv_rs.z_axis.truncate(),
+        );
+        Self {
+            linear,
+            inv_linear,
+            bound_radius: Vec3::from_array(d.half_extents).length(),
+            cached_section: None,
+            cached_rel: Vec3::ZERO,
+            model: Mat4::IDENTITY,
+            inv_model: Mat4::IDENTITY,
+        }
+    }
+
+    #[inline]
+    fn section_rel(&self, pos_world: [f64; 3], cam_sec: IVec3) -> Vec3 {
+        if self.cached_section == Some(cam_sec) {
+            self.cached_rel
+        } else {
+            Vec3::new(
+                (pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
+                (pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
+                (pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
+            )
+        }
+    }
+
+    fn resolve_for_section(&mut self, pos_world: [f64; 3], cam_sec: IVec3) -> (Vec3, Mat4, Mat4) {
+        if self.cached_section != Some(cam_sec) {
+            let rel = Vec3::new(
+                (pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
+                (pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
+                (pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
+            );
+            let inv_t = -(self.inv_linear * rel);
+            self.cached_rel = rel;
+            self.model = mat4_from_mat3_translation(self.linear, rel);
+            self.inv_model = mat4_from_mat3_translation(self.inv_linear, inv_t);
+            self.cached_section = Some(cam_sec);
+        }
+        (self.cached_rel, self.model, self.inv_model)
+    }
+}
+
+#[inline]
+fn decal_in_frustum(clip_from_rel: &Mat4, rel: Vec3, bound_radius: f32) -> bool {
+    sphere_in_frustum(clip_from_rel, [rel.x, rel.y, rel.z, bound_radius], true)
+}
+
+#[inline]
+fn camera_overlaps_decal_box(inv_model: &Mat4, half_extents: [f32; 3], cam_off: Vec3) -> bool {
+    let local = inv_model.transform_point3(cam_off);
+    // Expand by 0.35 m world margin (exceeds camera near plane) in local unit-cube space.
+    let mx = 0.5 + 0.35 / (half_extents[0] * 2.0).max(0.02);
+    let my = 0.5 + 0.35 / (half_extents[1] * 2.0).max(0.02);
+    let mz = 0.5 + 0.35 / (half_extents[2] * 2.0).max(0.02);
+    local.x.abs() <= mx && local.y.abs() <= my && local.z.abs() <= mz
+}
+
+/// Order-preserving in-place compaction keeping `decals` and `cached_matrices` 1-to-1 aligned.
+fn retain_parallel_mut(
+    decals: &mut Vec<DecalEntry>,
+    matrices: &mut Vec<CachedDecalMatrix>,
+    mut keep: impl FnMut(&mut DecalEntry) -> bool,
+) -> bool {
+    let before = decals.len();
+    let mut read = 0usize;
+    let mut write = 0usize;
+    while read < decals.len() {
+        if keep(&mut decals[read]) {
+            if write != read {
+                decals.swap(write, read);
+                if read < matrices.len() && write < matrices.len() {
+                    matrices.swap(write, read);
+                }
+            }
+            write += 1;
+        }
+        read += 1;
+    }
+    decals.truncate(write);
+    matrices.truncate(write);
+    decals.len() != before
+}
+
 #[derive(Resource, Default, Debug)]
 pub struct Sector0DecalStore {
     pub decals: Vec<DecalEntry>,
     pub vehicle_hit_decals: Vec<DecalEntry>,
+    cached_matrices: Vec<CachedDecalMatrix>,
+    vehicle_cached_matrices: Vec<CachedDecalMatrix>,
+    by_column: HashMap<ColumnPos, Vec<usize>>,
     next_slot: usize,
     footprint_ages: HashMap<u32, f32>,
     next_footprint_id: u32,
@@ -84,6 +223,70 @@ pub struct Sector0DecalStore {
 }
 
 impl Sector0DecalStore {
+    #[inline]
+    fn support_column(b: IVec3) -> ColumnPos {
+        ColumnPos::new(b.x >> 4, b.z >> 4)
+    }
+
+    fn index_insert(&mut self, idx: usize) {
+        if let Some(b) = self.decals.get(idx).and_then(|d| d.support_block) {
+            self.by_column
+                .entry(Self::support_column(b))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    fn index_remove(&mut self, idx: usize) {
+        let Some(b) = self.decals.get(idx).and_then(|d| d.support_block) else {
+            return;
+        };
+        let col = Self::support_column(b);
+        let mut empty = false;
+        if let Some(bucket) = self.by_column.get_mut(&col) {
+            if let Some(pos) = bucket.iter().position(|&i| i == idx) {
+                bucket.swap_remove(pos);
+            }
+            empty = bucket.is_empty();
+        }
+        if empty {
+            self.by_column.remove(&col);
+        }
+    }
+
+    fn rebuild_column_index(&mut self) {
+        self.by_column.clear();
+        for (idx, d) in self.decals.iter().enumerate() {
+            if let Some(b) = d.support_block {
+                self.by_column
+                    .entry(Self::support_column(b))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
+    fn remove_decal_at(&mut self, idx: usize) -> DecalEntry {
+        let removed = self.decals.remove(idx);
+        if idx < self.cached_matrices.len() {
+            self.cached_matrices.remove(idx);
+        }
+        self.rebuild_column_index();
+        removed
+    }
+
+    fn clear(&mut self) {
+        self.decals.clear();
+        self.cached_matrices.clear();
+        self.by_column.clear();
+        self.vehicle_hit_decals.clear();
+        self.vehicle_cached_matrices.clear();
+        self.footprint_ages.clear();
+        self.track_mark_ages.clear();
+        self.next_slot = 0;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn footprint_key(entry: &DecalEntry) -> u32 {
         entry.seed.abs().round() as u32
     }
@@ -120,7 +323,10 @@ impl Sector0DecalStore {
         if self.vehicle_hit_decals.is_empty() && next.is_empty() {
             return;
         }
+        let mut next_mats: Vec<CachedDecalMatrix> =
+            next.iter().map(CachedDecalMatrix::from_entry).collect();
         std::mem::swap(&mut self.vehicle_hit_decals, &mut next);
+        std::mem::swap(&mut self.vehicle_cached_matrices, &mut next_mats);
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -132,10 +338,15 @@ impl Sector0DecalStore {
             self.push_track_mark(entry);
             return;
         }
+        let mat = CachedDecalMatrix::from_entry(&entry);
         if self.decals.len() < MAX_DECALS {
+            let idx = self.decals.len();
             self.decals.push(entry);
+            self.cached_matrices.push(mat);
+            self.index_insert(idx);
         } else {
             let idx = self.next_slot % MAX_DECALS;
+            self.index_remove(idx);
             if self.decals[idx].kind == DecalKind::SnowFootprint {
                 let key = Self::footprint_key(&self.decals[idx]);
                 self.footprint_ages.remove(&key);
@@ -144,6 +355,16 @@ impl Sector0DecalStore {
                 self.track_mark_ages.remove(&key);
             }
             self.decals[idx] = entry;
+            if idx < self.cached_matrices.len() {
+                self.cached_matrices[idx] = mat;
+            } else {
+                self.cached_matrices = self
+                    .decals
+                    .iter()
+                    .map(CachedDecalMatrix::from_entry)
+                    .collect();
+            }
+            self.index_insert(idx);
             self.next_slot = self.next_slot.wrapping_add(1);
         }
         self.revision = self.revision.wrapping_add(1);
@@ -170,7 +391,7 @@ impl Sector0DecalStore {
                 .iter()
                 .position(|d| d.kind == DecalKind::TrackMark)
         {
-            let removed = self.decals.remove(oldest_idx);
+            let removed = self.remove_decal_at(oldest_idx);
             self.track_mark_ages.remove(&Self::track_mark_key(&removed));
         }
         let id = self.next_track_mark_id.max(1);
@@ -178,17 +399,24 @@ impl Sector0DecalStore {
         let base_alpha = entry.alpha.clamp(0.0, 1.0);
         entry.seed = id as f32;
         entry.alpha = base_alpha;
+        let mat = CachedDecalMatrix::from_entry(&entry);
         self.track_mark_ages.insert(id, (0.0, base_alpha));
         if self.decals.len() < MAX_DECALS {
+            let idx = self.decals.len();
             self.decals.push(entry);
+            self.cached_matrices.push(mat);
+            self.index_insert(idx);
         } else if let Some(oldest_idx) = self
             .decals
             .iter()
             .position(|d| d.kind == DecalKind::TrackMark)
         {
-            let removed = self.decals.remove(oldest_idx);
+            let removed = self.remove_decal_at(oldest_idx);
             self.track_mark_ages.remove(&Self::track_mark_key(&removed));
+            let idx = self.decals.len();
             self.decals.push(entry);
+            self.cached_matrices.push(mat);
+            self.index_insert(idx);
         } else {
             self.track_mark_ages.remove(&id);
             return;
@@ -202,7 +430,7 @@ impl Sector0DecalStore {
             return;
         }
         let ages = &mut self.track_mark_ages;
-        self.decals.retain_mut(|d| {
+        let removed = retain_parallel_mut(&mut self.decals, &mut self.cached_matrices, |d| {
             if d.kind != DecalKind::TrackMark {
                 return true;
             }
@@ -218,6 +446,9 @@ impl Sector0DecalStore {
             d.alpha = Self::track_mark_alpha(*base_alpha, *age);
             true
         });
+        if removed {
+            self.rebuild_column_index();
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -269,9 +500,12 @@ impl Sector0DecalStore {
     /// Reconcile the small visible set in one linear pass without touching
     /// scorch, decals or the slot cursor used by other effects.
     fn hydrate(&mut self, clock: u32, footprints: &[sector0_protocol::Footprint]) {
-        self.decals.retain(|d| d.kind != DecalKind::SnowFootprint);
+        let removed = retain_parallel_mut(&mut self.decals, &mut self.cached_matrices, |d| {
+            d.kind != DecalKind::SnowFootprint
+        });
         self.footprint_ages.clear();
         let limit = MAX_FOOTPRINTS.min(MAX_DECALS.saturating_sub(self.decals.len()));
+        let mut added = false;
         for stamp in footprints
             .iter()
             .skip(footprints.len().saturating_sub(limit))
@@ -289,14 +523,14 @@ impl Sector0DecalStore {
             };
             // Only legacy, locally predicted steps own a local clock.
             // Network stamps are retired by the common server clock.
-            self.decals.push(Self::footprint(
-                stamp.pos,
-                stamp.yaw,
-                stamp.partial,
-                seed,
-                block,
-                age,
-            ));
+            let entry = Self::footprint(stamp.pos, stamp.yaw, stamp.partial, seed, block, age);
+            let mat = CachedDecalMatrix::from_entry(&entry);
+            self.decals.push(entry);
+            self.cached_matrices.push(mat);
+            added = true;
+        }
+        if removed || added {
+            self.rebuild_column_index();
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -326,7 +560,7 @@ impl Sector0DecalStore {
                 .iter()
                 .position(|d| d.kind == DecalKind::SnowFootprint)
         {
-            let removed = self.decals.remove(oldest_idx);
+            let removed = self.remove_decal_at(oldest_idx);
             self.footprint_ages.remove(&Self::footprint_key(&removed));
         }
         let id = self.next_footprint_id.max(1);
@@ -334,16 +568,23 @@ impl Sector0DecalStore {
         let seed = if right_foot { id as f32 } else { -(id as f32) };
         self.footprint_ages.insert(id, 0.0);
         let entry = Self::footprint(pos_world, yaw_rad, partial_step, seed, support_block, 0.);
+        let mat = CachedDecalMatrix::from_entry(&entry);
         if self.decals.len() < MAX_DECALS {
+            let idx = self.decals.len();
             self.decals.push(entry);
+            self.cached_matrices.push(mat);
+            self.index_insert(idx);
         } else if let Some(oldest_fp) = self
             .decals
             .iter()
             .position(|d| d.kind == DecalKind::SnowFootprint)
         {
-            let removed = self.decals.remove(oldest_fp);
+            let removed = self.remove_decal_at(oldest_fp);
             self.footprint_ages.remove(&Self::footprint_key(&removed));
+            let idx = self.decals.len();
             self.decals.push(entry);
+            self.cached_matrices.push(mat);
+            self.index_insert(idx);
         }
         self.revision = self.revision.wrapping_add(1);
     }
@@ -359,7 +600,7 @@ impl Sector0DecalStore {
         };
         let age_step = dt * (1.0 + 3.5 * snow);
         let ages = &mut self.footprint_ages;
-        self.decals.retain_mut(|d| {
+        let removed = retain_parallel_mut(&mut self.decals, &mut self.cached_matrices, |d| {
             if d.kind != DecalKind::SnowFootprint {
                 return true;
             }
@@ -375,6 +616,9 @@ impl Sector0DecalStore {
             d.alpha = Self::opacity(*age);
             true
         });
+        if removed {
+            self.rebuild_column_index();
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 
@@ -416,11 +660,79 @@ impl Sector0DecalStore {
         });
     }
 
+    /// Re-checks live voxel support ONLY for decals indexed in `dirty_columns` instead of scanning
+    /// all `MAX_DECALS` entries on every chunk update.
+    pub fn prune_unsupported_states_in_columns(
+        &mut self,
+        dirty_columns: &HashSet<ColumnPos>,
+        support_state_at: impl Fn(IVec3) -> Option<u16>,
+    ) {
+        if dirty_columns.is_empty() || self.decals.is_empty() || self.by_column.is_empty() {
+            return;
+        }
+        let mut to_remove: Vec<usize> = Vec::new();
+        for col in dirty_columns {
+            let Some(indices) = self.by_column.get(col) else {
+                continue;
+            };
+            for &idx in indices {
+                let Some(d) = self.decals.get(idx) else {
+                    continue;
+                };
+                let Some(support_block) = d.support_block else {
+                    continue;
+                };
+                let keep = match support_state_at(support_block) {
+                    Some(current) => d.support_state.is_none_or(|exp| current == exp),
+                    None => false,
+                };
+                if !keep {
+                    to_remove.push(idx);
+                }
+            }
+        }
+        if to_remove.is_empty() {
+            return;
+        }
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        let mut remove_cursor = 0usize;
+        let mut cur_idx = 0usize;
+        let mut write = 0usize;
+        let ages = &mut self.footprint_ages;
+        let track_ages = &mut self.track_mark_ages;
+        while cur_idx < self.decals.len() {
+            let drop_this =
+                remove_cursor < to_remove.len() && to_remove[remove_cursor] == cur_idx;
+            if drop_this {
+                remove_cursor += 1;
+                let d = &self.decals[cur_idx];
+                if d.kind == DecalKind::SnowFootprint {
+                    ages.remove(&Self::footprint_key(d));
+                } else if d.kind == DecalKind::TrackMark {
+                    track_ages.remove(&Self::track_mark_key(d));
+                }
+            } else {
+                if write != cur_idx {
+                    self.decals.swap(write, cur_idx);
+                    if cur_idx < self.cached_matrices.len() && write < self.cached_matrices.len() {
+                        self.cached_matrices.swap(write, cur_idx);
+                    }
+                }
+                write += 1;
+            }
+            cur_idx += 1;
+        }
+        self.decals.truncate(write);
+        self.cached_matrices.truncate(write);
+        self.rebuild_column_index();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn prune_with_support(&mut self, is_supported: impl Fn(IVec3, Option<u16>) -> bool) {
         let ages = &mut self.footprint_ages;
         let track_ages = &mut self.track_mark_ages;
-        let before = self.decals.len();
-        self.decals.retain(|d| {
+        let removed = retain_parallel_mut(&mut self.decals, &mut self.cached_matrices, |d| {
             let keep = d
                 .support_block
                 .is_none_or(|b| is_supported(b, d.support_state));
@@ -433,7 +745,8 @@ impl Sector0DecalStore {
             }
             keep
         });
-        if self.decals.len() != before {
+        if removed {
+            self.rebuild_column_index();
             self.revision = self.revision.wrapping_add(1);
         }
     }
@@ -584,20 +897,28 @@ struct DecalInstanceGpu {
 struct ExtractedDecals {
     config: Sector0RenderConfig,
     decals: Vec<DecalEntry>,
+    matrices: Vec<CachedDecalMatrix>,
     revision: u64,
 }
 
 #[derive(Resource)]
 struct DecalGpuPipeline {
+    /// Front-face reverse-Z `GreaterEqual` pipeline for normal decals outside the camera box
+    /// (hardware early-Z rejects decals occluded behind walls, hills, and vehicles).
     pipeline: wgpu::RenderPipeline,
+    /// Back-face reverse-Z `LessEqual` fallback for the 0..few decals overlapping the camera near plane.
+    inside_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     instances_buf: wgpu::Buffer,
     cube_vb: wgpu::Buffer,
     cube_ib: wgpu::Buffer,
     index_count: u32,
-    uploaded_key: Option<(u64, IVec3, IVec3)>,
-    uploaded_count: u32,
+    uploaded_key: Option<(u64, IVec3, [[f32; 4]; 4])>,
+    uploaded_outside_count: u32,
+    uploaded_inside_count: u32,
+    outside_scratch: Vec<DecalInstanceGpu>,
+    inside_scratch: Vec<DecalInstanceGpu>,
 }
 
 pub struct Sector0DecalPassPlugin;
@@ -638,20 +959,34 @@ fn prune_decals_on_chunk_change(
     mut store: ResMut<Sector0DecalStore>,
 ) {
     if ended.read().next().is_some() {
-        store.decals.clear();
-        store.vehicle_hit_decals.clear();
-        store.footprint_ages.clear();
-        store.track_mark_ages.clear();
-        store.next_slot = 0;
-        store.revision = store.revision.wrapping_add(1);
+        store.clear();
     }
-    if changes.read().count() == 0 || store.decals.is_empty() {
+    if store.decals.is_empty() {
+        let _ = changes.read().count();
+        return;
+    }
+    let mut dirty_cols: HashSet<ColumnPos> = HashSet::new();
+    for change in changes.read() {
+        match change {
+            ColumnChange::Arrived(p, _) | ColumnChange::Departed(p, _) => {
+                dirty_cols.insert(*p);
+            }
+            ColumnChange::Filled(p) => {
+                dirty_cols.insert(ColumnPos::new(p.0.x, p.0.z));
+            }
+            ColumnChange::Reblocked(p, _) => {
+                dirty_cols.insert(ColumnPos::new(p.x >> 4, p.z >> 4));
+            }
+            ColumnChange::Relit(..) | ColumnChange::Signed(..) => {}
+        }
+    }
+    if dirty_cols.is_empty() {
         return;
     }
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
         return;
     };
-    store.prune_unsupported_states(|b| {
+    store.prune_unsupported_states_in_columns(&dirty_cols, |b| {
         columns.block(BlockPos::new(b.x, b.y, b.z)).ok().and_then(|id| {
             let flags = blocks.state(id).flags;
             let supported = !flags.contains(BlockStateFlags::IS_AIR)
@@ -752,19 +1087,39 @@ fn extract_decals(main: Res<MainWorld>, mut extracted: ResMut<ExtractedDecals>) 
         let static_len = store.decals.len().min(MAX_DECALS);
         let dyn_len = store.vehicle_hit_decals.len().min(MAX_VEHICLE_HIT_DECALS);
         let total_len = static_len + dyn_len;
-        if extracted.revision != store.revision || extracted.decals.len() != total_len {
+        if extracted.revision != store.revision
+            || extracted.decals.len() != total_len
+            || extracted.matrices.len() != total_len
+        {
             extracted.decals.clear();
+            extracted.matrices.clear();
             extracted.decals.reserve(total_len);
-            extracted
-                .decals
-                .extend(store.decals.iter().take(MAX_DECALS).cloned());
-            extracted.decals.extend(
-                store
-                    .vehicle_hit_decals
-                    .iter()
-                    .take(MAX_VEHICLE_HIT_DECALS)
-                    .cloned(),
-            );
+            extracted.matrices.reserve(total_len);
+            for (i, d) in store.decals.iter().take(MAX_DECALS).enumerate() {
+                extracted.decals.push(d.clone());
+                extracted.matrices.push(
+                    store
+                        .cached_matrices
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(|| CachedDecalMatrix::from_entry(d)),
+                );
+            }
+            for (i, d) in store
+                .vehicle_hit_decals
+                .iter()
+                .take(MAX_VEHICLE_HIT_DECALS)
+                .enumerate()
+            {
+                extracted.decals.push(d.clone());
+                extracted.matrices.push(
+                    store
+                        .vehicle_cached_matrices
+                        .get(i)
+                        .copied()
+                        .unwrap_or_else(|| CachedDecalMatrix::from_entry(d)),
+                );
+            }
             extracted.revision = store.revision;
         }
     }
@@ -835,7 +1190,7 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
         bind_group_layouts: &[Some(&bgl)],
         immediate_size: 0,
     });
-    let vb_layout = wgpu::VertexBufferLayout {
+    let vb_buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: 12,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &[wgpu::VertexAttribute {
@@ -843,48 +1198,66 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
             offset: 0,
             shader_location: 0,
         }],
+    })];
+    let build_pipeline = |label, cull_mode, depth_compare| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &vb_buffers,
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(cull_mode),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: CORE_3D_DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(depth_compare),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: Sector0HdrTarget::FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        // Preserve Sector0HdrTarget.a (smoke transmittance).
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
     };
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("sector0_decal_pipeline"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(vb_layout)],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: Some(wgpu::Face::Front),
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: Sector0HdrTarget::FORMAT,
-                blend: Some(wgpu::BlendState {
-                    color: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::SrcAlpha,
-                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                    // Preserve Sector0HdrTarget.a (smoke transmittance).
-                    alpha: wgpu::BlendComponent {
-                        src_factor: wgpu::BlendFactor::Zero,
-                        dst_factor: wgpu::BlendFactor::One,
-                        operation: wgpu::BlendOperation::Add,
-                    },
-                }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+    let pipeline = build_pipeline(
+        "sector0_decal_pipeline",
+        wgpu::Face::Back,
+        wgpu::CompareFunction::GreaterEqual,
+    );
+    let inside_pipeline = build_pipeline(
+        "sector0_decal_inside_pipeline",
+        wgpu::Face::Front,
+        wgpu::CompareFunction::LessEqual,
+    );
 
     let verts: [[f32; 3]; 8] = [
         [-0.5, -0.5, -0.5],
@@ -930,6 +1303,7 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
 
     DecalGpuPipeline {
         pipeline,
+        inside_pipeline,
         bgl,
         uniform_buf,
         instances_buf,
@@ -937,14 +1311,17 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
         cube_ib,
         index_count: indices.len() as u32,
         uploaded_key: None,
-        uploaded_count: 0,
+        uploaded_outside_count: 0,
+        uploaded_inside_count: 0,
+        outside_scratch: Vec::new(),
+        inside_scratch: Vec::new(),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_decal_pass(
     mut commands: Commands,
-    extracted: Res<ExtractedDecals>,
+    mut extracted: ResMut<ExtractedDecals>,
     frame: Option<Res<DeferredFrame>>,
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<mcrs_minecraft_render::sky::ExtractedSky>>,
@@ -970,6 +1347,9 @@ fn run_decal_pass(
     else {
         return;
     };
+    if hdr_target.size != depth_copy.size {
+        return;
+    }
 
     let cam_sec = frame_view.camera_section;
     let cam_off = Vec3::new(
@@ -977,67 +1357,75 @@ fn run_decal_pass(
         frame_view.camera_offset.y,
         frame_view.camera_offset.z,
     );
-    let cam_cell = IVec3::new(
-        (cam_off.x * 0.25).floor() as i32,
-        (cam_off.y * 0.25).floor() as i32,
-        (cam_off.z * 0.25).floor() as i32,
-    );
-    let upload_key = (extracted.revision, cam_sec, cam_cell);
-    let draw_count = if pipe.uploaded_key == Some(upload_key) {
-        pipe.uploaded_count
+    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
+    let clip_cols = clip_from_rel.to_cols_array_2d();
+    let upload_key = (extracted.revision, cam_sec, clip_cols);
+    let (outside_count, inside_count) = if pipe.uploaded_key == Some(upload_key) {
+        (pipe.uploaded_outside_count, pipe.uploaded_inside_count)
     } else {
-        let mut gpu_decals = Vec::with_capacity(extracted.decals.len().min(MAX_GPU_DECALS));
-        for d in extracted.decals.iter().take(MAX_GPU_DECALS) {
-            let rel = Vec3::new(
-                (d.pos_world[0] - f64::from(cam_sec.x) * 16.0) as f32,
-                (d.pos_world[1] - f64::from(cam_sec.y) * 16.0) as f32,
-                (d.pos_world[2] - f64::from(cam_sec.z) * 16.0) as f32,
-            );
-            // Skip distant decals (> 120 m) before inverting matrices & uploading.
+        let pipe = &mut *pipe;
+        pipe.outside_scratch.clear();
+        pipe.inside_scratch.clear();
+        let extracted = &mut *extracted;
+        for (d, cached) in extracted
+            .decals
+            .iter()
+            .zip(extracted.matrices.iter_mut())
+            .take(MAX_GPU_DECALS)
+        {
+            let rel = cached.section_rel(d.pos_world, cam_sec);
+            // Skip distant decals (> 120 m) before frustum/matrix work.
             if rel.distance_squared(cam_off) > 120.0 * 120.0 {
                 continue;
             }
-            let scale = Vec3::new(
-                d.half_extents[0] * 2.0,
-                d.half_extents[1] * 2.0,
-                d.half_extents[2] * 2.0,
-            );
-            let n = Vec3::from_array(d.normal).normalize_or_zero();
-            let align = if n.length_squared() > 0.25 {
-                Quat::from_rotation_arc(Vec3::Y, n)
-            } else {
-                Quat::IDENTITY
-            };
-            let model = Mat4::from_scale_rotation_translation(
-                scale,
-                align * Quat::from_rotation_y(d.yaw_rad),
-                rel,
-            );
-            gpu_decals.push(DecalInstanceGpu {
+            // CPU frustum cull decal box bounding sphere before uploading/drawing.
+            if !decal_in_frustum(&clip_from_rel, rel, cached.bound_radius) {
+                continue;
+            }
+            let (_, model, inv_model) = cached.resolve_for_section(d.pos_world, cam_sec);
+            let inst = DecalInstanceGpu {
                 model_from_local: model.to_cols_array_2d(),
-                inv_model: model.inverse().to_cols_array_2d(),
+                inv_model: inv_model.to_cols_array_2d(),
                 color_alpha: [d.color[0], d.color[1], d.color[2], d.alpha.clamp(0.0, 1.0)],
                 meta: [d.kind as u32 as f32, d.seed, 0.0, 0.0],
-            });
+            };
+            if camera_overlaps_decal_box(&inv_model, d.half_extents, cam_off) {
+                pipe.inside_scratch.push(inst);
+            } else {
+                pipe.outside_scratch.push(inst);
+            }
         }
-        let n = gpu_decals.len() as u32;
-        if n > 0 {
-            queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&gpu_decals));
+        let outside_n = pipe.outside_scratch.len() as u32;
+        let inside_n = pipe.inside_scratch.len() as u32;
+        if outside_n > 0 {
+            queue.write_buffer(
+                &pipe.instances_buf,
+                0,
+                bytemuck::cast_slice(&pipe.outside_scratch),
+            );
+        }
+        if inside_n > 0 {
+            let byte_off = (outside_n as usize * std::mem::size_of::<DecalInstanceGpu>()) as u64;
+            queue.write_buffer(
+                &pipe.instances_buf,
+                byte_off,
+                bytemuck::cast_slice(&pipe.inside_scratch),
+            );
         }
         pipe.uploaded_key = Some(upload_key);
-        pipe.uploaded_count = n;
-        n
+        pipe.uploaded_outside_count = outside_n;
+        pipe.uploaded_inside_count = inside_n;
+        (outside_n, inside_n)
     };
-    if draw_count == 0 {
+    if outside_count == 0 && inside_count == 0 {
         return;
     }
 
     let day_factor = sky.as_deref().map_or(1.0, |s| {
         super::atmosphere::field_daylight(s.uniform.angles[0], s.uniform.sky_light[3])
     });
-    let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let u = DecalFrameUniforms {
-        clip_from_relative: clip_from_rel.to_cols_array_2d(),
+        clip_from_relative: clip_cols,
         relative_from_clip: clip_from_rel.inverse().to_cols_array_2d(),
         viewport: [
             hdr_target.size.x as f32,
@@ -1089,16 +1477,31 @@ fn run_decal_pass(
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_copy.view,
+                // depth_ops: None marks attachment DEPTH_STENCIL_READ so depth_copy can also be sampled.
+                depth_ops: None,
+                stencil_ops: None,
+            }),
             timestamp_writes: gpu_time.as_ref().map(|sample| sample.writes()),
             occlusion_query_set: None,
             multiview_mask: None,
         });
-    pass.set_pipeline(&pipe.pipeline);
     pass.set_bind_group(0, &bg, &[]);
     pass.set_vertex_buffer(0, pipe.cube_vb.slice(..));
     pass.set_index_buffer(pipe.cube_ib.slice(..), wgpu::IndexFormat::Uint16);
-    pass.draw_indexed(0..pipe.index_count, 0, 0..draw_count);
+    if outside_count > 0 {
+        pass.set_pipeline(&pipe.pipeline);
+        pass.draw_indexed(0..pipe.index_count, 0, 0..outside_count);
+    }
+    if inside_count > 0 {
+        pass.set_pipeline(&pipe.inside_pipeline);
+        pass.draw_indexed(
+            0..pipe.index_count,
+            0,
+            outside_count..(outside_count + inside_count),
+        );
+    }
     drop(pass);
     if let Some(sample) = gpu_time {
         sample.finish(ctx.command_encoder());
@@ -1587,5 +1990,116 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
         }
+    }
+
+    #[test]
+    fn decal_column_index_prunes_only_dirty_columns_without_scanning_unrelated_decals() {
+        let mut store = Sector0DecalStore::default();
+        // Push decals in three distinct chunks: (0, 0), (3, -2), and (10, 5).
+        store.push_scorch([4.5, 64.0, 4.5], 1.5); // col (0, 0), support (4, 63, 4)
+        store.push_scorch([50.5, 64.0, -20.5], 2.0); // col (3, -2), support (50, 63, -21)
+        store.push_scorch([162.5, 64.0, 82.5], 1.0); // col (10, 5), support (162, 63, 82)
+        assert_eq!(store.decals.len(), 3);
+        assert_eq!(store.cached_matrices.len(), 3);
+
+        // Touching an unrelated chunk (99, 99) must not invoke support_state_at at all.
+        let queried = std::cell::RefCell::new(Vec::<IVec3>::new());
+        let unrelated = HashSet::from([ColumnPos::new(99, 99)]);
+        store.prune_unsupported_states_in_columns(&unrelated, |b| {
+            queried.borrow_mut().push(b);
+            None
+        });
+        assert!(queried.borrow().is_empty(), "unrelated chunk must query 0 decals");
+        assert_eq!(store.decals.len(), 3);
+
+        // Blasting column (3, -2) must query ONLY the decal in (3, -2) and keep cached_matrices aligned.
+        let dirty = HashSet::from([ColumnPos::new(3, -2)]);
+        store.prune_unsupported_states_in_columns(&dirty, |b| {
+            queried.borrow_mut().push(b);
+            None
+        });
+        assert_eq!(*queried.borrow(), vec![IVec3::new(50, 63, -21)]);
+        assert_eq!(store.decals.len(), 2);
+        assert_eq!(store.cached_matrices.len(), 2);
+        assert_eq!(store.decals[0].pos_world[0], 4.5);
+        assert_eq!(store.decals[1].pos_world[0], 162.5);
+    }
+
+    #[test]
+    fn cached_decal_inverse_matches_mat4_inverse_and_frustum_culls_behind_camera() {
+        let entry = DecalEntry {
+            pos_world: [104.25, 65.5, -38.75],
+            yaw_rad: 1.13,
+            normal: Vec3::new(0.25, 0.92, -0.30).normalize().to_array(),
+            half_extents: [1.8, 0.45, 1.2],
+            kind: DecalKind::ScorchCrater,
+            color: [0.05, 0.04, 0.04],
+            alpha: 0.85,
+            seed: 2.5,
+            support_block: Some(IVec3::new(104, 65, -39)),
+            support_state: None,
+        };
+        let mut cached = CachedDecalMatrix::from_entry(&entry);
+        for cam_sec in [IVec3::ZERO, IVec3::new(6, 4, -3), IVec3::new(-4, 0, 8)] {
+            let (rel, model, inv_model) = cached.resolve_for_section(entry.pos_world, cam_sec);
+            let scale = Vec3::new(
+                entry.half_extents[0] * 2.0,
+                entry.half_extents[1] * 2.0,
+                entry.half_extents[2] * 2.0,
+            );
+            let n = Vec3::from_array(entry.normal).normalize();
+            let align = Quat::from_rotation_arc(Vec3::Y, n);
+            let expected_model = Mat4::from_scale_rotation_translation(
+                scale,
+                align * Quat::from_rotation_y(entry.yaw_rad),
+                rel,
+            );
+            let expected_inv = expected_model.inverse();
+            let max_model_err = model
+                .to_cols_array()
+                .iter()
+                .zip(expected_model.to_cols_array().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let max_inv_err = inv_model
+                .to_cols_array()
+                .iter()
+                .zip(expected_inv.to_cols_array().iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(max_model_err < 1e-4, "model err {max_model_err} at {cam_sec:?}");
+            assert!(max_inv_err < 1e-4, "inv err {max_inv_err} at {cam_sec:?}");
+        }
+
+        // Reverse-Z infinite perspective camera at origin looking along -Z.
+        let proj = Mat4::perspective_infinite_reverse_rh(std::f32::consts::FRAC_PI_2, 16.0 / 9.0, 0.1);
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+        let clip_from_rel = proj * view;
+
+        // Decal ahead of camera passes; decal behind camera or far off to the side is rejected.
+        assert!(decal_in_frustum(&clip_from_rel, Vec3::new(0.0, 0.0, -20.0), 2.0));
+        assert!(!decal_in_frustum(&clip_from_rel, Vec3::new(0.0, 0.0, 15.0), 2.0));
+        assert!(!decal_in_frustum(&clip_from_rel, Vec3::new(60.0, 0.0, -10.0), 2.0));
+
+        // Camera-overlap classifier picks back-face fallback only when camera is inside/near box.
+        let mut ground = DecalEntry {
+            pos_world: [0.0, 0.0, -10.0],
+            yaw_rad: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [2.0, 0.65, 2.0],
+            kind: DecalKind::ScorchCrater,
+            color: [0.02, 0.02, 0.02],
+            alpha: 0.85,
+            seed: 0.0,
+            support_block: None,
+            support_state: None,
+        };
+        let mut gmat = CachedDecalMatrix::from_entry(&ground);
+        let (_, _, inv_far) = gmat.resolve_for_section(ground.pos_world, IVec3::ZERO);
+        assert!(!camera_overlaps_decal_box(&inv_far, ground.half_extents, Vec3::ZERO));
+        ground.pos_world = [0.0, -0.2, 0.0];
+        let mut gmat_near = CachedDecalMatrix::from_entry(&ground);
+        let (_, _, inv_near) = gmat_near.resolve_for_section(ground.pos_world, IVec3::ZERO);
+        assert!(camera_overlaps_decal_box(&inv_near, ground.half_extents, Vec3::ZERO));
     }
 }

@@ -21,10 +21,13 @@ use mcrs_voxel::{BlockPos, BlockStateId, ColumnPos, LocalPos};
 
 use crate::render::config::Sector0RenderConfig;
 use crate::render::depth_copy::Sector0DepthCopy;
-use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
+use crate::render::hdr_lighting::{
+    ExtractedHdrEnv, Sector0HdrTarget, SurfaceFogUniforms, compute_surface_fog, run_hdr_lighting,
+};
 use crate::render::shadow_pass::compute_sky_light_dir;
 
 const MAX_WATER_VERTS: usize = 65_536;
+const MAX_WATER_REBUILDS_PER_FRAME: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaterQuad {
@@ -52,6 +55,7 @@ struct WaterUniforms {
     sun_dir_day: [f32; 4],
     sky_color: [f32; 4],
     viewport: [f32; 4],
+    fog: SurfaceFogUniforms,
 }
 
 /// Pure greedy exposed water-top quad extractor on a `[0..width) × [0..depth)` horizontal slice at `y`.
@@ -219,6 +223,23 @@ impl WaterColumnCache {
             self.revision = self.revision.wrapping_add(1);
         }
     }
+
+    fn take_dirty_budget(&mut self, cam_col: ColumnPos, budget: usize) -> Vec<ColumnPos> {
+        if self.dirty_columns.is_empty() || budget == 0 {
+            return Vec::new();
+        }
+        let mut ordered: Vec<ColumnPos> = self.dirty_columns.iter().copied().collect();
+        ordered.sort_unstable_by_key(|&c| {
+            let dx = i64::from(c.x) - i64::from(cam_col.x);
+            let dz = i64::from(c.z) - i64::from(cam_col.z);
+            (dx * dx + dz * dz, c.x, c.z)
+        });
+        ordered.truncate(budget);
+        for &c in &ordered {
+            self.dirty_columns.remove(&c);
+        }
+        ordered
+    }
 }
 
 #[derive(Resource, Default)]
@@ -302,6 +323,7 @@ fn track_dirty_water_columns(
 fn rebuild_dirty_water_columns(
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    cam_origin: Option<Res<CameraOrigin>>,
     mut cache: ResMut<WaterColumnCache>,
 ) {
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
@@ -312,7 +334,10 @@ fn rebuild_dirty_water_columns(
     }
     let cache = &mut *cache;
     cache.state_lut.ensure(&blocks);
-    let dirty = std::mem::take(&mut cache.dirty_columns);
+    let cam_col = cam_origin
+        .as_deref()
+        .map_or(ColumnPos::new(0, 0), |o| ColumnPos::new(o.section.x, o.section.z));
+    let dirty = cache.take_dirty_budget(cam_col, MAX_WATER_REBUILDS_PER_FRAME);
 
     for col_pos in dirty {
         let Some(col) = columns.get(col_pos) else {
@@ -546,6 +571,7 @@ fn create_water_pipeline(device: &wgpu::Device) -> WaterGpuPipeline {
 pub(crate) fn run_water_pass(
     mut commands: Commands,
     extracted: Res<ExtractedWater>,
+    hdr_env: Option<Res<ExtractedHdrEnv>>,
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
@@ -645,6 +671,7 @@ pub(crate) fn run_water_pass(
         (compute_sky_light_dir(None), 1.0, [0.42, 0.64, 0.92])
     };
 
+    let fog = compute_surface_fog(hdr_env.as_deref(), sky.as_deref());
     let u = WaterUniforms {
         clip_from_relative: clip_from_rel.to_cols_array_2d(),
         relative_from_clip: clip_from_rel.inverse().to_cols_array_2d(),
@@ -657,6 +684,7 @@ pub(crate) fn run_water_pass(
         sun_dir_day: [sun_dir.x, sun_dir.y, sun_dir.z, day],
         sky_color: [sky_rgb[0], sky_rgb[1], sky_rgb[2], extracted.rain_level],
         viewport: [hdr_target.size.x as f32, hdr_target.size.y as f32, 0.0, 0.0],
+        fog,
     };
     queue.write_buffer(&pipe.uniform_buffer, 0, bytemuck::bytes_of(&u));
 
@@ -803,5 +831,67 @@ mod tests {
         assert_eq!(cache.revision(), 3);
         assert!(!cache.remove_column_quads(&col));
         assert_eq!(cache.revision(), 3);
+    }
+
+    #[test]
+    fn water_shader_validates_with_naga_and_uniform_layout_is_16_byte_aligned() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+
+        assert_eq!(std::mem::size_of::<WaterUniforms>(), 272);
+        assert_eq!(std::mem::size_of::<WaterUniforms>() % 16, 0);
+
+        let src = include_str!("../shaders/water_surface.wgsl");
+        let module = wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("water_surface.wgsl:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("water_surface.wgsl:\n{}", e.emit_to_string(src)));
+        assert!(src.contains("eval_surface_fog"));
+        assert!(src.contains("rim_fade"));
+    }
+
+    #[test]
+    fn water_dirty_column_budget_caps_per_frame_prioritizes_nearest_and_drains() {
+        let mut cache = WaterColumnCache::default();
+        let cam = ColumnPos::new(-4, 8);
+        for d in 0..10 {
+            cache.dirty_columns.insert(ColumnPos::new(cam.x, cam.z + d));
+        }
+
+        let f1 = cache.take_dirty_budget(cam, MAX_WATER_REBUILDS_PER_FRAME);
+        assert_eq!(f1.len(), MAX_WATER_REBUILDS_PER_FRAME);
+        assert_eq!(
+            f1,
+            vec![
+                ColumnPos::new(-4, 8),
+                ColumnPos::new(-4, 9),
+                ColumnPos::new(-4, 10),
+                ColumnPos::new(-4, 11),
+            ]
+        );
+        assert_eq!(cache.dirty_columns.len(), 6);
+
+        let f2 = cache.take_dirty_budget(cam, MAX_WATER_REBUILDS_PER_FRAME);
+        assert_eq!(f2.len(), MAX_WATER_REBUILDS_PER_FRAME);
+        assert_eq!(
+            f2,
+            vec![
+                ColumnPos::new(-4, 12),
+                ColumnPos::new(-4, 13),
+                ColumnPos::new(-4, 14),
+                ColumnPos::new(-4, 15),
+            ]
+        );
+        assert_eq!(cache.dirty_columns.len(), 2);
+
+        let f3 = cache.take_dirty_budget(cam, MAX_WATER_REBUILDS_PER_FRAME);
+        assert_eq!(
+            f3,
+            vec![ColumnPos::new(-4, 16), ColumnPos::new(-4, 17)]
+        );
+        assert!(cache.dirty_columns.is_empty());
     }
 }

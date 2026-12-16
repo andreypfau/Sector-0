@@ -84,7 +84,8 @@ fn eval_atmosphere_fog(
     let mist_noise = mix(0.72, 1.28, mist_n) * (1.0 + 0.35 * dusk + 0.25 * rain);
 
     // Layer 1: low-lying drifting ground mist; Layer 2: broad altitude/valley aerial haze.
-    let night_mist_scale = mix(0.35, 1.0, clamp(u.sun_color_day.w, 0.0, 1.0));
+    let day_factor = clamp(u.sun_color_day.w, 0.0, 1.0);
+    let night_mist_scale = mix(0.35, 1.0, day_factor);
     let opt1 = height_fog_integral(y0, y1, base_y, 0.095, max(fog_path - 14.0, 0.0))
         * max(u.mist_layers.x, 0.0)
         * mist_noise
@@ -116,7 +117,8 @@ fn eval_atmosphere_fog(
     let ray_len = length(to_cam);
     let ray = -to_cam / max(ray_len, 1e-5);
     let aerial_col = eval_aerial_color(ray, dist_cam);
-    let fog_col = mix(aerial_col, vec3<f32>(0.42, 0.40, 0.37), combat * 0.55);
+    let combat_col = mix(vec3<f32>(0.008, 0.009, 0.012), vec3<f32>(0.42, 0.40, 0.37), day_factor);
+    let fog_col = mix(aerial_col, combat_col, combat * 0.55);
     var hdr = mix(hdr_in, fog_col, fog_amt);
 
     // Radial horizontal rim fade melts streamed chunk edges into the unified aerial horizon

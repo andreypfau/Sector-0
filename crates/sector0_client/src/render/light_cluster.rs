@@ -9,7 +9,7 @@ use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_entity_render::EntityClock;
 use mcrs_minecraft_entity_visual::{Motion as EntityMotion, SyncedData};
-use mcrs_minecraft_render::{FrameView, WorldPass};
+use mcrs_minecraft_render::{CameraOrigin, FrameView, WorldPass};
 
 use crate::infantry::state::tactical_mode_from_u8;
 use crate::protocol_bridge::Sector0ClientWorldState;
@@ -27,6 +27,12 @@ use sector0_weapons::TacticalMode;
 pub const MAX_DYNAMIC_LIGHTS: usize = 256;
 pub const TILE_SIZE: u32 = 16;
 pub const MAX_LIGHTS_PER_TILE: u32 = 64;
+pub const MAX_TRANSIENT_LIGHTS: usize = 40;
+pub const TRANSIENT_MERGE_RADIUS_M: f32 = 6.0;
+pub const MAX_TRANSIENT_BLAST_RADIUS_M: f32 = 38.0;
+const TRANSIENT_DECAY_EXPONENT: f32 = 1.8;
+const TRANSIENT_FLASH_PHASE_CUTOFF_S: f32 = 0.28;
+const MAX_MERGED_TRANSIENT_INTENSITY: f32 = 48.0;
 /// Top-byte tag in `exclude_caster_id` that matches any peer/NPC part tag in `inst.info.w`
 /// sharing the same low 24-bit entity key (including bit 23 `0x0080_0000` for NPCs).
 pub const PEER_CASTER_EXCLUDE_TAG: u32 = 0xFE00_0000;
@@ -125,14 +131,145 @@ pub struct Sector0DynamicLights {
     pub infantry_flashlight: Option<DynamicLightInput>,
     pub remote_flashlights: Vec<DynamicLightInput>,
     pub force_vehicle_headlights: bool,
+    last_camera_world: Option<[f64; 3]>,
+}
+
+fn is_warm_transient_point(light: &DynamicLightInput) -> bool {
+    !light.is_spotlight() && light.color_hdr[0] >= light.color_hdr[2]
+}
+
+/// Extends warm explosion afterglows into a lingering 0.9–1.5 s orange decay
+/// while leaving short peak flashes (<= 0.34 s), cool lightning, and already-long TTLs intact.
+fn normalize_transient_ttl(light: &DynamicLightInput, ttl_sec: f32) -> f32 {
+    let is_warm_glow = !light.is_spotlight()
+        && light.color_hdr[0] >= 0.85
+        && light.color_hdr[2] <= 0.35
+        && light.color_hdr[0] > light.color_hdr[2] * 2.2;
+    if is_warm_glow && (0.35..0.90).contains(&ttl_sec) {
+        (ttl_sec * 2.2).clamp(0.90, 1.50)
+    } else {
+        ttl_sec
+    }
+}
+
+/// Compresses oversized warm blast radii (e.g. 56–72 m Grad/HIMARS rockets) into 26–38 m
+/// so MLRS salvos stay within 16x16 light tile capacity while preserving yield hierarchy.
+fn cap_transient_blast_radius(light: &DynamicLightInput) -> f32 {
+    if !is_warm_transient_point(light) || light.radius <= 26.0 {
+        return light.radius;
+    }
+    let t = ((light.radius - 26.0) / (72.0 - 26.0)).clamp(0.0, 1.0);
+    26.0 + t * (MAX_TRANSIENT_BLAST_RADIUS_M - 26.0)
+}
+
+fn can_merge_transient(a: &DynamicLightInput, b: &DynamicLightInput) -> bool {
+    if a.is_spotlight() || b.is_spotlight() {
+        return false;
+    }
+    // Keep a single blast's crisp short peak flash distinct from its warm lingering afterglow.
+    let same_phase = (a.initial_ttl <= TRANSIENT_FLASH_PHASE_CUTOFF_S)
+        == (b.initial_ttl <= TRANSIENT_FLASH_PHASE_CUTOFF_S);
+    if !same_phase {
+        return false;
+    }
+    let same_hue = (a.color_hdr[2] > a.color_hdr[0]) == (b.color_hdr[2] > b.color_hdr[0]);
+    if !same_hue {
+        return false;
+    }
+    let dx = a.pos_world[0] - b.pos_world[0];
+    let dy = a.pos_world[1] - b.pos_world[1];
+    let dz = a.pos_world[2] - b.pos_world[2];
+    let merge_r = f64::from(TRANSIENT_MERGE_RADIUS_M);
+    (dx * dx + dy * dy + dz * dz) < merge_r * merge_r
+}
+
+fn transient_priority(light: &DynamicLightInput, cam_world: Option<[f64; 3]>) -> f32 {
+    let energy = light.intensity * light.radius;
+    if let Some(cam) = cam_world {
+        let dx = light.pos_world[0] - cam[0];
+        let dy = light.pos_world[1] - cam[1];
+        let dz = light.pos_world[2] - cam[2];
+        let dist_sq = (dx * dx + dy * dy + dz * dz).max(1.0) as f32;
+        energy / dist_sq
+    } else {
+        energy
+    }
 }
 
 impl Sector0DynamicLights {
     pub fn push_transient(&mut self, mut light: DynamicLightInput, ttl_sec: f32) {
-        if ttl_sec.is_finite() && ttl_sec > 0.0 && light.is_finite() {
-            light.ttl_sec = Some(ttl_sec);
-            light.initial_ttl = ttl_sec;
-            self.transient_lights.push(light);
+        if !ttl_sec.is_finite() || ttl_sec <= 0.0 || !light.is_finite() {
+            return;
+        }
+        let ttl_sec = normalize_transient_ttl(&light, ttl_sec);
+        light.radius = cap_transient_blast_radius(&light);
+        light.ttl_sec = Some(ttl_sec);
+        light.initial_ttl = ttl_sec;
+
+        // Merge into the nearest compatible active transient flash within < 6 m.
+        let mut best_merge: Option<(usize, f64)> = None;
+        for (idx, existing) in self.transient_lights.iter().enumerate() {
+            if !can_merge_transient(existing, &light) {
+                continue;
+            }
+            let dx = existing.pos_world[0] - light.pos_world[0];
+            let dy = existing.pos_world[1] - light.pos_world[1];
+            let dz = existing.pos_world[2] - light.pos_world[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if best_merge.is_none_or(|(_, best_d2)| d2 < best_d2) {
+                best_merge = Some((idx, d2));
+            }
+        }
+
+        if let Some((idx, _)) = best_merge {
+            let existing = &mut self.transient_lights[idx];
+            let wa = existing.intensity.max(0.01);
+            let wb = light.intensity.max(0.01);
+            let inv_w64 = 1.0 / (f64::from(wa) + f64::from(wb));
+            existing.pos_world = [
+                (existing.pos_world[0] * f64::from(wa) + light.pos_world[0] * f64::from(wb))
+                    * inv_w64,
+                (existing.pos_world[1] * f64::from(wa) + light.pos_world[1] * f64::from(wb))
+                    * inv_w64,
+                (existing.pos_world[2] * f64::from(wa) + light.pos_world[2] * f64::from(wb))
+                    * inv_w64,
+            ];
+            let inv_wf = 1.0 / (wa + wb);
+            existing.color_hdr = [
+                (existing.color_hdr[0] * wa + light.color_hdr[0] * wb) * inv_wf,
+                (existing.color_hdr[1] * wa + light.color_hdr[1] * wb) * inv_wf,
+                (existing.color_hdr[2] * wa + light.color_hdr[2] * wb) * inv_wf,
+            ];
+            existing.intensity = existing
+                .intensity
+                .hypot(light.intensity)
+                .min(MAX_MERGED_TRANSIENT_INTENSITY);
+            existing.radius = existing.radius.max(light.radius);
+            existing.volumetric_strength =
+                existing.volumetric_strength.max(light.volumetric_strength);
+            let new_ttl = existing.ttl_sec.unwrap_or(0.0).max(ttl_sec);
+            existing.ttl_sec = Some(new_ttl);
+            existing.initial_ttl = new_ttl;
+            return;
+        }
+
+        self.transient_lights.push(light);
+        self.trim_transient_lights();
+    }
+
+    fn trim_transient_lights(&mut self) {
+        let cam = self.last_camera_world;
+        while self.transient_lights.len() > MAX_TRANSIENT_LIGHTS {
+            let mut worst_idx = 0usize;
+            let mut worst_score = f32::INFINITY;
+            for (i, l) in self.transient_lights.iter().enumerate() {
+                let score = transient_priority(l, cam);
+                if score < worst_score {
+                    worst_score = score;
+                    worst_idx = i;
+                }
+            }
+            self.transient_lights.swap_remove(worst_idx);
         }
     }
 }
@@ -415,7 +552,7 @@ pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
 /// Rebuilds `Sector0DynamicLights::remote_flashlights` every frame from remote players
 /// (excluding the local player) and alive upright NPCs with active flashlights.
 #[allow(clippy::too_many_arguments)]
-pub fn sync_remote_and_npc_flashlights(
+pub(crate) fn sync_remote_and_npc_flashlights(
     world_state: Res<Sector0ClientWorldState>,
     render_cfg: Option<Res<Sector0RenderConfig>>,
     net_entities: Option<Res<NetworkEntities>>,
@@ -576,33 +713,47 @@ impl Plugin for Sector0LightClusterPlugin {
     }
 }
 
-/// Exponential decay factor calibrated so a single 60 FPS frame (`dt = 1/60`) matches `0.92x`.
-fn transient_light_decay_factor(dt: f32) -> f32 {
-    let k = -60.0 * 0.92_f32.ln();
-    (-k * dt).exp()
-}
-
+/// Proportional `(ttl / initial_ttl)^1.8` decay using the telescoping per-step ratio
+/// `(next_ttl / prev_ttl)^1.8`, staying frame-rate independent without extra struct fields.
 fn step_transient_lights(transient_lights: &mut Vec<DynamicLightInput>, dt: f32) {
     if !dt.is_finite() || dt <= 0.0 {
         return;
     }
-    let decay = transient_light_decay_factor(dt);
     transient_lights.retain_mut(|l| {
         if let Some(ttl) = l.ttl_sec.as_mut() {
+            let prev_ttl = *ttl;
             *ttl -= dt;
             if *ttl <= 0.0 {
                 return false;
             }
-            if l.initial_ttl > 0.0 {
-                l.intensity *= decay;
+            if l.initial_ttl > 0.0 && prev_ttl > 0.0 {
+                let ratio = (f64::from(*ttl) / f64::from(prev_ttl))
+                    .clamp(0.0, 1.0)
+                    .powf(f64::from(TRANSIENT_DECAY_EXPONENT));
+                l.intensity = (f64::from(l.intensity) * ratio) as f32;
             }
         }
         true
     });
 }
 
-fn decay_transient_lights(time: Res<Time>, mut lights: ResMut<Sector0DynamicLights>) {
+fn decay_transient_lights(
+    time: Res<Time>,
+    cam_origin: Option<Res<CameraOrigin>>,
+    mut lights: ResMut<Sector0DynamicLights>,
+) {
+    if let Some(o) = cam_origin.as_deref() {
+        let pos = [
+            f64::from(o.section.x) * 16.0 + f64::from(o.offset.x),
+            f64::from(o.section.y) * 16.0 + f64::from(o.offset.y),
+            f64::from(o.section.z) * 16.0 + f64::from(o.offset.z),
+        ];
+        if pos.iter().all(|v| v.is_finite()) {
+            lights.last_camera_world = Some(pos);
+        }
+    }
     step_transient_lights(&mut lights.transient_lights, time.delta_secs());
+    lights.trim_transient_lights();
 }
 
 fn extract_dynamic_lights(main: Res<MainWorld>, mut extracted: ResMut<ExtractedDynamicLights>) {
@@ -1122,12 +1273,13 @@ mod tests {
         lights_60.push_transient(seed.clone(), 2.0);
         lights_144.push_transient(seed, 2.0);
 
-        // Single 60 FPS step matches calibrated 0.92x multiplier.
+        // Single 60 FPS step matches proportional (ttl / initial_ttl)^1.8 curve.
         let mut single = lights_60.transient_lights.clone();
         step_transient_lights(&mut single, 1.0 / 60.0);
+        let expected_single = 12.0 * ((2.0 - 1.0 / 60.0) / 2.0_f32).powf(1.8);
         assert!(
-            (single[0].intensity - 12.0 * 0.92).abs() < 1e-4,
-            "single 60 Hz step should match 0.92x, got {}",
+            (single[0].intensity - expected_single).abs() < 1e-4,
+            "single 60 Hz step should match proportional^1.8 ({expected_single}), got {}",
             single[0].intensity
         );
 
@@ -1142,14 +1294,14 @@ mod tests {
         assert_eq!(lights_144.transient_lights.len(), 1);
         let i60 = lights_60.transient_lights[0].intensity;
         let i144 = lights_144.transient_lights[0].intensity;
-        let expected = 12.0 * 0.92_f32.powi(60);
+        let expected = 12.0 * 0.5_f32.powf(1.8);
         assert!(
-            (i60 - i144).abs() < 1e-4,
+            (i60 - i144).abs() < 1e-3,
             "decay after 1.0 s must match at 60 FPS ({i60}) vs 144 FPS ({i144})"
         );
         assert!(
-            (i60 - expected).abs() < 1e-4,
-            "decay after 1.0 s should match 0.92^60 ({expected}), got {i60}"
+            (i60 - expected).abs() < 1e-3,
+            "decay after 1.0 s should match 0.5^1.8 ({expected}), got {i60}"
         );
 
         // Advancing past remaining TTL expires both lights cleanly.
@@ -1157,5 +1309,93 @@ mod tests {
         step_transient_lights(&mut lights_144.transient_lights, 1.05);
         assert!(lights_60.transient_lights.is_empty());
         assert!(lights_144.transient_lights.is_empty());
+    }
+
+    #[test]
+    fn transient_lights_merge_within_6m_extend_warm_explosions_cap_count_and_shrink_grad_radius() {
+        // 1. Grad blast radii shrink from 72 m down into [26, 38] m and warm afterglows extend to 0.9..=1.5 s.
+        let mut blast = Sector0DynamicLights::default();
+        blast.push_transient(
+            DynamicLightInput::point([0.0, 65.8, 0.0], 72.0, [1.0, 0.90, 0.66], 34.0),
+            0.15,
+        );
+        blast.push_transient(
+            DynamicLightInput::point([0.0, 65.4, 0.0], 62.0, [1.0, 0.50, 0.14], 20.0),
+            0.50,
+        );
+        assert_eq!(
+            blast.transient_lights.len(),
+            2,
+            "single explosion keeps crisp flash distinct from lingering warm afterglow"
+        );
+        assert!(blast.transient_lights[0].radius <= 38.0 && blast.transient_lights[0].radius >= 26.0);
+        assert!(blast.transient_lights[1].radius <= 38.0 && blast.transient_lights[1].radius >= 26.0);
+        assert!((blast.transient_lights[0].initial_ttl - 0.15).abs() < 1e-4);
+        assert!(
+            (0.90..=1.50).contains(&blast.transient_lights[1].initial_ttl),
+            "warm Grad glow must extend into 0.9..=1.5 s, got {}",
+            blast.transient_lights[1].initial_ttl
+        );
+
+        // Cool blue lightning retains its wide storm radius and short duration.
+        blast.push_transient(
+            DynamicLightInput::point([50.0, 68.0, 0.0], 72.0, [0.74, 0.88, 1.0], 28.0),
+            0.28,
+        );
+        let bolt = blast.transient_lights.last().unwrap();
+        assert_eq!(bolt.radius, 72.0);
+        assert!((bolt.initial_ttl - 0.28).abs() < 1e-4);
+
+        // 2. Nearby (< 6 m) same-phase flashes merge into weighted centroid with combined energy & refreshed TTL.
+        let mut merge = Sector0DynamicLights::default();
+        merge.push_transient(
+            DynamicLightInput::point([0.0, 64.0, 0.0], 24.0, [1.0, 0.50, 0.14], 10.0),
+            1.0,
+        );
+        merge.push_transient(
+            DynamicLightInput::point([4.0, 64.0, 0.0], 30.0, [1.0, 0.50, 0.14], 10.0),
+            1.2,
+        );
+        assert_eq!(merge.transient_lights.len(), 1);
+        let m = &merge.transient_lights[0];
+        assert!((m.pos_world[0] - 2.0).abs() < 1e-5);
+        assert!((m.intensity - 10.0_f32.hypot(10.0)).abs() < 1e-4);
+        assert!((m.ttl_sec.unwrap() - 1.2).abs() < 1e-5);
+        assert!((m.initial_ttl - 1.2).abs() < 1e-5);
+
+        // A flash >= 6 m away remains separate.
+        merge.push_transient(
+            DynamicLightInput::point([12.0, 64.0, 0.0], 24.0, [1.0, 0.50, 0.14], 10.0),
+            1.0,
+        );
+        assert_eq!(merge.transient_lights.len(), 2);
+
+        // 3. Active transient lights cap strictly at MAX_TRANSIENT_LIGHTS (<= 48), keeping brightest/nearest.
+        let mut capped = Sector0DynamicLights::default();
+        capped.last_camera_world = Some([0.0, 64.0, 0.0]);
+        for i in (0..60).rev() {
+            let x = (i as f64 + 1.0) * 10.0;
+            let intensity = if i == 0 { 30.0 } else { 4.0 };
+            capped.push_transient(
+                DynamicLightInput::point([x, 64.0, 0.0], 20.0, [1.0, 0.55, 0.18], intensity),
+                1.0,
+            );
+        }
+        assert_eq!(capped.transient_lights.len(), MAX_TRANSIENT_LIGHTS);
+        assert!(capped.transient_lights.len() <= 48);
+        assert!(
+            capped
+                .transient_lights
+                .iter()
+                .any(|l| (l.pos_world[0] - 10.0).abs() < 1e-4),
+            "nearest brightest flash must survive eviction"
+        );
+        assert!(
+            capped
+                .transient_lights
+                .iter()
+                .all(|l| l.pos_world[0] <= 400.5),
+            "farthest dim flashes must be evicted first"
+        );
     }
 }

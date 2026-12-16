@@ -21,7 +21,7 @@ use crate::protocol_bridge::{
 use crate::render::config::Sector0RenderConfig;
 use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
-use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
+use crate::render::vfx_pass::{ActiveSmokeCloud, Particle, ParticleKind, Sector0VfxPool};
 use crate::tactical::uav::UavControlState;
 use crate::vehicle::catalog::{VehicleSpecCatalog, find_seat};
 use crate::vehicle::control::VehicleControlState;
@@ -164,6 +164,7 @@ pub struct ClientBullet {
     pub ricochet_glow_s: f32,
     pub age_s: f32,
     pub flyby_emitted: bool,
+    pub carve_seed: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +236,11 @@ impl SecondaryPhysicsState {
     fn next_carve_seed(&mut self) -> f32 {
         self.carve_seed_seq = self.carve_seed_seq.wrapping_add(1);
         hash_carve_seed(self.carve_seed_seq)
+    }
+
+    fn next_bullet_carve_seed(&mut self) -> f32 {
+        self.carve_seed_seq = self.carve_seed_seq.wrapping_add(1);
+        encode_carve_id_seed(self.carve_seed_seq, false)
     }
 
     fn prune_local_1p_shells(&mut self, now_s: f64) {
@@ -329,9 +335,12 @@ impl SecondaryPhysicsState {
             self.trigger_combat_shock(0.0, close_concussion, 1.35);
         }
     }
-    pub fn spawn_bullet(&mut self, bullet: ClientBullet) {
+    pub fn spawn_bullet(&mut self, mut bullet: ClientBullet) {
         if !bullet.pos.is_finite() || !bullet.vel.is_finite() || bullet.vel.length_squared() < 1.0 {
             return;
+        }
+        if !bullet.carve_seed.is_finite() || bullet.carve_seed <= 0.0 {
+            bullet.carve_seed = self.next_bullet_carve_seed();
         }
         if self.bullets.len() >= MAX_CLIENT_BULLETS {
             self.bullets.swap_remove(0);
@@ -384,11 +393,13 @@ impl SecondaryPhysicsState {
             return;
         };
         if let Some(exit_pos) = exit.filter(|p| p.is_finite()) {
-            let b = &mut self.bullets[idx];
             if material_class != sector0_weapons::VoxelMaterialClass::Foliage.wire_tag() {
+                let new_seed = self.next_bullet_carve_seed();
+                let b = &mut self.bullets[idx];
                 b.prev_pos = exit_pos;
                 b.pos = exit_pos;
                 b.vel *= 0.76;
+                b.carve_seed = new_seed;
             }
         } else {
             self.bullets.swap_remove(idx);
@@ -409,12 +420,14 @@ impl SecondaryPhysicsState {
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
         {
+            let new_seed = self.next_bullet_carve_seed();
             let b = &mut self.bullets[idx];
             b.prev_pos = pos;
             b.pos = pos;
             b.vel = new_vel;
             b.ricochet_glow_s = 0.28;
             b.flyby_emitted = false;
+            b.carve_seed = new_seed;
             return;
         }
         self.spawn_bullet(ClientBullet {
@@ -431,6 +444,7 @@ impl SecondaryPhysicsState {
             ricochet_glow_s: 0.28,
             age_s: 0.0,
             flyby_emitted: false,
+            carve_seed: 0.0,
         });
     }
 
@@ -724,6 +738,21 @@ fn hash_carve_seed(seq: u32) -> f32 {
     (x & 0x00FF_FFFF) as f32 / 16_777_216.0
 }
 
+fn encode_carve_id_seed(id: u32, is_projectile: bool) -> f32 {
+    // Bijective 23-bit odd multiplier mod 2^23 maps bullet/projectile IDs 1-to-1 into exact
+    // non-zero IEEE-754 f32 values, with bit 23 separating vehicle projectiles from small arms.
+    let id_nz = (id % 0x007F_FFFF) + 1;
+    let mixed = id_nz.wrapping_mul(0x005B_D1E9) & 0x007F_FFFF;
+    let tag = if is_projectile {
+        mixed | 0x0080_0000
+    } else if mixed == 0 {
+        1
+    } else {
+        mixed
+    };
+    (tag as f32) / 16_777_216.0
+}
+
 /// Maps projectile caliber (`mm`) and rocket-motor flag to `(radius_m, max_age_s, flash_strength)`.
 #[must_use]
 pub(crate) fn smoke_carve_ray_params(caliber_mm: f32, is_rocket: bool) -> (f32, f32, f32) {
@@ -735,24 +764,95 @@ pub(crate) fn smoke_carve_ray_params(caliber_mm: f32, is_rocket: bool) -> (f32, 
     if is_rocket || cal >= 25.0 {
         let t = ((cal - 30.0) / 120.0).clamp(0.0, 1.0);
         let radius_m = if is_rocket {
-            (1.25 + 0.15 * t).clamp(1.15, 1.40)
+            (1.40 + 0.25 * t).clamp(1.35, 1.65)
         } else {
-            (1.15 + 0.25 * t).clamp(1.15, 1.40)
+            (1.35 + 0.30 * t).clamp(1.35, 1.65)
         };
-        (radius_m, 2.0, 1.0)
+        (radius_m, 3.2, 1.0)
     } else if cal >= 15.0 {
         // 12-gauge buckshot / slug (~18.5 mm).
-        (0.90, 1.85, 0.85)
+        (1.15, 2.8, 0.85)
     } else if (8.2..=8.8).contains(&cal) || cal >= 11.5 {
         // .338 Lapua (8.6 mm), .50 AE / .50 BMG / 14.5 mm.
-        (0.85, 1.95, 0.90)
+        (1.15, 3.0, 0.90)
     } else if cal > 8.8 {
         // 9x19 / .45 ACP pistol calibers.
-        (0.55, 1.35, 0.45)
+        (0.75, 2.4, 0.50)
+    } else if cal >= 7.0 {
+        // 7.62x39 / 7.62x51 / 7.62x54R full-power rifle rounds.
+        (1.10, 2.9, 0.78)
     } else {
-        // 5.45 / 5.56 / 7.62 intermediate and full-power rifle rounds.
-        (0.68, 1.65, 0.70)
+        // 5.45 / 5.56 intermediate rifle rounds.
+        (0.98, 2.7, 0.72)
     }
+}
+
+/// Returns true iff segment `[p0, p1]` intersects any active smoke cloud bounding sphere
+/// padded by `2.0 * r_cut`, preventing empty-air shots from evicting real bullet tunnels.
+fn segment_intersects_any_smoke_cloud(
+    clouds: &[ActiveSmokeCloud],
+    p0: DVec3,
+    p1: DVec3,
+    r_cut: f32,
+) -> bool {
+    if clouds.is_empty() || !p0.is_finite() || !p1.is_finite() || !r_cut.is_finite() {
+        return false;
+    }
+    let pad = f64::from(2.0 * r_cut.max(0.0));
+    for cloud in clouds {
+        let (center_arr, radius, _) = cloud.volume_bounds();
+        if !radius.is_finite() || radius <= 0.05 {
+            continue;
+        }
+        let center = DVec3::from_array(center_arr);
+        if !center.is_finite() {
+            continue;
+        }
+        let reach = f64::from(radius) + pad;
+        if point_segment_dist_sq(center, p0, p1) <= reach * reach {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extends an existing queued smoke-carve ray for the same bullet/projectile (`seed`) by updating
+/// `p1 = seg_end`, or pushes a new ray if none exists yet in the queue.
+fn push_or_extend_smoke_carve_ray(
+    queue: &mut SmokeCarveQueue,
+    p0: DVec3,
+    p1: DVec3,
+    radius_m: f32,
+    max_age_s: f32,
+    flash_strength: f32,
+    seed: f32,
+) {
+    if !p0.is_finite() || !p1.is_finite() || p0.distance_squared(p1) < 1e-4 {
+        return;
+    }
+    let p0_f = [p0.x as f32, p0.y as f32, p0.z as f32];
+    let p1_f = [p1.x as f32, p1.y as f32, p1.z as f32];
+    if seed > 0.0
+        && let Some(existing) = queue
+            .rays
+            .iter_mut()
+            .rev()
+            .find(|r| r.seed.to_bits() == seed.to_bits())
+    {
+        existing.p1 = p1_f;
+        existing.radius_m = existing.radius_m.max(radius_m);
+        existing.max_age_s = existing.max_age_s.max(max_age_s);
+        existing.flash_strength = existing.flash_strength.max(flash_strength);
+        return;
+    }
+    queue.push_ray(SmokeCarveRayEvent {
+        p0: p0_f,
+        p1: p1_f,
+        radius_m,
+        max_age_s,
+        flash_strength,
+        seed,
+    });
 }
 
 /// Maps blast wave `(source_kind, tnt_eq_kg)` to `(radius_m, max_age_s)` for smoke blowout spheres.
@@ -797,7 +897,8 @@ fn clip_pending_smoke_rays_at_impact(queue: &mut SmokeCarveQueue, hit: DVec3) {
 }
 
 fn emit_or_clip_bullet_smoke_carve_at_hit(
-    phys: &mut SecondaryPhysicsState,
+    phys: &SecondaryPhysicsState,
+    clouds: &[ActiveSmokeCloud],
     carve: &mut SmokeCarveQueue,
     hit: DVec3,
 ) {
@@ -811,15 +912,17 @@ fn emit_or_clip_bullet_smoke_carve_at_hit(
             let (radius_m, max_age_s, flash_strength) =
                 smoke_carve_ray_params(b.caliber_mm, false);
             let p0 = b.pos;
-            let seed = phys.next_carve_seed();
-            carve.push_ray(SmokeCarveRayEvent {
-                p0: [p0.x as f32, p0.y as f32, p0.z as f32],
-                p1: [hit.x as f32, hit.y as f32, hit.z as f32],
-                radius_m,
-                max_age_s,
-                flash_strength,
-                seed,
-            });
+            if segment_intersects_any_smoke_cloud(clouds, p0, hit, radius_m) {
+                push_or_extend_smoke_carve_ray(
+                    carve,
+                    p0,
+                    hit,
+                    radius_m,
+                    max_age_s,
+                    flash_strength,
+                    b.carve_seed,
+                );
+            }
             return;
         }
     }
@@ -1720,6 +1823,7 @@ pub(crate) fn handle_secondary_physics_events(
                                 ricochet_glow_s: 0.0,
                                 age_s: 0.0,
                                 flyby_emitted: idx > 0,
+                                carve_seed: 0.0,
                             });
                         }
                     } else {
@@ -1737,6 +1841,7 @@ pub(crate) fn handle_secondary_physics_events(
                             ricochet_glow_s: 0.0,
                             age_s: 0.0,
                             flyby_emitted: false,
+                            carve_seed: 0.0,
                         });
                     }
                 }
@@ -1785,7 +1890,12 @@ pub(crate) fn handle_secondary_physics_events(
                         flyby_events.write(fb);
                     }
                     if let Some(carve) = smoke_carve.as_deref_mut() {
-                        emit_or_clip_bullet_smoke_carve_at_hit(&mut phys, carve, hit);
+                        emit_or_clip_bullet_smoke_carve_at_hit(
+                            &phys,
+                            &vfx.smoke_clouds,
+                            carve,
+                            hit,
+                        );
                     }
                     let exit = imp
                         .penetrated
@@ -1805,7 +1915,12 @@ pub(crate) fn handle_secondary_physics_events(
                 {
                     let hit = DVec3::from_array(bounce.pos);
                     if let Some(carve) = smoke_carve.as_deref_mut() {
-                        emit_or_clip_bullet_smoke_carve_at_hit(&mut phys, carve, hit);
+                        emit_or_clip_bullet_smoke_carve_at_hit(
+                            &phys,
+                            &vfx.smoke_clouds,
+                            carve,
+                            hit,
+                        );
                     }
                     phys.redirect_bullet_ricochet(
                         hit,
@@ -2299,8 +2414,8 @@ pub fn step_secondary_physics(
 
     // 1b. Step client-side small-arms bullets (ballistic arc + ricochet glow + flyby cue + smoke carving).
     let mut pending_flybys: Vec<BulletFlybyEvent> = Vec::new();
-    let mut bullet_carve_rays: Vec<SmokeCarveRayEvent> = Vec::new();
-    let mut seed_cursor = phys.carve_seed_seq;
+    let mut bullet_carve_rays: Vec<(DVec3, DVec3, f32, f32, f32, f32)> = Vec::new();
+    let smoke_clouds = &vfx.smoke_clouds;
     phys.bullets.retain_mut(|b| {
         b.age_s += dt;
         if b.age_s > 2.6 || b.dist_traveled_m > 550.0 {
@@ -2341,20 +2456,23 @@ pub fn step_secondary_physics(
             }
         }
 
-        // Feed GPU smoke-carve tunnel clipped at solid wall impact.
+        // Feed GPU smoke-carve tunnel ONLY when the bullet segment intersects an active smoke
+        // cloud bounding sphere (padded by 2*r_cut), reusing `b.carve_seed` so multi-frame
+        // traversal merges into ONE ray instead of evicting other tunnels.
         let is_secondary_pellet = b.caliber_mm >= 18.0 && b.flyby_emitted && b.age_s <= 0.15;
         if !is_secondary_pellet && b.prev_pos.distance_squared(seg_end) >= 0.04 {
             let (radius_m, max_age_s, flash_strength) =
                 smoke_carve_ray_params(b.caliber_mm, false);
-            seed_cursor = seed_cursor.wrapping_add(1);
-            bullet_carve_rays.push(SmokeCarveRayEvent {
-                p0: [b.prev_pos.x as f32, b.prev_pos.y as f32, b.prev_pos.z as f32],
-                p1: [seg_end.x as f32, seg_end.y as f32, seg_end.z as f32],
-                radius_m,
-                max_age_s,
-                flash_strength,
-                seed: hash_carve_seed(seed_cursor),
-            });
+            if segment_intersects_any_smoke_cloud(smoke_clouds, b.prev_pos, seg_end, radius_m) {
+                bullet_carve_rays.push((
+                    b.prev_pos,
+                    seg_end,
+                    radius_m,
+                    max_age_s,
+                    flash_strength,
+                    b.carve_seed,
+                ));
+            }
         }
 
         // Cull if the predicted bullet enters solid terrain (impact packet may lag by 1 tick).
@@ -2365,10 +2483,17 @@ pub fn step_secondary_physics(
         }
         true
     });
-    phys.carve_seed_seq = seed_cursor;
     if let Some(carve) = smoke_carve.as_deref_mut() {
-        for ray in bullet_carve_rays {
-            carve.push_ray(ray);
+        for (p0, p1, radius_m, max_age_s, flash_strength, seed) in bullet_carve_rays {
+            push_or_extend_smoke_carve_ray(
+                carve,
+                p0,
+                p1,
+                radius_m,
+                max_age_s,
+                flash_strength,
+                seed,
+            );
         }
     }
     let enclosed =
@@ -2536,15 +2661,19 @@ pub fn step_secondary_physics(
                 let is_rocket = proj.motor_burn_s > 0.0;
                 let (radius_m, max_age_s, flash_strength) =
                     smoke_carve_ray_params(proj.caliber_mm, is_rocket);
-                let seed = phys.next_carve_seed();
-                carve.push_ray(SmokeCarveRayEvent {
-                    p0: [prev_p.x as f32, prev_p.y as f32, prev_p.z as f32],
-                    p1: [seg_end.x as f32, seg_end.y as f32, seg_end.z as f32],
-                    radius_m,
-                    max_age_s,
-                    flash_strength,
-                    seed,
-                });
+                if segment_intersects_any_smoke_cloud(&vfx.smoke_clouds, prev_p, seg_end, radius_m)
+                {
+                    let seed = encode_carve_id_seed(proj.projectile_id, true);
+                    push_or_extend_smoke_carve_ray(
+                        carve,
+                        prev_p,
+                        seg_end,
+                        radius_m,
+                        max_age_s,
+                        flash_strength,
+                        seed,
+                    );
+                }
             }
         }
         let (closest_pt, dist2) = closest_point_on_segment(listener, prev_p, ppos);
@@ -2726,6 +2855,7 @@ mod tests {
             ricochet_glow_s: 0.0,
             age_s: 0.02,
             flyby_emitted: false,
+            carve_seed: 0.0,
         });
         st.redirect_bullet_ricochet(DVec3::new(0.0, 2.0, 18.0), Vec3::new(160.0, 90.0, -120.0), 7);
         assert_eq!(st.bullets.len(), 1);
@@ -3031,12 +3161,47 @@ mod tests {
             .resource_mut::<Time>()
             .advance_by(std::time::Duration::from_millis(20));
 
+        // Spawn active smoke clouds intersecting both the rifle bullet and 125mm shell paths.
+        {
+            let mut vfx = app.world_mut().resource_mut::<Sector0VfxPool>();
+            vfx.smoke_clouds.push(ActiveSmokeCloud::from_snapshot(
+                &sector0_protocol::EnvironmentCloud {
+                    event: sector0_protocol::messages::SmokeCloudMsg {
+                        cloud_id: 1,
+                        vehicle_id: 0,
+                        center: [0.0, 2.0, 8.0],
+                        velocity: [0.0; 3],
+                        radius_m: 4.5,
+                        duration_s: 18.0,
+                        blocks_thermal: false,
+                    },
+                    age_ticks: 20,
+                    density: None,
+                },
+            ));
+            vfx.smoke_clouds.push(ActiveSmokeCloud::from_snapshot(
+                &sector0_protocol::EnvironmentCloud {
+                    event: sector0_protocol::messages::SmokeCloudMsg {
+                        cloud_id: 2,
+                        vehicle_id: 0,
+                        center: [5.0, 3.0, 10.0],
+                        velocity: [0.0; 3],
+                        radius_m: 5.0,
+                        duration_s: 18.0,
+                        blocks_thermal: false,
+                    },
+                    age_ticks: 20,
+                    density: None,
+                },
+            ));
+        }
+
         // 1. Same-tick shot + wall impact at z=15: ray must be clipped at z=15, never past wall.
         app.world_mut().write_message(Sector0ServerEvent {
             message: ServerMessage::WeaponShotBroadcast(
                 sector0_protocol::messages::WeaponShotBroadcastMsg {
                     shooter_entity_id: 99,
-                    weapon_kind: 0, // 5.45mm -> 0.68 m
+                    weapon_kind: 0, // 5.45mm -> 0.98 m
                     muzzle_kind: 0,
                     ammo_id: 0,
                     suppressed: false,
@@ -3089,7 +3254,7 @@ mod tests {
             ),
         });
 
-        // 3. Stepping 125mm tank shell projectile emits 1.15..1.40 m smoke-carve ray.
+        // 3. Stepping 125mm tank shell projectile emits 1.35..1.65 m smoke-carve ray.
         app.world_mut()
             .resource_mut::<Sector0ClientWorldState>()
             .apply_server_message(&ServerMessage::ProjectileSpawn(
@@ -3119,11 +3284,12 @@ mod tests {
         let bullet_ray = queue.rays[0];
         assert_eq!(bullet_ray.p0, [0.0, 2.0, 0.0]);
         assert_eq!(bullet_ray.p1, [0.0, 2.0, 15.0]);
-        assert!((bullet_ray.radius_m - 0.68).abs() < 1e-4);
+        assert!((bullet_ray.radius_m - 0.98).abs() < 1e-4);
+        assert!((2.4..=3.2).contains(&bullet_ray.max_age_s));
 
         let shell_ray = queue.rays[1];
-        assert!((1.15..=1.40).contains(&shell_ray.radius_m));
-        assert!((shell_ray.max_age_s - 2.0).abs() < 1e-4);
+        assert!((1.35..=1.65).contains(&shell_ray.radius_m));
+        assert!((shell_ray.max_age_s - 3.2).abs() < 1e-4);
         assert!(shell_ray.p1[2] > shell_ray.p0[2] + 5.0);
 
         assert_eq!(queue.spheres.len(), 2);
@@ -3135,6 +3301,122 @@ mod tests {
         let gren_sphere = queue.spheres[1];
         assert!((gren_sphere.radius_m - 3.8).abs() < 1e-6);
         assert!((gren_sphere.flash_glow - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bullet_carve_ignores_empty_air_and_merges_multi_segment_traversal_into_one_ray() {
+        // Verify CS2-style widened radii & 2.4-3.2 s lifetimes.
+        let (r_556, age_556, _) = smoke_carve_ray_params(5.56, false);
+        let (r_762, age_762, _) = smoke_carve_ray_params(7.62, false);
+        let (r_pistol, age_pistol, _) = smoke_carve_ray_params(9.0, false);
+        assert!((0.95..=1.15).contains(&r_556) && (2.4..=3.2).contains(&age_556));
+        assert!((0.95..=1.15).contains(&r_762) && (2.4..=3.2).contains(&age_762));
+        assert!((r_pistol - 0.75).abs() < 1e-4 && (2.4..=3.2).contains(&age_pistol));
+
+        // 1. Bullets and projectiles flying in empty air (far from smoke) emit ZERO carve rays.
+        let mut app = build_secondary_physics_test_app(7);
+        app.world_mut()
+            .resource_mut::<Sector0VfxPool>()
+            .smoke_clouds
+            .push(ActiveSmokeCloud::from_snapshot(
+                &sector0_protocol::EnvironmentCloud {
+                    event: sector0_protocol::messages::SmokeCloudMsg {
+                        cloud_id: 10,
+                        vehicle_id: 0,
+                        center: [0.0, 2.0, 12.0],
+                        velocity: [0.0; 3],
+                        radius_m: 5.0,
+                        duration_s: 18.0,
+                        blocks_thermal: false,
+                    },
+                    age_ticks: 20,
+                    density: None,
+                },
+            ));
+
+        // Empty-air shot at x = 80 (far away from cloud at x = 0).
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::WeaponShotBroadcast(
+                sector0_protocol::messages::WeaponShotBroadcastMsg {
+                    shooter_entity_id: 99,
+                    weapon_kind: 1,
+                    muzzle_kind: 0,
+                    ammo_id: 0,
+                    suppressed: false,
+                    muzzle_world: [80.0, 2.0, 0.0],
+                    velocity: [0.0, 0.0, 200.0],
+                    enclosure_q: 0,
+                },
+            ),
+        });
+        for _ in 0..4 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        }
+        assert!(
+            app.world().resource::<SmokeCarveQueue>().rays.is_empty(),
+            "empty-air bullets must not emit smoke carve rays"
+        );
+
+        // 2. Single bullet + single vehicle projectile traversing the smoke cloud over 4 frames
+        // must each merge into ONE continuous ray (total 2 rays, NOT 8 duplicate segments).
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::WeaponShotBroadcast(
+                sector0_protocol::messages::WeaponShotBroadcastMsg {
+                    shooter_entity_id: 99,
+                    weapon_kind: 3, // 7.62mm rifle
+                    muzzle_kind: 0,
+                    ammo_id: 0,
+                    suppressed: false,
+                    muzzle_world: [0.0, 2.0, 6.0],
+                    velocity: [0.0, 0.0, 180.0], // ~2.88 m per 16 ms tick -> 4 ticks inside cloud
+                    enclosure_q: 0,
+                },
+            ),
+        });
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .apply_server_message(&ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
+                    projectile_id: 777,
+                    owner_vehicle_id: 2,
+                    shell_id: String::new(),
+                    origin: [0.5, 2.0, 6.0],
+                    velocity: [0.0, 0.0, 180.0],
+                    caliber_mm: 30.0,
+                    drag_coeff: 0.0,
+                    motor_burn_s: 0.0,
+                    motor_accel_mps2: 0.0,
+                    guidance_mode: 0,
+                    projectile_model_id: String::new(),
+                    render_scale: 1.0,
+                },
+            ));
+
+        for _ in 0..4 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        }
+
+        let queue = app.world().resource::<SmokeCarveQueue>();
+        assert_eq!(
+            queue.rays.len(),
+            2,
+            "multi-frame traversal of 1 bullet + 1 projectile must merge into 2 rays, got {}",
+            queue.rays.len()
+        );
+        for ray in &queue.rays {
+            assert!(
+                ray.p0[2] <= 7.0 && ray.p1[2] >= 16.0,
+                "merged ray must span from entry (~6) to exit (~17), got p0={:?} p1={:?}",
+                ray.p0,
+                ray.p1
+            );
+        }
     }
 
     #[test]

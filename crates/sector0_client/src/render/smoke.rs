@@ -27,6 +27,14 @@ const LIMIT: usize = sector0_protocol::limits::MAX_ENVIRONMENT_CLOUDS;
 pub const MAX_CARVE_RAYS: usize = 64;
 pub const MAX_CARVE_SPHERES: usize = 16;
 const MAX_SMOKE_LIGHTS: usize = 16;
+const MAX_LIGHTS_PER_CLOUD: usize = 4;
+const SMOKE_TILE_COLS: usize = 16;
+const SMOKE_TILE_ROWS: usize = 8;
+const SMOKE_TILE_COUNT: usize = SMOKE_TILE_COLS * SMOKE_TILE_ROWS;
+const MAX_CLOUDS_PER_TILE: usize = 6;
+const WORLEY_TEX_SIZE: u32 = 32;
+// Matches `hdr_lighting::HORIZON_NIGHT` so night smoke melts into the true dark horizon.
+const HORIZON_NIGHT: Vec3 = Vec3::new(0.0028, 0.0046, 0.0085);
 
 const SHADER: &str = include_str!("../shaders/smoke.wgsl");
 const COMPOSITE_SHADER: &str = r#"
@@ -39,6 +47,19 @@ struct CompScene {
 @group(0) @binding(1) var smoke_occl_tex: texture_2d<f32>;
 @group(0) @binding(2) var depth_tex: texture_depth_2d;
 @group(0) @binding(3) var<uniform> u: CompScene;
+
+fn bilateral_weight(full_d: f32, tap_d: f32, tap_rear: f32) -> f32 {
+    // If both the full-res pixel and the half-res tap lie strictly behind the smoke volume's
+    // rear surface, neither clips the smoke so preserve full bilinear smoothness.
+    if tap_rear < 9999.0 && full_d > tap_rear + 0.5 && tap_d > tap_rear + 0.5 {
+        return 1.0;
+    }
+    let fd = min(full_d, 250.0);
+    let td = min(tap_d, 250.0);
+    let sigma = max(0.22, min(fd, td) * 0.045);
+    let r = (fd - td) / sigma;
+    return exp(-0.5 * r * r);
+}
 
 @vertex
 fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
@@ -74,30 +95,67 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let c01 = textureLoad(smoke_tex, p01, 0);
     let c11 = textureLoad(smoke_tex, p11, 0);
 
-    let d00 = textureLoad(smoke_occl_tex, p00, 0).a;
-    let d10 = textureLoad(smoke_occl_tex, p10, 0).a;
-    let d01 = textureLoad(smoke_occl_tex, p01, 0).a;
-    let d11 = textureLoad(smoke_occl_tex, p11, 0).a;
+    let o00 = textureLoad(smoke_occl_tex, p00, 0);
+    let o10 = textureLoad(smoke_occl_tex, p10, 0);
+    let o01 = textureLoad(smoke_occl_tex, p01, 0);
+    let o11 = textureLoad(smoke_occl_tex, p11, 0);
 
-    // Depth-aware nearest selection across the 4 half-res neighbors keeps razor-crisp edges
-    // against foreground weapons, soldiers, and walls with zero halo or bleed-through.
-    let d_scale = 1.0 / max(0.15, full_depth_m * 0.02);
-    let f10 = f - vec2<f32>(1.0, 0.0);
-    let f01 = f - vec2<f32>(0.0, 1.0);
-    let f11 = f - vec2<f32>(1.0, 1.0);
-    let k00 = abs(full_depth_m - d00) * d_scale + dot(f, f) * 0.01;
-    let k10 = abs(full_depth_m - d10) * d_scale + dot(f10, f10) * 0.01;
-    let k01 = abs(full_depth_m - d01) * d_scale + dot(f01, f01) * 0.01;
-    let k11 = abs(full_depth_m - d11) * d_scale + dot(f11, f11) * 0.01;
+    // Depth-aware 4-tap bilateral bilinear upsample: smooth inside smoke volumes while keeping
+    // razor-crisp silhouettes around weapons, soldiers, thin leaves, twigs, grass, and windows.
+    let b00 = max((1.0 - f.x) * (1.0 - f.y), 0.001);
+    let b10 = max(f.x * (1.0 - f.y), 0.001);
+    let b01 = max((1.0 - f.x) * f.y, 0.001);
+    let b11 = max(f.x * f.y, 0.001);
 
-    var best_c = c00;
-    var best_k = k00;
-    if k10 < best_k { best_k = k10; best_c = c10; }
-    if k01 < best_k { best_k = k01; best_c = c01; }
-    if k11 < best_k { best_c = c11; }
+    let w00 = b00 * bilateral_weight(full_depth_m, o00.a, o00.b);
+    let w10 = b10 * bilateral_weight(full_depth_m, o10.a, o10.b);
+    let w01 = b01 * bilateral_weight(full_depth_m, o01.a, o01.b);
+    let w11 = b11 * bilateral_weight(full_depth_m, o11.a, o11.b);
+    let w_sum = w00 + w10 + w01 + w11;
 
-    if best_c.a < 0.002 { discard; }
-    return best_c;
+    var out_c = vec4<f32>(0.0);
+    if w_sum >= 0.0001 {
+        out_c = (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / w_sum;
+    } else {
+        // Fallback outer-ring search when all 4 primary half-res taps are foreground-clipped
+        // (e.g., dense foliage clusters, twigs, or window mullions in front of smoke).
+        var fb_c = vec4<f32>(0.0);
+        var fb_w = 0.0;
+        for (var oy = -1; oy <= 2; oy++) {
+            for (var ox = -1; ox <= 2; ox++) {
+                if ox >= 0 && ox <= 1 && oy >= 0 && oy <= 1 { continue; }
+                let tp = clamp(h0 + vec2<i32>(ox, oy), vec2<i32>(0), hmax);
+                let to = textureLoad(smoke_occl_tex, tp, 0);
+                let bw = bilateral_weight(full_depth_m, to.a, to.b);
+                if bw > 0.0001 {
+                    let d_off = vec2<f32>(f32(ox), f32(oy)) - f;
+                    let w = bw / (0.25 + dot(d_off, d_off));
+                    fb_c += textureLoad(smoke_tex, tp, 0) * w;
+                    fb_w += w;
+                }
+            }
+        }
+        if fb_w >= 0.0001 {
+            out_c = fb_c / fb_w;
+        } else {
+            // Isolated foreground pixel strictly closer than nearby smoke front: zero bleed.
+            let min_front = min(min(o00.r, o10.r), min(o01.r, o11.r));
+            if full_depth_m < min_front {
+                discard;
+            }
+            var best_d = abs(full_depth_m - o00.a);
+            out_c = c00;
+            let d10 = abs(full_depth_m - o10.a);
+            if d10 < best_d { best_d = d10; out_c = c10; }
+            let d01 = abs(full_depth_m - o01.a);
+            if d01 < best_d { best_d = d01; out_c = c01; }
+            let d11 = abs(full_depth_m - o11.a);
+            if d11 < best_d { out_c = c11; }
+        }
+    }
+
+    if out_c.a < 0.002 { discard; }
+    return out_c;
 }
 "#;
 
@@ -179,8 +237,13 @@ pub struct ActiveSmokeCloud {
     density: Option<Arc<[u8; DENSITY_CELLS]>>,
 }
 
+#[inline]
+fn cloud_growth(age: f32) -> f32 {
+    0.50 + 0.50 * (1.0 - (-2.8 * age.max(0.0)).exp())
+}
+
 impl ActiveSmokeCloud {
-    pub(super) fn from_snapshot(c: &sector0_protocol::EnvironmentCloud) -> Self {
+    pub(crate) fn from_snapshot(c: &sector0_protocol::EnvironmentCloud) -> Self {
         let age = f32::from(c.age_ticks) * 0.05;
         Self {
             event: c.event.clone(),
@@ -248,7 +311,7 @@ impl ActiveSmokeCloud {
         let (_, _, center) = self.sample();
         let remaining = (self.event.duration_s - self.age).max(0.0);
         let weight = (self.age * 3.0).clamp(0.0, 1.0) * (remaining * 1.6).clamp(0.0, 1.0);
-        let radius = self.event.radius_m * (0.35 + 0.65 * (1.0 - (-1.6 * self.age.max(0.0)).exp()));
+        let radius = self.event.radius_m * cloud_growth(self.age);
         (center, radius, weight)
     }
 
@@ -343,7 +406,8 @@ struct Layer {
     ray_mask_lo: u32,
     ray_mask_hi: u32,
     sphere_mask: u32,
-    _pad: u32,
+    /// Bit 0 = heavy blast smoke flag; bits 16..31 = per-cloud top-4 dynamic light bitmask.
+    flags_lights: u32,
 }
 
 #[repr(C)]
@@ -366,6 +430,7 @@ struct Uniform {
     counts: [u32; 4],
     clouds: [Layer; LIMIT],
     lights: [SmokeLightGpu; MAX_SMOKE_LIGHTS],
+    tiles: [[u32; 4]; SMOKE_TILE_COUNT],
 }
 
 #[derive(Resource, Default)]
@@ -417,6 +482,20 @@ fn push_active_carve_ray(rays: &mut Vec<ActiveCarveRay>, ev: SmokeCarveRayEvent)
         + (ev.p1[1] - ev.p0[1]).powi(2)
         + (ev.p1[2] - ev.p0[2]).powi(2);
     if seg_len_sq < 1e-4 {
+        return;
+    }
+    // Merge consecutive frames from the same bullet/projectile ID (encoded in `seed > 0`)
+    // into one continuous tunnel ray instead of duplicating slots.
+    if ev.seed > 0.0
+        && let Some(existing) = rays
+            .iter_mut()
+            .rev()
+            .find(|r| r.seed.to_bits() == ev.seed.to_bits())
+    {
+        existing.p1 = ev.p1;
+        existing.radius_m = existing.radius_m.max(ev.radius_m.min(3.5));
+        existing.max_age_s = existing.max_age_s.max(ev.max_age_s.min(6.0));
+        existing.flash_strength = existing.flash_strength.max(ev.flash_strength.clamp(0.0, 2.5));
         return;
     }
     if rays.len() >= MAX_CARVE_RAYS {
@@ -480,9 +559,14 @@ fn dist_sq_point_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
 
 /// Computes `(ray_mask_lo, ray_mask_hi, sphere_mask)` for a single cloud bounding sphere against
 /// active relative-space GPU carve rays and spheres (`r + r_cut * 1.8` inclusive margin).
+/// Skips explosion carve spheres for freshly spawned blast clouds (`is_blast_cloud && cloud_age <= sphere_age + 0.35`)
+/// to prevent client self-blowout.
+#[allow(clippy::too_many_arguments)]
 fn compute_cloud_carve_masks(
     cloud_center: Vec3,
     cloud_radius: f32,
+    is_blast_cloud: bool,
+    cloud_age: f32,
     rays: &[SmokeCarveRayGpu],
     ray_count: usize,
     spheres: &[SmokeCarveSphereGpu],
@@ -511,6 +595,9 @@ fn compute_cloud_carve_masks(
         .take(sphere_count.min(MAX_CARVE_SPHERES))
         .enumerate()
     {
+        if is_blast_cloud && cloud_age <= s.timing[0] + 0.35 {
+            continue;
+        }
         let center = Vec3::new(s.center_radius[0], s.center_radius[1], s.center_radius[2]);
         let r_cut = s.center_radius[3].max(0.0);
         let inflate = cloud_radius + r_cut * 1.8;
@@ -520,6 +607,289 @@ fn compute_cloud_carve_masks(
     }
 
     (ray_mask_lo, ray_mask_hi, sphere_mask)
+}
+
+/// Computes smoke distance-fog tint anchored to `HORIZON_NIGHT` at night (no artificial grey floor).
+fn compute_smoke_fog_tint(day: f32, rain_level: f32) -> Vec3 {
+    let rain_dim = 1.0 - 0.32 * rain_level.clamp(0.0, 1.0);
+    let day_clamped = if day.is_finite() {
+        day.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let day_lift = (day_clamped / 0.62).clamp(0.0, 1.0);
+    let day_smooth = day_lift * day_lift * (3.0 - 2.0 * day_lift);
+    let fog_day = Vec3::new(0.52, 0.56, 0.62) * rain_dim;
+    HORIZON_NIGHT.lerp(fog_day, day_smooth)
+}
+
+/// Conservative frustum-vs-sphere test (works for forward-Z, reverse-Z, and infinite reverse-Z),
+/// always keeping clouds enclosing the camera and padding radius for wind lean + curl warp.
+fn cloud_in_frustum(clip_from_rel: &Mat4, eye: Vec3, center: Vec3, radius: f32) -> bool {
+    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return false;
+    }
+    let cull_r = radius * 1.18 + 0.45;
+    if (center - eye).length_squared() <= cull_r * cull_r {
+        return true;
+    }
+    let r0 = clip_from_rel.row(0);
+    let r1 = clip_from_rel.row(1);
+    let r2 = clip_from_rel.row(2);
+    let r3 = clip_from_rel.row(3);
+    let planes = [
+        r3 + r0, // left
+        r3 - r0, // right
+        r3 + r1, // bottom
+        r3 - r1, // top
+        r3 - r2, // near (reverse-Z) / far (standard)
+        r2,      // far (reverse-Z) / near (standard)
+    ];
+    for p in planes {
+        let len = p.truncate().length();
+        if len > 1e-6
+            && (p.x * center.x + p.y * center.y + p.z * center.z + p.w) < -cull_r * len
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Bins frustum-visible front-to-back clouds into the 16x8 screen tile grid, capping each tile at
+/// `MAX_CLOUDS_PER_TILE` (6) closest clouds so empty tiles run zero raymarch loops.
+fn bin_clouds_to_screen_tiles(
+    clip_from_rel: &Mat4,
+    eye: Vec3,
+    clouds: &[Layer],
+    count: usize,
+) -> [[u32; 4]; SMOKE_TILE_COUNT] {
+    let mut tiles = [[0u32; 4]; SMOKE_TILE_COUNT];
+    let mut tile_counts = [0u8; SMOKE_TILE_COUNT];
+    let active = count.min(clouds.len()).min(LIMIT);
+
+    for (ci, c) in clouds.iter().take(active).enumerate() {
+        let center = Vec3::new(c.sphere[0], c.sphere[1], c.sphere[2]);
+        let r = c.sphere[3] * 1.18 + 0.45;
+        if !center.is_finite() || !r.is_finite() || r <= 0.0 {
+            continue;
+        }
+        let (tx0, tx1, ty0, ty1) = if (center - eye).length_squared() <= r * r * 3.0 {
+            (0usize, SMOKE_TILE_COLS - 1, 0usize, SMOKE_TILE_ROWS - 1)
+        } else {
+            let mut min_u = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let mut crosses_eye = false;
+            for sx in [-1.0_f32, 1.0] {
+                for sy in [-1.0_f32, 1.0] {
+                    for sz in [-1.0_f32, 1.0] {
+                        let corner = center + Vec3::new(sx * r, sy * r, sz * r);
+                        let clip = *clip_from_rel * corner.extend(1.0);
+                        if !clip.is_finite() || clip.w <= 0.05 {
+                            crosses_eye = true;
+                            break;
+                        }
+                        let u = (clip.x / clip.w) * 0.5 + 0.5;
+                        let v = 0.5 - (clip.y / clip.w) * 0.5;
+                        min_u = min_u.min(u);
+                        max_u = max_u.max(u);
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                    if crosses_eye {
+                        break;
+                    }
+                }
+                if crosses_eye {
+                    break;
+                }
+            }
+            if crosses_eye {
+                (0usize, SMOKE_TILE_COLS - 1, 0usize, SMOKE_TILE_ROWS - 1)
+            } else if max_u < 0.0 || min_u > 1.0 || max_v < 0.0 || min_v > 1.0 {
+                continue;
+            } else {
+                let x0 = ((min_u * SMOKE_TILE_COLS as f32).floor() as i32)
+                    .clamp(0, SMOKE_TILE_COLS as i32 - 1) as usize;
+                let x1 = ((max_u * SMOKE_TILE_COLS as f32).floor() as i32)
+                    .clamp(0, SMOKE_TILE_COLS as i32 - 1) as usize;
+                let y0 = ((min_v * SMOKE_TILE_ROWS as f32).floor() as i32)
+                    .clamp(0, SMOKE_TILE_ROWS as i32 - 1) as usize;
+                let y1 = ((max_v * SMOKE_TILE_ROWS as f32).floor() as i32)
+                    .clamp(0, SMOKE_TILE_ROWS as i32 - 1) as usize;
+                (x0, x1, y0, y1)
+            }
+        };
+
+        for ty in ty0..=ty1 {
+            let row = ty * SMOKE_TILE_COLS;
+            for tx in tx0..=tx1 {
+                let tidx = row + tx;
+                if usize::from(tile_counts[tidx]) >= MAX_CLOUDS_PER_TILE {
+                    continue;
+                }
+                tile_counts[tidx] += 1;
+                if ci < 32 {
+                    tiles[tidx][0] |= 1u32 << ci;
+                } else {
+                    tiles[tidx][1] |= 1u32 << (ci - 32);
+                }
+            }
+        }
+    }
+    tiles
+}
+
+/// Picks up to `MAX_LIGHTS_PER_CLOUD` (4) brightest intersecting lights from `lights[..light_count]`
+/// for one cloud, packed as a 16-bit bitmask into bits `16..31` of `Layer::flags_lights`.
+fn select_cloud_light_mask(
+    cloud_center: Vec3,
+    cloud_radius: f32,
+    lights: &[SmokeLightGpu],
+    light_count: usize,
+) -> u16 {
+    let n = light_count.min(lights.len()).min(MAX_SMOKE_LIGHTS);
+    if n == 0 || !cloud_center.is_finite() || !cloud_radius.is_finite() {
+        return 0;
+    }
+    let mut hits: [(f32, usize); MAX_SMOKE_LIGHTS] = [(0.0, 0); MAX_SMOKE_LIGHTS];
+    let mut hit_count = 0usize;
+    for (li, l) in lights.iter().take(n).enumerate() {
+        let l_pos = Vec3::new(l.pos_radius[0], l.pos_radius[1], l.pos_radius[2]);
+        let l_r = l.pos_radius[3];
+        let intensity = l.color_intensity[3];
+        if l_r <= 0.01 || intensity <= 0.01 {
+            continue;
+        }
+        let d2 = (l_pos - cloud_center).length_squared();
+        let reach = cloud_radius + l_r;
+        if d2 <= reach * reach {
+            hits[hit_count] = (intensity / (d2 + 1.0), li);
+            hit_count += 1;
+        }
+    }
+    if hit_count == 0 {
+        return 0;
+    }
+    hits[..hit_count].sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut mask = 0u16;
+    for &(_, li) in hits.iter().take(hit_count.min(MAX_LIGHTS_PER_CLOUD)) {
+        mask |= 1u16 << li;
+    }
+    mask
+}
+
+#[inline]
+fn worley_hash3(x: i32, y: i32, z: i32, seed: u32) -> [f32; 3] {
+    let mut h = (x as u32).wrapping_mul(374_761_393)
+        ^ (y as u32).wrapping_mul(668_265_263)
+        ^ (z as u32).wrapping_mul(2_147_483_647)
+        ^ seed.wrapping_mul(1_597_334_677);
+    h = (h ^ (h >> 15)).wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(3_266_489_917);
+    h ^= h >> 16;
+    [
+        (h & 0xFF) as f32 / 255.0,
+        ((h >> 8) & 0xFF) as f32 / 255.0,
+        ((h >> 16) & 0xFF) as f32 / 255.0,
+    ]
+}
+
+fn sample_tileable_worley(u: f32, v: f32, w: f32, cells: i32, seed: u32) -> f32 {
+    let px = u * cells as f32;
+    let py = v * cells as f32;
+    let pz = w * cells as f32;
+    let cx = px.floor() as i32;
+    let cy = py.floor() as i32;
+    let cz = pz.floor() as i32;
+    let mut min_d2 = 4.0_f32;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                let nz = cz + dz;
+                let j = worley_hash3(
+                    nx.rem_euclid(cells),
+                    ny.rem_euclid(cells),
+                    nz.rem_euclid(cells),
+                    seed,
+                );
+                let ddx = px - (nx as f32 + 0.15 + 0.70 * j[0]);
+                let ddy = py - (ny as f32 + 0.15 + 0.70 * j[1]);
+                let ddz = pz - (nz as f32 + 0.15 + 0.70 * j[2]);
+                min_d2 = min_d2.min(ddx * ddx + ddy * ddy + ddz * ddz);
+            }
+        }
+    }
+    1.0 - (min_d2.sqrt() * 1.15).clamp(0.0, 1.0)
+}
+
+fn sample_tileable_value_noise(u: f32, v: f32, w: f32, cells: i32, seed: u32) -> f32 {
+    let px = u * cells as f32;
+    let py = v * cells as f32;
+    let pz = w * cells as f32;
+    let cx = px.floor() as i32;
+    let cy = py.floor() as i32;
+    let cz = pz.floor() as i32;
+    let fx = px - cx as f32;
+    let fy = py - cy as f32;
+    let fz = pz - cz as f32;
+    let sx = fx * fx * (3.0 - 2.0 * fx);
+    let sy = fy * fy * (3.0 - 2.0 * fy);
+    let sz = fz * fz * (3.0 - 2.0 * fz);
+    let corner = |dx: i32, dy: i32, dz: i32| -> f32 {
+        worley_hash3(
+            (cx + dx).rem_euclid(cells),
+            (cy + dy).rem_euclid(cells),
+            (cz + dz).rem_euclid(cells),
+            seed,
+        )[0]
+    };
+    let c000 = corner(0, 0, 0);
+    let c100 = corner(1, 0, 0);
+    let c010 = corner(0, 1, 0);
+    let c110 = corner(1, 1, 0);
+    let c001 = corner(0, 0, 1);
+    let c101 = corner(1, 0, 1);
+    let c011 = corner(0, 1, 1);
+    let c111 = corner(1, 1, 1);
+    let c00 = c000 + (c100 - c000) * sx;
+    let c10 = c010 + (c110 - c010) * sx;
+    let c01 = c001 + (c101 - c001) * sx;
+    let c11 = c011 + (c111 - c011) * sx;
+    let c0 = c00 + (c10 - c00) * sy;
+    let c1 = c01 + (c11 - c01) * sy;
+    c0 + (c1 - c0) * sz
+}
+
+/// Generates a deterministic `32x32x32` `Rgba8Unorm` seamlessly tileable 3D Worley/FBM texture:
+/// `.r` = 4-cell Worley billow, `.g` = 8-cell Worley detail, `.b` = 2-octave FBM, `.a` = combined billow.
+fn generate_worley_fbm_3d_rgba8() -> Vec<u8> {
+    let side = WORLEY_TEX_SIZE as usize;
+    let inv = 1.0 / side as f32;
+    let mut out = Vec::with_capacity(side * side * side * 4);
+    for iz in 0..side {
+        let w = (iz as f32 + 0.5) * inv;
+        for iy in 0..side {
+            let v = (iy as f32 + 0.5) * inv;
+            for ix in 0..side {
+                let u = (ix as f32 + 0.5) * inv;
+                let w1 = sample_tileable_worley(u, v, w, 4, 101);
+                let w2 = sample_tileable_worley(u, v, w, 8, 211);
+                let fbm = 0.60 * sample_tileable_value_noise(u, v, w, 4, 307)
+                    + 0.40 * sample_tileable_value_noise(u, v, w, 8, 409);
+                let combined = (w1 * 0.65 + w2 * 0.25 + fbm * 0.10).clamp(0.0, 1.0);
+                out.push((w1.clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push((w2.clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push((fbm.clamp(0.0, 1.0) * 255.0).round() as u8);
+                out.push((combined * 255.0).round() as u8);
+            }
+        }
+    }
+    out
 }
 
 /// Selects the top-16 nearest bright dynamic lights that intersect at least one active smoke cloud.
@@ -716,6 +1086,9 @@ struct Pipeline {
     volume: w::Texture,
     grid: w::TextureView,
     sampler: w::Sampler,
+    _worley_tex: w::Texture,
+    worley_view: w::TextureView,
+    worley_sampler: w::Sampler,
     half_size: UVec2,
     half_tex: w::Texture,
     half_view: w::TextureView,
@@ -761,7 +1134,12 @@ impl Pipeline {
         }
     }
 
-    fn new(device: &w::Device, format: w::TextureFormat, half_size: UVec2) -> Self {
+    fn new(
+        device: &w::Device,
+        queue: &w::Queue,
+        format: w::TextureFormat,
+        half_size: UVec2,
+    ) -> Self {
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("smoke volume"),
             source: w::ShaderSource::Wgsl(SHADER.into()),
@@ -875,6 +1253,50 @@ impl Pipeline {
             min_filter: w::FilterMode::Linear,
             ..Default::default()
         });
+        let worley_tex = device.create_texture(&w::TextureDescriptor {
+            label: Some("smoke worley fbm 3d"),
+            size: w::Extent3d {
+                width: WORLEY_TEX_SIZE,
+                height: WORLEY_TEX_SIZE,
+                depth_or_array_layers: WORLEY_TEX_SIZE,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D3,
+            format: w::TextureFormat::Rgba8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let worley_data = generate_worley_fbm_3d_rgba8();
+        queue.write_texture(
+            w::TexelCopyTextureInfo {
+                texture: &worley_tex,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            &worley_data,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(WORLEY_TEX_SIZE * 4),
+                rows_per_image: Some(WORLEY_TEX_SIZE),
+            },
+            w::Extent3d {
+                width: WORLEY_TEX_SIZE,
+                height: WORLEY_TEX_SIZE,
+                depth_or_array_layers: WORLEY_TEX_SIZE,
+            },
+        );
+        let worley_view = worley_tex.create_view(&w::TextureViewDescriptor::default());
+        let worley_sampler = device.create_sampler(&w::SamplerDescriptor {
+            label: Some("smoke worley repeat"),
+            address_mode_u: w::AddressMode::Repeat,
+            address_mode_v: w::AddressMode::Repeat,
+            address_mode_w: w::AddressMode::Repeat,
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            ..Default::default()
+        });
         let (half_tex, half_view) =
             Self::create_half_target(device, half_size, "smoke half-res target");
         let (occl_tex, occl_view) =
@@ -888,6 +1310,9 @@ impl Pipeline {
             volume,
             grid,
             sampler,
+            _worley_tex: worley_tex,
+            worley_view,
+            worley_sampler,
             half_size,
             half_tex,
             half_view,
@@ -939,8 +1364,9 @@ fn draw(
         reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
         return;
     };
-    let inverse = camera.clip_from_relative.inverse();
-    if !inverse.is_finite() {
+    let clip_from_rel = Mat4::from_cols_array(&camera.clip_from_relative.to_cols_array());
+    let inverse = clip_from_rel.inverse();
+    if !clip_from_rel.is_finite() || !inverse.is_finite() {
         reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
         return;
     }
@@ -986,8 +1412,9 @@ fn draw(
     let thermal = frame.cfg.optics.is_flir();
     let use_hdr = frame.cfg.resolve().use_hdr_pipeline;
 
-    // Sort clouds front-to-back from camera so volumetric transmittance and front_t_m are exact
-    // when multi-cluster plumes overlap, while keeping each cloud's original 3D density slot index.
+    // Frustum-cull on CPU and sort remaining clouds front-to-back from camera so volumetric
+    // transmittance and front_t_m are exact when plumes overlap, preserving each cloud's
+    // original 3D density volume slot index (`orig_index`).
     let mut ordered: Vec<(f32, usize, Vec3, f32, &ActiveSmokeCloud)> =
         Vec::with_capacity(frame.clouds.len().min(LIMIT));
     for (index, c) in frame.clouds.iter().take(LIMIT).enumerate() {
@@ -997,7 +1424,10 @@ fn draw(
         if !center.is_finite() {
             continue;
         }
-        let radius = m.radius_m * (0.35 + 0.65 * (1. - (-1.6 * c.age).exp()));
+        let radius = m.radius_m * cloud_growth(c.age);
+        if !cloud_in_frustum(&clip_from_rel, eye, center, radius) {
+            continue;
+        }
         let near_dist = (center - eye).length() - radius;
         ordered.push((near_dist, index, center, radius, c));
     }
@@ -1008,12 +1438,19 @@ fn draw(
         let m = &c.event;
         let remaining = m.duration_s - c.age;
         let weight = (c.age * 3.).min(1.) * (remaining * 1.6).clamp(0., 1.);
+        if weight <= 0.002 {
+            continue;
+        }
         let Some(dst) = u.clouds.get_mut(count) else {
             break;
         };
+        // Heavy explosion blast-smoke lobes (`cloud_id` bit 31, `vehicle_id == 0`).
+        let is_blast_cloud = (m.cloud_id & 0x8000_0000) != 0 && m.vehicle_id == 0;
         let (ray_mask_lo, ray_mask_hi, sphere_mask) = compute_cloud_carve_masks(
             center,
             radius,
+            is_blast_cloud,
+            c.age,
             &carve_u.rays,
             ray_count,
             &carve_u.spheres,
@@ -1039,9 +1476,7 @@ fn draw(
         dst.ray_mask_lo = ray_mask_lo;
         dst.ray_mask_hi = ray_mask_hi;
         dst.sphere_mask = sphere_mask;
-        // Mark heavy explosion blast-smoke lobes (`cloud_id` bit 31, `vehicle_id == 0`) so
-        // `smoke.wgsl` shades them as dark charcoal explosion soot instead of white smoke grenades.
-        dst._pad = u32::from((m.cloud_id & 0x8000_0000) != 0 && m.vehicle_id == 0);
+        dst.flags_lights = u32::from(is_blast_cloud);
         count += 1;
     }
     if count == 0 {
@@ -1051,6 +1486,12 @@ fn draw(
 
     let (smoke_lights, light_count) = select_top_smoke_lights(&frame.lights, origin, &u.clouds, count);
     u.lights = smoke_lights;
+    for c in &mut u.clouds[..count] {
+        let center = Vec3::new(c.sphere[0], c.sphere[1], c.sphere[2]);
+        let lmask = select_cloud_light_mask(center, c.sphere[3], &u.lights, light_count);
+        c.flags_lights |= u32::from(lmask) << 16;
+    }
+    u.tiles = bin_clouds_to_screen_tiles(&clip_from_rel, eye, &u.clouds, count);
     u.counts = [ray_count as u32, sphere_count as u32, light_count as u32, 0];
 
     let detail = match frame.cfg.preset {
@@ -1072,7 +1513,7 @@ fn draw(
         Vec3::new(0.60, 0.59, 0.56)
     };
     let lit_col = base_tint * rain_dim;
-    let fog_tint = Vec3::new(0.52, 0.56, 0.62) * (0.18 + 0.82 * day) * rain_dim;
+    let fog_tint = compute_smoke_fog_tint(day, frame.rain_level);
     let fog_density = 0.0028 + 0.006 * frame.rain_level + 0.014 * frame.blizzard_haze;
     u.sun_dir = [sun_v.x, sun_v.y, sun_v.z, (frame.wind_time % 3600.0) as f32];
     u.sun_col = [lit_col.x, lit_col.y, lit_col.z, (0.75 + 0.25 * day) * rain_dim];
@@ -1114,7 +1555,7 @@ fn draw(
     ];
     let dev = device.wgpu_device();
     if state.as_ref().is_none_or(|p| p.format != format) {
-        *state = Some(Pipeline::new(dev, format, half_size));
+        *state = Some(Pipeline::new(dev, &queue, format, half_size));
     }
     let Some(p) = state.as_mut() else {
         return;
@@ -1169,6 +1610,14 @@ fn draw(
             w::BindGroupEntry {
                 binding: 4,
                 resource: p.carve_buffer.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 5,
+                resource: w::BindingResource::TextureView(&p.worley_view),
+            },
+            w::BindGroupEntry {
+                binding: 6,
+                resource: w::BindingResource::Sampler(&p.worley_sampler),
             },
         ],
     });
@@ -1381,10 +1830,15 @@ mod tests {
         assert_eq!(size_of::<SmokeCarveUniform>() % 16, 0);
         assert_eq!(
             size_of::<Uniform>(),
-            176 + 48 * LIMIT + 32 * MAX_SMOKE_LIGHTS
+            176 + 48 * LIMIT + 32 * MAX_SMOKE_LIGHTS + 16 * SMOKE_TILE_COUNT
         );
         assert_eq!(size_of::<Uniform>() % 16, 0);
-        for src in [SHADER, COMPOSITE_SHADER] {
+        let post_final = concat!(
+            include_str!("../shaders/post_final.wgsl"),
+            "\n",
+            include_str!("../shaders/camera_feed.wgsl")
+        );
+        for src in [SHADER, COMPOSITE_SHADER, post_final] {
             let module =
                 wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
             Validator::new(ValidationFlags::all(), Capabilities::all())
@@ -1398,24 +1852,24 @@ mod tests {
         let mut rays = [SmokeCarveRayGpu::zeroed(); MAX_CARVE_RAYS];
         // Ray 0 passes straight through cloud center (10, 2, 0).
         rays[0] = SmokeCarveRayGpu {
-            p0_radius: [0.0, 2.0, 0.0, 0.68],
+            p0_radius: [0.0, 2.0, 0.0, 0.98],
             p1_age: [20.0, 2.0, 0.0, 0.05],
-            meta: [1.6, 0.8, 1.0, 0.0],
+            meta: [2.7, 0.8, 1.0, 0.0],
         };
         // Ray 1 is far away and must NOT set bit 1.
         rays[1] = SmokeCarveRayGpu {
-            p0_radius: [0.0, 2.0, 30.0, 0.68],
+            p0_radius: [0.0, 2.0, 30.0, 0.98],
             p1_age: [20.0, 2.0, 30.0, 0.05],
-            meta: [1.6, 0.8, 2.0, 0.0],
+            meta: [2.7, 0.8, 2.0, 0.0],
         };
         // Ray 35 grazes inside inflated margin r + r_cut * 1.8 = 4.0 + 1.8 = 5.8 m.
         rays[35] = SmokeCarveRayGpu {
             p0_radius: [10.0, 2.0, 5.4, 1.0],
             p1_age: [12.0, 2.0, 5.4, 0.1],
-            meta: [1.8, 0.9, 3.0, 0.0],
+            meta: [2.7, 0.9, 3.0, 0.0],
         };
         let mut spheres = [SmokeCarveSphereGpu::zeroed(); MAX_CARVE_SPHERES];
-        // Sphere 2 overlaps cloud; sphere 3 misses.
+        // Sphere 2 overlaps cloud (age 0.1 s); sphere 3 misses.
         spheres[2] = SmokeCarveSphereGpu {
             center_radius: [12.0, 2.0, 1.0, 3.8],
             timing: [0.1, 3.2, 1.0, 7.0],
@@ -1425,11 +1879,44 @@ mod tests {
             timing: [0.1, 3.2, 1.0, 8.0],
         };
 
-        let (lo, hi, sm) =
-            compute_cloud_carve_masks(Vec3::new(10.0, 2.0, 0.0), 4.0, &rays, 36, &spheres, 4);
+        let (lo, hi, sm) = compute_cloud_carve_masks(
+            Vec3::new(10.0, 2.0, 0.0),
+            4.0,
+            false,
+            0.2,
+            &rays,
+            36,
+            &spheres,
+            4,
+        );
         assert_eq!(lo, 1u32 << 0);
         assert_eq!(hi, 1u32 << (35 - 32));
         assert_eq!(sm, 1u32 << 2);
+
+        // Self-blowout protection: freshly spawned blast cloud (age 0.2 <= 0.1 + 0.35) must NOT
+        // be carved by its own explosion sphere, whereas an older blast cloud (age 2.0) MUST be.
+        let (_, _, sm_fresh_blast) = compute_cloud_carve_masks(
+            Vec3::new(10.0, 2.0, 0.0),
+            4.0,
+            true,
+            0.2,
+            &rays,
+            36,
+            &spheres,
+            4,
+        );
+        assert_eq!(sm_fresh_blast, 0);
+        let (_, _, sm_old_blast) = compute_cloud_carve_masks(
+            Vec3::new(10.0, 2.0, 0.0),
+            4.0,
+            true,
+            2.0,
+            &rays,
+            36,
+            &spheres,
+            4,
+        );
+        assert_eq!(sm_old_blast, 1u32 << 2);
     }
 
     #[test]
@@ -1502,7 +1989,7 @@ mod tests {
             ray_mask_lo: 0,
             ray_mask_hi: 0,
             sphere_mask: 0,
-            _pad: 0,
+            flags_lights: 0,
         };
         let mut lights = Vec::new();
         // 20 dim lights near the cloud, 1 bright muzzle flash right inside, and 1 far away.
@@ -1532,5 +2019,124 @@ mod tests {
         assert_eq!(count, MAX_SMOKE_LIGHTS);
         assert!((selected[0].color_intensity[3] - 12.0).abs() < 1e-4);
         assert!(selected[..count].iter().all(|l| l.pos_radius[0] < 100.0));
+
+        // Per-cloud light selection picks at most 4 brightest intersecting lights, including index 0.
+        let cloud_mask =
+            select_cloud_light_mask(Vec3::new(0.0, 2.0, 0.0), 5.0, &selected, count);
+        assert_eq!(cloud_mask.count_ones() as usize, MAX_LIGHTS_PER_CLOUD);
+        assert_ne!(cloud_mask & 1u16, 0, "brightest muzzle flash must be selected");
+    }
+
+    #[test]
+    fn worley_fbm_3d_texture_is_non_constant_finite_and_tileable() {
+        let data = generate_worley_fbm_3d_rgba8();
+        let side = WORLEY_TEX_SIZE as usize;
+        assert_eq!(data.len(), side * side * side * 4);
+
+        for ch in 0..4 {
+            let mut min_v = u8::MAX;
+            let mut max_v = u8::MIN;
+            for px in data.chunks_exact(4) {
+                min_v = min_v.min(px[ch]);
+                max_v = max_v.max(px[ch]);
+            }
+            assert!(
+                max_v.saturating_sub(min_v) > 80,
+                "channel {ch} should span rich contrast, got [{min_v}, {max_v}]"
+            );
+        }
+
+        // Seamless periodic tileability across all 3 axes: seam delta matches interior neighbor delta.
+        let at = |x: usize, y: usize, z: usize| -> i32 {
+            i32::from(data[((z * side + y) * side + x) * 4])
+        };
+        let mut seam_x = 0i64;
+        let mut inner_x = 0i64;
+        let mut seam_y = 0i64;
+        let mut seam_z = 0i64;
+        for a in 0..side {
+            for b in 0..side {
+                seam_x += (at(0, a, b) - at(side - 1, a, b)).abs() as i64;
+                inner_x += (at(15, a, b) - at(16, a, b)).abs() as i64;
+                seam_y += (at(a, 0, b) - at(a, side - 1, b)).abs() as i64;
+                seam_z += (at(a, b, 0) - at(a, b, side - 1)).abs() as i64;
+            }
+        }
+        let samples = (side * side) as f32;
+        let mean_inner = inner_x as f32 / samples;
+        for (axis, total) in [("x", seam_x), ("y", seam_y), ("z", seam_z)] {
+            let mean_seam = total as f32 / samples;
+            assert!(
+                mean_seam <= mean_inner * 1.8 + 8.0,
+                "axis {axis} wrap seam delta {mean_seam} should match interior {mean_inner}"
+            );
+        }
+    }
+
+    #[test]
+    fn frustum_culling_tile_binning_and_night_tint_work_cleanly() {
+        let f = 1.0_f32 / (30.0_f32.to_radians()).tan();
+        let aspect = 16.0_f32 / 9.0;
+        let near = 0.1_f32;
+        let vp = Mat4::from_cols(
+            Vec4::new(f / aspect, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, f, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, -1.0),
+            Vec4::new(0.0, 0.0, near, 0.0),
+        );
+
+        // Visible ahead, enclosed by camera, behind camera, and far off-screen left/right.
+        assert!(cloud_in_frustum(&vp, Vec3::ZERO, Vec3::new(0.0, 0.0, -30.0), 4.0));
+        assert!(cloud_in_frustum(&vp, Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 4.0));
+        assert!(!cloud_in_frustum(&vp, Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), 4.0));
+        assert!(!cloud_in_frustum(&vp, Vec3::ZERO, Vec3::new(90.0, 0.0, -25.0), 4.0));
+
+        // 10 stacked clouds at screen center: center tile caps at MAX_CLOUDS_PER_TILE (6) closest,
+        // while far corner tiles stay empty (0 clouds).
+        let mut clouds = [Layer::zeroed(); LIMIT];
+        for (i, c) in clouds.iter_mut().take(10).enumerate() {
+            c.sphere = [0.0, 0.0, -40.0 - i as f32 * 4.0, 2.5];
+            c.shape = [1.0, 0.0, 1.0, 0.0];
+        }
+        let tiles = bin_clouds_to_screen_tiles(&vp, Vec3::ZERO, &clouds, 10);
+        let center_tile = tiles[4 * SMOKE_TILE_COLS + 8];
+        let center_count = (center_tile[0].count_ones() + center_tile[1].count_ones()) as usize;
+        assert_eq!(center_count, MAX_CLOUDS_PER_TILE);
+        assert_eq!(center_tile[0], (1u32 << MAX_CLOUDS_PER_TILE) - 1);
+        assert_eq!(tiles[0], [0, 0, 0, 0], "unoccupied corner tile must stay empty");
+
+        // Night fog tint matches HORIZON_NIGHT with zero grey bias; opening curve starts at 0.50.
+        let night = compute_smoke_fog_tint(0.0, 0.0);
+        assert!((night - HORIZON_NIGHT).length() < 1e-6);
+        assert!((cloud_growth(0.0) - 0.50).abs() < 1e-6);
+        assert!(cloud_growth(0.5) > 0.85);
+
+        // Consecutive segments from the same bullet seed merge into one ray in render state.
+        let mut rays = Vec::new();
+        push_active_carve_ray(
+            &mut rays,
+            SmokeCarveRayEvent {
+                p0: [0.0, 2.0, 0.0],
+                p1: [0.0, 2.0, 6.0],
+                radius_m: 0.98,
+                max_age_s: 2.7,
+                flash_strength: 0.72,
+                seed: 0.25,
+            },
+        );
+        push_active_carve_ray(
+            &mut rays,
+            SmokeCarveRayEvent {
+                p0: [0.0, 2.0, 6.0],
+                p1: [0.0, 2.0, 14.0],
+                radius_m: 0.98,
+                max_age_s: 2.7,
+                flash_strength: 0.72,
+                seed: 0.25,
+            },
+        );
+        assert_eq!(rays.len(), 1);
+        assert_eq!(rays[0].p0, [0.0, 2.0, 0.0]);
+        assert_eq!(rays[0].p1, [0.0, 2.0, 14.0]);
     }
 }

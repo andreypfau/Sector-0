@@ -154,7 +154,24 @@ fn compute_grade_surface_and_sss(
     ([cloud_shadow, macro_var, puddles, gtao], sss)
 }
 
-const HORIZON_NIGHT: [f32; 3] = [0.0028, 0.0046, 0.0085];
+pub(crate) const HORIZON_NIGHT: [f32; 3] = [0.0028, 0.0046, 0.0085];
+
+/// Shared 16-byte-aligned atmospheric fog + horizon rim-fade uniforms passed to translucent
+/// surface passes (`glass_pass`, `water_pass`) so they match `hdr_lighting_atmos.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Pod, Zeroable)]
+pub(crate) struct SurfaceFogUniforms {
+    /// rgb = linear fog horizon tint, w = base fog density (0 = off)
+    pub fog_color_density: [f32; 4],
+    /// rgb = linear Rayleigh horizon tint, w = snow_veil (0..1)
+    pub fog_horizon_tint: [f32; 4],
+    /// x = cam_world_y, y = ground_mist_base_y, z = combat_haze, w = live_feed (0 or 1)
+    pub fog_params: [f32; 4],
+    /// x = rim_start, y = rim_end, z = eff_ground_mist, w = eff_altitude_mist
+    pub fog_rim_mist: [f32; 4],
+    /// rgb = pre-scaled Mie halo tint, w = Mie g
+    pub fog_scatter: [f32; 4],
+}
 
 fn night_horizon_fog(fog_rgb: [f32; 3], day_factor: f32, snow_veil: f32) -> [f32; 3] {
     if day_factor < 0.25 && snow_veil < 0.01 {
@@ -164,6 +181,21 @@ fn night_horizon_fog(fog_rgb: [f32; 3], day_factor: f32, snow_veil: f32) -> [f32
     } else {
         fog_rgb
     }
+}
+
+fn snow_veil_fog_rgb(fog_rgb: [f32; 3], day_factor: f32, snow_veil: f32) -> [f32; 3] {
+    if snow_veil <= 0.001 {
+        return fog_rgb;
+    }
+    let blizzard_storm = ((snow_veil - 0.42) / 0.58).clamp(0.0, 1.0);
+    let day_scale = 0.04 + 0.96 * day_factor;
+    let snow_col = [
+        (0.74 + 0.04 * blizzard_storm) * day_scale,
+        (0.80 + 0.03 * blizzard_storm) * day_scale,
+        (0.88 + 0.03 * blizzard_storm) * day_scale,
+    ];
+    let blend = (snow_veil * 0.84 + blizzard_storm * 0.08).clamp(0.0, 0.94);
+    lerp3(fog_rgb, snow_col, blend)
 }
 
 struct CalibratedLighting {
@@ -246,7 +278,7 @@ fn compute_calibrated_lighting(
 
     let hor_clear = lerp3(HORIZON_NIGHT, HORIZON_NOON, day_smooth);
     let hor_base = lerp3(hor_clear, HORIZON_DUSK, dusk_blend);
-    let overcast_hor_scale = 0.16 + 0.84 * day;
+    let overcast_hor_scale = 0.03 + 0.97 * day;
     let overcast_hor = [
         0.32 * overcast_hor_scale,
         0.36 * overcast_hor_scale,
@@ -294,6 +326,151 @@ fn infantry_horizon(chunks: f32) -> [f32; 4] {
     let chunks = clamp_finite(chunks, 2.0, 256.0, 16.0);
     let range = chunks * 16.0;
     [range * 0.78, range * 0.97, 0.0, 0.0]
+}
+
+struct ResolvedAtmosphere {
+    cal: CalibratedLighting,
+    fog_rgb: [f32; 3],
+    sky_horizon_rgb: [f32; 3],
+    fog_density: f32,
+    snow_veil: f32,
+    rim_start: f32,
+    rim_end: f32,
+    rain: f32,
+    cloud_cover: f32,
+    wetness: f32,
+    combat_haze: f32,
+    atm_enable: bool,
+}
+
+fn resolve_atmosphere(env: &ExtractedHdrEnv, sky: Option<&ExtractedSky>) -> ResolvedAtmosphere {
+    let plan = env.config.resolve();
+    let atm_enable = plan.enable_atmosphere
+        && env.config.optics == OpticsMode::None
+        && !env.tactical_overhead_active;
+    let rain = clamp_finite(env.rain, 0.0, 1.0, 0.0);
+    let thunder = clamp_finite(env.thunder, 0.0, 1.0, 0.0);
+    let cloud_cover = clamp_finite(env.cloud_cover, 0.0, 1.0, 0.0);
+    let wetness = clamp_finite(env.wetness, 0.0, 1.0, 0.0);
+    let combat_haze = clamp_finite(env.combat_haze, 0.0, 1.0, 0.0);
+
+    let (sun_angle, sky_light_factor, raw_fog_rgb) = if let Some(sky) = sky {
+        // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
+        let fog = [
+            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[0], 0.005, 1.0, 0.72)),
+            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[1], 0.006, 1.0, 0.83)),
+            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[2], 0.010, 1.0, 0.96)),
+        ];
+        (sky.uniform.angles[0], sky.uniform.sky_light[3], fog)
+    } else {
+        (0.0, 1.0, [0.52, 0.68, 0.86])
+    };
+    let cal = compute_calibrated_lighting(
+        sun_angle,
+        sky_light_factor,
+        env.field_lighting(),
+        rain,
+        thunder,
+        cloud_cover,
+        atm_enable,
+    );
+    let day_factor = cal.day_factor;
+
+    let snow_veil = if atm_enable {
+        clamp_finite(env.blizzard_haze, 0.0, 1.0, 0.0)
+    } else {
+        0.0
+    };
+    let blizzard_storm = ((snow_veil - 0.42) / 0.58).clamp(0.0, 1.0);
+    let fog_rgb = night_horizon_fog(raw_fog_rgb, day_factor, snow_veil);
+    let fog_rgb = snow_veil_fog_rgb(fog_rgb, day_factor, snow_veil);
+    let sky_horizon_rgb = if snow_veil > 0.001 {
+        lerp3(cal.sky_horizon_rgb, fog_rgb, (snow_veil * 0.85).clamp(0.0, 0.92))
+    } else {
+        cal.sky_horizon_rgb
+    };
+    let fog_density = if atm_enable {
+        // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
+        let vd = clamp_finite(env.view_distance_chunks, 12.0, 128.0, 16.0);
+        let base = ((0.00058 + 0.0046 * rain) * (14.0 / vd).powf(0.75)).clamp(0.00028, 0.006);
+        let snow_add = snow_veil * (0.0085 + 0.020 * snow_veil) + blizzard_storm * 0.015;
+        (base + snow_add).clamp(0.00028, 0.046)
+    } else {
+        0.0
+    };
+    let [rim_start, rim_end, ..] = if fog_density > 0.0 && !env.tactical_overhead_active {
+        if env.live_feed {
+            feed_horizon(env.view_distance_chunks)
+        } else {
+            infantry_horizon(env.view_distance_chunks)
+        }
+    } else {
+        [0.0; 4]
+    };
+
+    ResolvedAtmosphere {
+        cal,
+        fog_rgb,
+        sky_horizon_rgb,
+        fog_density,
+        snow_veil,
+        rim_start,
+        rim_end,
+        rain,
+        cloud_cover,
+        wetness,
+        combat_haze,
+        atm_enable,
+    }
+}
+
+pub(crate) fn compute_surface_fog(
+    env: Option<&ExtractedHdrEnv>,
+    sky: Option<&ExtractedSky>,
+) -> SurfaceFogUniforms {
+    let Some(env) = env else {
+        return SurfaceFogUniforms::default();
+    };
+    let atm = resolve_atmosphere(env, sky);
+    if atm.fog_density <= 0.0 {
+        return SurfaceFogUniforms::default();
+    }
+    let dusk = atm.cal.mist_layers[3];
+    let night_mist_scale = lerp(0.35, 1.0, atm.cal.day_factor);
+    let mist_mult = (1.0 + 0.35 * dusk + 0.25 * atm.rain) * night_mist_scale;
+    let mie_scale = (0.28 + 0.52 * dusk) * (1.0 - 0.65 * atm.rain);
+    SurfaceFogUniforms {
+        fog_color_density: [
+            atm.fog_rgb[0],
+            atm.fog_rgb[1],
+            atm.fog_rgb[2],
+            atm.fog_density,
+        ],
+        fog_horizon_tint: [
+            atm.sky_horizon_rgb[0],
+            atm.sky_horizon_rgb[1],
+            atm.sky_horizon_rgb[2],
+            atm.snow_veil,
+        ],
+        fog_params: [
+            clamp_finite(env.cam_world_y, -10_000.0, 10_000.0, 64.0),
+            clamp_finite(env.ground_mist_base_y, -10_000.0, 10_000.0, 63.0),
+            atm.combat_haze,
+            if env.live_feed { 1.0 } else { 0.0 },
+        ],
+        fog_rim_mist: [
+            atm.rim_start,
+            atm.rim_end,
+            atm.cal.mist_layers[0] * mist_mult,
+            atm.cal.mist_layers[1] * mist_mult,
+        ],
+        fog_scatter: [
+            atm.cal.atmos_scatter[0] * mie_scale,
+            atm.cal.atmos_scatter[1] * mie_scale,
+            atm.cal.atmos_scatter[2] * mie_scale,
+            atm.cal.atmos_scatter[3],
+        ],
+    }
 }
 
 /// Full-resolution linear `Rgba16Float` HDR scene buffer produced by `hdr_lighting` and consumed
@@ -808,70 +985,18 @@ pub(crate) fn run_hdr_lighting(
     let clip_from_rel = Mat4::from_cols_array(&frame_view.clip_from_relative.to_cols_array());
     let rel_from_clip = clip_from_rel.inverse();
 
-    let atm_enable = plan.enable_atmosphere
-        && env.config.optics == OpticsMode::None
-        && !env.tactical_overhead_active;
-    let rain = clamp_finite(env.rain, 0.0, 1.0, 0.0);
-    let thunder = clamp_finite(env.thunder, 0.0, 1.0, 0.0);
-    let cloud_cover = clamp_finite(env.cloud_cover, 0.0, 1.0, 0.0);
-    let wetness = clamp_finite(env.wetness, 0.0, 1.0, 0.0);
-    let combat_haze = clamp_finite(env.combat_haze, 0.0, 1.0, 0.0);
-
-    let (sun_angle, sky_light_factor, fog_rgb) = if let Some(sky) = sky.as_deref() {
-        // `mcrs` stores sky.uniform.fog in sRGB — linearize once so distance fog matches linear sky.
-        let fog = [
-            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[0], 0.005, 1.0, 0.72)),
-            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[1], 0.006, 1.0, 0.83)),
-            srgb_to_linear_channel(clamp_finite(sky.uniform.fog[2], 0.010, 1.0, 0.96)),
-        ];
-        (sky.uniform.angles[0], sky.uniform.sky_light[3], fog)
-    } else {
-        (0.0, 1.0, [0.52, 0.68, 0.86])
-    };
-    let cal = compute_calibrated_lighting(
-        sun_angle,
-        sky_light_factor,
-        env.field_lighting(),
-        rain,
-        thunder,
-        cloud_cover,
-        atm_enable,
-    );
+    let atm = resolve_atmosphere(&env, sky.as_deref());
+    let cal = atm.cal;
     let day_factor = cal.day_factor;
-
-    let snow_veil = if atm_enable {
-        clamp_finite(env.blizzard_haze, 0.0, 1.0, 0.0)
-    } else {
-        0.0
-    };
-    let blizzard_storm = ((snow_veil - 0.42) / 0.58).clamp(0.0, 1.0);
-    let fog_rgb = night_horizon_fog(fog_rgb, day_factor, snow_veil);
-    let fog_rgb = if snow_veil > 0.001 {
-        let day_scale = 0.20 + 0.80 * day_factor;
-        let snow_col = [
-            (0.74 + 0.04 * blizzard_storm) * day_scale,
-            (0.80 + 0.03 * blizzard_storm) * day_scale,
-            (0.88 + 0.03 * blizzard_storm) * day_scale,
-        ];
-        let blend = (snow_veil * 0.84 + blizzard_storm * 0.08).clamp(0.0, 0.94);
-        lerp3(fog_rgb, snow_col, blend)
-    } else {
-        fog_rgb
-    };
-    let sky_horizon_rgb = if snow_veil > 0.001 {
-        lerp3(cal.sky_horizon_rgb, fog_rgb, (snow_veil * 0.85).clamp(0.0, 0.92))
-    } else {
-        cal.sky_horizon_rgb
-    };
-    let fog_density = if atm_enable {
-        // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
-        let vd = clamp_finite(env.view_distance_chunks, 12.0, 128.0, 16.0);
-        let base = ((0.00058 + 0.0046 * rain) * (14.0 / vd).powf(0.75)).clamp(0.00028, 0.006);
-        let snow_add = snow_veil * (0.0085 + 0.020 * snow_veil) + blizzard_storm * 0.015;
-        (base + snow_add).clamp(0.00028, 0.046)
-    } else {
-        0.0
-    };
+    let snow_veil = atm.snow_veil;
+    let fog_rgb = atm.fog_rgb;
+    let sky_horizon_rgb = atm.sky_horizon_rgb;
+    let fog_density = atm.fog_density;
+    let rain = atm.rain;
+    let cloud_cover = atm.cloud_cover;
+    let wetness = atm.wetness;
+    let combat_haze = atm.combat_haze;
+    let atm_enable = atm.atm_enable;
 
     let flags_w = pack_hdr_flags_w(target.main_texture_format().is_srgb(), &env, &plan);
     let (grade_surface, sss_strength) = compute_grade_surface_and_sss(&env, &plan);
@@ -965,17 +1090,8 @@ pub(crate) fn run_hdr_lighting(
         ],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
         feed_horizon: {
-            let [start, end, ..] = if fog_density > 0.0 && !env.tactical_overhead_active {
-                if env.live_feed {
-                    feed_horizon(env.view_distance_chunks)
-                } else {
-                    infantry_horizon(env.view_distance_chunks)
-                }
-            } else {
-                [0.0; 4]
-            };
             let [veil, storm] = env.sky_veil();
-            [start, end, veil, storm]
+            [atm.rim_start, atm.rim_end, veil, storm]
         },
         fog_params: [
             clamp_finite(env.cam_world_y, -10_000.0, 10_000.0, 64.0),
@@ -1418,5 +1534,52 @@ mod tests {
         {
             assert!(v.is_finite());
         }
+    }
+
+    #[test]
+    fn night_overcast_blizzard_and_combat_haze_stay_dark_and_surface_fog_is_aligned() {
+        assert_eq!(HDR_LIGHTING_UNIFORMS_SIZE, 464);
+        assert_eq!(HDR_LIGHTING_UNIFORMS_SIZE % 16, 0);
+        assert_eq!(std::mem::size_of::<SurfaceFogUniforms>(), 80);
+        assert_eq!(std::mem::size_of::<SurfaceFogUniforms>() % 16, 0);
+
+        // Overcast midnight uses the lowered 0.03 horizon scale instead of milky 0.16.
+        let overcast_night =
+            compute_calibrated_lighting(std::f32::consts::PI, 0.24, true, 1.0, 0.5, 1.0, true);
+        assert!(
+            overcast_night.sky_horizon_rgb.iter().all(|&c| c < 0.02),
+            "overcast midnight horizon must stay authentically dark, got {:?}",
+            overcast_night.sky_horizon_rgb
+        );
+
+        // Night blizzard snow veil uses the lowered 0.04 scale; noon snow stays bright.
+        let night_snow = snow_veil_fog_rgb(HORIZON_NIGHT, 0.0, 1.0);
+        assert!(
+            night_snow.iter().all(|&c| c < 0.04),
+            "night blizzard snow fog must stay dark, got {:?}",
+            night_snow
+        );
+        let day_snow = snow_veil_fog_rgb([0.5, 0.6, 0.7], 1.0, 1.0);
+        assert!(day_snow[2] > 0.80);
+
+        // Combat haze shader path scales toward dark night tint by day_factor.
+        let hdr_src = shader_source();
+        assert!(
+            hdr_src.contains("vec3<f32>(0.008, 0.009, 0.012)"),
+            "hdr_lighting_atmos.wgsl must blend combat haze toward dark night floor"
+        );
+
+        // SurfaceFogUniforms mirrors HDR fog density and rim fade; disabled under FLIR/Off.
+        let mut env = ExtractedHdrEnv::default();
+        env.view_distance_chunks = 16.0;
+        let active_fog = compute_surface_fog(Some(&env), None);
+        assert!(active_fog.fog_color_density[3] > 0.0);
+        assert!(active_fog.fog_rim_mist[1] > active_fog.fog_rim_mist[0]);
+        assert!(active_fog.fog_rim_mist[0] > 0.0);
+
+        env.config.optics = OpticsMode::FlirWhiteHot;
+        let flir_fog = compute_surface_fog(Some(&env), None);
+        assert_eq!(flir_fog.fog_color_density[3], 0.0);
+        assert_eq!(flir_fog.fog_rim_mist[1], 0.0);
     }
 }
