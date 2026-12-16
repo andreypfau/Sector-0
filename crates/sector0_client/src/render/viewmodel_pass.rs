@@ -202,7 +202,8 @@ fn project_live_scope_aperture(
         raw_ret_uv
     };
 
-    // Eyebox shadow combines sway/walk lag with live recoil pitch/yaw/Z punch.
+    // Eyebox shadow combines sway/walk/lean/wobble lag, live recoil pitch/yaw/Z punch,
+    // and ADS entry eye-relief settling (`1.0 - ads_alpha`).
     let recoil_vec = Vec2::new(
         recoil_eyebox[0] * 0.45,
         -recoil_eyebox[1] * 0.16 + recoil_eyebox[2] * 3.8,
@@ -211,7 +212,9 @@ fn project_live_scope_aperture(
         + recoil_eyebox[2].abs() * 14.0
         + recoil_eyebox[0].abs() * 0.18)
         .clamp(0.0, 1.0);
-    let drift = (lens_motion + recoil_vec).clamp_length_max(1.0);
+    let ads_entry = (1.0 - ads_alpha).clamp(0.0, 1.0);
+    let entry_vec = Vec2::new(0.22, -0.30) * ads_entry;
+    let drift = (lens_motion + recoil_vec + entry_vec).clamp_length_max(1.0);
 
     out.active = true;
     out.magnified = magnified;
@@ -219,7 +222,15 @@ fn project_live_scope_aperture(
     out.reticle_uv = reticle_uv;
     out.radius_h = live_radius_h;
     out.screen_right = screen_right;
-    out.eyebox = [drift.x, drift.y, drift.length().max(recoil_kick_01 * 0.72)];
+    out.eyebox = [
+        drift.x,
+        drift.y,
+        drift
+            .length()
+            .max(recoil_kick_01 * 0.72)
+            .max(ads_entry * 0.88)
+            .clamp(0.0, 1.0),
+    ];
     out.recoil_kick_01 = recoil_kick_01;
     out.ads_alpha = ads_alpha;
     if magnified {
@@ -579,6 +590,32 @@ pub(crate) fn compute_viewmodel_muzzle_light(
     [muzzle_view.x, muzzle_view.y, muzzle_view.z, intensity]
 }
 
+/// Computes signed optical scope eyebox motion from look sway, strafe/walk bob,
+/// tactical `Q`/`E` lean (`lean_01`), and dispersion/breathing sight wobble (`ads_wobble_01`).
+#[must_use]
+pub(crate) fn compute_scope_lens_motion(inf: &InfantryControlState) -> Vec2 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let lean = finite(inf.lean_01).clamp(-1.0, 1.0);
+    let wobble = finite(inf.ads_wobble_01).clamp(0.0, 1.0);
+    let phase = finite(inf.breath_phase_s);
+    let wobble_x = (phase * 1.45 + 0.55).sin() * wobble * 0.28;
+    let wobble_y = (phase * 2.15 + 0.25).cos() * wobble * 0.22;
+    let walk_phase = finite(inf.walk_bob_phase);
+    let walk_str = finite(inf.walk_bob_strength).clamp(0.0, 2.0);
+    Vec2::new(
+        finite(inf.sway_lag_yaw_deg) * 0.65
+            + finite(inf.strafe_lean_deg) * 0.17
+            + walk_phase.sin() * walk_str * 0.33
+            + lean * 0.34
+            + wobble_x,
+        finite(inf.sway_lag_pitch_deg) * 0.65
+            + finite(inf.vertical_lag_m) * 19.0
+            + (2.0 * walk_phase).cos() * walk_str * 0.22
+            + lean.abs() * 0.08
+            + wobble_y,
+    )
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedViewmodelRes(ExtractedViewmodel, pub(super) LiveScopeProjection);
 
@@ -600,12 +637,15 @@ impl ExtractedViewmodelRes {
                 self.1.eyebox[2],
             ];
         }
-        let drift = ex.lens_motion.clamp_length_max(1.);
+        let ads_fade = ((ex.pose.ads_t - 0.66) / 0.20).clamp(0.0, 1.0);
+        let ads_alpha = ads_fade * ads_fade * (3.0 - 2.0 * ads_fade);
+        let ads_entry = (1.0 - ads_alpha).clamp(0.0, 1.0);
+        let drift = (ex.lens_motion + Vec2::new(0.22, -0.30) * ads_entry).clamp_length_max(1.);
         [
             scope_radius(1., ex.optic_mag),
             drift.x,
             drift.y,
-            drift.length(),
+            drift.length().max(ads_entry * 0.88).clamp(0.0, 1.0),
         ]
     }
 
@@ -1279,14 +1319,7 @@ pub(super) fn extract_viewmodel_state(
         let optic_def = cat.attachment_def(&ex.attachments[0]);
         ex.optic_mag = optic_def.map_or(0., |a| a.magnification);
         ex.optic_lens_radius_u = optic_def.map_or(0., |a| a.ocular_lens_radius_u);
-        ex.lens_motion = Vec2::new(
-            inf.sway_lag_yaw_deg * 0.65
-                + inf.strafe_lean_deg * 0.17
-                + inf.walk_bob_phase.sin() * inf.walk_bob_strength * 0.33,
-            inf.sway_lag_pitch_deg * 0.65
-                + inf.vertical_lag_m * 19.
-                + (2. * inf.walk_bob_phase).cos() * inf.walk_bob_strength * 0.22,
-        );
+        ex.lens_motion = compute_scope_lens_motion(inf);
         ex.recoil_eyebox = [
             inf.recoil.spring_yaw_deg * 0.45 + inf.recoil.spring_roll_deg * 0.30,
             inf.recoil.spring_pitch_deg.max(0.0),
@@ -4417,5 +4450,105 @@ mod tests {
         assert_eq!(beam.end, [10.0, 2.0, 3.0]);
         patch_laser_to_live_muzzle(&mut beam, glam::DVec3::NAN);
         assert_eq!(beam.origin, [1.25, 2.15, 2.90]);
+    }
+
+    #[test]
+    fn scope_eyebox_responds_to_lean_ads_wobble_and_ads_entry_phase() {
+        let rest = InfantryControlState::default();
+        assert_eq!(compute_scope_lens_motion(&rest), Vec2::ZERO);
+
+        // Tactical Q/E lean shifts eyebox shadow oppositely along X and slightly along Y.
+        let lean_left = compute_scope_lens_motion(&InfantryControlState {
+            lean_01: -1.0,
+            ..Default::default()
+        });
+        let lean_right = compute_scope_lens_motion(&InfantryControlState {
+            lean_01: 1.0,
+            ..Default::default()
+        });
+        assert!(lean_left.x < -0.25 && lean_right.x > 0.25);
+        assert!((lean_left.x + lean_right.x).abs() < 1e-5);
+        assert!(lean_left.y > 0.05 && (lean_left.y - lean_right.y).abs() < 1e-5);
+
+        // ADS sight wobble shifts eyebox off-center and evolves smoothly with breath phase.
+        let wob_a = compute_scope_lens_motion(&InfantryControlState {
+            ads_wobble_01: 0.85,
+            breath_phase_s: 0.0,
+            ..Default::default()
+        });
+        let wob_b = compute_scope_lens_motion(&InfantryControlState {
+            ads_wobble_01: 0.85,
+            breath_phase_s: 1.2,
+            ..Default::default()
+        });
+        assert!(wob_a.length() > 0.15 && (wob_a - wob_b).length() > 0.15);
+
+        // Non-finite state stays finite and safe.
+        let nan_motion = compute_scope_lens_motion(&InfantryControlState {
+            lean_01: f32::NAN,
+            ads_wobble_01: f32::INFINITY,
+            breath_phase_s: f32::NAN,
+            ..Default::default()
+        });
+        assert!(nan_motion.is_finite());
+
+        // ADS entry phase (ads_alpha < 1.0) shifts eye-relief offset & boosts shadow lag, then clears at full ADS.
+        let aspect = 16.0_f32 / 9.0;
+        let proj = reverse_z_perspective_rh(70.0_f32.to_radians(), aspect, 0.03);
+        let optic_m = Mat4::from_translation(Vec3::new(0.0, 0.0, -0.24));
+        let eye_m = Vec3::ZERO;
+        let ret_m = Vec3::new(0.0, 0.0, -0.025);
+        let entering = project_live_scope_aperture(
+            proj,
+            optic_m,
+            eye_m,
+            ret_m,
+            None,
+            1.4,
+            8.0,
+            0.74,
+            aspect,
+            Vec2::ZERO,
+            [0.0; 3],
+        );
+        let settled = project_live_scope_aperture(
+            proj,
+            optic_m,
+            eye_m,
+            ret_m,
+            None,
+            1.4,
+            8.0,
+            1.0,
+            aspect,
+            Vec2::ZERO,
+            [0.0; 3],
+        );
+        assert!(entering.active && entering.ads_alpha > 0.1 && entering.ads_alpha < 0.9);
+        assert!(
+            entering.eyebox[0].abs() > 0.10
+                && entering.eyebox[1].abs() > 0.10
+                && entering.eyebox[2] > 0.50,
+            "ADS entry must drive eyebox shift & shadow magnitude: {:?}",
+            entering.eyebox
+        );
+        assert!(
+            settled.eyebox[2] < 1e-4,
+            "settled stationary ADS must clear entry shadow: {:?}",
+            settled.eyebox
+        );
+
+        // Lean + wobble propagate cleanly into scope_params() uniform output.
+        let mut frame = ExtractedViewmodelRes::default();
+        frame.0.active = true;
+        frame.0.optic_mag = 8.0;
+        frame.0.pose.ads_t = 1.0;
+        frame.0.lens_motion = lean_right;
+        let p_lean = frame.scope_params();
+        assert!(p_lean[1] > 0.25 && p_lean[3] > 0.25 && p_lean[3] <= 1.0);
+        frame.0.pose.ads_t = 0.74;
+        frame.0.lens_motion = Vec2::ZERO;
+        let p_entry = frame.scope_params();
+        assert!(p_entry[1].abs() > 0.10 && p_entry[3] > 0.50);
     }
 }

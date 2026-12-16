@@ -74,7 +74,7 @@ fn fs_gtao(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
     let cam_pos = u.camera_offset_pad.xyz;
     let to_cam = cam_pos - pos;
     let dist_cam = length(to_cam);
-    if (dist_cam <= 0.01 || dist_cam >= 95.0) {
+    if (dist_cam <= 0.01 || dist_cam >= 135.0) {
         return 1.0;
     }
     let v = to_cam / dist_cam;
@@ -230,7 +230,7 @@ fn fs_gtao(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
     }
 
     let raw_vis = select(1.0, vis_sum / weight_sum, weight_sum > 1e-4);
-    let dist_fade = smoothstep(60.0, 95.0, dist_cam);
+    let dist_fade = smoothstep(85.0, 135.0, dist_cam);
     return mix(clamp(raw_vis, 0.12, 1.0), 1.0, dist_fade);
 }
 

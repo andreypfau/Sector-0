@@ -539,6 +539,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u.viewport_tiles.x), i32(u.viewport_tiles.y));
     let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
     let rev_depth = textureLoad(depth_tex, px, 0);
+    // Compute screen-space world position derivatives in uniform control flow before the sky return.
+    let world_pos = unproject_relative(in.uv, select(0.0001, rev_depth, rev_depth > 0.000001));
+    let wp_dx = dpdx(world_pos);
+    let wp_dy = dpdy(world_pos);
 
     // Sky & clouds rendered by mcrs into ViewTarget (hardware sRGB target already decodes to linear!).
     let sky_is_srgb = (u.light_flags.w & 1u) != 0u;
@@ -680,7 +684,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let n_raw = octahedral_decode(norm_mot.xy);
     let is_diag_foliage = light_gb.a > 0.5 && abs(n_raw.y) < 0.12 && abs(n_raw.x) > 0.45 && abs(n_raw.z) > 0.45;
     let is_foliage = light_gb.a > 0.5 && (light_gb.r > 0.05 || is_diag_foliage);
-    let n = select(n_raw, vec3<f32>(0.0, 1.0, 0.0), is_diag_foliage);
+    let is_solid_terrain = light_gb.a > 0.5 && !is_foliage;
+    // Force upward normals for grass blades & crops (light_gb.r < 0.78) while preserving
+    // shaded normals on tree leaves (light_gb.r >= 0.78, e.g. 0.85).
+    let n_geom = select(n_raw, vec3<f32>(0.0, 1.0, 0.0), is_foliage && light_gb.r < 0.78);
     // mcrs entity shading.wgsl applies two fixed lights to the sRGB texel
     // before our HDR pass. Undo that baked factor once, before linearization.
     // Custom avatars and vehicles already supply the original albedo.
@@ -688,24 +695,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (light_gb.a < 0.5 && light_gb.r < 0.125) {
         let l0 = normalize(vec3<f32>(0.2, 1.0, -0.7));
         let l1 = normalize(vec3<f32>(-0.2, 1.0, 0.7));
-        let baked = min(1.0, 0.4 + 0.6 * (max(dot(n, l0), 0.0) + max(dot(n, l1), 0.0)));
+        let baked = min(1.0, 0.4 + 0.6 * (max(dot(n_geom, l0), 0.0) + max(dot(n_geom, l1), 0.0)));
         surface = min(surface / baked, vec3<f32>(1.0));
+    }
+    if (is_solid_terrain) {
+        surface = rolloff_saturated_terrain_albedo(surface);
     }
     // Physical matte dielectric floor (~1.6% linear) keeps black concrete / coal roofs legible in
     // daylight instead of crushing to #000000 void, while unlit interiors still go dark via irradiance.
     let raw_albedo = srgb_to_linear(surface);
     let base_albedo = select(raw_albedo, raw_albedo * 0.985 + vec3<f32>(0.016), light_gb.a > 0.5);
-    let filtered_light = filter_voxel_light(px, dims, rev_depth, n, light_gb, is_foliage);
+    let filtered_light = filter_voxel_light(px, dims, rev_depth, n_geom, light_gb, is_foliage);
     let block_light = filtered_light.x;
     let sky_light = filtered_light.y;
 
-    let world_pos = unproject_relative(in.uv, rev_depth);
     let cam_pos = u.camera_offset_time.xyz;
     let to_cam = cam_pos - world_pos;
     let dist_cam = length(to_cam);
     let view_dir = to_cam / max(dist_cam, 1e-4);
 
-    let macro_var = eval_macro_variation(world_pos, n, light_gb.a > 0.5);
+    let luminance = dot(albedo_ao.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let micro = eval_terrain_micro_surface(
+        px,
+        dims,
+        rev_depth,
+        world_pos,
+        wp_dx,
+        wp_dy,
+        n_geom,
+        luminance,
+        dist_cam,
+        is_solid_terrain && !strategic_map,
+    );
+    let n = micro.n_shade;
+
+    let macro_var = eval_macro_variation(world_pos, n_geom, base_albedo, light_gb.a > 0.5, is_foliage);
     let albedo = base_albedo * macro_var.x;
 
     // Interleaved gradient noise for smooth rotated Poisson PCF and SSCS jitter without banding.
@@ -721,26 +745,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // A fixed filter orientation keeps a stationary shadow edge stable while panning.
     // Skip per-pixel IGN contact shadows on thin swaying foliage so grass blades never speckle or shimmer.
     let shadow_dist = distance(world_pos, shadow_u.focus_relative.xyz);
-    let csm_shadow = eval_sun_shadow(world_pos, n, shadow_dist, 0.0, is_foliage);
+    let csm_shadow = eval_sun_shadow(world_pos, n_geom, shadow_dist, 0.0, is_foliage);
     let contact_shadow = select(
-        eval_contact_shadow(world_pos, n, sun_dir, dist_cam, ign),
+        eval_contact_shadow(world_pos, n_geom, sun_dir, dist_cam, ign),
         1.0,
         is_foliage,
     );
     let sun_shadow = min(csm_shadow, contact_shadow) * eval_cloud_shadow(world_pos, sun_dir, dist_cam);
 
+    let ndotl_geom = dot(n_geom, sun_dir);
     let ndotl_raw = dot(n, sun_dir);
     let ndotl = max(ndotl_raw, 0.0);
-    // Zero lower edge prevents grazing/back-facing walls from leaking sunlit seams at block junctions.
-    let sun_lit_gate = smoothstep(0.0, 0.18, ndotl_raw);
+    // Zero lower edge on the geometric normal prevents grazing/back-facing walls from leaking sunlit seams.
+    let sun_lit_gate = smoothstep(0.0, 0.18, ndotl_geom);
     let sky_exposure = pow(smoothstep(0.03, 0.95, sky_light), 2.0);
     let sun_sky_exposure = smoothstep(0.58, 0.94, sky_light);
     let sun_wrap_floor = mix(0.22, 0.08, day_factor);
+    let sun_cavity = mix(1.0, micro.cavity, 0.45);
+    let sun_ao = select(1.0, mix(0.84, 1.0, ao), is_solid_terrain);
     let sun_direct = u.sun_color_day.rgb
         * mix(sun_wrap_floor, 1.0, ndotl)
         * sun_lit_gate
         * sun_shadow
-        * sun_sky_exposure;
+        * sun_sky_exposure
+        * sun_cavity
+        * sun_ao;
 
     // Hemisphere ambient: calibrated sky zenith + horizon ring + ground bounce.
     // Strictly zero sky bounce when sky_light == 0 so indoor_fill + GTAO govern dark rooms.
@@ -758,7 +787,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let skin_fill = select(0.0, 0.14 * sky_light * day_factor * (1.0 - sun_lit_gate * sun_shadow), character);
     let indoor_fill = (1.0 - sky_light) * mix(0.011, 0.028, day_factor);
     let sky_hemi_weight = select(0.0, pow(sky_light, 1.35), sky_light > 0.0);
-    let ambient = (sky_bounce * shadow_cool * sky_hemi_weight + vec3<f32>(indoor_fill)) * ao
+    let ambient = (sky_bounce * shadow_cool * sky_hemi_weight + vec3<f32>(indoor_fill)) * ao * micro.cavity
         + vec3<f32>(skin_fill);
 
     // Warm voxel block lighting (torches, lamps, fires).
@@ -767,19 +796,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Apply dry glints to light materials only, as in s0_atmosphere.fsh.
     // Dark matte paint should keep its color at grazing angles.
     let half_sun = normalize(sun_dir + view_dir);
-    let up_wet = wetness * smoothstep(0.35, 0.85, n.y);
+    let up_wet = wetness * smoothstep(0.35, 0.85, n_geom.y);
     // Keep near-vertical views of damp ground matte even at solar noon.
     let grazing = 1.0 - clamp(dot(n, view_dir), 0.0, 1.0);
     let wet_lobe = up_wet * (0.025 + 0.14 * grazing * grazing) * (1.0 - 0.72 * rain);
-    let luminance = dot(albedo_ao.rgb, vec3<f32>(0.299, 0.587, 0.114));
     // Soft snow headroom protection so midday sun preserves texture detail without harsh dark clipping.
     let bright_albedo = smoothstep(0.82, 0.99, luminance);
-    let rough_mod = clamp(1.0 + macro_var.y * 2.5, 0.72, 1.28);
+    let surface_rough = macro_var.y + micro.rough_delta;
+    let rough_mod = clamp(1.0 + surface_rough * 2.5, 0.68, 1.35);
     let dry_glint = smoothstep(0.30, 0.85, luminance)
         * 0.075
         * (1.0 - wetness)
         * (1.0 - 0.65 * bright_albedo)
-        * clamp(1.0 - macro_var.y * 1.4, 0.70, 1.30);
+        * clamp(1.0 - surface_rough * 1.4, 0.65, 1.35);
     let sun_spec = select(
         pow(max(dot(n, half_sun), 0.0), mix(42.0, 18.0, up_wet) / rough_mod)
             * (dry_glint + wet_lobe * 0.65)
@@ -896,7 +925,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         hdr,
         albedo,
         world_pos,
-        n,
+        n_geom,
         view_dir,
         sun_dir,
         sun_shadow,

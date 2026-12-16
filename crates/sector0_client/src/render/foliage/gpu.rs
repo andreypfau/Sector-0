@@ -11,7 +11,7 @@ use mcrs_minecraft_render::{
 use wgpu::*;
 
 use super::super::shadow_pass::MAX_SHADOW_TILES;
-use super::stems::{Native, Stream};
+use super::stems::{Native, Stream, active_range};
 use mcrs_minecraft_render::Terrain;
 
 #[repr(C)]
@@ -209,7 +209,8 @@ impl FoliageGpu {
         let shadow = pipeline("fs_shadow", &[], Some(CompareFunction::LessEqual), true);
         let [albedo, normal_fmt, light_fmt] = GBUFFER_FORMATS;
         // Multiply existing albedo by (src.rgb + 1 - src.a). AO stays untouched.
-        // Second target optionally overrides octahedral normal.rg for thin crop/grass planes.
+        // Second target binary-replaces octahedral normal.rg (alpha 0 keeps dst, 1 writes +Y;
+        // never partially blend octahedral coords or grass blades tilt sideways).
         // Third target writes foliage SSS into light.r while preserving light.gba.
         let tint = pipeline(
             "fs_tint",
@@ -324,7 +325,8 @@ pub(super) fn prepare(
     gpu: Option<ResMut<FoliageGpu>>,
     (terrain, pipelines, stream): (Option<Res<Terrain>>, Res<BevyPipelines>, Res<Stream>),
 ) {
-    let detail_active = data.range > 0. && data.mask.len() > HEADER;
+    let range = active_range(data.range);
+    let detail_active = range > 0. && data.mask.len() > HEADER;
     let tint_active = data.tint_active && data.mask.len() > HEADER;
     let Some(mut gpu) = gpu else {
         if tint_active || detail_active {
@@ -367,7 +369,7 @@ pub(super) fn prepare(
         tracing::info!(
             cards = gpu.count,
             mask_words = data.mask.len(),
-            range = data.range,
+            range,
             "foliage_gpu_upload"
         );
     }
@@ -378,7 +380,7 @@ pub(super) fn prepare(
         eye_time: view.camera_offset.extend(data.time).to_array(),
         origin: base.extend(RADIUS_XZ).to_array(),
         grid: (view.camera_section - data.center).extend(RADIUS_Y).to_array(),
-        wind: [0.8, 0.6, data.wind, data.range],
+        wind: [0.8, 0.6, data.wind, range],
     };
     queue.write_buffer(&gpu.uniforms, 0, bytemuck::bytes_of(&gpu.scene));
     gpu.active = detail_active;
@@ -488,5 +490,68 @@ pub(super) fn draw(
     }
     if let Some(sample) = detail {
         sample.finish(ctx.command_encoder(), queue.get_timestamp_period());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::stems::{
+        HIGH_GRASS_RANGE_M, MAX_ACTIVE, STEM_BUFFER_BYTES, source as native_shader_source,
+    };
+
+    #[test]
+    fn foliage_and_native_shaders_validate_with_naga() {
+        use wgpu::naga::{
+            front::wgsl,
+            valid::{Capabilities, ValidationFlags, Validator},
+        };
+        for (label, src, entries) in [
+            (
+                "foliage.wgsl",
+                shader_source(),
+                &["vs_screen", "fs_tint", "vs_detail", "fs_detail", "fs_shadow"][..],
+            ),
+            (
+                "foliage_native.wgsl",
+                native_shader_source(),
+                &["vs_stem", "fs_stem", "fs_depth"][..],
+            ),
+        ] {
+            let module = wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&src)));
+            Validator::new(ValidationFlags::all(), Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label}:\n{}", e.emit_to_string(&src)));
+            for &name in entries {
+                assert!(
+                    module.entry_points.iter().any(|e| e.name == name),
+                    "{label} missing entry point {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foliage_tint_replaces_crop_normal_cleanly_without_octahedral_blending() {
+        let src = shader_source();
+        assert!(
+            src.contains("select(0.0, 1.0, crop_up)"),
+            "fs_tint must binary-replace crop/grass normals to +Y instead of blending octahedral coords"
+        );
+        assert!(
+            !src.contains("octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, fade, crop_up)"),
+            "fs_tint must not partially blend octahedral normals by fade"
+        );
+    }
+
+    #[test]
+    fn high_grass_range_and_stem_buffer_capacity_stay_synced() {
+        assert_eq!(MAX_ACTIVE, 262_144);
+        assert_eq!(STEM_BUFFER_BYTES, 262_144 * 36);
+        assert!((64.0..=72.0).contains(&HIGH_GRASS_RANGE_M));
+        assert_eq!(active_range(56.0), HIGH_GRASS_RANGE_M);
+        assert_eq!(active_range(44.0), 44.0);
+        assert_eq!(active_range(0.0), 0.0);
     }
 }

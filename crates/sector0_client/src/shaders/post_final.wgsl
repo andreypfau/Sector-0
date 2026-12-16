@@ -3,7 +3,7 @@ struct PostFinalUniforms {
     camera_world_y_time: vec4<f32>, // x = cam_world_y, y = ground_mist_base_y, z = time_sec, w = day_factor
     camera_offset_pad: vec4<f32>,   // xyz = camera_offset, w = input_is_hdr (1.0 or 0.0)
     sun_screen_dir: vec4<f32>,      // xy = sun_screen_uv, z = energy, w = elevation
-    sun_shape: vec4<f32>,
+    sun_shape: vec4<f32>,           // xy = projected disc radii, z = csm_flag, w = sun_fwd_dot
     feed_horizon: vec4<f32>,        // xy = horizontal fade interval in blocks
     weather_combat: vec4<f32>,      // x = rain, y = combat_haze, z = blast_dust_veil, w = bloom_strength
     status_fx: vec4<f32>,           // x = concussion, y = medical_desat, z = uav_signal, w = scope_dof
@@ -566,13 +566,16 @@ fn apply_flashlight_glare(
 
     let shock_n = clamp(shock, 0.0, 1.5);
     let adapt_n = clamp(adapted, 0.0, 1.5);
-    let veil_drive = clamp(shock_n * 0.82 + adapt_n * 0.34, 0.0, 1.0);
-    let core_drive = clamp(shock_n * 1.05 + adapt_n * 0.58, 0.0, 1.25) * on_screen;
+    let shock_t = clamp(shock_n, 0.0, 1.0);
+    let veil_drive = clamp(shock_n * 0.82 + adapt_n * 0.14, 0.0, 1.0);
+    let core_drive = clamp(shock_n * 1.05 + adapt_n * 0.78, 0.0, 1.25) * on_screen;
 
     // Layer A: Mie veiling glare + midtone contrast compression + shadow lift.
+    // Tightens sharply once shock subsides so dark rooms clear while the emitter stays vivid.
     if (veil_drive > 0.001) {
-        let mie_falloff = mix(1.85, 0.95, clamp(shock_n, 0.0, 1.0));
-        let mie_scatter = 0.24 + 0.76 * exp(-min(r_veil * mie_falloff, 16.0));
+        let mie_falloff = mix(3.40, 0.95, shock_t);
+        let veil_base = mix(0.04, 0.24, shock_t);
+        let mie_scatter = veil_base + (1.0 - veil_base) * exp(-min(r_veil * mie_falloff, 16.0));
         let veil_strength = clamp(veil_drive * mie_scatter * vm_scale, 0.0, 0.92);
         let mid_luma = dot(perc, vec3<f32>(0.2126, 0.7152, 0.0722));
         let compressed = mix(perc, vec3<f32>(mix(mid_luma, 0.78, 0.58)), veil_strength * 0.62);
@@ -583,7 +586,10 @@ fn apply_flashlight_glare(
 
     // Layer B: Dense hot white core + 6-ray starburst + horizontal lens streak + micro R/B chromatic fringe.
     if (core_drive > 0.001) {
-        let burst_energy = (core_hot * 1.10 + core_halo * 0.36 + starburst * 0.62 + lens_streak * 0.24)
+        let r_adapt = r_norm * mix(1.45, 1.0, shock_t);
+        let hot_local = exp(-min(r_adapt * r_adapt * 1.15, 24.0));
+        let halo_local = exp(-min(r_adapt * 0.92, 20.0));
+        let burst_energy = (hot_local * 1.15 + halo_local * 0.34 + starburst * 0.62 + lens_streak * 0.24)
             * core_drive
             * vm_scale;
         perc += core_tint * burst_energy + chroma_fringe * (core_drive * 0.45 * vm_scale);
@@ -1015,11 +1021,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color = mix(color, vec3<f32>(c_r, c_g, c_b) + atmos_add, inside * edge_t * 0.78);
         }
         if (inside > 0.01) {
-            // Subtle coated optical glass micro-contrast & upper-left anti-reflective rim glint.
+            // Subtle multi-coated optical glass micro-contrast tint before eyebox darkening.
             color = mix(color, color * vec3<f32>(0.965, 1.005, 0.995), 0.28 * inside * scope_dof);
-            let ar_dir = max(dot(normalize(lens + vec2<f32>(1e-4)), normalize(vec2<f32>(-0.72, -0.69))), 0.0);
-            let ar_rim = smoothstep(0.82, 0.985, rad) * pow(ar_dir, 2.4) * inside * scope_dof;
-            color += vec3<f32>(0.055, 0.105, 0.115) * ar_rim;
         }
 
         // Outside ocular: smooth peripheral DoF blur & dimming around the live moving scope tube.
@@ -1038,14 +1041,84 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             color = mix(color, sum * 0.125 + atmos_add * 0.85, blur_w * 0.92);
         }
 
-        // Physical baffled tube wall falloff + dynamic sway/recoil eyebox shadow crescent.
-        let recoil_k = u.scope_center.w;
-        let inner_tube = smoothstep(0.80, 1.00, rad) * 0.54;
-        let eye_shift = u.scope.yz * (0.30 + 0.28 * recoil_k);
-        let crescent = smoothstep(0.68 - 0.14 * recoil_k, 0.99, length(lens + eye_shift));
-        let inner_shade = clamp(inner_tube + (0.40 + 0.52 * u.scope.w) * crescent, 0.0, 0.96);
-        let shade = mix(inner_shade, 0.56, outside);
-        color *= 1.0 - shade * scope_dof;
+        // Physical baffled tube wall falloff + true-black dynamic eyebox shadow crescent.
+        // Crushes linear HDR via pow(..., 2.6) so tube edges read true black even against bright daytime sky.
+        let recoil_k = clamp(u.scope_center.w, 0.0, 1.0);
+        let lag_mag = clamp(u.scope.w, 0.0, 1.0);
+        let inner_tube = smoothstep(0.84, 0.985, rad) * 0.92;
+        let eye_shift = u.scope.yz * (0.42 + 0.36 * recoil_k);
+        let crescent = smoothstep(0.76 - 0.18 * recoil_k, 0.94, length(lens + eye_shift));
+        let crescent_w = mix(0.92, 1.0, clamp(lag_mag * 1.15 + recoil_k * 0.65, 0.0, 1.0));
+        let inner_shade = clamp(inner_tube + crescent_w * crescent, 0.0, 1.0);
+        let inner_rem = max(1.0 - inner_shade * scope_dof, 0.0);
+        let inner_trans = select(0.0, pow(inner_rem, 2.6), inner_rem > 1e-5);
+        let outer_trans = 1.0 - 0.56 * scope_dof;
+        color *= mix(inner_trans, outer_trans, outside);
+
+        // AR lens coating Fresnel, optical sun ghosts/veiling glare, and eyepiece rim glint
+        // applied AFTER inner_shade so the black tube shadow never kills glass surface reflections.
+        if (inside > 0.01) {
+            let glass_w = inside * scope_dof;
+            let day_k = smoothstep(0.04, 0.45, u.camera_world_y_time.w);
+            let sun_elev = smoothstep(0.02, 0.22, u.sun_screen_dir.w);
+            let sun_fwd = clamp(u.sun_shape.w, 0.0, 1.0);
+            let clear_sky = 1.0 - smoothstep(0.15, 0.85, u.weather_combat.x) * 0.78;
+            let sun_align = smoothstep(0.55, 0.96, sun_fwd) * sun_elev * clear_sky;
+
+            let sun_delta_raw = (u.sun_screen_dir.xy - sc_center) * size / r_px;
+            let sun_delta_len = length(sun_delta_raw);
+            let sun_dir_2d = select(
+                vec2<f32>(0.0, -1.0),
+                sun_delta_raw / max(sun_delta_len, 1e-4),
+                sun_delta_len > 1e-3,
+            );
+            let lens_dir = lens / max(rad, 1e-4);
+
+            // 1. Dynamic emerald/cyan Fresnel AR coating sheen reacting to eye offset.
+            let ar_p = lens - u.scope.yz * 0.6;
+            let ar_r = clamp(length(ar_p), 0.0, 1.08);
+            let ar_sky = 0.45 + 0.55 * clamp(-ar_p.y * 0.8 + 0.35, 0.0, 1.0);
+            let ar_fresnel = smoothstep(0.28, 1.02, ar_r) * ar_r * ar_r * ar_sky * (0.14 + 0.86 * day_k);
+            let ar_tint = mix(vec3<f32>(0.04, 0.14, 0.12), vec3<f32>(0.06, 0.16, 0.20), clamp(rad, 0.0, 1.0));
+            var ar_add = ar_tint * (ar_fresnel * 0.26);
+
+            // 2. Optical internal lens ghosts along -sun_delta plus gentle sun-facing edge veiling glare.
+            if (sun_align > 0.001) {
+                let sun_lens = sun_dir_2d * min(sun_delta_len, 1.35);
+                let g1_d = lens + sun_lens * 0.42;
+                let g1 = exp(-min(dot(g1_d, g1_d) * 14.0, 20.0));
+                let g2_len = length(lens + sun_lens * 0.78);
+                let g2_ring = (g2_len - 0.14) / 0.048;
+                let g2 = exp(-min(g2_ring * g2_ring, 20.0)) * 0.75
+                    + exp(-min(g2_len * g2_len * 26.0, 20.0)) * 0.30;
+                let g3_d = lens - sun_lens * 0.28;
+                let g3 = exp(-min(dot(g3_d, g3_d) * 48.0, 20.0));
+                let ghosts = vec3<f32>(0.10, 0.28, 0.22) * (g1 * 0.22)
+                    + vec3<f32>(0.34, 0.22, 0.10) * (g2 * 0.18)
+                    + vec3<f32>(0.22, 0.14, 0.30) * (g3 * 0.18);
+
+                let sun_face = max(dot(lens_dir, sun_dir_2d), 0.0);
+                let sun_veil = smoothstep(0.45, 0.99, rad) * sun_face * sun_face * sun_face;
+                let sun_col = mix(vec3<f32>(1.0, 0.68, 0.36), vec3<f32>(1.0, 0.94, 0.82), sun_elev);
+                ar_add += (ghosts + sun_col * (sun_veil * 0.26)) * sun_align;
+            }
+
+            // 3. Crisp thin specular glint along the eyepiece rim facing the sun/zenith.
+            let zenith_dir = normalize(vec2<f32>(-0.28, -0.96));
+            let rim_raw = mix(zenith_dir, sun_dir_2d, smoothstep(0.08, 0.65, sun_fwd) * sun_elev);
+            let rim_len = length(rim_raw);
+            let rim_light_dir = select(zenith_dir, rim_raw / max(rim_len, 1e-4), rim_len > 1e-3);
+            let rim_align = max(dot(lens_dir, rim_light_dir), 0.0);
+            let rim_a2 = rim_align * rim_align;
+            let rim_pow = rim_a2 * rim_a2 * rim_a2 * rim_align;
+            let rim_d = (rad - 0.955) / 0.024;
+            let rim_band = exp(-min(rim_d * rim_d, 20.0));
+            let rim_spec = rim_band * rim_pow * (0.20 + 0.80 * day_k + 0.65 * sun_align);
+            let rim_col = mix(vec3<f32>(0.22, 0.42, 0.44), vec3<f32>(1.0, 0.93, 0.80), sun_align * 0.78);
+            ar_add += rim_col * (rim_spec * 0.18);
+
+            color += ar_add * glass_w;
+        }
     }
 
     // Medical FX: blood-loss desaturation + subtle crimson edge pulse.

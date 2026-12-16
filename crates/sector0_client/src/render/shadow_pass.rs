@@ -791,8 +791,8 @@ fn cascade_radii(view_chunks: u8, count: u32) -> [f32; 3] {
     match count {
         0 => [32.0, 128.0, 0.0],
         1 => [vd_blocks.min(96.0), vd_blocks.min(224.0), 0.0],
-        2 => [vd_blocks.min(48.0), vd_blocks.min(224.0), 0.0],
-        _ => [vd_blocks.min(44.0), vd_blocks.min(160.0), vd_blocks.min(640.0)],
+        2 => [vd_blocks.min(56.0), vd_blocks.min(224.0), 0.0],
+        _ => [vd_blocks.min(64.0), vd_blocks.min(192.0), vd_blocks.min(640.0)],
     }
 }
 
@@ -2786,8 +2786,8 @@ fn raster_shadow_atlas(
     };
     let section = frame_view.camera_section;
     let [r0, r1, r2] = extracted.radii;
-    let near = finite_or(r0, 44.0).clamp(32.0, 128.0);
-    let far = finite_or(r1, 160.0).clamp(near, 256.0);
+    let near = finite_or(r0, 64.0).clamp(32.0, 128.0);
+    let far = finite_or(r1, 192.0).clamp(near, 256.0);
     let macro_r = if sun_cascades >= 3 {
         finite_or(r2, far).clamp(far, 640.0)
     } else {
@@ -3300,11 +3300,13 @@ mod tests {
         assert!(draw_macro_tile(3, 2));
         assert!(!draw_macro_tile(3, 1));
         assert!(!draw_macro_tile(2, 2));
-        assert_eq!(cascade_radii(50, 3), [44., 160., 640.]);
-        assert_eq!(cascade_radii(16, 3), [44., 160., 256.]);
-        assert_eq!(cascade_radii(6, 3), [44., 96., 96.]);
-        assert_eq!(cascade_radii(50, 2), [48., 224., 0.]);
-        assert_eq!(cascade_radii(6, 2), [48., 96., 0.]);
+        assert_eq!(cascade_radii(50, 3), [64., 192., 640.]);
+        assert_eq!(cascade_radii(16, 3), [64., 192., 256.]);
+        assert_eq!(cascade_radii(6, 3), [64., 96., 96.]);
+        assert_eq!(cascade_radii(2, 3), [32., 32., 32.]);
+        assert_eq!(cascade_radii(50, 2), [56., 224., 0.]);
+        assert_eq!(cascade_radii(6, 2), [56., 96., 0.]);
+        assert_eq!(cascade_radii(2, 2), [32., 32., 0.]);
         assert_eq!(cascade_radii(50, 1)[0], 96.);
     }
 

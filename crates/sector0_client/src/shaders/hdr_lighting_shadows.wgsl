@@ -462,7 +462,7 @@ fn eval_contact_shadow(
     let high = (u.light_flags.w & 32u) != 0u;
     let steps = select(10u, 14u, high);
     let max_len = select(0.35, 0.45, high);
-    let dist_fade = 1.0 - smoothstep(select(24.0, 32.0, high), select(38.0, 48.0, high), dist_cam);
+    let dist_fade = 1.0 - smoothstep(select(45.0, 50.0, high), select(65.0, 72.0, high), dist_cam);
     if (dist_fade <= 0.001) {
         return 1.0;
     }

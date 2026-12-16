@@ -20,7 +20,7 @@ struct Blade {
     @location(4) @interpolate(flat) colour: u32,
     @location(5) @interpolate(flat) variation: vec3<f32>,
     @location(6) ray: vec3<f32>,
-    @location(7) @interpolate(flat) geom_normal: vec3<f32>,
+    @location(7) blade_h: f32,
     @location(8) @interpolate(flat) kind: u32,
 }
 
@@ -54,14 +54,6 @@ fn vs_stem(
     let pivot = vec3<f32>(root - scene.origin.xyz);
     let above = clamp(original.y - pivot.y, 0.0, 2.0);
     let swayed = original + stem_offset(root, above, tall);
-    let p0 = unpack(packed.x);
-    let p1 = unpack(packed.y);
-    let p2 = unpack(packed.z);
-    let p3 = unpack(packed.w);
-    let tri0 = cross(p1 - p0, p2 - p0);
-    let tri1 = cross(p1 - p0, p3 - p0);
-    let raw_n = select(tri1, tri0, dot(tri0, tri0) > 0.0);
-    let geom_n = normalize(select(vec3<f32>(0.0, 1.0, 0.0), raw_n, dot(raw_n, raw_n) > 0.0));
     out.pos = scene.clip * vec4<f32>(swayed, 1.0);
     out.uv = vec2<f32>(vec2<u32>(uv, uv >> 10u) & vec2<u32>(1023u)) / 1023.0;
     out.sample_at = original.xz;
@@ -70,7 +62,7 @@ fn vs_stem(
     out.colour = (uv >> 28u) | ((corner >> 30u) << 4u);
     out.variation = patch_colour(style);
     out.ray = swayed - scene.eye_time.xyz;
-    out.geom_normal = geom_n;
+    out.blade_h = clamp(above * select(1.0, 0.5, tall), 0.0, 1.0);
     out.kind = kind;
     return out;
 }
@@ -98,31 +90,40 @@ fn blade_texel(b: Blade) -> vec4<f32> {
     return mix(a, layer(slot, f.y, b.uv, gradient_x, gradient_y), bitcast<f32>(f.z));
 }
 
+fn stem_alpha_cutoff(ray: vec3<f32>, kind: u32) -> f32 {
+    let is_grass = kind >= 3u && kind < WHEAT;
+    let max_r = max(scene.wind.w, 1.0);
+    let far_edge = smoothstep(max_r * 0.72, max_r, length(ray));
+    return select(0.5, mix(0.5, 0.42, far_edge), is_grass);
+}
+
 @fragment
 fn fs_stem(b: Blade) -> GBuffer {
     let px = blade_texel(b);
-    if px.a < 0.5 { discard; }
+    if px.a < stem_alpha_cutoff(b.ray, b.kind) { discard; }
     let fade = foliage_fade(b.ray);
-    var rgb = px.rgb * mix(vec3<f32>(1.0), b.variation, fade);
+    let is_grass = b.kind >= 3u && b.kind < WHEAT;
+    // Blend grass base reflectance and AO gently toward turf over 22..52 m to prevent a dark ring.
+    let turf_blend = smoothstep(22.0, 52.0, length(b.ray)) * select(0.0, 1.0, is_grass);
+    let base_weight = mix(0.60, 0.22, b.blade_h);
+    let base_rgb = mix(px.rgb, max(px.rgb, vec3<f32>(0.68)), turf_blend * base_weight);
+    var rgb = base_rgb * mix(vec3<f32>(1.0), b.variation, fade);
     if b.colour > 0u && b.colour <= textureNumLayers(tints) {
         let size = vec2<i32>(textureDimensions(tints));
         let base = ((scene.origin.xz % size) + size) % size;
         let coord = (b.sample_at + vec2<f32>(base)) / vec2<f32>(size);
         rgb *= textureSampleLevel(tints, biome, coord, b.colour - 1u, 0.0).rgb;
     }
-    let up = vec3<f32>(0.0, 1.0, 0.0);
-    let wheat_n = mix(b.geom_normal, up, fade);
-    let safe_wheat_n = select(up, wheat_n, dot(wheat_n, wheat_n) > 1e-6);
-    let normal = select(up, normalize(safe_wheat_n), b.kind == WHEAT || b.kind == YOUNG);
-    let sss = select(0.70, 0.85, b.kind == LEAF) * fade;
+    let ao = mix(b.light.z, max(b.light.z, 0.94), turf_blend * 0.65);
+    let sss = select(select(0.70, 0.85, b.kind == LEAF) * fade, mix(0.65, 0.70, fade), is_grass);
     var out: GBuffer;
-    out.albedo_ao = vec4<f32>(rgb, b.light.z);
-    out.normal_motion = vec4<f32>(octahedral_encode(normal), 0.0, 0.0);
+    out.albedo_ao = vec4<f32>(rgb, ao);
+    out.normal_motion = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, 0.0);
     out.light = vec4<f32>(sss, b.light.xy, 1.0);
     return out;
 }
 
 @fragment
 fn fs_depth(b: Blade) {
-    if blade_texel(b).a < 0.5 { discard; }
+    if blade_texel(b).a < stem_alpha_cutoff(b.ray, b.kind) { discard; }
 }

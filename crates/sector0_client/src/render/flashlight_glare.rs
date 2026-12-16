@@ -77,6 +77,7 @@ impl Plugin for Sector0FlashlightGlarePlugin {
 #[derive(Default)]
 struct GlareRuntimeTracker {
     peak_exposure_01: f32,
+    smoothed_irradiance: f32,
     pupil_initialized: bool,
 }
 
@@ -201,6 +202,41 @@ pub fn step_pupil_dilation(current: f32, target: f32, dt: f32) -> f32 {
     }
     let tau = if target < current { 0.35 } else { 2.40 };
     approach_exp(current, target, dt, tau).clamp(0.12, 1.0)
+}
+
+/// Smooths active spotlight irradiance into effective eye luminance so dark-adapted pupils
+/// genuinely constrict (`1.0 -> ~0.35`) over `1.2–2.0 s` when staring at a flashlight and
+/// slowly re-dilate once the beam moves away.
+#[inline]
+#[must_use]
+pub fn step_irradiance_pupil_dilation(
+    current_pupil_01: f32,
+    smoothed_irradiance: &mut f32,
+    ambient_luma: f32,
+    total_irradiance: f32,
+    dt: f32,
+) -> f32 {
+    let dt = sanitize_dt(dt);
+    let irr = if total_irradiance.is_finite() && total_irradiance > 0.0 {
+        total_irradiance.min(MAX_TOTAL_IRRADIANCE)
+    } else {
+        0.0
+    };
+    if !smoothed_irradiance.is_finite() || *smoothed_irradiance < 0.0 {
+        *smoothed_irradiance = 0.0;
+    }
+    if dt > 0.0 {
+        let smooth_tau = if irr > *smoothed_irradiance {
+            0.60
+        } else {
+            1.40
+        };
+        *smoothed_irradiance = approach_exp(*smoothed_irradiance, irr, dt, smooth_tau)
+            .clamp(0.0, MAX_TOTAL_IRRADIANCE);
+    }
+    let effective_luma = (clamp01(ambient_luma) + *smoothed_irradiance * 0.55).clamp(0.0, 1.0);
+    let target_dilation = target_pupil_dilation(effective_luma);
+    step_pupil_dilation(current_pupil_01, target_dilation, dt)
 }
 
 /// Evaluates perceptual glare irradiance contributed by one external spotlight at the eye.
@@ -407,20 +443,25 @@ pub fn step_glare_dynamics(
 
     if drive > 0.08 {
         let adapt_tau = if optics == OpticsMode::Nvg {
-            1.15
+            0.68
         } else {
-            1.65
+            0.95
         };
         state.adaptation_01 = approach_exp(state.adaptation_01, 1.0, dt, adapt_tau).clamp(0.0, 1.0);
-        let shock_target = (drive * (1.0 - 0.78 * state.adaptation_01)).clamp(0.0, 1.0);
+        let shock_target = (drive * (1.0 - 0.88 * state.adaptation_01)).clamp(0.0, 1.0);
         let shock_tau = if shock_target > state.shock_blind_01 {
             0.085
         } else {
-            0.85
+            0.38
         };
         state.shock_blind_01 =
             approach_exp(state.shock_blind_01, shock_target, dt, shock_tau).clamp(0.0, 1.0);
-        let adapted_target = (drive * 0.42).clamp(0.0, 0.75);
+        let adapted_target = if optics == OpticsMode::Nvg {
+            (drive * 0.42).clamp(0.0, 0.75)
+        } else {
+            let adapt_mix = 0.32 + (0.18 - 0.32) * state.adaptation_01;
+            (drive * adapt_mix).clamp(0.0, 0.40)
+        };
         state.adapted_glare_01 =
             approach_exp(state.adapted_glare_01, adapted_target, dt, 0.25).clamp(0.0, 0.75);
         state.afterimage_01 = (state.afterimage_01 * (-dt / 0.95).exp()).clamp(0.0, 0.85);
@@ -438,8 +479,8 @@ pub fn step_glare_dynamics(
         state.shock_blind_01 = (state.shock_blind_01 * (-dt / 0.22).exp()).clamp(0.0, 1.0);
         state.adapted_glare_01 = (state.adapted_glare_01 * (-dt / 0.28).exp()).clamp(0.0, 0.75);
         state.afterimage_01 = (state.afterimage_01 * (-dt / 0.95).exp()).clamp(0.0, 0.85);
-        // Slow adaptation decay defeats rapid flashlight-strobe exploits.
-        state.adaptation_01 = (state.adaptation_01 * (-dt / 3.60).exp()).clamp(0.0, 1.0);
+        // Slow dark-room adaptation recovery defeats rapid flashlight-strobe exploits.
+        state.adaptation_01 = (state.adaptation_01 * (-dt / 4.20).exp()).clamp(0.0, 1.0);
 
         if state.shock_blind_01 < 1e-4 {
             state.shock_blind_01 = 0.0;
@@ -618,12 +659,18 @@ fn step_flashlight_glare(
     );
     let (sky_01, block_01) = eye_light.unwrap_or((1.0, 0.0));
     let ambient_luma = compute_ambient_luma(sky_01, block_01, daylight_factor, overcast);
-    let target_dilation = target_pupil_dilation(ambient_luma);
     if eye_light.is_some() && !tracker.pupil_initialized {
-        state.pupil_dilation_01 = target_dilation;
+        tracker.smoothed_irradiance = 0.0;
+        state.pupil_dilation_01 = target_pupil_dilation(ambient_luma);
         tracker.pupil_initialized = true;
     } else {
-        state.pupil_dilation_01 = step_pupil_dilation(state.pupil_dilation_01, target_dilation, dt);
+        state.pupil_dilation_01 = step_irradiance_pupil_dilation(
+            state.pupil_dilation_01,
+            &mut tracker.smoothed_irradiance,
+            ambient_luma,
+            state.total_irradiance,
+            dt,
+        );
     }
 
     // Exclusions: FLIR, UAV feed/tablet, artillery map tablet, enclosed armored cab without glass.
@@ -792,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn dark_room_peak_blind_reaches_0_65_within_0_2s_and_adapts_by_3_5s() {
+    fn dark_room_peak_blind_reaches_0_65_within_0_2s_and_adapts_by_2_5s() {
         let light = test_flashlight([0.0, 1.5, 10.0], [0.0, 0.0, -1.0]);
         let cam_pos = DVec3::new(0.0, 1.5, 0.0);
         let cam_fwd = Vec3::new(0.0, 0.0, 1.0);
@@ -807,9 +854,25 @@ mod tests {
         assert!((state.pupil_dilation_01 - 1.0).abs() < 1e-4);
 
         let mut peak = 0.0_f32;
+        let mut smoothed_irr = 0.0_f32;
         let dt = 1.0 / 60.0;
+        let mut step_frame = |state: &mut FlashlightGlareState, irr_in: f32| {
+            state.pupil_dilation_01 = step_irradiance_pupil_dilation(
+                state.pupil_dilation_01,
+                &mut smoothed_irr,
+                ambient,
+                state.total_irradiance,
+                dt,
+            );
+            step_glare_dynamics(state, &mut peak, irr_in, OpticsMode::None, dt);
+        };
+        let shader_veil = |s: &FlashlightGlareState| {
+            (s.shock_blind_01 * 0.82 + s.adapted_glare_01 * 0.14).clamp(0.0, 1.0)
+        };
+
+        // t = 0.2 s: sharp initial dazzle before eye adaptation completes.
         for _ in 0..12 {
-            step_glare_dynamics(&mut state, &mut peak, irr, OpticsMode::None, dt);
+            step_frame(&mut state, irr);
         }
         assert!(
             state.shock_blind_01 >= 0.65,
@@ -817,20 +880,95 @@ mod tests {
             state.shock_blind_01
         );
 
-        for _ in 0..198 {
-            step_glare_dynamics(&mut state, &mut peak, irr, OpticsMode::None, dt);
+        // t = 0.5 s: still strongly dazzling.
+        for _ in 0..18 {
+            step_frame(&mut state, irr);
         }
+        let veil_0_5s = shader_veil(&state);
         assert!(
-            state.adaptation_01 >= 0.70,
-            "t=3.5s adaptation should be >= 0.70, got {}",
+            state.shock_blind_01 >= 0.55 && veil_0_5s >= 0.45,
+            "t=0.5s should still dazzle strongly: shock={}, veil={veil_0_5s}",
+            state.shock_blind_01
+        );
+
+        // t = 2.5 s: pupil constricts and fullscreen veil subsides dramatically, leaving a tight emitter halo.
+        for _ in 0..120 {
+            step_frame(&mut state, irr);
+        }
+        let veil_2_5s = shader_veil(&state);
+        assert!(
+            state.adaptation_01 >= 0.85,
+            "t=2.5s adaptation should be >= 0.85, got {}",
             state.adaptation_01
         );
         assert!(
-            state.shock_blind_01 < 0.40,
-            "t=3.5s adapted shock should drop below 0.40 so silhouette reads, got {}",
+            state.pupil_dilation_01 < 0.50,
+            "t=2.5s pupil must genuinely constrict under flashlight irradiance, got {}",
+            state.pupil_dilation_01
+        );
+        assert!(
+            state.shock_blind_01 < 0.16,
+            "t=2.5s adapted shock should drop below 0.16, got {}",
             state.shock_blind_01
         );
-        assert!(state.adapted_glare_01 > 0.20);
+        assert!(
+            state.adapted_glare_01 > 0.05 && state.adapted_glare_01 < 0.20,
+            "t=2.5s should keep a crisp emitter halo without whiteout, got {}",
+            state.adapted_glare_01
+        );
+        assert!(
+            veil_2_5s < 0.16 && veil_2_5s < veil_0_5s * 0.30,
+            "t=2.5s veil must drop sharply from t=0.5s: veil_0_5s={veil_0_5s}, veil_2_5s={veil_2_5s}"
+        );
+
+        // Slow dark-room recovery once the flashlight moves away.
+        for _ in 0..60 {
+            step_frame(&mut state, 0.0);
+        }
+        assert!(
+            state.adaptation_01 > 0.65 && state.pupil_dilation_01 < 0.60,
+            "dark recovery at +1.0s must remain slow: adapt={}, pupil={}",
+            state.adaptation_01,
+            state.pupil_dilation_01
+        );
+        for _ in 0..300 {
+            step_frame(&mut state, 0.0);
+        }
+        assert!(
+            state.pupil_dilation_01 > 0.80 && state.adaptation_01 < 0.30,
+            "dark recovery by +6.0s should restore dark-adapted vision: adapt={}, pupil={}",
+            state.adaptation_01,
+            state.pupil_dilation_01
+        );
+
+        // Close-range bright flashlight constricts dark pupil from 1.0 down to ~0.35 within 2.0 s,
+        // and naked-eye adapted_glare_01 never exceeds the 0.40 cap.
+        let mut close_state = FlashlightGlareState {
+            pupil_dilation_01: 1.0,
+            ..Default::default()
+        };
+        let mut close_peak = 0.0_f32;
+        let mut close_smooth = 0.0_f32;
+        for _ in 0..120 {
+            close_state.pupil_dilation_01 = step_irradiance_pupil_dilation(
+                close_state.pupil_dilation_01,
+                &mut close_smooth,
+                0.0,
+                close_state.total_irradiance,
+                dt,
+            );
+            step_glare_dynamics(&mut close_state, &mut close_peak, 1.20, OpticsMode::None, dt);
+            assert!(
+                close_state.adapted_glare_01 <= 0.40 + 1e-5,
+                "naked-eye adapted_glare_01 must stay <= 0.40, got {}",
+                close_state.adapted_glare_01
+            );
+        }
+        assert!(
+            (0.28..=0.42).contains(&close_state.pupil_dilation_01),
+            "2.0s close flashlight pupil should constrict near ~0.35, got {}",
+            close_state.pupil_dilation_01
+        );
     }
 
     #[test]

@@ -296,9 +296,10 @@ fn compute_calibrated_lighting(
     ];
 
     let atm_w = if atm_enable { 1.0 } else { 0.0 };
+    // Strengthen clean daytime altitude aerial haze for distant hill/forest depth cues while keeping night crisp.
     let mist_layers = [
         (0.00042 + 0.0042 * twilight_dusk_01 + 0.0052 * rain) * atm_w,
-        (0.00016 + 0.0016 * rain) * atm_w,
+        (0.00010 + 0.00038 * day_smooth + 0.0016 * rain) * atm_w,
         1.4 + 2.2 * rain + 1.8 * thunder,
         twilight_dusk_01,
     ];
@@ -326,6 +327,25 @@ fn infantry_horizon(chunks: f32) -> [f32; 4] {
     let chunks = clamp_finite(chunks, 2.0, 256.0, 16.0);
     let range = chunks * 16.0;
     [range * 0.78, range * 0.97, 0.0, 0.0]
+}
+
+fn aerial_fog_density(
+    view_distance_chunks: f32,
+    day_factor: f32,
+    rain: f32,
+    snow_veil: f32,
+) -> f32 {
+    // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable;
+    // lift clean daytime aerial perspective (~80-100 m+) without making clear nights foggy.
+    let vd = clamp_finite(view_distance_chunks, 12.0, 128.0, 16.0);
+    let day = clamp_finite(day_factor, 0.0, 1.0, 1.0);
+    let rain = clamp_finite(rain, 0.0, 1.0, 0.0);
+    let snow = clamp_finite(snow_veil, 0.0, 1.0, 0.0);
+    let blizzard_storm = ((snow - 0.42) / 0.58).clamp(0.0, 1.0);
+    let clear_base = lerp(0.00048, 0.00088, day);
+    let base = ((clear_base + 0.0046 * rain) * (14.0 / vd).powf(0.75)).clamp(0.00028, 0.006);
+    let snow_add = snow * (0.0085 + 0.020 * snow) + blizzard_storm * 0.015;
+    (base + snow_add).clamp(0.00028, 0.046)
 }
 
 struct ResolvedAtmosphere {
@@ -381,7 +401,6 @@ fn resolve_atmosphere(env: &ExtractedHdrEnv, sky: Option<&ExtractedSky>) -> Reso
     } else {
         0.0
     };
-    let blizzard_storm = ((snow_veil - 0.42) / 0.58).clamp(0.0, 1.0);
     let fog_rgb = night_horizon_fog(raw_fog_rgb, day_factor, snow_veil);
     let fog_rgb = snow_veil_fog_rgb(fog_rgb, day_factor, snow_veil);
     let sky_horizon_rgb = if snow_veil > 0.001 {
@@ -390,11 +409,7 @@ fn resolve_atmosphere(env: &ExtractedHdrEnv, sky: Option<&ExtractedSky>) -> Reso
         cal.sky_horizon_rgb
     };
     let fog_density = if atm_enable {
-        // Scale atmospheric fog gently with render distance so 50-chunk vistas stay readable.
-        let vd = clamp_finite(env.view_distance_chunks, 12.0, 128.0, 16.0);
-        let base = ((0.00058 + 0.0046 * rain) * (14.0 / vd).powf(0.75)).clamp(0.00028, 0.006);
-        let snow_add = snow_veil * (0.0085 + 0.020 * snow_veil) + blizzard_storm * 0.015;
-        (base + snow_add).clamp(0.00028, 0.046)
+        aerial_fog_density(env.view_distance_chunks, day_factor, rain, snow_veil)
     } else {
         0.0
     };
@@ -1358,6 +1373,7 @@ mod tests {
         );
         for (name, src) in [
             ("hdr_lighting.wgsl", hdr_src.as_str()),
+            ("gtao.wgsl", include_str!("../shaders/gtao.wgsl")),
             ("viewmodel.wgsl", vm_src),
             ("geo_gbuffer.wgsl", include_str!("../shaders/geo_gbuffer.wgsl")),
             ("post_final+camera_feed.wgsl", post_src.as_str()),
@@ -1581,5 +1597,39 @@ mod tests {
         let flir_fog = compute_surface_fog(Some(&env), None);
         assert_eq!(flir_fog.fog_color_density[3], 0.0);
         assert_eq!(flir_fog.fog_rim_mist[1], 0.0);
+    }
+
+    #[test]
+    fn daytime_aerial_perspective_adds_depth_cues_while_keeping_night_crisp_and_dark() {
+        let noon = compute_calibrated_lighting(0.0, 1.0, true, 0.0, 0.0, 0.0, true);
+        let night =
+            compute_calibrated_lighting(std::f32::consts::PI, 0.24, true, 0.0, 0.0, 0.0, true);
+
+        // Daytime altitude haze is meaningfully stronger than clear night, yet clean and bounded.
+        assert!(
+            noon.mist_layers[1] > night.mist_layers[1] * 3.0,
+            "noon altitude haze ({}) must exceed clear night ({})",
+            noon.mist_layers[1],
+            night.mist_layers[1]
+        );
+        assert!(noon.mist_layers[1] < 0.001, "daytime haze must stay clean");
+        assert!(night.mist_layers[1] <= 0.00012, "night haze must stay minimal");
+
+        let day_d16 = aerial_fog_density(16.0, noon.day_factor, 0.0, 0.0);
+        let night_d16 = aerial_fog_density(16.0, night.day_factor, 0.0, 0.0);
+        let day_d50 = aerial_fog_density(50.0, noon.day_factor, 0.0, 0.0);
+        assert!(day_d16 > night_d16 * 1.5);
+        assert!(day_d16 > day_d50 && day_d50 >= 0.00028);
+        assert!(night_d16 < 0.0005);
+
+        // At 100 m on a clear day, aerial perspective begins gently (~5..16%) without washing out foreground.
+        let opt_100m = (100.0_f32 - 28.0) * day_d16 + (100.0 - 24.0) * noon.mist_layers[1];
+        let fog_100m = 1.0 - (-opt_100m).exp();
+        assert!(
+            (0.05..0.16).contains(&fog_100m),
+            "100 m clear-day aerial perspective out of target band: {fog_100m}"
+        );
+        // Non-finite inputs remain finite and bounded.
+        assert!(aerial_fog_density(f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY).is_finite());
     }
 }

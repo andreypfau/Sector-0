@@ -46,13 +46,17 @@ fn fs_tint(@builtin(position) pos: vec4<f32>) -> TintOut {
     let kind = cell & 7u;
     if kind == 0u || (kind == TURF && fract(inside.y) < 0.80) { discard; }
     let tint = patch_colour(cell);
-    // Vertical crop and grass planes transmit sunlight from both sides; orient their
-    // G-buffer normal upward so side-lit fields stay golden and match swaying detail tips.
+    // Vertical crop and grass planes transmit sunlight from both sides; write a clean
+    // upward +Y G-buffer normal (binary 0/1 alpha — never linearly blend octahedral
+    // coordinates, which tilts blades sideways and causes dark speckle).
     let crop_up = kind >= 3u;
-    let sss = select(0.0, select(0.70, 0.85, kind == LEAF), kind == LEAF || kind >= 3u) * fade;
+    let is_grass = crop_up && kind < WHEAT;
+    let turf_lift = select(1.0, 1.0 + 0.10 * smoothstep(22.0, 52.0, dist), is_grass);
+    let crop_sss = select(0.70 * select(0.0, fade, crop_up), mix(0.65, 0.70, fade), is_grass);
+    let sss = select(crop_sss, 0.85 * fade, kind == LEAF);
     var out: TintOut;
-    out.albedo = vec4<f32>((tint - 1.0) * fade + 0.5, 0.5);
-    out.normal = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, fade, crop_up));
+    out.albedo = vec4<f32>((tint * turf_lift - 1.0) * fade + 0.5, 0.5);
+    out.normal = vec4<f32>(octahedral_encode(vec3<f32>(0.0, 1.0, 0.0)), 0.0, select(0.0, 1.0, crop_up));
     out.sss = vec4<f32>(sss, 0.0, 0.0, 0.0);
     return out;
 }

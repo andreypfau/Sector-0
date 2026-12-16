@@ -19,7 +19,21 @@ const WORDS: usize = 12;
 const QUAD_BYTES: u64 = (WORDS * size_of::<u32>()) as u64;
 const MARK: u32 = 0x3fff_ffff;
 const MAX_TRACKED: usize = 524_288;
-const MAX_ACTIVE: usize = 131_072;
+pub(super) const MAX_ACTIVE: usize = 262_144;
+pub(super) const HIGH_GRASS_RANGE_M: f32 = 68.0;
+#[cfg(test)]
+pub(super) const STEM_BUFFER_BYTES: u64 = (MAX_ACTIVE * size_of::<Stem>()) as u64;
+
+// High preset passes 56 m from foliage.rs; widen so 3D stems span the grass-to-turf blend band.
+pub(super) fn active_range(range: f32) -> f32 {
+    if !range.is_finite() || range <= 0.0 {
+        0.0
+    } else if range >= 56.0 {
+        range.max(HIGH_GRASS_RANGE_M)
+    } else {
+        range
+    }
+}
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
@@ -370,15 +384,16 @@ pub(super) fn extract(
         .map_or(cache.center * 16 + IVec3::splat(8), |o| {
             o.section * 16 + o.offset.floor().as_ivec3()
         });
+    let range = active_range(data.range);
     let moving = data.wind > 0.
-        && data.range > 0.
+        && range > 0.
         && data.mask.len() > HEADER
         && gpu.is_some_and(|g| g.can_animate())
         && terrain.is_some_and(|t| t.path().is_full());
-    stream.select(moving.then_some(eye_block), data.range, &queue);
+    stream.select(moving.then_some(eye_block), range, &queue);
 }
 
-fn source() -> String {
+pub(super) fn source() -> String {
     [
         mcrs_minecraft_render::GBUFFER_ENCODE_WGSL,
         "\n",
@@ -417,6 +432,7 @@ mod tests {
         );
         assert!(src.contains("textureSampleGrad") && src.contains("wind_at("));
         assert!(src.contains("arrayLength(&vertices)") && src.contains("textureDimensions(tints)"));
+        assert!(src.contains("smoothstep(22.0, 52.0") && src.contains("stem_alpha_cutoff("));
     }
 
     #[test]
@@ -734,5 +750,25 @@ mod tests {
         let neg_eye = IVec3::new(-8, -8, -8);
         assert!(in_near(IVec3::new(-4, -1, -1), neg_eye, 44.0));
         assert!(!in_near(IVec3::new(-4, -1, -4), neg_eye, 44.0));
+    }
+
+    #[test]
+    fn high_preset_range_and_active_capacity_cover_dense_grass_without_cutoff() {
+        assert_eq!(MAX_ACTIVE, 262_144);
+        assert!(MAX_TRACKED >= MAX_ACTIVE);
+        assert_eq!(STEM_BUFFER_BYTES, (MAX_ACTIVE * size_of::<Stem>()) as u64);
+        assert!((64.0..=72.0).contains(&HIGH_GRASS_RANGE_M));
+        assert_eq!(active_range(0.0), 0.0);
+        assert_eq!(active_range(-8.0), 0.0);
+        assert_eq!(active_range(f32::NAN), 0.0);
+        assert_eq!(active_range(44.0), 44.0);
+        assert_eq!(active_range(56.0), HIGH_GRASS_RANGE_M);
+        assert_eq!(active_range(72.0), 72.0);
+        let eye = IVec3::new(8, 64, 8);
+        assert!(in_near(IVec3::new(4, 4, 0), eye, HIGH_GRASS_RANGE_M));
+        assert!(in_near(IVec3::new(3, 4, 3), eye, HIGH_GRASS_RANGE_M));
+        assert!(in_near(IVec3::new(4, 4, 2), eye, HIGH_GRASS_RANGE_M));
+        assert!(!in_near(IVec3::new(4, 4, 3), eye, HIGH_GRASS_RANGE_M));
+        assert!(!in_near(IVec3::new(5, 4, 0), eye, HIGH_GRASS_RANGE_M));
     }
 }

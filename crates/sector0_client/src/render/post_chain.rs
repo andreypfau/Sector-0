@@ -248,6 +248,77 @@ fn scene_grade_uniforms(
     )
 }
 
+/// Computes `(sun_screen_dir, sun_shape)` for `PostFinalUniforms`.
+/// Always populates daytime solar screen UV, elevation (`sun_screen_dir[3]`), and forward
+/// alignment (`sun_shape[3]`) regardless of `enable_godrays` so optical scope reflections and
+/// sun glare track the live sun on every preset, while gating godray `energy` (`sun_screen_dir[2]`)
+/// strictly on `enable_godrays && use_hdr_pipeline && has_atlas`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub(crate) fn compute_sun_screen_uniforms(
+    clip_from_rel: Mat4,
+    cam_fwd: Vec3,
+    sun_dir: Vec3,
+    strategic_map: bool,
+    enable_godrays: bool,
+    use_hdr_pipeline: bool,
+    has_atlas: bool,
+    high_preset: bool,
+    rain_level: f32,
+    wetness: f32,
+) -> ([f32; 4], [f32; 4]) {
+    if strategic_map
+        || !sun_dir.is_finite()
+        || sun_dir.length_squared() <= 0.25
+        || sun_dir.y <= 0.0
+    {
+        return ([0.0; 4], [0.0; 4]);
+    }
+    let sun_clip = clip_from_rel * sun_dir.extend(0.0);
+    let sun_fwd_dot = if cam_fwd.is_finite() {
+        cam_fwd.dot(sun_dir)
+    } else {
+        0.0
+    };
+    let fwd_clamped = if sun_fwd_dot.is_finite() {
+        sun_fwd_dot.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !sun_clip.is_finite() || sun_clip.w <= 0.02 || sun_fwd_dot <= 0.08 {
+        return ([0.5, 0.0, 0.0, sun_dir.y], [0.0, 0.0, 0.0, fwd_clamped]);
+    }
+    let ndc = sun_clip.truncate() / sun_clip.w;
+    if !ndc.is_finite() {
+        return ([0.5, 0.0, 0.0, sun_dir.y], [0.0, 0.0, 0.0, fwd_clamped]);
+    }
+    let uv = [
+        (ndc.x * 0.5 + 0.5).clamp(-0.85, 1.85),
+        (0.5 - ndc.y * 0.5).clamp(-0.85, 1.85),
+    ];
+    let godrays_active = enable_godrays && use_hdr_pipeline && has_atlas;
+    let energy = if godrays_active {
+        shafts::strength(uv, sun_fwd_dot, sun_dir.y, rain_level, wetness)
+    } else {
+        0.0
+    };
+    let sun_screen_dir = [uv[0], uv[1], energy, sun_dir.y];
+    let sun_shape = if godrays_active {
+        let scale = 0.0375 / sun_clip.w.max(0.12);
+        // Clamp sun disc sampling footprint in UV so narrow magnified scope FOVs (8..11 deg)
+        // stay strictly inside the clear ocular aperture instead of hitting the dark 3D bezel.
+        [
+            (clip_from_rel.row(0).truncate().length() * scale).min(0.12),
+            (clip_from_rel.row(1).truncate().length() * scale).min(0.12),
+            if high_preset { 1.0 } else { 0.0 },
+            fwd_clamped,
+        ]
+    } else {
+        [0.0, 0.0, 0.0, fwd_clamped]
+    };
+    (sun_screen_dir, sun_shape)
+}
+
 /// Projects a world-space shockwave ring into screen UV with angular distance scaling and falloff.
 #[must_use]
 pub(crate) fn project_shock_ring(
@@ -1452,44 +1523,18 @@ pub(super) fn run_post_chain(
     let cam_fwd = (center_pt - cam_off).normalize_or(Vec3::NEG_Z);
     let cam_right = (unproj(0.5, 0.0) - center_pt).normalize_or(Vec3::X);
 
-    let sun_clip = clip_from_rel * sun_dir.extend(0.);
-    let sun_fwd_dot = cam_fwd.dot(sun_dir);
-    let mut sun_screen_dir = [0.; 4];
-    let mut sun_shape = [0.; 4];
-    if plan.enable_godrays
-        && plan.use_hdr_pipeline
-        && !strategic_map
-        && sun_clip.w > 0.02
-        && sun_fwd_dot > 0.08
-        && atlas.is_some()
-    {
-        let ndc = sun_clip.truncate() / sun_clip.w;
-        let uv = [
-            (ndc.x * 0.5 + 0.5).clamp(-0.85, 1.85),
-            (0.5 - ndc.y * 0.5).clamp(-0.85, 1.85),
-        ];
-        let energy = shafts::strength(
-            uv,
-            sun_fwd_dot,
-            sun_dir.y,
-            extracted.atm.rain_level,
-            extracted.atm.wetness,
-        );
-        sun_screen_dir = [uv[0], uv[1], energy, sun_dir.y];
-        let scale = 0.0375 / sun_clip.w.max(0.12);
-        // Clamp sun disc sampling footprint in UV so narrow magnified scope FOVs (8..11 deg)
-        // stay strictly inside the clear ocular aperture instead of hitting the dark 3D bezel.
-        sun_shape = [
-            (clip_from_rel.row(0).truncate().length() * scale).min(0.12),
-            (clip_from_rel.row(1).truncate().length() * scale).min(0.12),
-            if extracted.config.preset == Sector0ShaderPreset::High {
-                1.
-            } else {
-                0.
-            },
-            sun_fwd_dot.clamp(0.0, 1.0),
-        ];
-    }
+    let (sun_screen_dir, sun_shape) = compute_sun_screen_uniforms(
+        clip_from_rel,
+        cam_fwd,
+        sun_dir,
+        strategic_map,
+        plan.enable_godrays,
+        plan.use_hdr_pipeline,
+        atlas.is_some(),
+        extracted.config.preset == Sector0ShaderPreset::High,
+        extracted.atm.rain_level,
+        extracted.atm.wetness,
+    );
 
     let mut shock_rings = [[0.0_f32; 4]; 4];
     for (slot, ring) in shock_rings
@@ -2209,5 +2254,76 @@ mod tests {
             );
             assert!(pa[i].iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn sun_screen_dir_populates_during_daytime_even_when_godrays_disabled() {
+        let proj = Mat4::perspective_infinite_reverse_rh(70.0_f32.to_radians(), 16.0 / 9.0, 0.05);
+        let cam_fwd = Vec3::NEG_Z;
+        let day_sun = Vec3::new(0.15, 0.35, -0.924_662_1).normalize();
+
+        // Daytime with enable_godrays == false: UV, elevation, and forward dot are populated, energy stays 0.
+        let (dir_no_rays, shape_no_rays) = compute_sun_screen_uniforms(
+            proj, cam_fwd, day_sun, false, false, true, true, true, 0.0, 0.0,
+        );
+        assert!(
+            dir_no_rays[0] > 0.5 && dir_no_rays[0] < 0.9 && dir_no_rays[1] > 0.0 && dir_no_rays[1] < 0.5,
+            "expected upper-right screen UV for daytime sun, got {dir_no_rays:?}"
+        );
+        assert_eq!(dir_no_rays[2], 0.0, "godray energy must stay 0 when godrays are disabled");
+        assert!((dir_no_rays[3] - day_sun.y).abs() < 1e-5);
+        assert!((shape_no_rays[3] - cam_fwd.dot(day_sun)).abs() < 1e-5);
+        assert!(shape_no_rays[3] > 0.55);
+
+        // Daytime with enable_godrays == true: identical UV/elevation/fwd dot plus positive godray energy.
+        let (dir_rays, shape_rays) = compute_sun_screen_uniforms(
+            proj, cam_fwd, day_sun, false, true, true, true, true, 0.0, 0.0,
+        );
+        assert!((dir_rays[0] - dir_no_rays[0]).abs() < 1e-6);
+        assert!((dir_rays[1] - dir_no_rays[1]).abs() < 1e-6);
+        assert!(dir_rays[2] > 0.05, "godray energy should be active when enabled: {dir_rays:?}");
+        assert!(shape_rays[0] > 0.0 && shape_rays[2] > 0.5);
+        assert!((shape_rays[3] - shape_no_rays[3]).abs() < 1e-6);
+
+        // Daytime sun behind camera keeps elevation with zenith UV and zero godray energy / forward dot.
+        let behind_sun = Vec3::new(0.0, 0.45, 0.893).normalize();
+        let (dir_behind, shape_behind) = compute_sun_screen_uniforms(
+            proj, cam_fwd, behind_sun, false, false, true, false, false, 0.0, 0.0,
+        );
+        assert_eq!(dir_behind[2], 0.0);
+        assert!((dir_behind[3] - behind_sun.y).abs() < 1e-5);
+        assert_eq!(shape_behind[3], 0.0);
+
+        // Nighttime and strategic map keep uniforms strictly zeroed.
+        let night_sun = Vec3::new(0.0, -0.35, -0.936).normalize();
+        assert_eq!(
+            compute_sun_screen_uniforms(proj, cam_fwd, night_sun, false, true, true, true, true, 0.0, 0.0),
+            ([0.0; 4], [0.0; 4])
+        );
+        assert_eq!(
+            compute_sun_screen_uniforms(proj, cam_fwd, day_sun, true, true, true, true, true, 0.0, 0.0),
+            ([0.0; 4], [0.0; 4])
+        );
+    }
+
+    #[test]
+    fn post_final_wgsl_validates_with_naga() {
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let src = concat!(
+            include_str!("../shaders/post_final.wgsl"),
+            "\n",
+            include_str!("../shaders/camera_feed.wgsl")
+        );
+        let module = wgpu::naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("post_final.wgsl parse failed:\n{}", e.emit_to_string(src)));
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "post_final.wgsl validation failed:\n{}",
+                    e.emit_to_string(src)
+                )
+            });
     }
 }

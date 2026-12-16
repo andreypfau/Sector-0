@@ -1,6 +1,142 @@
 // Surface material passes concatenated into hdr_lighting.wgsl:
 // Multi-bounce Jimenez colored GTAO, foliage subsurface scattering,
-// floating-origin-safe macro surface variation, and rain puddles with ripples.
+// solid-terrain micro-bump/cavity/bevel & saturation roll-off,
+// floating-origin-safe macro surface variation + distant micro-turf, and rain puddles with ripples.
+
+struct TerrainMicroSurface {
+    n_shade: vec3<f32>,
+    cavity: f32,
+    rough_delta: f32,
+};
+
+fn rolloff_saturated_terrain_albedo(srgb: vec3<f32>) -> vec3<f32> {
+    let c = max(srgb, vec3<f32>(0.0));
+    let c_max = max(max(c.r, c.g), c.b);
+    let c_min = min(min(c.r, c.g), c.b);
+    let sat_raw = (c_max - c_min) / max(c_max, 1e-4);
+    let pull = smoothstep(0.55, 0.92, sat_raw) * 0.20;
+    let luma = dot(c, vec3<f32>(0.299, 0.587, 0.114));
+    return mix(c, vec3<f32>(luma), pull);
+}
+
+fn eval_micro_tap_luma(
+    npx: vec2<i32>,
+    rev_depth: f32,
+    inv_depth: f32,
+    n_geom: vec3<f32>,
+    center_luma: f32,
+) -> f32 {
+    let nb_depth = textureLoad(depth_tex, npx, 0);
+    if (nb_depth <= 0.000001) {
+        return center_luma;
+    }
+    let depth_diff = abs(nb_depth - rev_depth) * inv_depth;
+    if (depth_diff >= 0.022) {
+        return center_luma;
+    }
+    let nb_light = textureLoad(light_tex, npx, 0);
+    if (nb_light.a <= 0.5 || nb_light.r > 0.05) {
+        return center_luma;
+    }
+    let n_nb = octahedral_decode(textureLoad(normal_motion_tex, npx, 0).xy);
+    if (dot(n_nb, n_geom) <= 0.95) {
+        return center_luma;
+    }
+    let nb_rgb = textureLoad(albedo_ao_tex, npx, 0).rgb;
+    return dot(nb_rgb, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn eval_terrain_micro_surface(
+    px: vec2<i32>,
+    dims: vec2<i32>,
+    rev_depth: f32,
+    world_pos: vec3<f32>,
+    wp_dx: vec3<f32>,
+    wp_dy: vec3<f32>,
+    n_geom: vec3<f32>,
+    center_luma: f32,
+    dist_cam: f32,
+    enabled: bool,
+) -> TerrainMicroSurface {
+    var out: TerrainMicroSurface;
+    out.n_shade = n_geom;
+    out.cavity = 1.0;
+    out.rough_delta = 0.0;
+    if (!enabled || dist_cam >= 35.0) {
+        return out;
+    }
+
+    let micro_fade = 1.0 - smoothstep(10.0, 35.0, dist_cam);
+    if (micro_fade <= 0.001) {
+        return out;
+    }
+
+    let max_px = max(dims - vec2<i32>(1), vec2<i32>(0));
+    let inv_depth = 1.0 / max(rev_depth, 1e-5);
+    let l_l = eval_micro_tap_luma(clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), max_px), rev_depth, inv_depth, n_geom, center_luma);
+    let l_r = eval_micro_tap_luma(clamp(px + vec2<i32>(1, 0), vec2<i32>(0), max_px), rev_depth, inv_depth, n_geom, center_luma);
+    let l_u = eval_micro_tap_luma(clamp(px + vec2<i32>(0, -1), vec2<i32>(0), max_px), rev_depth, inv_depth, n_geom, center_luma);
+    let l_d = eval_micro_tap_luma(clamp(px + vec2<i32>(0, 1), vec2<i32>(0), max_px), rev_depth, inv_depth, n_geom, center_luma);
+
+    // Tangent basis from uniform-flow screen-space world_pos derivatives, gated to coplanar quads.
+    let wp_dx_len = length(wp_dx);
+    let wp_dy_len = length(wp_dy);
+    let proj_x = wp_dx - n_geom * dot(wp_dx, n_geom);
+    let proj_y = wp_dy - n_geom * dot(wp_dy, n_geom);
+    let proj_x_len = length(proj_x);
+    let proj_y_len = length(proj_y);
+    let t_x = select(vec3<f32>(0.0), proj_x / max(proj_x_len, 1e-6), proj_x_len > 1e-6);
+    let t_y = select(vec3<f32>(0.0), proj_y / max(proj_y_len, 1e-6), proj_y_len > 1e-6);
+    let dx_coplanar = select(
+        0.0,
+        1.0 - smoothstep(0.35, 0.70, abs(dot(wp_dx, n_geom)) / max(wp_dx_len, 1e-6)),
+        wp_dx_len > 1e-6,
+    );
+    let dy_coplanar = select(
+        0.0,
+        1.0 - smoothstep(0.35, 0.70, abs(dot(wp_dy, n_geom)) / max(wp_dy_len, 1e-6)),
+        wp_dy_len > 1e-6,
+    );
+
+    let dl_x = l_r - l_l;
+    let dl_y = l_d - l_u;
+    let grad_x = clamp(dl_x * 2.2, -1.0, 1.0) * dx_coplanar;
+    let grad_y = clamp(dl_y * 2.2, -1.0, 1.0) * dy_coplanar;
+    let bump_off = -(t_x * grad_x + t_y * grad_y) * (0.24 * micro_fade);
+
+    // Local groove/crevice cavity AO from the 4 depth/normal-gated luminance taps.
+    let avg4 = 0.25 * (l_l + l_r + l_u + l_d);
+    let raw_cavity = clamp((center_luma - avg4) * 1.65 + 1.0, 0.72, 1.08);
+    var cavity = mix(1.0, raw_cavity, micro_fade);
+
+    // Micro-roughness variation from local luminance gradient magnitude.
+    let grad_mag = length(vec2<f32>(dl_x * dx_coplanar, dl_y * dy_coplanar));
+    out.rough_delta = (clamp(grad_mag * 3.0, 0.0, 1.0) - 0.25) * 0.14 * micro_fade;
+
+    // Delicate voxel-edge bevel within 0.035 m of block edges, fading cleanly out by 18 m.
+    var bevel_off = vec3<f32>(0.0);
+    if (dist_cam < 18.0) {
+        let px_footprint = max(wp_dx_len, wp_dy_len);
+        let bevel_fade = (1.0 - smoothstep(6.0, 18.0, dist_cam))
+            * (1.0 - smoothstep(0.014, 0.034, px_footprint));
+        if (bevel_fade > 0.001) {
+            let f_pos = fract(world_pos);
+            let lo_edge = vec3<f32>(1.0) - smoothstep(vec3<f32>(0.0), vec3<f32>(0.035), f_pos);
+            let hi_edge = smoothstep(vec3<f32>(0.965), vec3<f32>(1.0), f_pos);
+            let axis_mask = clamp(vec3<f32>(1.0) - abs(n_geom) * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
+            let bevel_dir = (hi_edge - lo_edge) * axis_mask;
+            bevel_off = bevel_dir * (0.10 * bevel_fade);
+            let edge_w = clamp(max(max(abs(bevel_dir.x), abs(bevel_dir.y)), abs(bevel_dir.z)), 0.0, 1.0) * bevel_fade;
+            cavity = cavity * (1.0 - 0.04 * edge_w);
+        }
+    }
+
+    let n_pert = n_geom + bump_off + bevel_off;
+    let n_pert_len = length(n_pert);
+    out.n_shade = select(n_geom, n_pert / max(n_pert_len, 1e-5), n_pert_len > 1e-5);
+    out.cavity = clamp(cavity, 0.68, 1.08);
+    return out;
+}
 
 fn surf_hash2(cell: vec2<i32>) -> f32 {
     let v = bitcast<vec2<u32>>(cell);
@@ -64,25 +200,70 @@ fn eval_foliage_sss(
         * day_factor;
 }
 
-fn eval_macro_variation(world_pos: vec3<f32>, n: vec3<f32>, is_terrain: bool) -> vec2<f32> {
+fn surf_green_turf_mask(albedo: vec3<f32>) -> f32 {
+    let g_diff = max(albedo.g - max(albedo.r, albedo.b), 0.0);
+    return clamp(max(g_diff * 4.5, (g_diff / max(albedo.g, 0.08)) * 3.2), 0.0, 1.0);
+}
+
+fn eval_macro_variation(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    base_albedo: vec3<f32>,
+    is_terrain: bool,
+    is_foliage: bool,
+) -> vec2<f32> {
     let strength = clamp(u.grade_surface.y, 0.0, 1.0);
     if (!is_terrain || strength <= 0.001) {
         return vec2<f32>(1.0, 0.0);
     }
     let to_cam = u.camera_offset_time.xyz - world_pos;
     let dist_cam = length(to_cam);
-    let dist_fade = 1.0 - smoothstep(95.0, 220.0, dist_cam);
+    let dist_fade = 1.0 - smoothstep(380.0, 560.0, dist_cam);
     if (dist_fade <= 0.001) {
         return vec2<f32>(1.0, 0.0);
     }
     let view_dir = to_cam / max(dist_cam, 1e-4);
-    let grazing_fade = mix(0.45, 1.0, smoothstep(0.05, 0.45, abs(dot(n, view_dir))));
+    let ndotv_abs = abs(dot(n, view_dir));
+    let grazing_fade = mix(0.50, 1.0, smoothstep(0.05, 0.45, ndotv_abs));
     let world_y = u.fog_params.x + (world_pos.y - u.camera_offset_time.y);
     let wall_shift = vec2<f32>(world_y * 0.43, -world_y * 0.29) * (1.0 - abs(n.y));
     let world_xz = u.world_origin_sun.xy + world_pos.xz + wall_shift;
-    let n_raw = macro_noise(world_xz * 0.065) * 0.65 + macro_noise(world_xz * 0.19) * 0.35;
-    let n_val = (n_raw - 0.5) * strength * dist_fade * grazing_fade;
-    return vec2<f32>(1.0 + n_val * 0.13, n_val * 0.18);
+
+    // Multi-octave macro landscape variation extending smoothly beyond 450 m without far shimmer.
+    let near_oct_w = 1.0 - smoothstep(110.0, 260.0, dist_cam);
+    let far_oct_w = smoothstep(50.0, 180.0, dist_cam);
+    let o_far = (macro_noise(world_xz * 0.024 + vec2<f32>(7.1, 13.7)) - 0.5) * (0.48 * far_oct_w);
+    let o_mid = (macro_noise(world_xz * 0.065) - 0.5) * 0.65;
+    let o_near = (macro_noise(world_xz * 0.19) - 0.5) * (0.35 * near_oct_w);
+    let n_val = (o_far + o_mid + o_near) * strength * dist_fade * grazing_fade;
+
+    // Procedural fine-scale micro-turf / blade-clump texture on distant top-facing green turf
+    // beyond the 3D grass radius (fading in across 22..45 m and attenuating past 200 m).
+    var turf_albedo = 0.0;
+    var turf_rough = 0.0;
+    if (!is_foliage && dist_cam > 22.0 && n.y > 0.72) {
+        let turf_in = smoothstep(22.0, 45.0, dist_cam);
+        let top_mask = smoothstep(0.72, 0.94, n.y);
+        let green_dom = surf_green_turf_mask(base_albedo);
+        let turf_mask = turf_in * top_mask * green_dom * strength;
+        if (turf_mask > 0.001) {
+            let f_oct = (macro_noise(world_xz * 2.15 + vec2<f32>(11.3, 5.7)) - 0.5)
+                * (1.0 - smoothstep(85.0, 155.0, dist_cam))
+                * smoothstep(0.05, 0.26, ndotv_abs);
+            let m_oct = (macro_noise(world_xz * 0.72 + vec2<f32>(23.1, 17.9)) - 0.5)
+                * (1.0 - smoothstep(180.0, 310.0, dist_cam))
+                * mix(0.35, 1.0, smoothstep(0.03, 0.22, ndotv_abs));
+            let c_oct = (macro_noise(world_xz * 0.28 + vec2<f32>(3.7, 31.4)) - 0.5)
+                * (1.0 - smoothstep(260.0, 440.0, dist_cam));
+            let turf_val = (f_oct * 0.50 + m_oct * 0.38 + c_oct * 0.24) * turf_mask;
+            turf_albedo = turf_val * 0.24;
+            turf_rough = turf_val * 0.16 + 0.06 * turf_mask * (1.0 - smoothstep(200.0, 380.0, dist_cam));
+        }
+    }
+
+    let albedo_mul = clamp(1.0 + n_val * 0.15 + turf_albedo, 0.76, 1.24);
+    let rough_var = n_val * 0.18 + turf_rough;
+    return vec2<f32>(albedo_mul, rough_var);
 }
 
 fn surf_ripple_grad(p_xz: vec2<f32>, t: f32, seed_off: vec2<i32>) -> vec2<f32> {
@@ -149,8 +330,7 @@ fn eval_rain_puddles(
 
     // Detect organic grass/turf in linear albedo (including darker grass texels) so wet grass stays
     // naturally damp instead of flooding with mirror sheets, while stone/asphalt stays 0.0.
-    let g_diff = max(albedo.g - max(albedo.r, albedo.b), 0.0);
-    let green_dom = clamp(max(g_diff * 4.5, (g_diff / max(albedo.g, 0.08)) * 3.2), 0.0, 1.0);
+    let green_dom = surf_green_turf_mask(albedo);
     let hdr_damp = hdr_in * (1.0 - 0.16 * wetness * green_dom * env_fade);
 
     let world_xz = u.world_origin_sun.xy + world_pos.xz;
