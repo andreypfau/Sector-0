@@ -182,6 +182,8 @@ pub struct InfantryControlState {
     pub dry_fire_latched: bool,
     pub stow_remaining_s: f32,
     pub customize_open: bool,
+    pub customize_blend_01: f32,
+    pub customize_slot: u8,
     pub recoil: RecoilSolverState,
     pub applied_recoil_pitch_deg: f32,
     pub applied_recoil_yaw_deg: f32,
@@ -260,6 +262,8 @@ pub struct InfantryControlState {
     pub grenade_cook_elapsed_s: f32,
     pub grenade_throw_anim_s: f32,
     pub last_weapon_id: String,
+    pub last_weapon_slot: Option<u8>,
+    pub dive_fire_lockout_s: f32,
     pub last_reload_state: u8,
     /// Decaying residual reload cant envelope when a reload is interrupted mid-clip (prevents 1-frame jump).
     pub reload_exit_dip_01: f32,
@@ -301,6 +305,8 @@ impl Default for InfantryControlState {
             dry_fire_latched: false,
             stow_remaining_s: 0.0,
             customize_open: false,
+            customize_blend_01: 0.0,
+            customize_slot: 0,
             recoil: RecoilSolverState::default(),
             applied_recoil_pitch_deg: 0.0,
             applied_recoil_yaw_deg: 0.0,
@@ -375,6 +381,8 @@ impl Default for InfantryControlState {
             grenade_cook_elapsed_s: 0.0,
             grenade_throw_anim_s: 0.0,
             last_weapon_id: String::new(),
+            last_weapon_slot: None,
+            dive_fire_lockout_s: 0.0,
             last_reload_state: 0,
             reload_exit_dip_01: 0.0,
             reload_cam_rot_deg: Vec3::ZERO,
@@ -699,13 +707,14 @@ pub fn compute_viewmodel_pose(
         .weapon_def(weapon_id)
         .map(|w| w.weapon_class)
         .unwrap_or(WeaponClass::Rifle);
+    let shouldered = !matches!(class, WeaponClass::Pistol);
     let feel = catalog.handling_feel(weapon_id);
 
     let (mut hip_pos, mut hip_rot) = match class {
         WeaponClass::Pistol => (Vec3::new(0.145, -0.158, -0.465), Vec3::new(1.0, 2.0, -1.5)),
-        WeaponClass::Sniper => (Vec3::new(0.205, -0.204, -0.390), Vec3::new(1.2, 1.8, -2.0)),
-        WeaponClass::Shotgun => (Vec3::new(0.188, -0.202, -0.378), Vec3::new(1.4, 2.2, -2.4)),
-        WeaponClass::Rifle => (Vec3::new(0.195, -0.196, -0.365), Vec3::new(1.2, 2.1, -2.0)),
+        WeaponClass::Sniper => (Vec3::new(0.205, -0.204, -0.390), Vec3::new(0.35, 0.5, -2.0)),
+        WeaponClass::Shotgun => (Vec3::new(0.188, -0.202, -0.378), Vec3::new(0.45, 0.65, -2.4)),
+        WeaponClass::Rifle => (Vec3::new(0.195, -0.196, -0.365), Vec3::new(0.35, 0.55, -2.0)),
     };
 
     if let Some(spec) = catalog.render_spec(weapon_id) {
@@ -724,9 +733,26 @@ pub fn compute_viewmodel_pose(
     let mut ads_eye_z_local = 0.0_f32;
     let optic_def = catalog.attachment_def(optic_id);
     let magnified_optic = optic_def.is_some_and(|o| o.magnification > 1.5);
+    // Subtle inward shoulder cant aligns the buttstock toward the right shoulder pocket while
+    // compensating `eye_local` so iron sights & 1x optics stay pixel-centered on the firing ray.
+    let ads_cant_z_deg = if shouldered && !magnified_optic {
+        3.0_f32
+    } else {
+        0.0_f32
+    };
+    let ads_cant_q = glam::Quat::from_rotation_z(ads_cant_z_deg.to_radians());
     let ads_pos = if let Some(rs) = catalog.render_spec(weapon_id) {
         if let Some(opt) = optic_def {
-            let relief = opt.ads_eye_relief_z_m.clamp(0.06, 0.45);
+            let base_relief = if opt.ads_eye_relief_z_m.is_finite() {
+                opt.ads_eye_relief_z_m
+            } else {
+                0.18
+            };
+            let relief = if shouldered && !magnified_optic {
+                (base_relief + 0.070).clamp(0.16, 0.45)
+            } else {
+                base_relief.clamp(0.06, 0.45)
+            };
             let anchor = catalog
                 .optic_eye_anchor(optic_id)
                 .unwrap_or([0.0, 1.05, 0.0]);
@@ -736,33 +762,55 @@ pub fn compute_viewmodel_pose(
                 (rs.anchors.slot_optic[1] + anchor[1]) * inv_u,
                 (rs.anchors.slot_optic[2] + anchor[2]) * inv_u,
             );
-            ads_eye_z_local = eye_local.z;
             // The EXPS window center sits above its exported pivot.
             let center_y = if optic_id == "optic_eotech_exps3" {
                 0.25 * inv_u
             } else {
                 0.
             };
-            Vec3::new(-eye_local.x, -eye_local.y - center_y, -relief - eye_local.z)
+            let aimed_local = ads_cant_q * Vec3::new(eye_local.x, eye_local.y + center_y, eye_local.z);
+            ads_eye_z_local = aimed_local.z;
+            Vec3::new(-aimed_local.x, -aimed_local.y, -relief - aimed_local.z)
         } else {
-            let relief = rs.ads_iron_eye_relief_m.clamp(0.14, 0.52);
+            let base_relief = if rs.ads_iron_eye_relief_m.is_finite() {
+                rs.ads_iron_eye_relief_m
+            } else {
+                0.24
+            };
+            let relief = if shouldered {
+                (base_relief + 0.090).clamp(0.26, 0.45)
+            } else {
+                base_relief.clamp(0.14, 0.52)
+            };
             let iron_u = catalog
                 .iron_eye_anchor(weapon_id)
                 .unwrap_or(rs.ads_iron_eye_offset_u);
             let eye_local = Vec3::new(-iron_u[0] * inv_u, iron_u[1] * inv_u, iron_u[2] * inv_u);
-            ads_eye_z_local = eye_local.z;
-            Vec3::new(-eye_local.x, -eye_local.y, -relief - eye_local.z)
+            let aimed_local = ads_cant_q * eye_local;
+            ads_eye_z_local = aimed_local.z;
+            Vec3::new(-aimed_local.x, -aimed_local.y, -relief - aimed_local.z)
         }
     } else {
         Vec3::new(0.0, -0.125, -0.28)
     };
 
-    let t = ctrl.ads_progress_01.clamp(0.0, 1.0);
+    let t = if ctrl.ads_progress_01.is_finite() {
+        ctrl.ads_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let ads_t = t * t * (3.0 - 2.0 * t);
     let ads_arc = (ads_t * std::f32::consts::PI).sin();
 
-    let mut pos = hip_pos.lerp(ads_pos, ads_t) + Vec3::new(-0.009, -0.014, 0.012) * ads_arc;
-    let mut rot = hip_rot.lerp(Vec3::ZERO, ads_t) + Vec3::new(-1.4, 1.8, -5.5) * ads_arc;
+    // Shouldered long guns brace forward/down along the right shoulder pocket instead of pulling into the forehead.
+    let (pos_arc, rot_arc) = if shouldered {
+        (Vec3::new(0.014, -0.015, -0.020), Vec3::new(-0.7, 0.5, -2.8))
+    } else {
+        (Vec3::new(-0.009, -0.014, 0.012), Vec3::new(-1.4, 1.8, -5.5))
+    };
+    let ads_rot = Vec3::new(0.0, 0.0, ads_cant_z_deg);
+    let mut pos = hip_pos.lerp(ads_pos, ads_t) + pos_arc * ads_arc;
+    let mut rot = hip_rot.lerp(ads_rot, ads_t) + rot_arc * ads_arc;
 
     // Layer 2: Lissajous breathing + physiological arm-injury/pain tremor + mouse sway lag + living walk/run/ADS bob.
     // Match Java WeaponWorldRenderer: ADS damps locomotion smoothly without freezing the weapon dead
@@ -953,7 +1001,7 @@ pub fn compute_viewmodel_pose(
             .max(0.036 * follow)
     };
     let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
-    let pitch_ads_keep = if magnified_optic { 0.36 } else { 0.56 };
+    let pitch_ads_keep = if magnified_optic { 0.30 } else { 0.42 };
     let lat_ads_keep = if magnified_optic { 0.30 } else { 0.62 };
     pos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
     pos.x += ctrl.recoil.spring_x_m * (1.0 - ads_t * (1.0 - lat_ads_keep));
@@ -972,10 +1020,24 @@ pub fn compute_viewmodel_pose(
     let reload_cycle = reload_state_cycle(reload_state);
     let reloading_active = reload_phase != RELOAD_PHASE_IDLE;
 
-    // Live 3D weapon customization pose (Java WeaponCustomizeScreen style: side-presented rifle).
-    if ctrl.customize_open && !reloading_active {
-        pos = Vec3::new(-0.04, -0.10, -0.48);
-        rot = Vec3::new(4.0, 44.0, -7.0);
+    // Live 3D weapon customization pose: smooth blend into angled in-hand inspection framing the selected slot.
+    let cust_raw = if ctrl.customize_blend_01.is_finite() {
+        ctrl.customize_blend_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if cust_raw > 1e-4 && !reloading_active {
+        let cust_t = cust_raw * cust_raw * (3.0 - 2.0 * cust_raw);
+        let (cust_pos, cust_rot) = match ctrl.customize_slot {
+            0 => (Vec3::new(-0.03, -0.12, -0.46), Vec3::new(-4.0, 40.0, -4.0)),
+            1 => (Vec3::new(0.08, -0.09, -0.52), Vec3::new(2.0, 34.0, -5.0)),
+            2 => (Vec3::new(0.04, -0.05, -0.49), Vec3::new(10.0, 42.0, -14.0)),
+            3 => (Vec3::new(0.05, -0.09, -0.49), Vec3::new(3.0, 52.0, -6.0)),
+            4 => (Vec3::new(-0.02, -0.04, -0.46), Vec3::new(9.0, 46.0, -12.0)),
+            _ => (Vec3::new(-0.04, -0.10, -0.48), Vec3::new(4.0, 44.0, -7.0)),
+        };
+        pos = pos.lerp(cust_pos, cust_t);
+        rot = rot.lerp(cust_rot, cust_t);
     }
 
     // Active reload & inspect/melee clip selection (driven by real Bedrock .animation.json & catalog timings!).
@@ -1979,5 +2041,203 @@ mod tests {
             still_pose.rot_deg,
             wobble_pose.rot_deg
         );
+    }
+
+    #[test]
+    fn shouldered_rifle_ads_braces_forward_of_near_plane_and_centers_sight() {
+        let assets = default_assets_root();
+        let cat = ClientWeaponCatalog::load_from_assets(&assets);
+        let ads_ctrl = InfantryControlState {
+            ads_progress_01: 1.0,
+            ..Default::default()
+        };
+        for id in ["s0_cinder", "s0_slate", "s0_ember", "s0_dune", "s0_ochre"] {
+            let rs = cat.render_spec(id).unwrap();
+            let scale = weapon_1p_scale(id, &cat);
+            let inv_u = scale / rs.units_per_meter.max(1.0);
+            let iron_pose = compute_viewmodel_pose(id, "", 0, &ads_ctrl, &cat);
+            assert!(iron_pose.pos_m.is_finite() && iron_pose.rot_deg.is_finite());
+
+            let iron_u = cat.iron_eye_anchor(id).unwrap_or(rs.ads_iron_eye_offset_u);
+            let iron_rot = glam::Quat::from_euler(
+                glam::EulerRot::YXZ,
+                iron_pose.rot_deg.y.to_radians(),
+                iron_pose.rot_deg.x.to_radians(),
+                iron_pose.rot_deg.z.to_radians(),
+            );
+            let iron_cam = iron_pose.pos_m
+                + iron_rot * Vec3::new(-iron_u[0] * inv_u, iron_u[1] * inv_u, iron_u[2] * inv_u);
+            assert!(
+                iron_cam.x.abs() < 0.002 && iron_cam.y.abs() < 0.002,
+                "{id} iron sight line must stay centered on firing ray: {iron_cam:?}"
+            );
+
+            let geo_raw =
+                std::fs::read_to_string(assets.join(format!("weapons/{id}/{id}.geo.json")))
+                    .unwrap();
+            let baked = crate::geo_mesh::bake_geo_model(
+                &sector0_data::geo::parse_geo_json(&geo_raw).unwrap(),
+                32.0,
+            );
+            for bone in ["stock", "receiver"] {
+                let bone_idx = baked.bone_by_name[bone] as u32;
+                let max_z_m = baked
+                    .vertices
+                    .iter()
+                    .filter(|v| v.bone_idx == bone_idx)
+                    .map(|v| v.pos[2])
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let rear_cam_z = iron_pose.pos_m.z + max_z_m * scale;
+                assert!(
+                    rear_cam_z < -0.03,
+                    "{id} {bone} rear clips camera near plane in ADS: rear_cam_z={rear_cam_z:.4}"
+                );
+            }
+
+            // 1x optic stays centered and keeps receiver well forward of near plane.
+            let optic_pose = compute_viewmodel_pose(id, "optic_1p87", 0, &ads_ctrl, &cat);
+            let opt_anchor = cat.optic_eye_anchor("optic_1p87").unwrap();
+            let opt_rot = glam::Quat::from_euler(
+                glam::EulerRot::YXZ,
+                optic_pose.rot_deg.y.to_radians(),
+                optic_pose.rot_deg.x.to_radians(),
+                optic_pose.rot_deg.z.to_radians(),
+            );
+            let opt_cam = optic_pose.pos_m
+                + opt_rot
+                    * Vec3::new(
+                        -(rs.anchors.slot_optic[0] + opt_anchor[0]) * inv_u,
+                        (rs.anchors.slot_optic[1] + opt_anchor[1]) * inv_u,
+                        (rs.anchors.slot_optic[2] + opt_anchor[2]) * inv_u,
+                    );
+            assert!(
+                opt_cam.x.abs() < 0.002 && opt_cam.y.abs() < 0.002,
+                "{id} 1x optic sight line must stay centered: {opt_cam:?}"
+            );
+            let recv_idx = baked.bone_by_name["receiver"] as u32;
+            let recv_max_z = baked
+                .vertices
+                .iter()
+                .filter(|v| v.bone_idx == recv_idx)
+                .map(|v| v.pos[2])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                optic_pose.pos_m.z + recv_max_z * scale < -0.03,
+                "{id} receiver clips near plane with 1x optic"
+            );
+        }
+    }
+
+    #[test]
+    fn s0_rifles_align_iron_sights_and_control_first_shot_recoil() {
+        let assets = default_assets_root();
+        let cat = ClientWeaponCatalog::load_from_assets(&assets);
+        for id in ["s0_cinder", "s0_slate", "s0_ember", "s0_dune", "s0_ochre"] {
+            let iron_u = cat.iron_eye_anchor(id).unwrap();
+            let rs = cat.render_spec(id).unwrap();
+            assert!(
+                iron_u[1] <= 4.32 && iron_u[1] >= 4.20,
+                "{id} sight_iron_aim Y must align with front sight post (<= 4.32 u): {}",
+                iron_u[1]
+            );
+            assert!(
+                (iron_u[1] - rs.ads_iron_eye_offset_u[1]).abs() < 1e-4,
+                "{id} sector0 ads_iron_eye_offset_u must match geo sight_iron_aim"
+            );
+
+            let mut ctrl = InfantryControlState {
+                ads_progress_01: 1.0,
+                ..Default::default()
+            };
+            let rest = compute_viewmodel_pose(id, "", 0, &ctrl, &cat);
+            ctrl.trigger_recoil_kick_ex(id, &cat, 1.0, false);
+            assert!(
+                ctrl.recoil.camera_pitch_deg > 0.5 && ctrl.recoil.camera_pitch_deg < 1.6,
+                "{id} first-shot camera climb out of rifle band: {}",
+                ctrl.recoil.camera_pitch_deg
+            );
+            let peak_t = cat
+                .weapon_def(id)
+                .and_then(|d| d.visual_recoil)
+                .map_or(0.045, |vr| vr.peak_time_s);
+            ctrl.recoil.step(peak_t, true, false, false, false);
+            let peak = compute_viewmodel_pose(id, "", 0, &ctrl, &cat);
+            let pitch_delta = peak.rot_deg.x - rest.rot_deg.x;
+            assert!(
+                pitch_delta > 0.4 && pitch_delta < 1.8,
+                "{id} ADS first-shot barrel pitch lift must track aim point: {pitch_delta:.3} deg"
+            );
+            assert!(
+                peak.pos_m.z > rest.pos_m.z + 0.015,
+                "{id} ADS recoil must drive cleanly rearward into shoulder"
+            );
+        }
+    }
+
+    #[test]
+    fn customize_blend_transitions_continuously_without_snap_and_frames_slots() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let idle = compute_viewmodel_pose("s0_ochre", "", 0, &InfantryControlState::default(), &cat);
+        let mut prev = compute_viewmodel_pose(
+            "s0_ochre",
+            "",
+            0,
+            &InfantryControlState {
+                customize_open: true,
+                customize_blend_01: 0.0,
+                customize_slot: 0,
+                ..Default::default()
+            },
+            &cat,
+        );
+        assert_eq!(prev.pos_m, idle.pos_m);
+        assert_eq!(prev.rot_deg, idle.rot_deg);
+
+        for step in 1..=20 {
+            let ctrl = InfantryControlState {
+                customize_open: true,
+                customize_blend_01: step as f32 / 20.0,
+                customize_slot: 0,
+                ..Default::default()
+            };
+            let next = compute_viewmodel_pose("s0_ochre", "", 0, &ctrl, &cat);
+            assert!(next.pos_m.is_finite() && next.rot_deg.is_finite());
+            assert!(
+                next.pos_m.distance(prev.pos_m) < 0.04,
+                "customize position jump at step {step}: {}",
+                next.pos_m.distance(prev.pos_m)
+            );
+            assert!(
+                next.rot_deg.distance(prev.rot_deg) < 5.0,
+                "customize rotation jump at step {step}: {}",
+                next.rot_deg.distance(prev.rot_deg)
+            );
+            prev = next;
+        }
+        assert!(prev.rot_deg.y > 30.0, "expected side-presented customize pose: {:?}", prev.rot_deg);
+
+        let slot_poses: Vec<(Vec3, Vec3)> = (0..=4)
+            .map(|slot| {
+                let p = compute_viewmodel_pose(
+                    "s0_ochre",
+                    "",
+                    0,
+                    &InfantryControlState {
+                        customize_open: true,
+                        customize_blend_01: 1.0,
+                        customize_slot: slot,
+                        ..Default::default()
+                    },
+                    &cat,
+                );
+                assert!(p.pos_m.is_finite() && p.rot_deg.is_finite());
+                (p.pos_m, p.rot_deg)
+            })
+            .collect();
+        for i in 0..slot_poses.len() {
+            for j in (i + 1)..slot_poses.len() {
+                assert_ne!(slot_poses[i], slot_poses[j], "slots {i} and {j} must frame distinctly");
+            }
+        }
     }
 }

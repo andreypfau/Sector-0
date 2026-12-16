@@ -13,11 +13,16 @@ use crate::tactical::artillery::{
     ArtyCapabilities, artillery_disabled_reason, build_artillery_bar_buttons,
     build_artillery_top_chips, sample_ballistic_arc,
 };
-use crate::tactical::gear_ui::GearPanelKind;
+use crate::tactical::gear_ui::{
+    CUSTOMIZE_FOOTER_RU, CustomizeSlotOption, GearPanelKind, attachment_name_ru,
+    compute_customize_card_layout, customize_empty_label_ru, customize_slot_name_ru,
+    live_customize_hud_snapshot,
+};
 use crate::tactical::radio_ew::ew_mode_label;
 use crate::tactical::uav::{
     UavCameraKind, UavProfile, UavSelectorEntry, UavTabletSelection, build_uav_tablet_layout,
-    detect_sharp_turn_indices, uav_launch_disabled_reason,
+    detect_sharp_turn_indices, live_launcher_crosshair_hint, uav_launch_disabled_reason,
+    uav_tablet_metrics, uav_tablet_visible_counts,
 };
 use crate::tactical::{UiBtnStyle, UiRect};
 use crate::vehicle::reticle::project_relative_to_screen;
@@ -84,6 +89,7 @@ pub struct ExtractedTacticalHud {
     pub uav_launcher: Option<UavLauncherStateMsg>,
     pub uav_launcher_out_of_range: bool,
     pub uav_launcher_anim: launcher_deck::LauncherDeckAnim,
+    pub uav_launcher_crosshair_hint: Option<&'static str>,
     pub uav_fiber_nodes: Vec<[f32; 3]>,
     // Artillery tactical map.
     pub arty_open: bool,
@@ -133,6 +139,11 @@ pub struct ExtractedTacticalHud {
     pub backpack: Option<BackpackContentsSyncMsg>,
     pub mag_pack: Option<MagPackSessionSyncMsg>,
     pub active_weapon_attachments: [String; 5],
+    pub weapon_customize_options: Vec<CustomizeSlotOption>,
+    pub weapon_customize_active_idx: usize,
+    pub weapon_customize_slot_anchors: [Option<[f32; 2]>; 5],
+    pub weapon_customize_mag_rounds: u8,
+    pub weapon_customize_mag_cap: u8,
 }
 
 impl ExtractedTacticalHud {
@@ -143,6 +154,8 @@ impl ExtractedTacticalHud {
             || self.uav_tablet_open
             || self.uav_launcher_open
             || self.uav_launcher_anim.phase > 0.005
+            || self.uav_launcher_crosshair_hint.is_some()
+            || (!self.uav_all_launchers.is_empty() && live_launcher_crosshair_hint().is_some())
             || !self.uav_fiber_nodes.is_empty()
             || self.arty_open
             || self.radio_panel_open
@@ -220,6 +233,22 @@ pub(crate) fn draw_tactical_hud_2d(
         GearPanelKind::WeaponCustomize => draw_weapon_customize_callout(b, t, w, h),
         GearPanelKind::MagPacking => draw_mag_packing_panel(b, t, w, h),
         GearPanelKind::None => {}
+    }
+    if !t.uav_launcher_open
+        && t.uav_launcher_anim.phase <= 0.005
+        && !t.radio_panel_open
+        && !t.ew_panel_open
+        && t.gear_panel == GearPanelKind::None
+        && t.bench.is_none()
+    {
+        let launcher_hint = t.uav_launcher_crosshair_hint.or_else(|| {
+            (!t.uav_all_launchers.is_empty())
+                .then(live_launcher_crosshair_hint)
+                .flatten()
+        });
+        if let Some(hint) = launcher_hint {
+            draw_launcher_crosshair_hint(b, w, h, hint);
+        }
     }
     let mut badge_y = 16.0_f32;
     let badge_right_pad = if t.arty_open { 244.0 } else { 16.0 };
@@ -555,15 +584,9 @@ fn draw_tactical_button(
     b.chamfered_panel(rect.x, rect.y, rect.w, rect.h, chamfer, bg, border, 1.4);
 
     let cx = rect.x + rect.w * 0.5;
-    let label_scale = if rect.w < 54.0 {
-        1.35
-    } else if rect.h >= 34.0 {
-        1.45
-    } else {
-        1.25
-    };
-    let label_scale = fitted_font(label, label_scale, rect.w - 6.);
+    let base_scale = (rect.h * 0.044).clamp(1.25, 2.05);
     if sub_or_hint.is_empty() {
+        let label_scale = fitted_font(label, base_scale, (rect.w - 6.0).max(6.0));
         b.text_centered(
             cx,
             rect.y + (rect.h - 7.0 * label_scale) * 0.5,
@@ -571,7 +594,10 @@ fn draw_tactical_button(
             label,
             text_col,
         );
-    } else if rect.h >= 32.0 {
+    } else if rect.h >= 32.0 && !sub_or_hint.ends_with('М') {
+        let hint_y = (rect.y + rect.h - 11.5).round();
+        let max_lbl_scale = ((hint_y - (rect.y + 5.0) - 2.0) / 7.0).clamp(1.0, base_scale);
+        let label_scale = fitted_font(label, max_lbl_scale, (rect.w - 6.0).max(6.0));
         b.text_centered(cx, rect.y + 5.0, label_scale, label, text_col);
         let hint_col = if style == UiBtnStyle::PrimaryAmber {
             [0.20, 0.18, 0.08, 0.92]
@@ -580,28 +606,58 @@ fn draw_tactical_button(
         };
         b.text_centered(
             cx.round(),
-            (rect.y + rect.h - 11.5).round(),
-            fitted_font(sub_or_hint, 1., rect.w - 4.),
+            hint_y,
+            fitted_font(sub_or_hint, 1., (rect.w - 4.0).max(4.0)),
             sub_or_hint,
             hint_col,
         );
     } else {
+        let pad = (rect.h * 0.28).clamp(8.0, 14.0);
+        let sub_scale = (base_scale * 0.90).clamp(1.15, 1.85);
+        let sub_w = sub_or_hint.chars().count() as f32 * 6.0 * sub_scale;
+        let avail_lbl_w = (rect.w - sub_w - pad * 2.5).max(16.0);
+        let label_scale = fitted_font(label, base_scale, avail_lbl_w);
         b.text(
-            rect.x + 8.0,
-            rect.y + (rect.h - 8.5) * 0.5,
-            1.2,
+            rect.x + pad,
+            rect.y + (rect.h - 7.0 * label_scale) * 0.5,
+            label_scale,
             label,
             text_col,
         );
-        let right_x = rect.x + rect.w - (sub_or_hint.chars().count() as f32 * 6.8 + 8.0);
-        b.text(
-            right_x,
-            rect.y + (rect.h - 8.5) * 0.5,
-            1.15,
+        b.text_right(
+            rect.x + rect.w - pad,
+            rect.y + (rect.h - 7.0 * sub_scale) * 0.5,
+            sub_scale,
             sub_or_hint,
             TAC_CREAM_MUTED,
         );
     }
+}
+
+fn draw_launcher_crosshair_hint(b: &mut HudBatch, w: f32, h: f32, hint: &str) {
+    let scale = (h / 720.0).clamp(1.0, 1.5);
+    let font_s = fitted_font(hint, 1.35 * scale, (w - 48.0).max(60.0));
+    let pw = (hint.chars().count() as f32 * 6.0 * font_s + 24.0 * scale).min((w - 24.0).max(60.0));
+    let ph = (26.0 * scale).round();
+    let x = ((w - pw) * 0.5).clamp(8.0, (w - pw - 8.0).max(8.0));
+    let y = (h * 0.5 + 34.0 * scale).clamp(8.0, (h - ph - 8.0).max(8.0));
+    b.chamfered_panel(
+        x,
+        y,
+        pw,
+        ph,
+        (4.0 * scale).round(),
+        TAC_OLIVE_DARK,
+        TAC_GREEN_BORDER,
+        1.4,
+    );
+    b.text_centered(
+        x + pw * 0.5,
+        y + (ph - 7.0 * font_s) * 0.5,
+        font_s,
+        hint,
+        TAC_CREAM,
+    );
 }
 
 fn draw_recon_blips_3d(
@@ -697,6 +753,7 @@ fn draw_uav_mission_tablet(
     clip_from_rel: Option<Mat4>,
     cam_sec: [i32; 3],
 ) {
+    let m = uav_tablet_metrics(h);
     let profile = UavProfile::for_spec(&t.uav_tablet_spec);
     let selected_launcher = match t.uav_tablet_selection {
         Some(UavTabletSelection::Launcher(lid)) => {
@@ -711,6 +768,24 @@ fn draw_uav_mission_tablet(
         _ => None,
     };
     let is_in_flight = active_flight_uav.is_some();
+    let show_selector = t.uav_tablet_entries.len() > 1
+        || matches!(
+            t.uav_tablet_selection,
+            Some(UavTabletSelection::Launcher(_) | UavTabletSelection::ActiveUav(_))
+        );
+    let launcher_empty = !is_in_flight && selected_launcher.is_some_and(|l| l.state == 3);
+    let (vis_sel, vis_wps) = uav_tablet_visible_counts(
+        h,
+        t.uav_tablet_entries.len(),
+        show_selector,
+        is_in_flight,
+        t.uav_tablet_from_launcher,
+        profile,
+        t.uav_tablet_terminal_mode,
+        t.uav_tablet_waypoints.len(),
+        t.uav_tablet_target_pos.is_some(),
+        launcher_empty,
+    );
 
     let (sidebar, btns) = build_uav_tablet_layout(
         h,
@@ -745,12 +820,12 @@ fn draw_uav_mission_tablet(
             let is_sel =
                 t.uav_tablet_selection == Some(UavTabletSelection::Launcher(l.launcher_id));
             let col = if is_sel { TAC_GREEN_BORDER } else { TAC_CREAM };
-            draw_corner_bracket(b, lx, ly, 12.0, 5.0, 1.8, col);
+            draw_corner_bracket(b, lx, ly, 12.0 * m.scale, 5.0 * m.scale, 1.8, col);
             b.text(
-                lx + 15.0,
-                ly - 6.0,
-                1.2,
-                &format!("ПУ #{}", l.launcher_id),
+                lx + 15.0 * m.scale,
+                ly - 3.5 * m.font_wp_num,
+                m.font_wp_num,
+                &format!("ПУ {}", l.launcher_id),
                 col,
             );
         }
@@ -767,15 +842,15 @@ fn draw_uav_mission_tablet(
             } else {
                 [0.45, 0.90, 0.96, 0.95]
             };
-            draw_corner_bracket(b, ux, uy, 11.0, 4.5, 1.8, col);
+            draw_corner_bracket(b, ux, uy, 11.0 * m.scale, 4.5 * m.scale, 1.8, col);
             b.rect(ux - 3.0, uy - 3.0, 6.0, 6.0, col);
             let prof = UavProfile::for_spec(&r.spec_id);
             b.text(
-                ux + 14.0,
-                uy - 6.0,
-                1.2,
+                ux + 14.0 * m.scale,
+                uy - 3.5 * m.font_wp_alt,
+                m.font_wp_alt,
                 &format!(
-                    "{} #{} H{:.0}М",
+                    "{} {} H{:.0}М",
                     prof.display_name,
                     r.uav_id,
                     r.pos[1] - t.uav_tablet_ground_y
@@ -828,31 +903,49 @@ fn draw_uav_mission_tablet(
             let is_sel = t.uav_tablet_selected_wp == Some(idx);
             let is_sharp = sharp_turns.iter().any(|(wi, _)| *wi == idx);
             if is_sel {
-                b.arc(wx, wy, 18.0, 0.0, 360.0, 24, 2.0, [0.54, 0.88, 0.34, 0.72]);
+                b.arc(
+                    wx,
+                    wy,
+                    18.0 * m.scale,
+                    0.0,
+                    360.0,
+                    24,
+                    2.0,
+                    [0.54, 0.88, 0.34, 0.72],
+                );
             }
             let dot_col = if is_sharp {
                 TAC_AMBER_BORDER
             } else {
                 TAC_GREEN_BORDER
             };
-            b.arc(wx, wy, 6.5, 0.0, 360.0, 16, 2.0, dot_col);
+            b.arc(wx, wy, 6.5 * m.scale, 0.0, 360.0, 16, 2.0, dot_col);
             b.rect(wx - 2.0, wy - 2.0, 4.0, 4.0, TAC_CREAM);
             let tag = format!("{}", idx + 1);
+            let badge_w = (26.0 * m.scale).round();
+            let badge_h = (22.0 * m.scale).round();
+            let badge_y = wy - badge_h - 10.0 * m.scale;
             b.chamfered_panel(
-                wx - 11.0,
-                wy - 28.0,
-                22.0,
-                18.0,
-                3.0,
+                wx - badge_w * 0.5,
+                badge_y,
+                badge_w,
+                badge_h,
+                3.0 * m.scale,
                 if is_sel { TAC_GREEN_BG } else { TAC_OLIVE_DARK },
                 dot_col,
-                1.3,
+                1.4,
             );
-            b.text_centered(wx, wy - 23.0, 1.2, &tag, TAC_CREAM);
+            b.text_centered(
+                wx,
+                badge_y + (badge_h - 7.0 * m.font_wp_num) * 0.5,
+                m.font_wp_num,
+                &tag,
+                TAC_CREAM,
+            );
             b.text(
-                wx + 12.0,
-                wy - 5.0,
-                1.05,
+                wx + 12.0 * m.scale,
+                wy - 3.5 * m.font_wp_alt,
+                m.font_wp_alt,
                 &format!("{:.0}М", wp.cruise_alt_m),
                 TAC_CREAM_MUTED,
             );
@@ -870,9 +963,9 @@ fn draw_uav_mission_tablet(
         } else {
             TAC_AMBER_BORDER
         };
-        draw_corner_bracket(b, tx, ty, 12.0, 5.0, 2.0, tcol);
-        b.line(tx - 6.0, ty, tx + 6.0, ty, 1.6, tcol);
-        b.line(tx, ty - 6.0, tx, ty + 6.0, 1.6, tcol);
+        draw_corner_bracket(b, tx, ty, 12.0 * m.scale, 5.0 * m.scale, 2.0, tcol);
+        b.line(tx - 6.0 * m.scale, ty, tx + 6.0 * m.scale, ty, 1.6, tcol);
+        b.line(tx, ty - 6.0 * m.scale, tx, ty + 6.0 * m.scale, 1.6, tcol);
         if is_orbit {
             let r = f64::from(t.uav_tablet_orbit_radius_m);
             let segs = 36usize;
@@ -891,30 +984,59 @@ fn draw_uav_mission_tablet(
                 }
             }
             b.text(
-                tx + 15.0,
-                ty - 6.0,
-                1.2,
+                tx + 15.0 * m.scale,
+                ty - 3.5 * m.font_wp_num,
+                m.font_wp_num,
                 &format!("ОРБИТА R{:.0}М", t.uav_tablet_orbit_radius_m),
                 tcol,
             );
         } else {
-            b.text(tx + 15.0, ty - 6.0, 1.2, "ЦЕЛЬ УДАРА", tcol);
+            b.text(
+                tx + 15.0 * m.scale,
+                ty - 3.5 * m.font_wp_num,
+                m.font_wp_num,
+                "ЦЕЛЬ УДАРА",
+                tcol,
+            );
         }
     }
 
-    // 2. Top olive header bar (Variant 3 full-width header!).
+    // 2. Top olive header bar (Variant 3 responsive full-width header!).
+    let top_w = (w - m.margin * 2.0).max(120.0);
     b.chamfered_panel(
-        12.0,
-        10.0,
-        w - 24.0,
-        36.0,
-        6.0,
+        m.margin,
+        m.top_bar_y,
+        top_w,
+        m.top_bar_h,
+        (6.0 * m.scale).round(),
         TAC_OLIVE_BG,
         TAC_OLIVE_BORDER,
-        1.5,
+        1.6,
     );
     let header_title = format!("ПЛАНШЕТ БПЛА  -  {}", profile.display_name);
-    b.text(26.0, 21.0, 1.55, &header_title, TAC_CREAM);
+    let title_s = fitted_font(&header_title, m.font_title, (top_w * 0.36).max(80.0));
+    let title_x = m.margin + m.pad;
+    b.text(
+        title_x,
+        m.top_bar_y + (m.top_bar_h - 7.0 * title_s) * 0.5,
+        title_s,
+        &header_title,
+        TAC_CREAM,
+    );
+    let title_end_x = title_x + header_title.chars().count() as f32 * 6.0 * title_s + m.pad;
+
+    let close_hint = format!("H {:.0}М  [P/ESC]", t.uav_tablet_cam_alt_m);
+    let close_s = fitted_font(&close_hint, m.font_status, (top_w * 0.24).max(60.0));
+    let close_rx = m.margin + top_w - m.pad;
+    b.text_right(
+        close_rx,
+        m.top_bar_y + (m.top_bar_h - 7.0 * close_s) * 0.5,
+        close_s,
+        &close_hint,
+        TAC_CREAM_MUTED,
+    );
+    let close_start_x = close_rx - close_hint.chars().count() as f32 * 6.0 * close_s - m.pad;
+
     let status_txt = if let Some(u) = active_flight_uav {
         format!(
             "В ПОЛЁТЕ  ТОПЛИВО {:.0}С  H {:.0}М",
@@ -924,18 +1046,18 @@ fn draw_uav_mission_tablet(
     } else if let Some(l) = selected_launcher {
         match l.state {
             0 => format!(
-                "ПУ #{} ГОТОВА  WP {}/{}",
+                "ПУ {} ГОТОВА  WP {}/{}",
                 l.launcher_id,
                 t.uav_tablet_waypoints.len(),
                 profile.max_waypoints
             ),
-            1 => format!("ПУ #{} ПУСК...", l.launcher_id),
+            1 => format!("ПУ {} ПУСК...", l.launcher_id),
             2 => format!(
-                "ПУ #{} ЗАРЯДКА {:.0}%",
+                "ПУ {} ЗАРЯДКА {:.0}%",
                 l.launcher_id,
                 l.reload_progress * 100.0
             ),
-            _ => format!("ПУ #{} ПУСТА", l.launcher_id),
+            _ => format!("ПУ {} ПУСТА", l.launcher_id),
         }
     } else {
         format!(
@@ -944,75 +1066,84 @@ fn draw_uav_mission_tablet(
             profile.max_waypoints
         )
     };
-    b.text_centered(w * 0.56, 22.0, 1.3, &status_txt, TAC_GREEN_BORDER);
-    let close_hint = format!("H {:.0}М  [P/ESC]", t.uav_tablet_cam_alt_m);
-    b.text(
-        w - (close_hint.chars().count() as f32 * 8.2 + 24.0),
-        22.0,
-        1.25,
-        &close_hint,
-        TAC_CREAM_MUTED,
+    let status_avail = (close_start_x - title_end_x).max(40.0);
+    let status_s = fitted_font(&status_txt, m.font_status, status_avail);
+    let status_cx = (title_end_x + close_start_x) * 0.5;
+    b.text_centered(
+        status_cx,
+        m.top_bar_y + (m.top_bar_h - 7.0 * status_s) * 0.5,
+        status_s,
+        &status_txt,
+        TAC_GREEN_BORDER,
     );
 
-    // 3. Left olive translucent sidebar (Variant 3!).
+    // 3. Left olive translucent sidebar (Variant 3 responsive layout!).
     b.chamfered_panel(
         sidebar.x,
         sidebar.y,
         sidebar.w,
         sidebar.h,
-        7.0,
+        (7.0 * m.scale).round(),
         TAC_OLIVE_BG,
         TAC_OLIVE_BORDER,
         1.6,
     );
-    let inner_x = sidebar.x + 12.0;
-    let inner_w = sidebar.w - 24.0;
-    let mut lbl_y = sidebar.y + 10.0;
+    let inner_x = sidebar.x + m.pad;
+    let inner_w = sidebar.w - m.pad * 2.0;
+    let mut lbl_y = sidebar.y + m.pad;
     if t.uav_tablet_from_launcher {
-        lbl_y += 30.0;
+        lbl_y += m.row_h + m.gap;
     }
-    if t.uav_tablet_entries.len() > 1
-        || matches!(
-            t.uav_tablet_selection,
-            Some(UavTabletSelection::Launcher(_) | UavTabletSelection::ActiveUav(_))
-        )
-    {
-        b.text(inner_x, lbl_y, 1.1, "АППАРАТ / ПУСКОВАЯ", TAC_CREAM_MUTED);
-        lbl_y += 14.0 + (t.uav_tablet_entries.len().min(5) as f32) * 25.0 + 4.0;
+    if show_selector {
+        let sec_s = fitted_font("АППАРАТ / ПУСКОВАЯ", m.font_section, inner_w);
+        b.text(
+            inner_x,
+            lbl_y + (m.sec_h - 7.0 * sec_s) * 0.35,
+            sec_s,
+            "АППАРАТ / ПУСКОВАЯ",
+            TAC_CREAM_MUTED,
+        );
+        lbl_y += m.sec_h + (vis_sel as f32) * m.row_step + m.gap;
     }
 
     if is_in_flight {
+        let line_step = (26.0 * m.scale).round();
+        let hdr_s = fitted_font("УПРАВЛЕНИЕ В ПОЛЁТЕ", m.font_status, inner_w);
         b.text(
             inner_x,
-            lbl_y + 4.0,
-            1.25,
+            lbl_y + 4.0 * m.scale,
+            hdr_s,
             "УПРАВЛЕНИЕ В ПОЛЁТЕ",
             TAC_GREEN_BORDER,
         );
         if let Some(u) = active_flight_uav {
+            let phase_txt = format!("ФАЗА: {:?}", u.flight_phase);
+            let wp_txt = format!("ТОЧЕК МАРШРУТА: {}", u.waypoints.len());
+            let cam_txt = if profile.supports_camera {
+                "КАМЕРА: ДОСТУПНА [I]"
+            } else {
+                "КАМЕРА: НЕТ НА ЭТОМ БПЛА"
+            };
+            let tip_txt = "ЛКМ ПО КАРТЕ: НОВАЯ ЦЕЛЬ/ОРБИТА";
             b.text(
                 inner_x,
-                lbl_y + 26.0,
-                1.2,
-                &format!("ФАЗА: {:?}", u.flight_phase),
+                lbl_y + line_step,
+                fitted_font(&phase_txt, m.font_section, inner_w),
+                &phase_txt,
                 TAC_CREAM,
             );
             b.text(
                 inner_x,
-                lbl_y + 46.0,
-                1.15,
-                &format!("ТОЧЕК МАРШРУТА: {}", u.waypoints.len()),
+                lbl_y + line_step * 2.0,
+                fitted_font(&wp_txt, m.font_section, inner_w),
+                &wp_txt,
                 TAC_CREAM_MUTED,
             );
             b.text(
                 inner_x,
-                lbl_y + 66.0,
-                1.15,
-                if profile.supports_camera {
-                    "КАМЕРА: ДОСТУПНА [I]"
-                } else {
-                    "КАМЕРА: НЕТ НА ЭТОМ БПЛА"
-                },
+                lbl_y + line_step * 3.0,
+                fitted_font(cam_txt, m.font_section, inner_w),
+                cam_txt,
                 if profile.supports_camera {
                     TAC_GREEN_BORDER
                 } else {
@@ -1021,55 +1152,67 @@ fn draw_uav_mission_tablet(
             );
             b.text(
                 inner_x,
-                lbl_y + 92.0,
-                1.05,
-                "ЛКМ ПО КАРТЕ: НОВАЯ ЦЕЛЬ/ОРБИТА",
+                lbl_y + line_step * 4.2,
+                fitted_font(tip_txt, m.font_hint, inner_w),
+                tip_txt,
                 TAC_CREAM_MUTED,
             );
         }
     } else {
+        let route_hdr = format!(
+            "МАРШРУТ ({}/{})",
+            t.uav_tablet_waypoints.len(),
+            profile.max_waypoints
+        );
+        let r_s = fitted_font(&route_hdr, m.font_section, inner_w);
         b.text(
             inner_x,
-            lbl_y,
-            1.1,
-            &format!(
-                "МАРШРУТ ({}/{})",
-                t.uav_tablet_waypoints.len(),
-                profile.max_waypoints
-            ),
+            lbl_y + (m.sec_h - 7.0 * r_s) * 0.35,
+            r_s,
+            &route_hdr,
             TAC_CREAM_MUTED,
         );
-        let max_rows = 5usize.min(profile.max_waypoints);
-        let vis_wps = t.uav_tablet_waypoints.len().min(max_rows);
-        let mut alt_y = lbl_y + 16.0 + vis_wps as f32 * 27.0;
+        let mut alt_y = lbl_y + m.sec_h + vis_wps as f32 * m.row_step;
         if t.uav_tablet_target_pos.is_some() {
-            alt_y += 28.0;
+            alt_y += m.row_step;
         }
         let alt_hdr = if let Some(i) = t.uav_tablet_selected_wp {
             format!("ВЫСОТА ТОЧКИ {} [Q/E]", i + 1)
         } else {
             "ВЫСОТА МАРШРУТА [Q/E]".to_owned()
         };
-        b.text(inner_x, alt_y + 2.0, 1.1, &alt_hdr, TAC_CREAM_MUTED);
+        let a_s = fitted_font(&alt_hdr, m.font_section, inner_w);
+        b.text(
+            inner_x,
+            alt_y + (m.sec_h - 7.0 * a_s) * 0.35,
+            a_s,
+            &alt_hdr,
+            TAC_CREAM_MUTED,
+        );
         let edited_alt = t
             .uav_tablet_selected_wp
             .and_then(|i| t.uav_tablet_waypoints.get(i))
             .map_or(t.uav_tablet_cruise_alt_m, |w| w.cruise_alt_m);
+        let step_box_x = inner_x + m.step_w + m.gap;
+        let step_box_w = (inner_w - (m.step_w + m.gap) * 2.0).max(40.0);
+        let alt_val_y = alt_y + m.sec_h;
         b.chamfered_panel(
-            inner_x + 38.0,
-            alt_y + 18.0,
-            inner_w - 76.0,
-            28.0,
-            4.0,
+            step_box_x,
+            alt_val_y,
+            step_box_w,
+            m.btn_h,
+            (4.0 * m.scale).round(),
             TAC_OLIVE_DARK,
             TAC_OLIVE_BORDER,
-            1.2,
+            1.3,
         );
+        let alt_val = format!("{:.0} М", edited_alt);
+        let alt_val_s = fitted_font(&alt_val, m.font_value, step_box_w - 8.0);
         b.text_centered(
             inner_x + inner_w * 0.5,
-            alt_y + 26.0,
-            1.4,
-            &format!("{:.0} М", edited_alt),
+            alt_val_y + (m.btn_h - 7.0 * alt_val_s) * 0.5,
+            alt_val_s,
+            &alt_val,
             TAC_CREAM,
         );
 
@@ -1077,34 +1220,40 @@ fn draw_uav_mission_tablet(
             || (t.uav_tablet_terminal_mode == 1
                 && (profile.max_orbit_r_m - profile.min_orbit_r_m) > 1.0);
         if show_orbit_stepper {
-            let oy = alt_y + 54.0;
+            let oy = alt_val_y + m.btn_h + m.gap;
+            let o_hdr = "РАДИУС ОРБИТЫ [SHFT+КОЛ]";
+            let o_s = fitted_font(o_hdr, m.font_section, inner_w);
             b.text(
                 inner_x,
-                oy,
-                1.1,
-                "РАДИУС ОРБИТЫ [SHFT+КОЛ]",
+                oy + (m.sec_h - 7.0 * o_s) * 0.35,
+                o_s,
+                o_hdr,
                 TAC_CREAM_MUTED,
             );
+            let orb_val_y = oy + m.sec_h;
             b.chamfered_panel(
-                inner_x + 38.0,
-                oy + 16.0,
-                inner_w - 76.0,
-                26.0,
-                4.0,
+                step_box_x,
+                orb_val_y,
+                step_box_w,
+                m.btn_h,
+                (4.0 * m.scale).round(),
                 TAC_OLIVE_DARK,
                 TAC_OLIVE_BORDER,
-                1.2,
+                1.3,
             );
+            let orb_val = format!("{:.0} М", t.uav_tablet_orbit_radius_m);
+            let orb_val_s = fitted_font(&orb_val, m.font_value, step_box_w - 8.0);
             b.text_centered(
                 inner_x + inner_w * 0.5,
-                oy + 23.0,
-                1.35,
-                &format!("{:.0} М", t.uav_tablet_orbit_radius_m),
+                orb_val_y + (m.btn_h - 7.0 * orb_val_s) * 0.5,
+                orb_val_s,
+                &orb_val,
                 TAC_CREAM,
             );
         }
 
-        // Readiness / warning banner directly above bottom launch button.
+        // Readiness / warning banner directly above bottom action stack.
+        // Skip the static empty-launcher amber banner when the clickable "ЗАРЯДИТЬ БПЛА [R]" button is shown!
         let has_any = t.uav_tablet_target_pos.is_some() || !t.uav_tablet_waypoints.is_empty();
         let warn_txt = uav_launch_disabled_reason(
             t.uav_tablet_selection,
@@ -1113,23 +1262,33 @@ fn draw_uav_mission_tablet(
             has_any,
             t.uav_tablet_carries_puma,
         )
+        .filter(|&msg| !(launcher_empty && msg == "ПУСКОВАЯ ПУСТА — ЗАРЯДИТЕ БПЛА"))
         .or_else(|| (!sharp_turns.is_empty()).then_some("ВНИМАНИЕ: ОСТРЫЙ ПОВОРОТ <45°"));
         if let Some(msg) = warn_txt {
-            let wy = sidebar.y + sidebar.h - 76.0;
+            let bottom_stack_h = m.pad
+                + m.primary_h
+                + m.gap
+                + if launcher_empty {
+                    m.btn_h + m.gap
+                } else {
+                    0.0
+                };
+            let wy = sidebar.y + sidebar.h - bottom_stack_h - m.warn_h;
             b.chamfered_panel(
                 inner_x,
                 wy,
                 inner_w,
-                22.0,
-                4.0,
-                [0.24, 0.14, 0.06, 0.88],
+                m.warn_h,
+                (4.0 * m.scale).round(),
+                [0.24, 0.14, 0.06, 0.90],
                 TAC_AMBER_BORDER,
-                1.2,
+                1.3,
             );
+            let ws = fitted_font(msg, m.font_hint, (inner_w - 12.0).max(24.0));
             b.text_centered(
                 inner_x + inner_w * 0.5,
-                wy + 6.5,
-                1.0,
+                wy + (m.warn_h - 7.0 * ws) * 0.5,
+                ws,
                 msg,
                 TAC_AMBER_BORDER,
             );
@@ -1142,20 +1301,30 @@ fn draw_uav_mission_tablet(
         draw_tactical_button(b, btn.rect, &btn.label, &btn.sub_label, btn.style, hovered);
     }
 
-    // Compact bottom-right map key hint strip.
+    // Responsive bottom-right map key hint strip.
     let hint = "ЛКМ: ТОЧКА/ПЕРЕТАСК.  SHIFT+ЛКМ: ЦЕЛЬ  ПКМ: УДАЛ./ПОВОРОТ  КОЛЕСО: МАСШТАБ";
-    let hw = (hint.chars().count() as f32 * 6.8 + 20.0).min(w - map_min_x - 20.0);
+    let max_hw = (w - map_min_x - m.margin - 8.0).max(80.0);
+    let hint_s = fitted_font(hint, m.font_hint, (max_hw - 24.0 * m.scale).max(40.0));
+    let hw = (hint.chars().count() as f32 * 6.0 * hint_s + 24.0 * m.scale).min(max_hw);
+    let hx = w - hw - m.margin;
+    let hy = h - m.hint_bar_h - m.margin;
     b.chamfered_panel(
-        w - hw - 14.0,
-        h - 32.0,
+        hx,
+        hy,
         hw,
-        22.0,
-        4.0,
+        m.hint_bar_h,
+        (4.0 * m.scale).round(),
         TAC_OLIVE_DARK,
         TAC_OLIVE_BORDER,
-        1.1,
+        1.2,
     );
-    b.text_centered(w - hw * 0.5 - 14.0, h - 25.5, 1.0, hint, TAC_CREAM_MUTED);
+    b.text_centered(
+        hx + hw * 0.5,
+        hy + (m.hint_bar_h - 7.0 * hint_s) * 0.5,
+        hint_s,
+        hint,
+        TAC_CREAM_MUTED,
+    );
 }
 
 /// Variant-2 Artillery Tactical Map (`M`): Free overhead 3D world map, top olive vehicle/mode header,
@@ -1707,22 +1876,22 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
     let accent = [0.42, 0.88, 0.56, 0.94];
     b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.86]);
     b.rect_outline(ox, oy, pw, ph, 1.6, accent);
-    b.text(ox + 12.0, oy + 12.0, 1.65, "TACTICAL GEAR [G]", accent);
+    b.text(ox + 12.0, oy + 12.0, 1.65, "СНАРЯЖЕНИЕ [G]", accent);
 
     let (rows, kg, nvg_on) = if let Some(ref g) = t.gear {
         (
             [
-                ("HELMET", g.helmet_id.as_str(), g.helmet_dur_q),
-                ("VEST", g.vest_id.as_str(), g.vest_dur_q),
-                ("FRONT PLT", g.front_plate_id.as_str(), g.front_plate_dur_q),
-                ("BACK PLT", g.back_plate_id.as_str(), g.back_plate_dur_q),
-                ("BACKPACK", g.backpack_id.as_str(), 255),
+                ("ШЛЕМ", g.helmet_id.as_str(), g.helmet_dur_q),
+                ("ЖИЛЕТ", g.vest_id.as_str(), g.vest_dur_q),
+                ("ПЛИТА ПЕРЕД", g.front_plate_id.as_str(), g.front_plate_dur_q),
+                ("ПЛИТА ЗАД", g.back_plate_id.as_str(), g.back_plate_dur_q),
+                ("РЮКЗАК", g.backpack_id.as_str(), 255),
                 (
-                    "NVG MOUNT",
+                    "ПНВ",
                     if (g.gear_flags & GEAR_FLAG_NVG_ACTIVE) != 0 {
-                        "ACTIVE"
+                        "ВКЛ"
                     } else {
-                        "STOWED"
+                        "УБРАН"
                     },
                     255,
                 ),
@@ -1733,12 +1902,12 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
     } else {
         (
             [
-                ("HELMET", "EMPTY", 0),
-                ("VEST", "EMPTY", 0),
-                ("FRONT PLT", "EMPTY", 0),
-                ("BACK PLT", "EMPTY", 0),
-                ("BACKPACK", "EMPTY", 0),
-                ("NVG MOUNT", "OFF", 0),
+                ("ШЛЕМ", "ПУСТО", 0),
+                ("ЖИЛЕТ", "ПУСТО", 0),
+                ("ПЛИТА ПЕРЕД", "ПУСТО", 0),
+                ("ПЛИТА ЗАД", "ПУСТО", 0),
+                ("РЮКЗАК", "ПУСТО", 0),
+                ("ПНВ", "ВЫКЛ", 0),
             ],
             0.0,
             false,
@@ -1762,7 +1931,7 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
         if sel {
             b.rect_outline(ox + 10.0, ry, pw - 20.0, 32.0, 1.2, accent);
         }
-        let short_item = if item.is_empty() { "EMPTY" } else { item };
+        let short_item = if item.is_empty() { "ПУСТО" } else { item };
         b.text(
             ox + 16.0,
             ry + 6.0,
@@ -1796,17 +1965,17 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
         oy + ph - 38.0,
         1.45,
         &format!(
-            "WEIGHT: {:.1} KG  NVG: {}",
+            "ВЕС: {:.1} КГ  ПНВ: {}",
             kg,
-            if nvg_on { "ON" } else { "OFF" }
+            if nvg_on { "ВКЛ" } else { "ВЫКЛ" }
         ),
         accent,
     );
     b.text(
         ox + 12.0,
         oy + ph - 20.0,
-        1.15,
-        "[LMB/ENT] EQUIP  [RMB/BKSP] REMOVE  [B] PACK",
+        1.05,
+        "[ЛКМ] НАДЕТЬ  [ПКМ] СНЯТЬ  [B] РЮКЗАК",
         [0.70, 0.80, 0.74, 0.86],
     );
 }
@@ -1897,72 +2066,381 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, _h: f
     );
 }
 
-fn draw_weapon_customize_callout(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let pw = 296.0_f32;
-    let ph = 198.0_f32;
-    let ox = w - pw - 28.0;
-    let oy = h * 0.5 - ph * 0.5;
-    let accent = [0.95, 0.78, 0.28, 0.95];
-    b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.86]);
-    b.rect_outline(ox, oy, pw, ph, 1.5, accent);
-    b.text(ox + 12.0, oy + 10.0, 1.55, "WEAPON CUSTOMIZE [C]", accent);
-
-    let names = ["OPTIC", "MUZZLE", "UNDERB", "TACTIC", "MAG"];
-    for (idx, lbl) in names.iter().enumerate() {
-        let ry = oy + 36.0 + idx as f32 * 24.0;
-        let sel = idx == usize::from(t.gear_customize_slot);
-        if sel {
-            b.rect(
-                ox + 8.0,
-                ry - 2.0,
-                pw - 16.0,
-                20.0,
-                [0.16, 0.14, 0.06, 0.88],
-            );
-        }
-        let val = if t.active_weapon_attachments[idx].is_empty() {
-            "NONE"
-        } else {
-            &t.active_weapon_attachments[idx]
-        };
-        b.text(
-            ox + 14.0,
-            ry + 2.0,
-            1.25,
-            &format!("{lbl}: {}", val.to_ascii_uppercase()),
-            if sel {
-                accent
-            } else {
-                [0.86, 0.90, 0.88, 0.90]
-            },
-        );
-    }
-    let cand_txt = if t.gear_customize_candidate_count == 0 {
-        "BAG: NO COMPATIBLE MODULE".to_owned()
+fn draw_attachment_tile_icon(
+    b: &mut HudBatch,
+    rect: UiRect,
+    slot_kind: u8,
+    item_id: &str,
+    equipped: bool,
+    mag_rounds: Option<u8>,
+) {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let s = (rect.w / 36.0).clamp(0.55, 1.6);
+    let fg = if equipped {
+        [0.96, 0.98, 1.0, 1.0]
     } else {
-        format!(
-            "MOUNT [{}]: {}",
-            t.gear_customize_candidate_slot,
-            t.gear_customize_candidate_name.to_ascii_uppercase()
-        )
+        [0.74, 0.81, 0.87, 0.94]
     };
-    b.text(
-        ox + 12.0,
-        oy + ph - 36.0,
-        1.15,
-        &cand_txt,
-        if t.gear_customize_candidate_count > 0 {
-            [0.62, 0.95, 0.68, 0.94]
+    let dim = [0.46, 0.54, 0.61, 0.90];
+
+    if item_id.is_empty() {
+        // Crisp vector `∅` (detach / iron-sight symbol).
+        let r = 8.5 * s;
+        b.arc(cx, cy, r, 0.0, 360.0, 20, 1.8 * s, fg);
+        b.line(cx - r * 0.82, cy + r * 0.82, cx + r * 0.82, cy - r * 0.82, 1.8 * s, fg);
+        return;
+    }
+
+    match slot_kind {
+        0 => {
+            // Optic silhouette: 1x holo/red-dot vs magnified scope tube + zoom tag.
+            let zoom_tag = if item_id.contains("8x") || item_id.contains("pm2") {
+                Some("8X")
+            } else if item_id.contains("4x") || item_id.contains("acog") || item_id.contains("pso1")
+            {
+                Some("4X")
+            } else if item_id.contains("1p78") {
+                Some("2.8X")
+            } else {
+                None
+            };
+            if let Some(tag) = zoom_tag {
+                b.rect(cx - 12.0 * s, cy - 6.0 * s, 24.0 * s, 6.0 * s, fg);
+                b.rect(cx - 14.0 * s, cy - 7.5 * s, 5.0 * s, 9.0 * s, dim);
+                b.rect(cx + 8.0 * s, cy - 7.5 * s, 6.0 * s, 9.0 * s, dim);
+                b.rect(cx - 2.0 * s, cy - 9.0 * s, 4.0 * s, 3.0 * s, fg);
+                let ts = fitted_font(tag, (1.02 * s).max(1.0), (rect.w - 4.0).max(12.0));
+                b.text_centered(cx, rect.y + rect.h - 7.0 * ts - 2.5 * s, ts, tag, fg);
+            } else {
+                // Compact 1x collimator hood + glowing reticle dot.
+                b.rect_outline(cx - 9.0 * s, cy - 8.0 * s, 18.0 * s, 13.0 * s, 1.8 * s, fg);
+                b.rect(cx - 10.0 * s, cy + 5.0 * s, 20.0 * s, 3.0 * s, dim);
+                b.rect(cx - 1.8 * s, cy - 3.3 * s, 3.6 * s, 3.6 * s, [1.0, 0.24, 0.20, 0.98]);
+            }
+        }
+        1 => {
+            // Muzzle: elongated suppressor can vs slotted brake/flash hider.
+            if item_id.contains("supp") || item_id.contains("rc2") {
+                b.rect(cx - 13.0 * s, cy - 4.0 * s, 26.0 * s, 8.0 * s, fg);
+                b.rect(cx - 13.0 * s, cy - 4.0 * s, 4.0 * s, 8.0 * s, dim);
+                b.line(cx - 3.0 * s, cy - 4.0 * s, cx - 3.0 * s, cy + 4.0 * s, 1.3 * s, dim);
+                b.line(cx + 5.0 * s, cy - 4.0 * s, cx + 5.0 * s, cy + 4.0 * s, 1.3 * s, dim);
+            } else {
+                b.rect(cx - 11.0 * s, cy - 4.5 * s, 22.0 * s, 9.0 * s, fg);
+                for dx in [-4.5_f32, 0.5, 5.5] {
+                    b.rect(cx + dx * s, cy - 3.0 * s, 2.5 * s, 6.0 * s, [0.08, 0.11, 0.14, 0.95]);
+                }
+            }
+        }
+        2 => {
+            // Underbarrel: vertical vs angled foregrip.
+            b.rect(cx - 11.0 * s, cy - 9.0 * s, 22.0 * s, 3.5 * s, dim);
+            if item_id.contains("afg") || item_id.contains("angled") {
+                b.line(cx - 8.0 * s, cy - 5.5 * s, cx + 6.0 * s, cy + 6.0 * s, 5.5 * s, fg);
+                b.rect(cx + 3.0 * s, cy + 3.0 * s, 7.0 * s, 4.0 * s, fg);
+            } else {
+                b.rect(cx - 3.5 * s, cy - 5.5 * s, 7.0 * s, 16.0 * s, fg);
+                b.rect(cx - 4.5 * s, cy + 8.5 * s, 9.0 * s, 2.5 * s, dim);
+            }
+        }
+        3 => {
+            // Tactical side: laser emitter box vs tactical flashlight.
+            if item_id.contains("klesh") {
+                b.rect(cx - 11.0 * s, cy - 4.5 * s, 18.0 * s, 9.0 * s, fg);
+                b.rect(cx + 7.0 * s, cy - 6.0 * s, 4.5 * s, 12.0 * s, dim);
+                b.rect(cx + 11.5 * s, cy - 4.0 * s, 2.5 * s, 8.0 * s, [1.0, 0.96, 0.78, 0.98]);
+            } else {
+                b.rect(cx - 11.0 * s, cy - 5.5 * s, 18.0 * s, 11.0 * s, fg);
+                b.rect(cx - 8.0 * s, cy - 7.5 * s, 6.0 * s, 2.0 * s, dim);
+                let beam_col = if item_id.contains("perst") {
+                    [0.32, 0.98, 0.48, 0.98]
+                } else {
+                    [1.0, 0.28, 0.22, 0.98]
+                };
+                b.rect(cx + 7.0 * s, cy - 2.0 * s, 3.5 * s, 4.0 * s, beam_col);
+                b.line(cx + 10.5 * s, cy, cx + 15.0 * s, cy, 1.6 * s, beam_col);
+            }
+        }
+        _ => {
+            // Magazine silhouette + live round-count badge in bottom-right corner.
+            let wide = item_id.contains("_60");
+            let mw = if wide { 13.0 * s } else { 9.5 * s };
+            b.rect(cx - mw * 0.5, cy - 11.0 * s, mw, 18.0 * s, fg);
+            b.rect(cx - mw * 0.5 + 1.5 * s, cy + 6.0 * s, mw, 4.0 * s, dim);
+            b.line(
+                cx - mw * 0.35,
+                cy - 4.0 * s,
+                cx + mw * 0.35,
+                cy - 4.0 * s,
+                1.2 * s,
+                [0.10, 0.13, 0.16, 0.85],
+            );
+            if let Some(cnt) = mag_rounds {
+                let badge = cnt.to_string();
+                let bs = (1.05 * s).clamp(1.0, 1.45);
+                let bw = badge.chars().count() as f32 * 6.0 * bs + 4.0 * s;
+                let bh = 7.0 * bs + 3.0 * s;
+                let bx = rect.x + rect.w - bw - 1.5;
+                let by = rect.y + rect.h - bh - 1.5;
+                b.rect(bx, by, bw, bh, [0.04, 0.06, 0.09, 0.90]);
+                let bcol = if cnt > 0 {
+                    [0.90, 0.96, 0.91, 1.0]
+                } else {
+                    [0.92, 0.38, 0.36, 1.0]
+                };
+                b.text(bx + 2.0 * s, by + 1.5 * s, bs, &badge, bcol);
+            }
+        }
+    }
+}
+
+/// Diegetic 3D-anchored weapon customization card matching `WeaponCalloutRenderer.java`.
+fn draw_weapon_customize_callout(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+    let (slot, options, active_idx, slot_anchors, cursor_px, mag_rounds, mag_cap, elapsed_s) =
+        if !t.weapon_customize_options.is_empty() {
+            (
+                t.gear_customize_slot.min(4),
+                t.weapon_customize_options.clone(),
+                t.weapon_customize_active_idx,
+                t.weapon_customize_slot_anchors,
+                None,
+                t.weapon_customize_mag_rounds,
+                t.weapon_customize_mag_cap,
+                0.0_f32,
+            )
         } else {
-            [0.72, 0.68, 0.64, 0.80]
-        },
+            let snap = live_customize_hud_snapshot();
+            if snap.active {
+                let sx = if snap.viewport_px[0].is_finite() && snap.viewport_px[0] >= 1.0 {
+                    w / snap.viewport_px[0]
+                } else {
+                    1.0
+                };
+                let sy = if snap.viewport_px[1].is_finite() && snap.viewport_px[1] >= 1.0 {
+                    h / snap.viewport_px[1]
+                } else {
+                    1.0
+                };
+                let anchors = snap.slot_anchors.map(|opt| {
+                    opt.and_then(|[ax, ay]| {
+                        let px = ax * sx;
+                        let py = ay * sy;
+                        (px.is_finite() && py.is_finite()).then_some([px, py])
+                    })
+                });
+                let cur = snap.cursor_px.and_then(|c| {
+                    let px = c.x * sx;
+                    let py = c.y * sy;
+                    (px.is_finite() && py.is_finite()).then_some(Vec2::new(px, py))
+                });
+                (
+                    snap.slot.min(4),
+                    snap.options,
+                    snap.active_idx,
+                    anchors,
+                    cur,
+                    snap.mag_rounds,
+                    snap.mag_cap,
+                    snap.elapsed_s,
+                )
+            } else {
+                let slot = t.gear_customize_slot.min(4);
+                let eq_id = t.active_weapon_attachments[usize::from(slot)].as_str();
+                let mut opts = vec![CustomizeSlotOption {
+                    label_ru: customize_empty_label_ru(slot).to_owned(),
+                    item_id: String::new(),
+                    target_inv_slot: -1,
+                    equipped: eq_id.is_empty(),
+                    mag_rounds: None,
+                }];
+                let act = if !eq_id.is_empty() {
+                    opts.push(CustomizeSlotOption {
+                        label_ru: attachment_name_ru(eq_id),
+                        item_id: eq_id.to_owned(),
+                        target_inv_slot: -1,
+                        equipped: true,
+                        mag_rounds: None,
+                    });
+                    1
+                } else {
+                    0
+                };
+                (slot, opts, act, [None; 5], None, 0, 0, 0.0_f32)
+            }
+        };
+
+    let active_idx = active_idx.min(options.len().saturating_sub(1));
+    let active_opt = options.get(active_idx);
+    let mut active_name = match active_opt {
+        Some(opt) if !opt.item_id.is_empty() => opt.label_ru.clone(),
+        _ => customize_empty_label_ru(slot).to_owned(),
+    };
+    if slot == 4 && active_opt.is_some_and(|o| !o.item_id.is_empty()) && mag_cap > 0 {
+        active_name = format!("{active_name} ({mag_rounds}/{mag_cap})");
+    }
+
+    let card = compute_customize_card_layout(
+        w,
+        h,
+        slot,
+        &active_name,
+        &options,
+        active_idx,
+        slot_anchors[usize::from(slot)],
     );
+    let sc = card.scale;
+    let pulse = if elapsed_s.is_finite() {
+        0.5 + 0.5 * (elapsed_s * 5.2).sin()
+    } else {
+        0.5
+    };
+
+    // 1. Clickable 3D slot anchor markers directly on the held 3D firearm.
+    let card_bg = [0.06, 0.08, 0.10, 0.88];
+    let white = [1.0, 1.0, 1.0, 0.98];
+    for (idx, anchor_opt) in slot_anchors.iter().enumerate() {
+        let Some([nx, ny]) = *anchor_opt else {
+            continue;
+        };
+        if !nx.is_finite() || !ny.is_finite() || nx < 4.0 || nx > w - 4.0 || ny < 4.0 || ny > h - 4.0
+        {
+            continue;
+        }
+        let selected = idx == usize::from(slot);
+        let hovered = cursor_px
+            .is_some_and(|cp| (cp.x - nx).hypot(cp.y - ny) <= 18.0 * sc);
+        if selected {
+            let r = 6.0 * sc;
+            b.rect(nx - r, ny - r, r * 2.0, r * 2.0, [0.06, 0.09, 0.12, 0.86]);
+            b.rect_outline(nx - r, ny - r, r * 2.0, r * 2.0, 1.5, white);
+            let brk = (10.0 + 2.0 * pulse) * sc;
+            draw_corner_bracket(b, nx, ny, brk, 4.5 * sc, 1.7, white);
+            b.rect(nx - 2.0 * sc, ny - 2.0 * sc, 4.0 * sc, 4.0 * sc, white);
+        } else {
+            let r = if hovered { 5.5 * sc } else { 4.2 * sc };
+            let col = if hovered {
+                white
+            } else {
+                [0.64, 0.72, 0.78, 0.78]
+            };
+            b.rect(nx - r, ny - r, r * 2.0, r * 2.0, [0.05, 0.08, 0.10, 0.74]);
+            b.rect_outline(nx - r, ny - r, r * 2.0, r * 2.0, 1.2, col);
+            b.rect(nx - 1.3 * sc, ny - 1.3 * sc, 2.6 * sc, 2.6 * sc, col);
+        }
+    }
+
+    // 2. Floating translucent dark-glass card + crisp 1.5 px white frame + bottom triangular pointer.
+    let r = card.card_rect;
+    let x0 = r.x;
+    let y0 = r.y;
+    let x1 = r.x + r.w;
+    let y1 = r.y + r.h;
+    let ph = card.pointer_h;
+    let tri_half = (ph - 1.0).max(4.0);
+    let tip_x = card.clamped_tip_x;
+    let bw = 1.5;
+
+    b.rect(x0, y0, r.w, r.h, card_bg);
+    // Top, left, right white frame.
+    b.rect(x0, y0, r.w, bw, white);
+    b.rect(x0, y0, bw, r.h, white);
+    b.rect(x1 - bw, y0, bw, r.h, white);
+    // Bottom white frame split cleanly around the pointer base.
+    let left_seg = (tip_x - tri_half - x0).max(0.0);
+    if left_seg > 0.5 {
+        b.rect(x0, y1 - bw, left_seg, bw, white);
+    }
+    let right_start = (tip_x + tri_half).min(x1);
+    let right_seg = (x1 - right_start).max(0.0);
+    if right_seg > 0.5 {
+        b.rect(right_start, y1 - bw, right_seg, bw, white);
+    }
+    // Filled downward pointer triangle + crisp white diagonal sides.
+    let steps = ph.ceil().max(1.0) as i32;
+    for dy in 0..steps {
+        let frac = 1.0 - (dy as f32 / ph.max(1.0));
+        let half = (tri_half * frac).max(0.0);
+        if half > 0.25 {
+            b.rect(tip_x - half, y1 + dy as f32, half * 2.0, 1.2, card_bg);
+        }
+    }
+    b.line(tip_x - tri_half, y1 - 0.5, tip_x, y1 + ph, bw, white);
+    b.line(tip_x + tri_half, y1 - 0.5, tip_x, y1 + ph, bw, white);
+
+    // 3. Header row: Russian slot name left + k/N counter right.
+    let inner_w = (r.w - card.pad_x * 2.0).max(24.0);
+    let slot_title = customize_slot_name_ru(slot);
+    let counter = format!("{}/{}", active_idx + 1, options.len().max(1));
+    let cnt_w = counter.chars().count() as f32 * 6.0 * card.font_hdr;
+    let hdr_s = fitted_font(slot_title, card.font_hdr, (inner_w - cnt_w - 12.0).max(24.0));
     b.text(
-        ox + 12.0,
-        oy + ph - 18.0,
-        1.05,
-        "[U/D] SLOT  [L/R] PART  [LMB/ENT] MOUNT  [RMB] DETACH",
-        [0.72, 0.78, 0.74, 0.86],
+        x0 + card.pad_x,
+        card.hdr_y,
+        hdr_s,
+        slot_title,
+        [0.95, 0.97, 0.99, 1.0],
+    );
+    b.text_right(
+        x1 - card.pad_x,
+        card.hdr_y,
+        hdr_s,
+        &counter,
+        [0.64, 0.72, 0.78, 0.95],
+    );
+
+    // 4. Active attachment name in crisp Russian.
+    let name_s = fitted_font(&active_name, card.font_name, inner_w);
+    b.text(
+        x0 + card.pad_x,
+        card.name_y,
+        name_s,
+        &active_name,
+        [0.85, 0.91, 0.96, 1.0],
+    );
+
+    // 5. Visual option tile strip (`∅` + stylized miniature icons + active white border).
+    for (i, tile_rect) in card.tile_rects.iter().enumerate() {
+        let Some(opt) = options.get(card.visible_start + i) else {
+            continue;
+        };
+        let is_cur = opt.equipped;
+        let is_hov = cursor_px.is_some_and(|cp| tile_rect.contains(cp));
+        let fill = if is_cur {
+            [0.18, 0.24, 0.30, 0.92]
+        } else if is_hov {
+            [0.14, 0.19, 0.24, 0.88]
+        } else {
+            [0.10, 0.13, 0.17, 0.78]
+        };
+        let border = if is_cur {
+            white
+        } else if is_hov {
+            [0.82, 0.88, 0.94, 0.95]
+        } else {
+            [0.34, 0.40, 0.46, 0.76]
+        };
+        let thick = if is_cur { 1.8 } else if is_hov { 1.4 } else { 1.1 };
+        b.rect(tile_rect.x, tile_rect.y, tile_rect.w, tile_rect.h, fill);
+        b.rect_outline(
+            tile_rect.x,
+            tile_rect.y,
+            tile_rect.w,
+            tile_rect.h,
+            thick,
+            border,
+        );
+        draw_attachment_tile_icon(b, *tile_rect, slot, &opt.item_id, is_cur, opt.mag_rounds);
+    }
+
+    // 6. Footer control legend.
+    let foot_s = fitted_font(CUSTOMIZE_FOOTER_RU, card.font_footer, inner_w);
+    b.text(
+        x0 + card.pad_x,
+        card.footer_y,
+        foot_s,
+        CUSTOMIZE_FOOTER_RU,
+        [0.64, 0.72, 0.78, 0.92],
     );
 }
 

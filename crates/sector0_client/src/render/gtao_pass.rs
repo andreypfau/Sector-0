@@ -172,9 +172,16 @@ impl GtaoPipeline {
         };
 
         // Separate BGLs ensure Pass 1 never binds `raw_tex` while rendering into it.
+        // Both passes bind G-buffer `light_tex` at @binding(4) so thin cutout foliage
+        // never casts solid half-res AO into 1-pixel grass gaps or shimmers on sway.
         let gtao_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sector0_gtao_raw_bgl"),
-            entries: &[ubo_entry(), depth_entry(), tex_unfiltered(2)],
+            entries: &[
+                ubo_entry(),
+                depth_entry(),
+                tex_unfiltered(2),
+                tex_unfiltered(4),
+            ],
         });
         let blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sector0_gtao_blur_bgl"),
@@ -183,6 +190,7 @@ impl GtaoPipeline {
                 depth_entry(),
                 tex_unfiltered(2),
                 tex_unfiltered(3),
+                tex_unfiltered(4),
             ],
         });
 
@@ -320,7 +328,7 @@ pub(crate) fn run_gtao_pass(
         target.valid = false;
         return;
     };
-    let Some(normal_view) = frame.targets.get(1) else {
+    let (Some(normal_view), Some(light_view)) = (frame.targets.get(1), frame.targets.get(2)) else {
         target.valid = false;
         return;
     };
@@ -373,6 +381,10 @@ pub(crate) fn run_gtao_pass(
                 binding: 2,
                 resource: wgpu::BindingResource::TextureView(normal_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(light_view),
+            },
         ],
     });
     let raw_sample = details.begin(wgpu_dev, "gtao_raw");
@@ -422,6 +434,10 @@ pub(crate) fn run_gtao_pass(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::TextureView(&target.raw_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(light_view),
             },
         ],
     });

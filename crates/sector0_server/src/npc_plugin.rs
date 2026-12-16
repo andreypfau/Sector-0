@@ -38,6 +38,7 @@ use sector0_protocol::messages::{
 use sector0_vehicle_physics::VoxelSolidQuery;
 use sector0_weapons::{
     BulletFlightState, PlayerStaminaState, PlayerStance, StaminaStepInput, TacticalMode,
+    sample_pellet_directions, shotgun_barrel_spread_mult,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -512,7 +513,7 @@ pub struct RagdollNpc {
     pub event_seq: u16,
     fall_count: u16,
     last_stagger: Option<u8>,
-    fall: Option<sector0_protocol::messages::NpcFall>,
+    pub(crate) fall: Option<sector0_protocol::messages::NpcFall>,
     last_hit_zone: Option<BodyZone>,
     last_hit_dir: glam::Vec3,
     last_hit_was_blast: bool,
@@ -824,6 +825,12 @@ impl RagdollNpc {
                 age_ms: 0,
                 stagger,
             });
+        } else if let Some(ref mut f) = self.fall
+            && f.stagger.is_some()
+            && self.impulse.length() >= 4.5
+        {
+            // High-impulse knockback (e.g. same-tick multi-pellet shotgun kill) overrides upright stagger.
+            f.stagger = None;
         }
     }
 
@@ -1357,7 +1364,11 @@ pub fn apply_projectile_hit_to_npc(
         38.0
     };
     let rng_unit = ((hit_hash & 0xFF) as f32) / 255.0;
-    let effective_cal = if zone == BodyZone::Head && safe_cal >= 12.0 {
+    // Vehicle machine guns (< 20 mm: 7.62 PKT coax, 12.7 NSVT/M2HB/DShK, 14.5 KPVT)
+    // must NEVER sever heads or limbs; only >= 20 mm autocannons and main tank cannons dismember.
+    let effective_cal = if safe_cal < 20.0 {
+        safe_cal.min(DISMEMBER_CALIBER_MM - 1.0)
+    } else if zone == BodyZone::Head {
         safe_cal.max(DISMEMBER_CALIBER_MM)
     } else {
         safe_cal
@@ -1716,20 +1727,25 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.vel = impulse;
         npc.bump_event();
     } else if occluding_voxels == 0
-        && ((tnt_eq_kg.is_some() && eff_dist <= 1.25 && overpressure_kpa >= 180.0)
+        && ((tnt_eq_kg.is_some() && eff_dist <= 2.2 && overpressure_kpa >= 130.0)
             || (blast_power >= 1.9 && eff_dist <= 1.95))
     {
         // Close-range direct/grazing FPV, drop-munition, or point-blank hand grenade detonation
-        // (e.g. F-1 / M67 within ~1.95 m unobstructed): guaranteed lethal frag/overpressure kill.
-        let sever_blast = tnt_eq_kg.is_some() && eff_dist <= 1.25 && overpressure_kpa >= 180.0;
-        let prox = 1.0 - (eff_dist / 1.95).clamp(0.0, 1.0);
+        // (e.g. PG-7VL / OG-7V within ~2.2 m or F-1 / M67 within ~1.95 m unobstructed):
+        // guaranteed lethal frag/overpressure kill, with directional dismemberment for heavy warheads.
+        let sever_blast = tnt_eq_kg.is_some() && eff_dist <= 2.2 && overpressure_kpa >= 130.0;
+        let prox = if sever_blast {
+            1.0 - (eff_dist / 2.2).clamp(0.0, 1.0)
+        } else {
+            1.0 - (eff_dist / 1.95).clamp(0.0, 1.0)
+        };
         let horiz_speed = if sever_blast {
-            (9.0 + 4.5 * prox).clamp(9.0, 14.0)
+            (9.5 + 5.0 * prox).clamp(9.5, 14.5)
         } else {
             (5.5 + 3.2 * prox).clamp(5.5, 9.2)
         };
         let vert_speed = if sever_blast {
-            (3.2 + 1.8 * prox).clamp(3.2, 5.2)
+            (3.5 + 2.0 * prox).clamp(3.5, 5.5)
         } else {
             (2.2 + 1.5 * prox).clamp(2.2, 4.0)
         };
@@ -2703,27 +2719,44 @@ fn fire_npc_bullet(
         return false;
     };
 
-    let bullet_state = BulletFlightState::spawn(muzzle, dir, ammo_def, 1.0);
-    let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
     let seed = u64::from(npc.ai.next_u32()) ^ (u64::from(npc.npc_id) << 32);
-
-    commands.spawn((
-        ActiveSmallArmsBullet {
-            shooter: npc_entity,
-            shooter_session: PlayerSession(u64::MAX),
-            shooter_net_id: npc.npc_id,
-            state: bullet_state,
-            seed,
-            age_s: 0.0,
-            max_age_s: BULLET_MAX_AGE_S,
-            last_penetrated_voxel: None,
-            head_pop_unhelmeted: weapon_def.head_pop_unhelmeted,
-        },
-        NpcBulletSource {
-            npc_entity,
-            team_id: npc.team_id,
-        },
-    ));
+    let barrel_mult = shotgun_barrel_spread_mult(weapon_def.base_barrel_len_m);
+    let pellet_dirs = sample_pellet_directions(
+        dir,
+        ammo_def.pellet_count,
+        ammo_def.pellet_spread_deg * barrel_mult,
+        seed,
+    );
+    let vel_f32 = (dir * f64::from(ammo_def.muzzle_velocity_mps))
+        .as_vec3()
+        .to_array();
+    let multi_pellet = pellet_dirs.len() > 1;
+    for (p_idx, p_dir) in pellet_dirs.into_iter().enumerate() {
+        let p_seed = seed ^ ((p_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let p_vel_mult = if multi_pellet {
+            0.96 + 0.08 * ((p_seed & 0xFFFF) as f32 / 65535.0)
+        } else {
+            1.0
+        };
+        let bullet_state = BulletFlightState::spawn(muzzle, p_dir, ammo_def, p_vel_mult);
+        commands.spawn((
+            ActiveSmallArmsBullet {
+                shooter: npc_entity,
+                shooter_session: PlayerSession(u64::MAX),
+                shooter_net_id: npc.npc_id,
+                state: bullet_state,
+                seed: p_seed,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: weapon_def.head_pop_unhelmeted,
+            },
+            NpcBulletSource {
+                npc_entity,
+                team_id: npc.team_id,
+            },
+        ));
+    }
 
     let enclosure_q = voxel_query.map_or(0_u8, |q| {
         let mut hits = 0_u32;
@@ -5437,5 +5470,74 @@ mod tests {
             head_hits <= 3,
             "upper vertical clamp (+1.15 sigma) must keep headshots low, got {head_hits}/20"
         );
+    }
+
+    #[test]
+    fn tank_hmg_12_7mm_headshot_kills_intact_while_125mm_apfsds_severs_head() {
+        let hmg_12_7 = test_shell("12_7x108_nsvt", ShellKind::Bullet, 12.7, 0.0, 0.0);
+        let coax_7_62 = test_shell("7_62x54_pkt", ShellKind::Bullet, 7.62, 0.0, 0.0);
+        let apfsds_125 = test_shell("3bm42_125_apfsds", ShellKind::Apfsds, 125.0, 0.0, 0.0);
+
+        // 1) 12.7 mm tank roof HMG headshot kills cleanly into DeadIntact with ZERO dismemberment.
+        let mut npc_hmg = RagdollNpc::new(801, glam::DVec3::new(0.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc_hmg,
+            &hmg_12_7,
+            glam::DVec3::new(0.0, -58.35, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            845.0,
+            11,
+        );
+        assert_eq!(npc_hmg.medical.life_state, LifeState::Dead);
+        assert_eq!(
+            npc_hmg.posture,
+            NpcPosture::DeadIntact,
+            "12.7 mm tank HMG headshot must kill cleanly into DeadIntact"
+        );
+        assert_eq!(
+            npc_hmg.destroyed_zones_mask, 0,
+            "12.7 mm tank HMG must NEVER sever head or limbs"
+        );
+
+        // 2) 12.7 mm HMG limb hit & 7.62 mm PKT coax headshot also never sever head/limbs.
+        let mut npc_arm = RagdollNpc::new(802, glam::DVec3::new(2.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc_arm,
+            &hmg_12_7,
+            glam::DVec3::new(2.30, -58.85, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            845.0,
+            12,
+        );
+        assert_eq!(npc_arm.destroyed_zones_mask, 0);
+
+        let mut npc_pkt = RagdollNpc::new(803, glam::DVec3::new(4.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc_pkt,
+            &coax_7_62,
+            glam::DVec3::new(4.0, -58.35, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            825.0,
+            13,
+        );
+        assert_eq!(npc_pkt.destroyed_zones_mask, 0);
+
+        // 3) 125 mm APFSDS tank main cannon headshot severs ZONE_BIT_HEAD cleanly.
+        let mut npc_apfsds = RagdollNpc::new(804, glam::DVec3::new(6.0, -60.0, 0.0), 0.0);
+        apply_projectile_hit_to_npc(
+            &mut npc_apfsds,
+            &apfsds_125,
+            glam::DVec3::new(6.0, -58.35, 0.0),
+            glam::DVec3::new(0.0, 0.0, -1.0),
+            1680.0,
+            14,
+        );
+        assert_eq!(npc_apfsds.medical.life_state, LifeState::Dead);
+        assert_eq!(npc_apfsds.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(
+            npc_apfsds.destroyed_zones_mask, ZONE_BIT_HEAD,
+            "125 mm APFSDS headshot must sever ZONE_BIT_HEAD"
+        );
+        assert!(!npc_apfsds.is_obliterated());
     }
 }

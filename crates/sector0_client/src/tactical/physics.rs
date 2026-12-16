@@ -715,7 +715,7 @@ pub(crate) fn handle_secondary_physics_events(
                         });
                     }
 
-                    // Spawn client-side tracked bullet for pixel tracers & supersonic/subsonic flyby cues.
+                    // Spawn client-side tracked bullet(s) for pixel tracers & supersonic/subsonic flyby cues.
                     let ammo = catalog
                         .as_deref()
                         .and_then(|c| c.catalog.as_ref())
@@ -727,25 +727,78 @@ pub(crate) fn handle_secondary_physics_events(
                             (f32::from(b) / 255.0) * 6.8 + 0.35,
                         ]
                     });
-                    let (drag_coeff, tracer_ignition_m, supersonic) = ammo.map_or_else(
-                        || (0.00145, 12.0, vel.length() > SPEED_OF_SOUND_MPS),
-                        |a| (a.drag_coeff.max(0.0004), a.tracer_ignition_m, a.supersonic),
-                    );
-                    phys.spawn_bullet(ClientBullet {
-                        pos: muzzle,
-                        prev_pos: muzzle,
-                        vel,
-                        drag_coeff,
-                        tracer_rgb,
-                        tracer_ignition_m,
-                        dist_traveled_m: 0.0,
-                        supersonic,
-                        caliber_mm: default_caliber_mm(shot.weapon_kind),
-                        shooter_entity_id: shot.shooter_entity_id,
-                        ricochet_glow_s: 0.0,
-                        age_s: 0.0,
-                        flyby_emitted: false,
-                    });
+                    let (drag_coeff, tracer_ignition_m, supersonic, pellet_count, pellet_spread_deg) =
+                        ammo.map_or_else(
+                            || (0.00145, 12.0, vel.length() > SPEED_OF_SOUND_MPS, 1_u8, 0.0_f32),
+                            |a| {
+                                (
+                                    a.drag_coeff.max(0.0004),
+                                    a.tracer_ignition_m,
+                                    a.supersonic,
+                                    a.pellet_count.clamp(1, 8),
+                                    if a.pellet_spread_deg.is_finite() {
+                                        a.pellet_spread_deg.clamp(0.0, 25.0)
+                                    } else {
+                                        0.0
+                                    },
+                                )
+                            },
+                        );
+                    let speed = vel.length();
+                    let caliber_mm = default_caliber_mm(shot.weapon_kind);
+                    if pellet_count > 1
+                        && pellet_spread_deg > 0.0
+                        && speed.is_finite()
+                        && speed >= 1.0
+                    {
+                        let seed = u64::from(shot.shooter_entity_id)
+                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                            ^ muzzle.x.to_bits()
+                            ^ muzzle.z.to_bits().rotate_left(17)
+                            ^ u64::from(vel.x.to_bits()).rotate_left(31)
+                            ^ u64::from(vel.y.to_bits()).rotate_left(7);
+                        for (idx, dir) in sector0_weapons::sample_pellet_directions(
+                            fwd.as_dvec3(),
+                            pellet_count,
+                            pellet_spread_deg,
+                            seed,
+                        )
+                        .into_iter()
+                        .enumerate()
+                        {
+                            phys.spawn_bullet(ClientBullet {
+                                pos: muzzle,
+                                prev_pos: muzzle,
+                                vel: dir.as_vec3() * speed,
+                                drag_coeff,
+                                tracer_rgb,
+                                tracer_ignition_m,
+                                dist_traveled_m: 0.0,
+                                supersonic,
+                                caliber_mm,
+                                shooter_entity_id: shot.shooter_entity_id,
+                                ricochet_glow_s: 0.0,
+                                age_s: 0.0,
+                                flyby_emitted: idx > 0,
+                            });
+                        }
+                    } else {
+                        phys.spawn_bullet(ClientBullet {
+                            pos: muzzle,
+                            prev_pos: muzzle,
+                            vel,
+                            drag_coeff,
+                            tracer_rgb,
+                            tracer_ignition_m,
+                            dist_traveled_m: 0.0,
+                            supersonic,
+                            caliber_mm,
+                            shooter_entity_id: shot.shooter_entity_id,
+                            ricochet_glow_s: 0.0,
+                            age_s: 0.0,
+                            flyby_emitted: false,
+                        });
+                    }
                 }
             }
             ServerMessage::WeaponBulletImpact(imp) => {

@@ -152,6 +152,19 @@ fn is_dead(e: &RagdollNpcEntry) -> bool {
 
 impl Actor {
     fn new(msg: RagdollNpcEntry) -> Self {
+        // Fresh 1-tick cannon kill or instant track crush starts with cleared prev_* so
+        // step() always emits the initial gore burst; late observers (age_ms >= 600) skip replay.
+        let fresh_spawn = msg.fall.is_none_or(|f| f.age_ms < 600);
+        let prev_destroyed_mask = if fresh_spawn {
+            0
+        } else {
+            msg.destroyed_zones_mask
+        };
+        let prev_crushed = if fresh_spawn {
+            false
+        } else {
+            msg.posture == NpcPosture::DeadCrushed
+        };
         Self {
             pos: DVec3::from_array(msg.pos),
             yaw: PI + msg.yaw_rad,
@@ -163,8 +176,8 @@ impl Actor {
             generation: 0,
             wounds: Vec::new(),
             stained_skin: None,
-            prev_destroyed_mask: msg.destroyed_zones_mask,
-            prev_crushed: msg.posture == NpcPosture::DeadCrushed,
+            prev_destroyed_mask,
+            prev_crushed,
             pool: super::Pool::Waiting,
         }
     }
@@ -208,14 +221,16 @@ impl Actor {
                         || e.posture == NpcPosture::GettingUp
                         || e.fall.is_some_and(|f| f.age_ms > 150));
                 let pattern = match e.fall {
-                    Some(f) => f.stagger.map(u32::from),
-                    None => ((downed || is_dead(&e)) && raw_impulse.length() < 4.5)
+                    Some(f) if e.posture != NpcPosture::DeadCrushed => f.stagger.map(u32::from),
+                    Some(_) => None,
+                    None => ((downed || (is_dead(&e) && e.posture != NpcPosture::DeadCrushed))
+                        && raw_impulse.length() < 4.5)
                         .then_some(e.npc_id.wrapping_add(self.generation) % 3),
                 };
                 // Reconstruct a normal fall before the first draw. Starting every
                 // late arrival prone mirrored the torso for two of the variants.
                 let mut p = if late { Pose::default() } else { self.pose };
-                if late && pattern.is_none() {
+                if (late && pattern.is_none()) || e.posture == NpcPosture::DeadCrushed {
                     p.prone = 1.;
                 }
                 let mut body = solver::start(p, false, self.yaw, pattern, impulse);
@@ -340,6 +355,34 @@ impl Actor {
         };
         Some(recovery(from, f.rise, self.yaw, false))
     }
+
+    fn take_gore_event(&mut self) -> Option<(DVec3, Vec3, u8, bool, u32)> {
+        let mask = self.msg.destroyed_zones_mask;
+        let crushed = self.msg.posture == NpcPosture::DeadCrushed;
+        let newly_mask = mask & !self.prev_destroyed_mask;
+        let newly_crushed = crushed && !self.prev_crushed;
+        self.prev_destroyed_mask = mask;
+        self.prev_crushed = crushed;
+        if newly_mask == 0 && !newly_crushed {
+            return None;
+        }
+        let pal = self.palette();
+        let gore_origin =
+            super::gore_origin_for_mask(self.pos, pal.as_deref(), newly_mask, crushed);
+        let raw_impulse = Vec3::from_array(self.msg.impulse);
+        let dir = if raw_impulse.is_finite() {
+            raw_impulse
+        } else {
+            Vec3::ZERO
+        };
+        Some((
+            gore_origin,
+            dir,
+            newly_mask,
+            crushed,
+            self.msg.npc_id ^ u32::from(self.msg.event_seq),
+        ))
+    }
 }
 
 impl Actors {
@@ -394,6 +437,9 @@ impl Actors {
             let mut draw_skin = a.stained_skin.as_ref().unwrap_or(skin).clone();
             if destroyed_mask != 0 {
                 draw_skin.key.push_str(&format!(":d{destroyed_mask:02x}"));
+            }
+            if crushed {
+                draw_skin.key.push_str(":c");
             }
             out.push(PeerDraw {
                 local: Some(Box::new(local::Appearance {
@@ -547,33 +593,18 @@ pub(in crate::render::geo_gbuffer) fn step(
     };
     let mut solids = Vec::new();
     for (&id, a) in &mut actors.live {
-        let mask = a.msg.destroyed_zones_mask;
-        let crushed = a.msg.posture == NpcPosture::DeadCrushed;
-        let newly_mask = mask & !a.prev_destroyed_mask;
-        let newly_crushed = crushed && !a.prev_crushed;
-        if (newly_mask != 0 || newly_crushed) && a.msg.fall.is_none_or(|f| f.age_ms < 500) {
-            let gore_origin = if newly_mask == 0x01 {
-                a.palette()
-                    .map(|p| a.pos + p[0].w_axis.truncate().as_dvec3())
-                    .unwrap_or(a.pos + DVec3::Y * 1.55)
-            } else {
-                a.palette()
-                    .map(|p| a.pos + p[2].w_axis.truncate().as_dvec3())
-                    .unwrap_or(a.pos + DVec3::Y * 0.85)
-            };
+        if let Some((gore_origin, dir, newly_mask, crushed, seed)) = a.take_gore_event() {
             super::spawn_dismemberment_gore(
                 &mut vfx,
                 &mut decals,
                 terrain,
                 gore_origin,
-                Vec3::from_array(a.msg.impulse),
+                dir,
                 newly_mask,
-                newly_crushed,
-                id ^ u32::from(a.msg.event_seq),
+                crushed,
+                seed,
             );
         }
-        a.prev_destroyed_mask = mask;
-        a.prev_crushed = crushed;
         if !is_dead(&a.msg) {
             a.pool = super::Pool::Waiting;
         }
@@ -1062,5 +1093,143 @@ mod tests {
             },
         );
         assert_eq!(world.ragdoll_npcs.get(&7), Some(&walking));
+    }
+
+    #[test]
+    fn settled_corpse_still_triggers_gore_on_later_tank_crush_and_head_shot() {
+        use sector0_protocol::messages::NpcFall;
+
+        let mut world = Sector0ClientWorldState::default();
+        let mut actors = Actors::default();
+        let mut decals = Sector0DecalStore::default();
+
+        // 1) Settled corpse (fall.age_ms = 2500) subsequently crushed by tank tracks.
+        let mut crushed_npc = entry(1, NpcPosture::DeadIntact);
+        crushed_npc.npc_id = 7;
+        crushed_npc.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 2500,
+            stagger: None,
+        });
+        send(&mut world, crushed_npc);
+        actors.sync(&world, 0.016, |_| true);
+        assert!(actors.live.get_mut(&7).unwrap().take_gore_event().is_none());
+
+        crushed_npc.event_seq = 2;
+        crushed_npc.posture = NpcPosture::DeadCrushed;
+        crushed_npc.destroyed_zones_mask = 0x7E;
+        crushed_npc.impulse = [3.2, 0.0, 0.0];
+        send(&mut world, crushed_npc);
+        actors.sync(&world, 0.016, |_| true);
+
+        let (origin, dir, mask, is_crushed, seed) = actors
+            .live
+            .get_mut(&7)
+            .unwrap()
+            .take_gore_event()
+            .expect("tank crush on 2.5s settled corpse must trigger gore burst");
+        assert_eq!(mask, 0x7E);
+        assert!(is_crushed);
+        assert!((origin.y - 2.0) <= 0.30, "crush gore origin must stay near ground: {origin:?}");
+        let mut crush_vfx = Sector0VfxPool::default();
+        super::super::spawn_dismemberment_gore(
+            &mut crush_vfx,
+            &mut decals,
+            None,
+            origin,
+            dir,
+            mask,
+            is_crushed,
+            seed,
+        );
+        assert!(
+            crush_vfx.particles.len() >= 52,
+            "expected mist + 22 chunks + 30 droplets, got {}",
+            crush_vfx.particles.len()
+        );
+        assert!(crush_vfx.particles.iter().all(|p| {
+            p.pos_world.iter().all(|v| v.is_finite()) && p.vel.iter().all(|v| v.is_finite())
+        }));
+        assert!(actors.live.get_mut(&7).unwrap().take_gore_event().is_none());
+
+        // 2) Settled corpse (fall.age_ms = 2500) subsequently gets head blown off by cannon.
+        let mut shot_npc = entry(1, NpcPosture::DeadIntact);
+        shot_npc.npc_id = 8;
+        shot_npc.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 2500,
+            stagger: None,
+        });
+        send(&mut world, shot_npc);
+        actors.sync(&world, 0.016, |_| true);
+        assert!(actors.live.get_mut(&8).unwrap().take_gore_event().is_none());
+
+        shot_npc.event_seq = 2;
+        shot_npc.posture = NpcPosture::DeadTornOpen;
+        shot_npc.destroyed_zones_mask = 0x01;
+        shot_npc.impulse = [5.0, 0.1, 0.0];
+        send(&mut world, shot_npc);
+        actors.sync(&world, 0.016, |_| true);
+
+        let (head_origin, head_dir, head_mask, head_crushed, head_seed) = actors
+            .live
+            .get_mut(&8)
+            .unwrap()
+            .take_gore_event()
+            .expect("cannon headshot on 2.5s settled corpse must trigger gore burst");
+        assert_eq!(head_mask, 0x01);
+        assert!(!head_crushed);
+        let mut shot_vfx = Sector0VfxPool::default();
+        super::super::spawn_dismemberment_gore(
+            &mut shot_vfx,
+            &mut decals,
+            None,
+            head_origin,
+            head_dir,
+            head_mask,
+            head_crushed,
+            head_seed,
+        );
+        assert!(
+            shot_vfx.particles.len() >= 44,
+            "expected mist + 16 chunks + 28 droplets, got {}",
+            shot_vfx.particles.len()
+        );
+        assert!(
+            shot_vfx.particles.iter().all(|p| p.vel[0] > 0.5),
+            "exit-cone gore must shoot forward along shot direction"
+        );
+
+        // Skin cache keys distinguish crushed (`:c`) from torn-open corpses.
+        let mut draws = Vec::new();
+        actors.extract(None, None, &mut draws);
+        let crushed_draw = draws.iter().find(|d| d.crushed).expect("crushed draw");
+        assert!(crushed_draw.skin.key.ends_with(":d7e:c"));
+        let shot_draw = draws.iter().find(|d| !d.crushed).expect("headshot draw");
+        assert!(shot_draw.skin.key.ends_with(":d01"));
+
+        // 3) Fresh 1-tick cannon kill fires on its first frame; late observer of 2.5s corpse does not.
+        let mut fresh_kill = entry(1, NpcPosture::DeadTornOpen);
+        fresh_kill.npc_id = 9;
+        fresh_kill.destroyed_zones_mask = 0x01;
+        fresh_kill.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 0,
+            stagger: None,
+        });
+        let mut fresh_actor = Actor::new(fresh_kill);
+        assert!(fresh_actor.take_gore_event().is_some());
+        assert!(fresh_actor.take_gore_event().is_none());
+
+        let mut late_corpse = entry(1, NpcPosture::DeadCrushed);
+        late_corpse.npc_id = 10;
+        late_corpse.destroyed_zones_mask = 0x7F;
+        late_corpse.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 2500,
+            stagger: None,
+        });
+        let mut late_actor = Actor::new(late_corpse);
+        assert!(late_actor.take_gore_event().is_none());
     }
 }

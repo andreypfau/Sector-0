@@ -14,7 +14,8 @@ pub mod stance;
 
 pub use ballistics::{
     BulletFlightState, MAX_RICOCHET_BOUNCES, MaterialImpactOutcome, VoxelMaterialClass,
-    effective_terminal_stats, resolve_voxel_impact, to_medical_hit_input,
+    effective_terminal_stats, resolve_voxel_impact, sample_pellet_directions,
+    shotgun_barrel_spread_mult, to_medical_hit_input,
 };
 pub use dispersion::*;
 pub use magazine::{

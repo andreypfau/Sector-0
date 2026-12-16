@@ -37,7 +37,7 @@ use crate::render::post_chain::run_post_chain;
 use crate::render::vfx_pass::run_vfx_pass;
 use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::uav::UavControlState;
-use crate::vehicle::control::VehicleControlState;
+use crate::vehicle::control::{VehicleControlState, raycast_solid_voxels};
 
 const MAX_VIEWMODEL_DRAWS: usize = 16;
 pub(super) fn scope_radius(height: f32, mag: f32) -> f32 {
@@ -264,9 +264,12 @@ struct ExtractedViewmodel {
     item: Option<crate::infantry::item_use::Use>,
     active: bool,
     dt: f32,
+    elapsed_s: f32,
     body_shoulders_cam: Option<[Vec3; 2]>,
     eye_world: glam::DVec3,
     cam_rot: Quat,
+    has_camera: bool,
+    wall_dist_m: f32,
     base_world_fov_deg: f32,
     live_world_fov_deg: f32,
     prone_t: f32,
@@ -299,9 +302,12 @@ impl Default for ExtractedViewmodel {
             item: None,
             active: false,
             dt: 0.016,
+            elapsed_s: 0.0,
             body_shoulders_cam: None,
             eye_world: glam::DVec3::ZERO,
             cam_rot: Quat::IDENTITY,
+            has_camera: false,
+            wall_dist_m: 2.5,
             base_world_fov_deg: 70.0,
             live_world_fov_deg: 70.0,
             prone_t: 0.0,
@@ -593,7 +599,7 @@ fn patch_flashlight_to_live_muzzle(
         && ex.item.is_none()
         && ex.display.is_none()
         && !ex.weapon_id.is_empty();
-    if !is_firearm {
+    if !is_firearm || !ex.has_camera {
         if let Some(s) = share
             && let Ok(mut g) = s.0.write()
         {
@@ -613,7 +619,27 @@ fn patch_flashlight_to_live_muzzle(
         Mat4::from_scale_rotation_translation(Vec3::splat(ex.scale_1p), weapon_rot, pose.pos_m);
 
     // Evaluate live Bedrock animation palette for the muzzle / tactical rail bone.
-    let wkey = format!("weapon:{}", ex.weapon_id);
+    let wkey = format!("weapons:{}", ex.weapon_id);
+    let upm = ex.render_spec.as_ref().map_or(32.0, |rs| {
+        if rs.units_per_meter.is_finite() {
+            rs.units_per_meter.max(1.0)
+        } else {
+            32.0
+        }
+    });
+    let tip_m = if ex.visual_tip.iter().all(|v| v.is_finite()) {
+        Vec3::new(-ex.visual_tip[0], ex.visual_tip[1], ex.visual_tip[2]) / upm
+    } else {
+        Vec3::ZERO
+    };
+    let tac_bezel_offset = Vec3::new(0.0, 0.0, -0.06);
+    let tac_anchor_m = ex.render_spec.as_ref().and_then(|rs| {
+        let a = rs.anchors.slot_tactical_side;
+        (a.iter().all(|v| v.is_finite()) && Vec3::from_array(a).length_squared() > 1e-4)
+            .then_some(Vec3::new(-a[0], a[1], a[2]) / upm + tac_bezel_offset)
+    });
+    let has_tactical = !ex.attachments[3].is_empty();
+
     let (bone_mat, local_origin) = if let Some(gpu) = gpu.as_deref()
         && let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
         && let Some(ref baked) = wmesh.baked
@@ -638,38 +664,69 @@ fn patch_flashlight_to_live_muzzle(
             .copied()
             .unwrap_or(0)
             .min(MAX_WEAPON_BONES - 1);
-        let tip = Vec3::from_array(ex.visual_tip);
-        let (mat, pt) = if !ex.attachments[2].is_empty()
+        if has_tactical
             && let Some(&tac_idx) = baked.bone_by_name.get("slot_tactical_side")
             && let Some(tac_bone) = baked.bones.get(tac_idx)
         {
-            (bone_mats[tac_idx.min(MAX_WEAPON_BONES - 1)], tac_bone.pivot_m)
+            (
+                bone_mats[tac_idx.min(MAX_WEAPON_BONES - 1)],
+                tac_bone.pivot_m + tac_bezel_offset,
+            )
+        } else if has_tactical && let Some(tac_m) = tac_anchor_m {
+            (bone_mats[body_idx], tac_m)
         } else if let Some(&muz_idx) = baked.bone_by_name.get("slot_muzzle") {
             let m = bone_mats[muz_idx.min(MAX_WEAPON_BONES - 1)];
-            let p = if tip.length_squared() > 1e-4 {
-                tip
+            let p = if tip_m.length_squared() > 1e-4 {
+                tip_m
             } else {
                 baked.bones.get(muz_idx).map_or(Vec3::ZERO, |b| b.pivot_m)
             };
             (m, p)
         } else {
-            (bone_mats[body_idx], tip)
-        };
-        (mat, pt)
+            (bone_mats[body_idx], tip_m)
+        }
+    } else if has_tactical && let Some(tac_m) = tac_anchor_m {
+        (Mat4::IDENTITY, tac_m)
     } else {
-        (Mat4::IDENTITY, Vec3::from_array(ex.visual_tip))
+        (Mat4::IDENTITY, tip_m)
     };
 
     let xform = weapon_model * bone_mat;
-    let view_pt = xform.transform_point3(local_origin);
+    let raw_view_pt = xform.transform_point3(local_origin);
+    let view_pt = if raw_view_pt.is_finite() {
+        raw_view_pt
+    } else {
+        Vec3::new(0.08, -0.06, -0.40)
+    };
+    let forward_m = (-view_pt.z).clamp(0.05, 1.35);
+    let wall_clear = if ex.wall_dist_m.is_finite() {
+        ex.wall_dist_m.clamp(0.0, 4.0)
+    } else {
+        2.5
+    };
+    // Retract origin along the barrel when pressing into a wall so the light never spawns behind thin blocks.
+    let safe_forward = if wall_clear < forward_m + 0.14 {
+        (wall_clear - 0.14).clamp(0.04, forward_m)
+    } else {
+        forward_m
+    };
+    let retract = (safe_forward / forward_m).clamp(0.25, 1.0);
+    let safe_view_pt = Vec3::new(view_pt.x * retract, view_pt.y * retract, -safe_forward);
+
     let view_dir = xform.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
     // Java WeaponWorldRenderer::viewPointToWorld: hand FOV is fixed 70 deg (half = 35 deg).
     let world_fov = ex.live_world_fov_deg.clamp(8.0, 120.0);
     let fov_ratio =
         ((world_fov * 0.5).to_radians().tan() / 35.0_f32.to_radians().tan()).clamp(0.10, 2.20);
-    let world_offset = ex.cam_rot * Vec3::new(view_pt.x * fov_ratio, view_pt.y * fov_ratio, view_pt.z);
-    // Slightly retract origin along the barrel when pressing into a wall so the light doesn't leak behind thin blocks.
-    let world_dir = (ex.cam_rot * view_dir).normalize_or(ex.cam_rot * Vec3::NEG_Z);
+    let world_offset =
+        ex.cam_rot * Vec3::new(safe_view_pt.x * fov_ratio, safe_view_pt.y * fov_ratio, safe_view_pt.z);
+    let cam_fwd = (ex.cam_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+    let raw_world_dir = ex.cam_rot * view_dir;
+    let world_dir = if raw_world_dir.is_finite() && raw_world_dir.length_squared() > 1e-4 {
+        raw_world_dir.normalize_or(cam_fwd)
+    } else {
+        cam_fwd
+    };
     let world_pos = ex.eye_world + world_offset.as_dvec3();
 
     if world_pos.is_finite() && world_dir.is_finite() {
@@ -703,6 +760,7 @@ pub(super) fn extract_viewmodel_state(
         .get_resource::<Time>()
         .map_or(0.016, |t| t.delta_secs().clamp(0.0, 0.1));
     ex.dt = frame_dt;
+    ex.elapsed_s = main.get_resource::<Time>().map_or(0.0, Time::elapsed_secs);
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
         ex.assets_root = root.0.clone();
     }
@@ -715,21 +773,35 @@ pub(super) fn extract_viewmodel_state(
     let body_treating = main
         .get_resource::<super::geo_gbuffer::local::Body>()
         .is_some_and(super::geo_gbuffer::local::Body::is_treating);
+    if let Some(origin) = main.get_resource::<CameraOrigin>()
+        && let Ok(tf) = cam_tf.single()
+    {
+        let eye_bevy = origin.section.as_dvec3() * 16.0 + origin.offset.as_dvec3();
+        let eye_world = glam::DVec3::from_array(eye_bevy.to_array());
+        let cam_rot = Quat::from_xyzw(tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w);
+        ex.eye_world = eye_world;
+        ex.cam_rot = cam_rot;
+        ex.has_camera = eye_world.is_finite() && cam_rot.is_finite();
+        let fwd = (cam_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+        ex.look_pitch_deg = (-fwd.y.clamp(-1.0, 1.0).asin()).to_degrees();
+        if ex.has_camera
+            && let (Some(columns), Some(blocks)) = (
+                main.get_resource::<ColumnStore>(),
+                main.get_resource::<Blocks>(),
+            )
+            && let Some(hit) = raycast_solid_voxels(eye_world, fwd, 2.5, columns, blocks)
+        {
+            let d = eye_world.distance(hit) as f32;
+            if d.is_finite() {
+                ex.wall_dist_m = d.clamp(0.0, 2.5);
+            }
+        }
+        if let Some(body) = main.get_resource::<super::geo_gbuffer::local::Body>() {
+            ex.body_shoulders_cam = body.first_person_shoulders_cam(eye_world, cam_rot);
+        }
+    }
     if let Some(body) = main.get_resource::<super::geo_gbuffer::local::Body>() {
         ex.player_skin = body.current_skin();
-        if let Some(origin) = main.get_resource::<CameraOrigin>()
-            && let Ok(tf) = cam_tf.single()
-        {
-            let eye_bevy = origin.section.as_dvec3() * 16.0 + origin.offset.as_dvec3();
-            let eye_world = glam::DVec3::from_array(eye_bevy.to_array());
-            let cam_rot =
-                Quat::from_xyzw(tf.rotation.x, tf.rotation.y, tf.rotation.z, tf.rotation.w);
-            ex.eye_world = eye_world;
-            ex.cam_rot = cam_rot;
-            ex.body_shoulders_cam = body.first_person_shoulders_cam(eye_world, cam_rot);
-            let fwd = cam_rot * Vec3::NEG_Z;
-            ex.look_pitch_deg = (-fwd.y.clamp(-1.0, 1.0).asin()).to_degrees();
-        }
     }
     if let Some(gear) = main.get_resource::<crate::tactical::gear_ui::GearUiState>()
         && gear.active_panel == crate::tactical::gear_ui::GearPanelKind::WeaponCustomize
@@ -2072,7 +2144,7 @@ fn first_person_arms(
     };
     let recoil_push = Vec3::new(0.0, 0.0, pose.recoil_z_m * 0.55);
     let default_r_shoulder =
-        Vec3::new(0.27, -0.35, 0.06).lerp(Vec3::new(0.20, -0.32, 0.02), ads) + recoil_push;
+        Vec3::new(0.27, -0.35, 0.06).lerp(Vec3::new(0.22, -0.30, 0.04), ads) + recoil_push;
     // Bring the elbow down and in for long items, especially when
     // rotating the model for inspection. Keep close hand poses intact.
     let default_l_shoulder = Vec3::new(-0.27, -0.36, 0.02)
@@ -2668,7 +2740,17 @@ fn draw_viewmodel_1p(
             }
             let selected_slot = extracted.0.customize_slot == Some(slot_idx as u8);
             let att_tint = if selected_slot {
-                [1.18, 1.06, 0.78, 0.22]
+                let pulse = if extracted.0.elapsed_s.is_finite() {
+                    0.92 + 0.08 * (extracted.0.elapsed_s * 5.2).sin()
+                } else {
+                    1.0
+                };
+                [
+                    1.65 * pulse,
+                    1.70 * pulse,
+                    1.80 * pulse,
+                    (0.46 * pulse).clamp(0.32, 0.56),
+                ]
             } else {
                 [1.0, 1.0, 1.0, 0.0]
             };

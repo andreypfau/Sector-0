@@ -34,6 +34,7 @@ fn sample_shadow_tile_rpdb(
     base_bias: f32,
     texel_radius: vec2<f32>,
     rot_angle: f32,
+    use_rpdb: bool,
 ) -> f32 {
     let clip = vp * vec4<f32>(world_pos, 1.0);
     if (clip.w <= 1e-4) {
@@ -50,7 +51,9 @@ fn sample_shadow_tile_rpdb(
     let inv_tile_half = vec2<f32>(2.0, -2.0) / tile_uv_size;
     let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let base_uv = mix(full_min, full_max, local_uv);
-    let dz_dndc = sh_rpdb_slope(vp, n, cascade_r, z_span);
+    // Thin vertical grass/foliage writes a forced upward G-buffer normal, so
+    // horizontal-plane RPDB extrapolation would self-shadow swaying blades.
+    let dz_dndc = select(vec2<f32>(0.0), sh_rpdb_slope(vp, n, cascade_r, z_span), use_rpdb);
 
     let ca = cos(rot_angle);
     let sa = sin(rot_angle);
@@ -87,6 +90,7 @@ fn sample_shadow_tile_rpdb_4tap(
     base_bias: f32,
     texel_radius: vec2<f32>,
     rot_angle: f32,
+    use_rpdb: bool,
 ) -> f32 {
     let clip = vp * vec4<f32>(world_pos, 1.0);
     if (clip.w <= 1e-4) {
@@ -103,7 +107,7 @@ fn sample_shadow_tile_rpdb_4tap(
     let inv_tile_half = vec2<f32>(2.0, -2.0) / tile_uv_size;
     let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let base_uv = mix(full_min, full_max, local_uv);
-    let dz_dndc = sh_rpdb_slope(vp, n, cascade_r, z_span);
+    let dz_dndc = select(vec2<f32>(0.0), sh_rpdb_slope(vp, n, cascade_r, z_span), use_rpdb);
 
     let ca = cos(rot_angle);
     let sa = sin(rot_angle);
@@ -130,51 +134,61 @@ fn sh_eval_cascade(
     bounds: vec4<f32>,
     world_pos: vec3<f32>,
     n: vec3<f32>,
+    sun_dir: vec3<f32>,
     slope: f32,
     cascade_r: f32,
     kernel_texels: f32,
     rot_angle: f32,
     use_9tap: bool,
+    is_foliage: bool,
 ) -> f32 {
     let z_span = max(84.0, cascade_r * 2.3);
     let texel_m = 2.0 * cascade_r * (1.0 / 1024.0);
-    let normal_offset = n * (texel_m * (0.28 + 0.52 * slope));
-    let base_bias = texel_m * (0.18 + 0.32 * slope) / max(z_span, 1e-5);
+    let solid_off = n * (texel_m * (0.28 + 0.52 * slope));
+    // Push foliage samples slightly toward the sun instead of along forced +Y so vertical
+    // swaying blades receive building/tree shadows without self-shadowing across wind sway.
+    let foliage_off = sun_dir * (texel_m * 1.45) + vec3<f32>(0.0, texel_m * 0.35, 0.0);
+    let receiver_offset = select(solid_off, foliage_off, is_foliage);
+    let base_bias = texel_m * select(0.18 + 0.32 * slope, 0.65, is_foliage) / max(z_span, 1e-5);
     let radius = kernel_texels * sh_one_texel();
     if (use_9tap) {
         return sample_shadow_tile_rpdb(
             vp,
             bounds,
-            world_pos + normal_offset,
+            world_pos + receiver_offset,
             n,
             cascade_r,
             z_span,
             base_bias,
             radius,
             rot_angle,
+            !is_foliage,
         );
     }
     return sample_shadow_tile_rpdb_4tap(
         vp,
         bounds,
-        world_pos + normal_offset,
+        world_pos + receiver_offset,
         n,
         cascade_r,
         z_span,
         base_bias,
         radius,
         rot_angle,
+        !is_foliage,
     );
 }
 
 fn sh_eval_c2(
     world_pos: vec3<f32>,
     n: vec3<f32>,
+    sun_dir: vec3<f32>,
     slope: f32,
     dist_cam: f32,
     rot_angle: f32,
     c2_r: f32,
     c2_eff: f32,
+    is_foliage: bool,
 ) -> f32 {
     if (c2_eff <= 1e-4 || dist_cam >= c2_eff * 0.98) {
         return 1.0;
@@ -184,11 +198,13 @@ fn sh_eval_c2(
         shadow_u.tile_uv_bounds[2],
         world_pos,
         n,
+        sun_dir,
         slope,
         c2_r,
         1.15,
         rot_angle,
         false,
+        is_foliage,
     );
     return mix(s2, 1.0, smoothstep(c2_eff * 0.86, c2_eff * 0.98, dist_cam));
 }
@@ -196,6 +212,7 @@ fn sh_eval_c2(
 fn sh_eval_c1_c2(
     world_pos: vec3<f32>,
     n: vec3<f32>,
+    sun_dir: vec3<f32>,
     slope: f32,
     dist_cam: f32,
     rot_angle: f32,
@@ -205,6 +222,7 @@ fn sh_eval_c1_c2(
     c2_eff: f32,
     is_high: bool,
     has_c2: bool,
+    is_foliage: bool,
 ) -> f32 {
     if (c1_eff > 1e-4 && dist_cam < c1_eff * 0.95) {
         let s1 = sh_eval_cascade(
@@ -212,29 +230,37 @@ fn sh_eval_c1_c2(
             shadow_u.tile_uv_bounds[1],
             world_pos,
             n,
+            sun_dir,
             slope,
             c1_r,
             1.25,
             rot_angle,
             is_high,
+            is_foliage,
         );
         let blend = smoothstep(c1_eff * 0.78, c1_eff * 0.95, dist_cam);
         if (blend > 0.0) {
             var tail = 1.0;
             if (has_c2) {
-                tail = sh_eval_c2(world_pos, n, slope, dist_cam, rot_angle, c2_r, c2_eff);
+                tail = sh_eval_c2(world_pos, n, sun_dir, slope, dist_cam, rot_angle, c2_r, c2_eff, is_foliage);
             }
             return mix(s1, tail, blend);
         }
         return s1;
     }
     if (has_c2) {
-        return sh_eval_c2(world_pos, n, slope, dist_cam, rot_angle, c2_r, c2_eff);
+        return sh_eval_c2(world_pos, n, sun_dir, slope, dist_cam, rot_angle, c2_r, c2_eff, is_foliage);
     }
     return 1.0;
 }
 
-fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle: f32) -> f32 {
+fn eval_sun_shadow(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    dist_cam: f32,
+    rot_angle: f32,
+    is_foliage: bool,
+) -> f32 {
     if (shadow_u.sun_dir_enabled.w < 0.5 || shadow_u.sun_splits.z < 0.5) {
         return 1.0;
     }
@@ -261,11 +287,13 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
                 shadow_u.tile_uv_bounds[0],
                 world_pos,
                 n,
+                sun_dir,
                 slope,
                 c0_r,
                 1.35,
                 rot_angle,
                 false,
+                is_foliage,
             );
             return mix(s0, 1.0, smoothstep(c0_r * 0.76, c0_r * 0.92, dist_cam));
         }
@@ -274,17 +302,20 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
             shadow_u.tile_uv_bounds[0],
             world_pos,
             n,
+            sun_dir,
             slope,
             c0_r,
             1.35,
             rot_angle,
             true,
+            is_foliage,
         );
         let blend = smoothstep(c0_r * 0.76, c0_r * 0.92, dist_cam);
         if (blend > 0.0) {
             let next_s = sh_eval_c1_c2(
                 world_pos,
                 n,
+                sun_dir,
                 slope,
                 dist_cam,
                 rot_angle,
@@ -294,6 +325,7 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
                 c2_eff,
                 is_high,
                 has_c2,
+                is_foliage,
             );
             return mix(s0, next_s, blend);
         }
@@ -305,6 +337,7 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
     return sh_eval_c1_c2(
         world_pos,
         n,
+        sun_dir,
         slope,
         dist_cam,
         rot_angle,
@@ -314,6 +347,7 @@ fn eval_sun_shadow(world_pos: vec3<f32>, n: vec3<f32>, dist_cam: f32, rot_angle:
         c2_eff,
         is_high,
         has_c2,
+        is_foliage,
     );
 }
 
@@ -461,6 +495,12 @@ fn eval_contact_shadow(
         let scene_rev_z = textureLoad(depth_tex, spx, 0);
         // Reverse-Z: larger depth value is closer to the camera.
         if (scene_rev_z > ndc.z && scene_rev_z > 1e-6) {
+            // Thin swaying grass/foliage blades write SSS into light.r; never let them cast
+            // solid screen-space contact shadows into 1-pixel grass gaps or onto nearby turf.
+            let occ_light = textureLoad(light_tex, spx, 0);
+            if (occ_light.a > 0.5 && occ_light.r > 0.05) {
+                continue;
+            }
             let scene_pos = unproject_relative(uv, scene_rev_z);
             let ray_vec = sample_pos - cam_pos;
             let ray_dir = ray_vec / max(length(ray_vec), 1e-5);

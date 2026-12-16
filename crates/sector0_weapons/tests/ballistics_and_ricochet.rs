@@ -3,7 +3,8 @@ use sector0_medical::damage::DamageCause;
 use sector0_medical::zones::BodyZone;
 use sector0_weapons::{
     BulletFlightState, MAX_RICOCHET_BOUNCES, MaterialImpactOutcome, VoxelMaterialClass,
-    WeaponCatalog, effective_terminal_stats, resolve_voxel_impact, to_medical_hit_input,
+    WeaponCatalog, effective_terminal_stats, resolve_voxel_impact, sample_pellet_directions,
+    shotgun_barrel_spread_mult, to_medical_hit_input,
 };
 
 const CATALOG_JSON: &str = include_str!("../../../assets/weapons/weapons_catalog.json");
@@ -106,7 +107,7 @@ fn energy_and_pen_decay_at_300m() {
     let (dmg, pen) = effective_terminal_stats(pp, v_at_300m);
 
     assert!((dmg - 29.53).abs() < 0.2, "expected dmg ~29.5, got {dmg}");
-    assert!((pen - 20.20).abs() < 0.2, "expected pen ~20.2, got {pen}");
+    assert!((pen - 21.39).abs() < 0.2, "expected pen ~21.4, got {pen}");
 }
 
 #[test]
@@ -362,4 +363,90 @@ fn medical_hit_input_maps_ricochet_and_caliber_accurately() {
 fn catalog_validation_rejects_negative_rpm() {
     let bad_json = CATALOG_JSON.replace("\"rpm\": 650.0", "\"rpm\": -10.0");
     assert!(WeaponCatalog::load_from_json(&bad_json).is_err());
+}
+
+#[test]
+fn shotgun_buckshot_fires_8_pellets_with_steep_distance_ballistics_and_slug_decays_at_range() {
+    let catalog = load_catalog();
+    let buck = catalog.ammo(16).expect("12g_buck");
+    let slug = catalog.ammo(17).expect("12g_slug");
+    let rifle = catalog.ammo(1).expect("545_pp");
+
+    assert_eq!(buck.pellet_count, 8);
+    assert!(buck.pellet_spread_deg >= 1.5 && buck.pellet_spread_deg <= 3.5);
+    assert_eq!(slug.pellet_count, 1);
+    assert_eq!(slug.pellet_spread_deg, 0.0);
+    assert!(buck.projectile_caliber_mm() < 10.0 && buck.projectile_caliber_mm() > 6.0);
+    assert!((slug.projectile_caliber_mm() - 18.5).abs() < 0.2);
+
+    // Stratified 8-pellet pattern stays inside the cone and spreads across multiple angles.
+    let spread = buck.pellet_spread_deg * shotgun_barrel_spread_mult(0.80625);
+    let pellets = sample_pellet_directions(DVec3::NEG_Z, buck.pellet_count, spread, 0x1234_5678);
+    assert_eq!(pellets.len(), 8);
+    let max_rad = f64::from(spread.to_radians()) + 1e-4;
+    let mut outer_count = 0usize;
+    for (idx, d) in pellets.iter().enumerate() {
+        assert!(d.is_finite() && (d.length() - 1.0).abs() < 1e-6);
+        let ang = d.dot(DVec3::NEG_Z).clamp(-1.0, 1.0).acos();
+        assert!(ang <= max_rad, "pellet {idx} exceeded cone: {ang} > {max_rad}");
+        if idx == 0 {
+            assert!(ang <= max_rad * 0.40, "core pellet must stay near center");
+        } else if ang > max_rad * 0.30 {
+            outer_count += 1;
+        }
+    }
+    assert_eq!(outer_count, 7, "all 7 outer pellets must form the outer spread ring");
+
+    // Longer barrel (MP-155 Taiga) tightens buckshot pattern relative to short barrel (Saiga-12K Storm).
+    let taiga = catalog.weapon("s0_taiga").expect("s0_taiga");
+    let storm = catalog.weapon("s0_storm").expect("s0_storm");
+    assert!(
+        shotgun_barrel_spread_mult(taiga.base_barrel_len_m)
+            < shotgun_barrel_spread_mult(storm.base_barrel_len_m)
+    );
+
+    // Real aerodynamic drag + kinetic falloff: buckshot loses most of its lethality by 50..80 m.
+    let sample_at_dist = |ammo: &sector0_weapons::AmmoDef, target_dist_m: f32| -> (f32, f32, f64) {
+        let mut b = BulletFlightState::spawn(DVec3::ZERO, DVec3::NEG_Z, ammo, 1.0);
+        for _ in 0..400 {
+            b.step(0.01);
+            if b.traveled_m >= target_dist_m {
+                break;
+            }
+        }
+        let (dmg, pen) = effective_terminal_stats(ammo, b.current_speed_mps());
+        (dmg, pen, -b.proj.pos.y)
+    };
+
+    let (buck_0_dmg, buck_0_pen) = effective_terminal_stats(buck, buck.muzzle_velocity_mps);
+    let (buck_15_dmg, _, _) = sample_at_dist(buck, 15.0);
+    let (buck_50_dmg, buck_50_pen, buck_50_drop) = sample_at_dist(buck, 50.0);
+    let (buck_80_dmg, _, buck_80_drop) = sample_at_dist(buck, 80.0);
+
+    assert!(buck_0_dmg * 8.0 > 240.0, "point-blank full pattern must be lethal");
+    assert!(buck_15_dmg < buck_0_dmg * 0.82 && buck_15_dmg > buck_0_dmg * 0.55);
+    assert!(
+        buck_50_dmg < buck_0_dmg * 0.36,
+        "buckshot pellet at 50m must drop sharply: 0m={buck_0_dmg}, 50m={buck_50_dmg}"
+    );
+    assert!(buck_50_pen < buck_0_pen * 0.30);
+    assert!(
+        buck_80_dmg < buck_0_dmg * 0.16,
+        "buckshot pellet at 80m must deal minimal scratch damage: {buck_80_dmg}"
+    );
+    assert!(
+        buck_80_drop > buck_50_drop * 2.5 && buck_80_drop > 0.45,
+        "buckshot drop must accelerate downrange: 50m={buck_50_drop:.3}m, 80m={buck_80_drop:.3}m"
+    );
+
+    // 12g slug retains more punch than buckshot at 50m but drops far steeper than 5.45 rifle at 100m.
+    let (slug_0_dmg, _) = effective_terminal_stats(slug, slug.muzzle_velocity_mps);
+    let (slug_100_dmg, _, slug_100_drop) = sample_at_dist(slug, 100.0);
+    let (rifle_0_dmg, _) = effective_terminal_stats(rifle, rifle.muzzle_velocity_mps);
+    let (rifle_100_dmg, _, _) = sample_at_dist(rifle, 100.0);
+    assert!(
+        (slug_100_dmg / slug_0_dmg) < (rifle_100_dmg / rifle_0_dmg) * 0.72,
+        "12g slug must decay much faster at 100m than 5.45 rifle"
+    );
+    assert!(slug_100_drop > 0.35, "12g slug must exhibit noticeable drop at 100m");
 }

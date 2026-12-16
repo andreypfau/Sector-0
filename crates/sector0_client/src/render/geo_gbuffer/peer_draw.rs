@@ -44,9 +44,12 @@ impl PeerDraw {
                 Some(local::View::First { arms }) => {
                     avatar::visible_skin(self.skin.slim, Some(arms))
                 }
-                _ if self.destroyed_mask != 0 => {
-                    avatar::dismembered_skin(self.skin.slim, self.destroyed_mask, &mut rgba)
-                }
+                _ if self.destroyed_mask != 0 || self.crushed => avatar::dismembered_skin(
+                    self.skin.slim,
+                    self.destroyed_mask,
+                    self.crushed,
+                    &mut rgba,
+                ),
                 _ => avatar::skin_mesh(self.skin.slim),
             };
             let gpu = upload_geo_asset(
@@ -101,7 +104,7 @@ impl PeerDraw {
         );
         let root = if self.crushed && self.fallen.is_some() {
             Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos)
-                * Mat4::from_scale(Vec3::new(1.20, 0.26, 1.20))
+                * Mat4::from_scale(Vec3::new(1.28, 0.19, 1.28))
         } else {
             Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos)
         };
@@ -136,8 +139,13 @@ impl PeerDraw {
                 let instance_index = instances.len() as u32;
                 let m = model.to_cols_array_2d();
                 let normal_mat = if self.crushed {
-                    Mat4::from_mat3(glam::Mat3::from_mat4(model).inverse().transpose())
-                        .to_cols_array_2d()
+                    let m3 = glam::Mat3::from_mat4(model);
+                    let det = m3.determinant();
+                    if det.is_finite() && det.abs() > 1e-6 {
+                        Mat4::from_mat3(m3.inverse().transpose()).to_cols_array_2d()
+                    } else {
+                        m
+                    }
                 } else {
                     m
                 };
@@ -218,7 +226,7 @@ impl PeerDraw {
                     if idx == 0 && (self.destroyed_mask & 0x01) != 0 {
                         continue;
                     }
-                    if idx >= 1 && (self.destroyed_mask & 0x06) == 0x06 {
+                    if idx >= 1 && !self.crushed && (self.destroyed_mask & 0x06) == 0x06 {
                         continue;
                     }
                     if !key.is_empty() {

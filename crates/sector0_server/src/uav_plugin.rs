@@ -76,11 +76,12 @@ use crate::destruct_plugin::{
 use crate::equipment_items::{
     ITEM_ID_F1_FRAG_GRENADE, ITEM_ID_FIBER_SPOOL_MODULE, ITEM_ID_FPV_CONTROLLER,
     ITEM_ID_FPV_GOGGLES, ITEM_ID_FPV_QUAD_10, ITEM_ID_HEDP_DROP_MUN, ITEM_ID_LANCET_3,
-    ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_RQ20_PUMA,
-    ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_UAV_BATTERY, ITEM_ID_VOG_17_DROP,
-    OFFHAND_SLOT, SECTOR0_ITEM_TAG_KEY, canonical_equipment_id, consume_equipment_item_with_overlay,
-    equipment_max_stack_size, place_equipment_in_slot_with_count, player_count_item_with_overlay,
-    player_has_goggles_worn, stack_equipment_id_from_custom_data,
+    ITEM_ID_LANCET_3_CATAPULT, ITEM_ID_MAVIC_3T, ITEM_ID_MAVIC_RC, ITEM_ID_PG7VL_WARHEAD,
+    ITEM_ID_RQ20_PUMA, ITEM_ID_SHAHED_136, ITEM_ID_SHAHED_LAUNCHER_RAIL, ITEM_ID_UAV_BATTERY,
+    ITEM_ID_VOG_17_DROP, OFFHAND_SLOT, SECTOR0_ITEM_TAG_KEY, canonical_equipment_id,
+    consume_equipment_item_with_overlay, equipment_max_stack_size,
+    place_equipment_in_slot_with_count, player_count_item_with_overlay, player_has_goggles_worn,
+    stack_equipment_id_from_custom_data,
 };
 use crate::ew_jammer_plugin::{EwJammerRegistry, ray_aabb_with_normal};
 use crate::grenade_plugin::{
@@ -3517,9 +3518,19 @@ fn handle_equipment_action(
                     pay_cnt,
                 )
             } else {
+                // Quick-placing an FPV in Creative without a bench preset mounts a live PG-7VL warhead.
+                let effective_payload = if invuln
+                    && msg.action == UAV_ACTION_PLACE_QUAD_GROUND
+                    && canonical_drone == ITEM_ID_FPV_QUAD_10
+                    && msg.payload_id.is_empty()
+                {
+                    ITEM_ID_PG7VL_WARHEAD
+                } else {
+                    msg.payload_id.as_str()
+                };
                 let Some((can_drone, can_pay, use_fiber, _max_qty)) = validate_workbench_loadout(
                     canonical_drone,
-                    &msg.payload_id,
+                    effective_payload,
                     msg.fiber_spool,
                     catalog,
                 ) else {
@@ -3734,17 +3745,28 @@ fn handle_launcher_interact(
     if launcher.team_id != TEAM_FRIENDLY {
         return;
     }
+    let invuln = matches!(
+        gm,
+        Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
+    );
     let dist = player_body_pos(tf).distance(launcher.pos);
-    let max_range = if msg.action == LAUNCHER_INTERACT_OPEN_TABLET {
-        f64::from(
-            spec.operation
-                .tablet_remote_range_m
-                .max(spec.operation.interact_range_m),
-        ) + 1.5
-    } else {
-        f64::from(spec.operation.interact_range_m) + 1.5
+    let tablet_range = f64::from(
+        spec.operation
+            .tablet_remote_range_m
+            .max(spec.operation.interact_range_m),
+    ) + 1.5;
+    let max_range = match msg.action {
+        LAUNCHER_INTERACT_OPEN_TABLET => tablet_range,
+        LAUNCHER_INTERACT_RELOAD_DRONE => {
+            if invuln || launcher.reserve_drones > 0 {
+                tablet_range.max(6.5)
+            } else {
+                f64::from(spec.operation.interact_range_m) + 2.5
+            }
+        }
+        _ => f64::from(spec.operation.interact_range_m) + 1.5,
     };
-    if !dist.is_finite() || dist > max_range {
+    if !dist.is_finite() || !max_range.is_finite() || dist > max_range {
         return;
     }
 
@@ -3779,10 +3801,6 @@ fn handle_launcher_interact(
             let Some(drone_item_id) = required_drone_item_for_launcher(&launcher.spec_id) else {
                 return;
             };
-            let invuln = matches!(
-                gm,
-                Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
-            );
             let has_inv_drone =
                 slots.is_some_and(|s| tick_slots.has_item(player, s, aux, drone_item_id));
             if has_inv_drone {
@@ -3806,12 +3824,19 @@ fn handle_launcher_interact(
                         return;
                     }
                 }
+            } else if invuln {
+                // Creative mode: allow free drone loading without requiring bag or reserve stock.
             } else if launcher.reserve_drones > 0 {
                 launcher.reserve_drones = launcher.reserve_drones.saturating_sub(1);
             } else {
                 return;
             }
-            launcher.reload_remaining_s = launcher_reload_duration_s(spec);
+            let base_reload = launcher_reload_duration_s(spec);
+            launcher.reload_remaining_s = if invuln {
+                1.2_f32.min(base_reload)
+            } else {
+                base_reload
+            };
             launcher.dirty = true;
             broadcast_sector0(
                 packets,
@@ -3830,10 +3855,6 @@ fn handle_launcher_interact(
             let Some(slots) = slots else {
                 return;
             };
-            let invuln = matches!(
-                gm,
-                Some(PlayerGameMode(GameMode::Creative | GameMode::Spectator))
-            );
             let Some(item_id) = canonical_equipment_id(&spec.id) else {
                 return;
             };
@@ -5411,6 +5432,28 @@ fn park_camera(q: &mut QuadUavState, floor: DVec3) {
     q.rotor_rpm = 0.0;
 }
 
+fn should_camera_touchdown(uav: &ActiveUav, impact_speed_mps: f32) -> bool {
+    let UavFlightDynamics::Quad(q) = &uav.dynamics else {
+        return false;
+    };
+    if !matches!(uav.spec_id.as_str(), ITEM_ID_MAVIC_3T | ITEM_ID_FPV_QUAD_10)
+        || !impact_speed_mps.is_finite()
+        || impact_speed_mps > 12.0
+        || !q.vel.y.is_finite()
+        || q.vel.y > 0.0
+    {
+        return false;
+    }
+    // Armed FPVs carrying a live warhead must detonate on ground/voxel dive instead of soft-parking.
+    let armed_fpv_dive = uav.spec_id == ITEM_ID_FPV_QUAD_10
+        && !uav.payload_id.is_empty()
+        && q.warhead_armed
+        && (impact_speed_mps >= q.params.impact_detonate_min_speed_mps.max(2.0)
+            || q.pitch_rad < -0.35
+            || q.vel.y < -2.0);
+    !armed_fpv_dive
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_launchers_and_uavs(
     catalog: Res<UavCatalog>,
@@ -6094,7 +6137,7 @@ fn step_launchers_and_uavs(
 
         // Direct UAV collision against living/downed/dead characters (players & RagdollNpcs),
         // so armed FPVs and loitering munitions detonate right on contact instead of passing through!
-        let mut hit_character: Option<(f64, DVec3, Vec3)> = None;
+        let mut hit_character: Option<(f64, DVec3, Vec3, bool)> = None;
         if total_t > collision_grace_s {
             let char_probe = seg_len + 0.45;
             let uav_extra_r = if is_quad { 0.30 } else { 0.45 };
@@ -6106,10 +6149,10 @@ fn step_launchers_and_uavs(
                 let foot = bevy_math::DVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
                 if let Some(t) =
                     ray_segment_capsule_hit(prev, seg_dir, char_probe, foot, h, r + uav_extra_r)
-                    && hit_character.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                    && hit_character.as_ref().is_none_or(|(bt, _, _, _)| t < *bt)
                 {
                     let hp = prev + seg_dir * t.min(char_probe);
-                    hit_character = Some((t, hp, (-seg_dir).as_vec3().normalize_or(Vec3::Y)));
+                    hit_character = Some((t, hp, (-seg_dir).as_vec3().normalize_or(Vec3::Y), true));
                 }
             }
             for (p_ent, _, tf, occ) in &players {
@@ -6126,18 +6169,25 @@ fn step_launchers_and_uavs(
                     tf.translation,
                     1.8,
                     0.38 + uav_extra_r,
-                ) && hit_character.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                ) && hit_character.as_ref().is_none_or(|(bt, _, _, _)| t < *bt)
                 {
                     let hp = prev + seg_dir * t.min(char_probe);
-                    hit_character = Some((t, hp, (-seg_dir).as_vec3().normalize_or(Vec3::Y)));
+                    let non_owner =
+                        uav.owner_entity != Some(p_ent) && uav.operator_live != Some(p_ent);
+                    hit_character = Some((
+                        t,
+                        hp,
+                        (-seg_dir).as_vec3().normalize_or(Vec3::Y),
+                        non_owner,
+                    ));
                 }
             }
         }
 
         let char_closer_than_veh = hit_character
             .as_ref()
-            .is_some_and(|(tc, _, _)| hit_vehicle.as_ref().is_none_or(|(_, _, tv, _)| *tc < *tv));
-        if char_closer_than_veh && let Some((_, hit_pos, norm)) = hit_character {
+            .is_some_and(|(tc, _, _, _)| hit_vehicle.as_ref().is_none_or(|(_, _, tv, _)| *tc < *tv));
+        if char_closer_than_veh && let Some((_, hit_pos, norm, non_owner_char)) = hit_character {
             let (detonated, prox_veh_id) = match &uav.dynamics {
                 UavFlightDynamics::FixedWing(_) => {
                     if spec.warhead.is_some() {
@@ -6177,10 +6227,17 @@ fn step_launchers_and_uavs(
                     }
                 }
                 UavFlightDynamics::Quad(q) => {
-                    let min_spd = q.params.impact_detonate_min_speed_mps.max(1.5);
-                    if let Some(ord) =
-                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, false, min_spd)
-                    {
+                    // Exposed FPV front contact-fuze wires trigger reliably even on slow character hits.
+                    let min_spd = 0.5_f32;
+                    if let Some(ord) = quad_impact_ordnance(
+                        uav,
+                        q,
+                        &catalog,
+                        impact_speed_mps,
+                        false,
+                        min_spd,
+                        non_owner_char,
+                    ) {
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         let prox_id = apply_proximity_vehicle_ordnance_hits(
                             uav.uav_id,
@@ -6279,7 +6336,7 @@ fn step_launchers_and_uavs(
                 UavFlightDynamics::Quad(q) => {
                     let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
                     if let Some(ord) =
-                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, true, min_spd)
+                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, true, min_spd, false)
                     {
                         detonated = true;
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
@@ -6355,10 +6412,7 @@ fn step_launchers_and_uavs(
         } else {
             None
         };
-        let camera_touchdown = is_quad
-            && matches!(uav.spec_id.as_str(), ITEM_ID_MAVIC_3T | ITEM_ID_FPV_QUAD_10)
-            && impact_speed_mps <= 12.0
-            && uav.vel().y <= 0.0;
+        let camera_touchdown = should_camera_touchdown(uav, impact_speed_mps);
         if let Some(vhit) = voxel_hit {
             if camera_touchdown
                 && vhit.normal.y > 0.65
@@ -6422,7 +6476,7 @@ fn step_launchers_and_uavs(
                 UavFlightDynamics::Quad(q) => {
                     let min_spd = q.params.impact_detonate_min_speed_mps.max(2.0);
                     if let Some(ord) =
-                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, true, min_spd)
+                        quad_impact_ordnance(uav, q, &catalog, impact_speed_mps, true, min_spd, false)
                     {
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         let prox_id = apply_proximity_vehicle_ordnance_hits(
@@ -6551,7 +6605,7 @@ fn step_launchers_and_uavs(
                         impact_speed_mps
                     };
                     if let Some(ord) =
-                        quad_impact_ordnance(uav, q, &catalog, eff_speed, ground_hit, min_spd)
+                        quad_impact_ordnance(uav, q, &catalog, eff_speed, ground_hit, min_spd, false)
                     {
                         let shell = ordnance_to_shell_def(ord, impact_speed_mps.max(40.0));
                         let prox_id = apply_proximity_vehicle_ordnance_hits(
@@ -7866,7 +7920,8 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
 }
 
 /// Resolves whether a crashing or impacting quadrotor detonates its mounted ordnance:
-/// - Armed FPV kamikaze strikes detonate at `>= min_armed_speed_mps`.
+/// - Armed FPV kamikaze strikes detonate at `>= min_armed_speed_mps` (and close-range direct
+///   non-owner character strikes detonate once `flight_time_s >= 0.35` via exposed front contact wires).
 /// - Shot-down (`engine_damaged`) quads carrying a live warhead (FPV) or remaining drop munitions (Mavic)
 ///   detonate upon hitting terrain, voxels, vehicles, or characters; unloaded quads crash without exploding.
 fn quad_impact_ordnance<'a>(
@@ -7876,8 +7931,12 @@ fn quad_impact_ordnance<'a>(
     impact_speed_mps: f32,
     ground_or_voxel_hit: bool,
     min_armed_speed_mps: f32,
+    direct_non_owner_char: bool,
 ) -> Option<&'a OrdnanceSpec> {
-    if uav.payload_id.is_empty() {
+    if uav.payload_id.is_empty()
+        || !impact_speed_mps.is_finite()
+        || !min_armed_speed_mps.is_finite()
+    {
         return None;
     }
     let has_live_payload = if uav.spec_id == ITEM_ID_FPV_QUAD_10 {
@@ -7888,8 +7947,9 @@ fn quad_impact_ordnance<'a>(
     if !has_live_payload {
         return None;
     }
+    let fuze_live = q.warhead_armed || (direct_non_owner_char && q.flight_time_s >= 0.35);
     let normal_armed_strike = uav.spec_id == ITEM_ID_FPV_QUAD_10
-        && q.warhead_armed
+        && fuze_live
         && impact_speed_mps >= min_armed_speed_mps;
     let shot_down_crash = q.engine_damaged && (ground_or_voxel_hit || impact_speed_mps >= 1.2);
     if !normal_armed_strike && !shot_down_crash {
@@ -8049,7 +8109,7 @@ pub(crate) fn spawn_strike_uav_for_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::equipment_items::ITEM_ID_PG7VL_WARHEAD;
+    use crate::equipment_items::ITEM_ID_OG7V_WARHEAD;
 
     #[test]
     fn empty_camera_returns_to_parked_state_on_landing() {
@@ -8704,5 +8764,326 @@ mod tests {
             !reg.last_stream_chunk.contains_key(&player),
             "detach_operator_camera must clear last_stream_chunk on all detach/disconnect paths"
         );
+    }
+
+    #[test]
+    fn fpv_contact_detonates_at_low_speed_and_warhead_blast_kills_flings_dismembers_npc() {
+        use crate::npc_plugin::apply_blast_splash_to_npc_with_tnt;
+        use sector0_protocol::messages::NpcPosture;
+
+        let cat = UavCatalog::load_default();
+        let spec = cat.get_uav(ITEM_ID_FPV_QUAD_10).unwrap();
+
+        for payload_id in [ITEM_ID_PG7VL_WARHEAD, ITEM_ID_OG7V_WARHEAD] {
+            let mut q = QuadUavState::from_spec(spec, DVec3::new(0.0, -59.0, 0.0), 0.0, false);
+            q.warhead_armed = true;
+            q.flight_time_s = 1.0;
+            q.vel = DVec3::new(0.0, -4.0, -4.5);
+            let uav = ActiveUav {
+                uav_id: 42,
+                owner_launcher_id: 0,
+                owner_entity: None,
+                owner_entity_id: 0,
+                team_id: TEAM_FRIENDLY,
+                spec_id: spec.id.clone(),
+                payload_id: payload_id.to_owned(),
+                dynamics: UavFlightDynamics::Quad(q.clone()),
+                launch_origin: DVec3::new(0.0, -60.0, 10.0),
+                gimbal_yaw_rad: 0.0,
+                gimbal_pitch_rad: 0.0,
+                zoom_index: 0,
+                sensor_mode: 0,
+                ground_lock_pos: None,
+                nadir_mode: false,
+                optical_lock_vehicle_id: 0,
+                optical_lock_point: None,
+                gimbal_destroyed: false,
+                fire_timer_s: None,
+                remaining_drops: 1,
+                operator_live: None,
+                link_q: 1.0,
+                jammer_intensity: 0.0,
+                last_sent_link_q: 1.0,
+                last_fpv_input: None,
+                hit_zones: Vec::new(),
+                fiber_track: None,
+                rth_latched: false,
+                fiber_sync_dirty: false,
+                flight_tick: 20,
+                cached_occ_op: 0,
+                cached_occ_tick: u32::MAX,
+            };
+
+            // 1) Direct low-speed (1.0 m/s) character contact must detonate reliably.
+            let ord = quad_impact_ordnance(&uav, &q, &cat, 1.0, false, 0.5, true)
+                .expect("armed FPV striking soldier at 1.0 m/s must detonate");
+            assert_eq!(ord.id, payload_id);
+
+            // 2) Close-range launch (< 2.5 m, warhead_armed=false) hitting non-owner after >= 0.35 s also detonates.
+            let mut q_close = q.clone();
+            q_close.warhead_armed = false;
+            q_close.flight_time_s = 0.45;
+            assert!(
+                quad_impact_ordnance(&uav, &q_close, &cat, 1.0, false, 0.5, true).is_some(),
+                "FPV {payload_id} close-range direct non-owner hit after 0.45 s must detonate"
+            );
+
+            // 3) Armed FPV diving into ground at 6.0 m/s must NOT soft-park via camera_touchdown.
+            assert!(
+                !should_camera_touchdown(&uav, 6.0),
+                "armed FPV {payload_id} diving at 6.0 m/s must not soft-land"
+            );
+
+            // 4) Resulting warhead blast at 1.5 m kills, flings (>= 8 m/s), and dismembers soldier.
+            let tnt_blast = (ord.explosive_mass_kg * ord.blast_energy_frac).max(0.015);
+            let mut npc = RagdollNpc::new(500, DVec3::new(1.5, -60.0, 0.0), 0.0);
+            apply_blast_splash_to_npc_with_tnt(
+                &mut npc,
+                DVec3::new(0.0, -59.5, 0.0),
+                ord.blast_radius_m,
+                ord.blast_power,
+                0,
+                Some(tnt_blast),
+            );
+            assert!(
+                npc.is_dead(),
+                "{payload_id} blast at 1.5 m must kill soldier"
+            );
+            assert_eq!(
+                npc.posture,
+                NpcPosture::DeadTornOpen,
+                "{payload_id} blast at 1.5 m must dismember soldier"
+            );
+            assert_ne!(
+                npc.destroyed_zones_mask, 0,
+                "{payload_id} blast at 1.5 m must mark severed body zones"
+            );
+            assert!(
+                npc.impulse.length() >= 8.0,
+                "{payload_id} blast at 1.5 m must fling soldier >= 8.0 m/s, got {:.2}",
+                npc.impulse.length()
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_reload_works_for_shahed_and_lancet_in_creative_and_survival() {
+        use bevy_app::Update;
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_item::{ItemAppExt, ItemPlugin};
+        use mcrs_minecraft_engine_registries::test_item_table;
+        use mcrs_minecraft_engine_world::entity::physics::Rotation;
+        use mcrs_minecraft_engine_world::session::PlayerSessionCounter;
+        use crate::equipment_items::EquipmentRequestSource;
+
+        let mut app = App::new();
+        app.add_plugins(ItemPlugin::default().in_schedule(Update));
+        let source = app
+            .allocate_request_source()
+            .expect("allocate request source");
+        app.insert_resource(EquipmentRequestSource(source));
+        app.insert_resource(test_item_table());
+        app.insert_resource(UavCatalog::load_default());
+        app.insert_resource(VehicleCatalog::load_default());
+        app.init_resource::<UavRegistry>();
+        app.init_resource::<BenchSessions>();
+        app.init_resource::<TickBrokenBlocks>();
+        app.init_resource::<SmokeClouds>();
+        app.add_message::<OutboundPlayerPacket>();
+        app.finish();
+        app.cleanup();
+
+        let make_empty_launcher = |id: u32, spec_id: &str, pos: DVec3| DeployedLauncher {
+            launcher_id: id,
+            owner_entity: None,
+            owner_entity_id: 1,
+            team_id: TEAM_FRIENDLY,
+            spec_id: spec_id.to_owned(),
+            pos,
+            yaw_rad: 0.0,
+            target_yaw_rad: None,
+            yaw_rotate_remaining_s: 0.0,
+            deploy_remaining_s: 0.0,
+            reload_remaining_s: 0.0,
+            firing_remaining_s: 0.0,
+            loaded_drone: false,
+            reserve_drones: 0,
+            hp: 100.0,
+            max_hp: 100.0,
+            despawned: false,
+            pending_launch: None,
+            dirty: false,
+        };
+
+        {
+            let mut reg = app.world_mut().resource_mut::<UavRegistry>();
+            reg.launchers.push(make_empty_launcher(
+                1,
+                ITEM_ID_SHAHED_LAUNCHER_RAIL,
+                DVec3::new(0.0, -60.0, -10.0),
+            ));
+            reg.launchers.push(make_empty_launcher(
+                2,
+                ITEM_ID_LANCET_3_CATAPULT,
+                DVec3::new(0.0, -60.0, -10.0),
+            ));
+        }
+
+        let mut sess_counter = PlayerSessionCounter::default();
+        let creative_sess = sess_counter.next();
+        let creative_player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(creative_sess),
+                Transform {
+                    translation: bevy_math::DVec3::new(0.0, -60.0, 0.0),
+                    rotation: Rotation::new(180.0, 0.0),
+                },
+                Slots::new(41),
+                Selected(0),
+                PlayerGameMode(GameMode::Creative),
+            ))
+            .id();
+
+        let run_reload = |app: &mut App, actor: Entity, sess: PlayerSession, lid: u32| {
+            app.world_mut()
+                .run_system_once(
+                    move |catalog: Res<UavCatalog>,
+                          mut registry: ResMut<UavRegistry>,
+                          players: UavPlayerQuery<'_, '_>,
+                          mut aux: UavPacketAux<'_, '_>,
+                          mut commands: Commands,
+                          mut packets: MessageWriter<OutboundPlayerPacket>| {
+                        let mut tick_slots = TickSlotState::default();
+                        let msg = UavLauncherInteractMsg {
+                            launcher_id: lid,
+                            action: LAUNCHER_INTERACT_RELOAD_DRONE,
+                            target_yaw_rad: 0.0,
+                        };
+                        handle_launcher_interact(
+                            actor,
+                            &msg,
+                            &catalog,
+                            &mut registry,
+                            &players,
+                            &mut aux,
+                            &mut tick_slots,
+                            &[sess],
+                            &mut commands,
+                            &mut packets,
+                        );
+                        tick_slots.flush_writes(&players, &aux, &mut commands);
+                    },
+                )
+                .expect("handle_launcher_interact runs");
+            app.update();
+        };
+
+        // 1) Creative mode with empty bag & reserve_drones == 0 reloads BOTH Shahed & Lancet at 10 m tablet range!
+        run_reload(&mut app, creative_player, creative_sess, 1);
+        run_reload(&mut app, creative_player, creative_sess, 2);
+        {
+            let reg = app.world().resource::<UavRegistry>();
+            for (lid, label) in [(1, "shahed_launcher_rail"), (2, "lancet_3_catapult")] {
+                let l = reg.find_launcher(lid).unwrap();
+                assert!(
+                    l.reload_remaining_s > 0.0 && l.reload_remaining_s <= 1.2 + 1e-4,
+                    "Creative reload for {label} must start briskly even with empty bag/reserve, got {}",
+                    l.reload_remaining_s
+                );
+                assert_eq!(l.state_code(), LAUNCHER_STATE_RELOADING);
+            }
+        }
+
+        // 2) Survival mode: reset launchers within 4 m, reject empty bag, then reload with shahed_136 & lancet_3!
+        {
+            let mut reg = app.world_mut().resource_mut::<UavRegistry>();
+            for l in &mut reg.launchers {
+                l.pos = DVec3::new(0.0, -60.0, -4.0);
+                l.reload_remaining_s = 0.0;
+                l.loaded_drone = false;
+            }
+        }
+        let surv_sess = sess_counter.next();
+        let surv_player = app
+            .world_mut()
+            .spawn((
+                Player,
+                Owner(surv_sess),
+                Transform {
+                    translation: bevy_math::DVec3::new(0.0, -60.0, 0.0),
+                    rotation: Rotation::new(180.0, 0.0),
+                },
+                Slots::new(41),
+                Selected(0),
+                PlayerGameMode(GameMode::Survival),
+            ))
+            .id();
+
+        run_reload(&mut app, surv_player, surv_sess, 1);
+        run_reload(&mut app, surv_player, surv_sess, 2);
+        {
+            let reg = app.world().resource::<UavRegistry>();
+            assert_eq!(reg.find_launcher(1).unwrap().reload_remaining_s, 0.0);
+            assert_eq!(reg.find_launcher(2).unwrap().reload_remaining_s, 0.0);
+        }
+
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<mcrs_minecraft_item_table::ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(surv_player).unwrap();
+                    assert!(place_equipment_in_slot_with_count(
+                        surv_player,
+                        ITEM_ID_SHAHED_136,
+                        1,
+                        0,
+                        gm,
+                        Some(&table),
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                    assert!(place_equipment_in_slot_with_count(
+                        surv_player,
+                        ITEM_ID_LANCET_3,
+                        1,
+                        1,
+                        gm,
+                        Some(&table),
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .expect("grant shahed_136 and lancet_3");
+        app.update();
+
+        run_reload(&mut app, surv_player, surv_sess, 1);
+        run_reload(&mut app, surv_player, surv_sess, 2);
+        {
+            let reg = app.world().resource::<UavRegistry>();
+            assert!((reg.find_launcher(1).unwrap().reload_remaining_s - 6.0).abs() < 1e-4);
+            assert!((reg.find_launcher(2).unwrap().reload_remaining_s - 4.0).abs() < 1e-4);
+        }
+        let (shahed_rem, lancet_rem) = app
+            .world_mut()
+            .run_system_once(
+                move |players: Query<&Slots>, cd: Query<&CustomData>, counts: Query<&Count>| {
+                    let slots = players.get(surv_player).unwrap();
+                    let empty = HashMap::new();
+                    (
+                        player_count_item_with_overlay(slots, &cd, &counts, ITEM_ID_SHAHED_136, &empty),
+                        player_count_item_with_overlay(slots, &cd, &counts, ITEM_ID_LANCET_3, &empty),
+                    )
+                },
+            )
+            .expect("count remaining drones");
+        assert_eq!(shahed_rem, 0, "Survival Shahed reload must consume shahed_136");
+        assert_eq!(lancet_rem, 0, "Survival Lancet reload must consume lancet_3");
     }
 }

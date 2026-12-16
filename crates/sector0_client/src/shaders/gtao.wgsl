@@ -10,6 +10,7 @@ struct GtaoUniforms {
 @group(0) @binding(1) var depth_tex: texture_depth_2d;
 @group(0) @binding(2) var normal_tex: texture_2d<f32>;
 @group(0) @binding(3) var raw_tex: texture_2d<f32>;
+@group(0) @binding(4) var light_tex: texture_2d<f32>;
 
 const PI: f32 = 3.14159265359;
 const HALF_PI: f32 = 1.57079632679;
@@ -52,13 +53,18 @@ fn full_resolution_dims() -> vec2<i32> {
     return max(vec2<i32>(i32(max(u.quality.w, 1u)), depth_dims.y), vec2<i32>(1));
 }
 
+fn is_foliage_px(full_px: vec2<i32>) -> bool {
+    let lg = textureLoad(light_tex, full_px, 0);
+    return lg.a > 0.5 && lg.r > 0.05;
+}
+
 @fragment
 fn fs_gtao(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
     let px = vec2<i32>(frag_pos.xy);
     let full_dims = full_resolution_dims();
     let full_px = clamp(px * 2, vec2<i32>(0), full_dims - vec2<i32>(1));
     let rev_depth = textureLoad(depth_tex, full_px, 0);
-    if (rev_depth <= 0.000001) {
+    if (rev_depth <= 0.000001 || is_foliage_px(full_px)) {
         return 1.0;
     }
 
@@ -164,7 +170,7 @@ fn fs_gtao(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
                 );
                 if (spx.x != full_px.x || spx.y != full_px.y) {
                     let sd = textureLoad(depth_tex, spx, 0);
-                    if (sd > 0.000001) {
+                    if (sd > 0.000001 && !is_foliage_px(spx)) {
                         let spos = unproject_relative(
                             (vec2<f32>(spx) + vec2<f32>(0.5)) / full_dims_f,
                             sd,
@@ -193,7 +199,7 @@ fn fs_gtao(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
                 );
                 if (spx.x != full_px.x || spx.y != full_px.y) {
                     let sd = textureLoad(depth_tex, spx, 0);
-                    if (sd > 0.000001) {
+                    if (sd > 0.000001 && !is_foliage_px(spx)) {
                         let spos = unproject_relative(
                             (vec2<f32>(spx) + vec2<f32>(0.5)) / full_dims_f,
                             sd,
@@ -238,7 +244,7 @@ fn fs_blur(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
     let c_px = clamp(px, vec2<i32>(0), half_dims - vec2<i32>(1));
     let c_full = clamp(c_px * 2, vec2<i32>(0), full_dims - vec2<i32>(1));
     let c_depth = textureLoad(depth_tex, c_full, 0);
-    if (c_depth <= 0.000001) {
+    if (c_depth <= 0.000001 || is_foliage_px(c_full)) {
         return 1.0;
     }
 
@@ -260,7 +266,7 @@ fn fs_blur(@builtin(position) frag_pos: vec4<f32>) -> @location(0) f32 {
             let spx = clamp(c_px + vec2<i32>(dx, dy), vec2<i32>(0), half_dims - vec2<i32>(1));
             let s_full = clamp(spx * 2, vec2<i32>(0), full_dims - vec2<i32>(1));
             let s_depth = textureLoad(depth_tex, s_full, 0);
-            if (s_depth <= 0.000001) {
+            if (s_depth <= 0.000001 || is_foliage_px(s_full)) {
                 continue;
             }
             let s_uv = (vec2<f32>(s_full) + vec2<f32>(0.5)) / full_dims_f;

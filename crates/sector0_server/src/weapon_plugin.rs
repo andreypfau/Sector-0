@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use bevy_app::{App, FixedUpdate, Plugin};
@@ -84,8 +84,8 @@ use sector0_weapons::{
     WeaponDef, WeaponDispersionInput, WeaponDispersionModel, WeaponInstanceState,
     apply_dispersion_cone, bump_rapid_bloom, compute_prone_wall_adjustment,
     compute_prone_wall_push_xz, cool_barrel_heat, default_base_moa, is_muzzle_shot_blocked,
-    resolve_anatomical_hit_for_stance, resolve_voxel_impact, step_dispersion_dynamics,
-    to_medical_hit_input,
+    resolve_anatomical_hit_for_stance, resolve_voxel_impact, sample_pellet_directions,
+    shotgun_barrel_spread_mult, step_dispersion_dynamics, to_medical_hit_input,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -1388,23 +1388,41 @@ pub(crate) fn estimate_armor_graze_angle_deg(
     s0_yaw: f32,
     incoming_dir: Vec3,
 ) -> (f32, Vec3) {
-    let (sin_y, cos_y) = s0_yaw.sin_cos();
+    let safe_yaw = if s0_yaw.is_finite() { s0_yaw } else { 0.0 };
+    let (sin_y, cos_y) = safe_yaw.sin_cos();
     let fwd = Vec3::new(-sin_y, 0.0, -cos_y);
     let right = Vec3::new(cos_y, 0.0, -sin_y);
+    // Match `resolve_anatomical_hit`: side 2 = Outer (+right on Head/Torso/Right limbs, -right on Left limbs),
+    // side 3 = Inner (opposite); side 0/1 u increases toward +right, side 2/3 u increases toward +fwd.
+    let is_left_limb = matches!(zone, BodyZone::LeftArm | BodyZone::LeftLeg);
     let (base, tang_h) = match surface_side {
         0 => (fwd, right),
-        1 => (-fwd, -right),
-        2 => (-right, fwd),
-        _ => (right, -fwd),
+        1 => (-fwd, right),
+        2 => (if is_left_limb { -right } else { right }, fwd),
+        _ => (if is_left_limb { right } else { -right }, fwd),
     };
-    let u_off = (surface_u.clamp(0.0, 1.0) - 0.5) * 2.0;
+    let safe_u = if surface_u.is_finite() {
+        surface_u.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let safe_v = if surface_v.is_finite() {
+        surface_v.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let u_off = (safe_u - 0.5) * 2.0;
     let normal = if zone == BodyZone::Head {
-        let v_crown = ((surface_v.clamp(0.0, 1.0) - 0.58) / 0.42).clamp(0.0, 1.0);
+        let v_crown = ((safe_v - 0.58) / 0.42).clamp(0.0, 1.0);
         (base + tang_h * (u_off * 0.68) + Vec3::Y * (v_crown * 0.85)).normalize_or_zero()
     } else {
         (base + tang_h * (u_off * 0.22)).normalize_or_zero()
     };
-    let dir_n = incoming_dir.normalize_or_zero();
+    let dir_n = if incoming_dir.is_finite() {
+        incoming_dir.normalize_or_zero()
+    } else {
+        Vec3::NEG_Z
+    };
     let cos_inc = (-dir_n).dot(normal).clamp(0.0, 1.0);
     (
         cos_inc.asin().to_degrees(),
@@ -1414,6 +1432,63 @@ pub(crate) fn estimate_armor_graze_angle_deg(
             -dir_n
         },
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BallisticKnockbackMode {
+    NonLethal,
+    Lethal,
+    DeadCorpse,
+}
+
+/// Computes `(horiz_mps, vert_mps)` ballistic knockback from real kinetic energy (buckshot pellets)
+/// or impact momentum (single projectiles). Multi-pellet values are accumulated across same-tick hits.
+pub(crate) fn compute_ballistic_knockback(
+    ammo: &AmmoDef,
+    impact_speed_mps: f32,
+    zone: BodyZone,
+    mode: BallisticKnockbackMode,
+) -> (f32, f32) {
+    let speed = if impact_speed_mps.is_finite() {
+        impact_speed_mps.clamp(40.0, 1200.0)
+    } else {
+        40.0
+    };
+    let mass_g = if ammo.mass_g.is_finite() {
+        ammo.mass_g.clamp(1.0, 50.0)
+    } else {
+        4.0
+    };
+    let pellet_n = f32::from(ammo.pellet_count.max(1));
+    if pellet_n > 1.0 {
+        let energy_j = 0.5 * (mass_g * 1e-3) * speed * speed;
+        let per_pellet_h = (energy_j / 220.0).clamp(0.25, 1.35);
+        let per_pellet_v = (energy_j / 950.0).clamp(0.04, 0.30);
+        return (per_pellet_h, per_pellet_v);
+    }
+
+    let mom = mass_g * speed * 1e-3;
+    match mode {
+        BallisticKnockbackMode::Lethal => {
+            let horiz = (1.6 + mom * 0.42).clamp(2.2, 8.2);
+            let vert = if zone == BodyZone::Head {
+                -0.20
+            } else {
+                ((mom - 5.0).max(0.0) * 0.16).clamp(0.15, 1.85)
+            };
+            (horiz, vert)
+        }
+        BallisticKnockbackMode::DeadCorpse => {
+            let horiz = (1.3 + mom * 0.34).clamp(1.8, 6.8);
+            let vert = (0.35 + (mom - 5.0).max(0.0) * 0.12).clamp(0.35, 1.45);
+            (horiz, vert)
+        }
+        BallisticKnockbackMode::NonLethal => {
+            let horiz = (1.4 + mom * 0.22).clamp(1.8, 3.6);
+            let vert = if zone == BodyZone::Head { -0.20 } else { 0.18 };
+            (horiz, vert)
+        }
+    }
 }
 
 fn broadcast_armor_impact_event(
@@ -2718,21 +2793,44 @@ fn handle_weapon_fire_request(
         dispersion.sigma_rad,
         bullet_seed,
     ));
-    let bullet_state = BulletFlightState::spawn(safe_muzzle, aim_dir, ammo_def, stats.vel_mult);
-    let vel_f32 = bullet_state.proj.vel.as_vec3().to_array();
+    let barrel_spread_mult = weapon_def.map_or(1.0, |w| {
+        shotgun_barrel_spread_mult(w.base_barrel_len_m)
+    });
+    let pellet_dirs = sample_pellet_directions(
+        aim_dir,
+        ammo_def.pellet_count,
+        ammo_def.pellet_spread_deg * barrel_spread_mult,
+        bullet_seed,
+    );
+    let vel_f32 = (aim_dir * f64::from(ammo_def.muzzle_velocity_mps * stats.vel_mult))
+        .as_vec3()
+        .to_array();
     bump_rapid_bloom(&mut runtime.rapid_bloom_01, weapon_class);
     let head_pop_unhelmeted = weapon_def.is_some_and(|w| w.head_pop_unhelmeted);
-    commands.spawn(ActiveSmallArmsBullet {
-        shooter: sender_entity,
-        shooter_session: sender_session,
-        shooter_net_id: sender_net_id,
-        state: bullet_state,
-        seed: bullet_seed,
-        age_s: 0.0,
-        max_age_s: BULLET_MAX_AGE_S,
-        last_penetrated_voxel: None,
-        head_pop_unhelmeted,
-    });
+    let multi_pellet = pellet_dirs.len() > 1;
+    for (p_idx, p_dir) in pellet_dirs.into_iter().enumerate() {
+        let mut pellet_seed =
+            bullet_seed ^ ((p_idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        // Subtle per-pellet velocity variance (±4%) gives buckshot clouds organic depth downrange.
+        let pellet_vel_mult = if multi_pellet {
+            stats.vel_mult * (0.96 + 0.08 * next_unit_f32(&mut pellet_seed))
+        } else {
+            stats.vel_mult
+        };
+        let bullet_state =
+            BulletFlightState::spawn(safe_muzzle, p_dir, ammo_def, pellet_vel_mult);
+        commands.spawn(ActiveSmallArmsBullet {
+            shooter: sender_entity,
+            shooter_session: sender_session,
+            shooter_net_id: sender_net_id,
+            state: bullet_state,
+            seed: pellet_seed,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted,
+        });
+    }
 
     let enclosure_q = compute_enclosure_q(voxel_query, safe_muzzle);
     runtime.fire_seq = runtime.fire_seq.wrapping_add(1);
@@ -3287,12 +3385,114 @@ fn handle_weapon_attach_swap_request(
     }
 
     let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
+    let is_creative = matches!(gm, Some(PlayerGameMode(GameMode::Creative)));
 
-    if req.target_inv_slot < 0 {
-        // DETACH: requires an empty slot in 0..36.
+    if req.target_inv_slot <= -2 {
+        // CREATIVE CATALOG EQUIP: index `(-target_inv_slot - 2)` into sorted compatible attachments.
+        if !is_creative {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_INVALID_SLOT,
+                )),
+            );
+            return;
+        }
+        let cat_idx = (-i16::from(req.target_inv_slot) - 2) as usize;
+        let Some(weapon_def) = catalog.weapon(&weapon.weapon_id) else {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_INVALID_WEAPON,
+                )),
+            );
+            return;
+        };
+        let iface = weapon_def.slot_interfaces.for_slot(slot_kind);
+        let mut compat: Vec<&sector0_weapons::AttachmentDef> = catalog
+            .attachments
+            .iter()
+            .filter(|att| att.slot == slot_kind && !iface.is_empty() && att.mount_interface == iface)
+            .collect();
+        compat.sort_by(|a, b| a.id.cmp(&b.id));
+        let Some(att) = compat.get(cat_idx).copied() else {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_INVALID_SLOT,
+                )),
+            );
+            return;
+        };
+
+        if slot_kind == AttachSlotKind::Mag {
+            let cap = att.capacity.min(MAX_MAG_CAPACITY as u8);
+            if cap == 0
+                || weapon
+                    .validate_attach_swap(catalog, AttachSlotKind::Mag, Some(&att.id))
+                    .is_err()
+            {
+                send_sector0_to_player(
+                    packets,
+                    sender_session,
+                    &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                        &weapon,
+                        &runtime,
+                        REJECT_INCOMPATIBLE_ATTACH,
+                    )),
+                );
+                return;
+            }
+            let ammo_id = weapon_default_ammo_id(&weapon, weapon_def, catalog);
+            weapon.mag = Some(MagazineStack::new_filled(&att.id, cap, ammo_id));
+            weapon.attachments[AttachSlotKind::Mag.index()] = Some(att.id.clone());
+        } else if weapon
+            .apply_attach_swap(catalog, slot_kind, Some(att.id.clone()))
+            .is_err()
+        {
+            send_sector0_to_player(
+                packets,
+                sender_session,
+                &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                    &weapon,
+                    &runtime,
+                    REJECT_INCOMPATIBLE_ATTACH,
+                )),
+            );
+            return;
+        }
+
+        let Some(weapon_stack) =
+            build_weapon_stack_catalog(&weapon, weapon_nonce, catalog, table_ref)
+        else {
+            return;
+        };
+        if !replace_slot_stack(
+            sender_entity,
+            weapon_slot,
+            Some((weapon_stack, 1)),
+            gm,
+            true,
+            vanilla_present,
+            fallback_src,
+            commands,
+        ) {
+            return;
+        }
+    } else if req.target_inv_slot == -1 {
+        // DETACH: requires an empty slot in 0..36 in Survival; in Creative still detaches if bag is full.
         let free_slot = (0..MAIN_INVENTORY_SLOTS)
             .find(|&idx| idx != weapon_slot && slots.get(usize::from(idx)).is_none());
-        let Some(dest_slot) = free_slot else {
+        if free_slot.is_none() && !is_creative {
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -3303,7 +3503,7 @@ fn handle_weapon_attach_swap_request(
                 )),
             );
             return;
-        };
+        }
 
         let detached_stack = if slot_kind == AttachSlotKind::Mag {
             let Some(old_mag) = weapon.mag.take() else {
@@ -3319,10 +3519,13 @@ fn handle_weapon_attach_swap_request(
                 return;
             };
             weapon.attachments[AttachSlotKind::Mag.index()] = None;
-            build_magazine_stack_catalog(&old_mag, next_item_nonce(), catalog, table_ref)
+            free_slot.and_then(|_| {
+                build_magazine_stack_catalog(&old_mag, next_item_nonce(), catalog, table_ref)
+            })
         } else {
             match weapon.apply_attach_swap(catalog, slot_kind, None) {
-                Ok(Some(old_id)) => build_attachment_stack(&old_id, next_item_nonce(), table_ref),
+                Ok(Some(old_id)) => free_slot
+                    .and_then(|_| build_attachment_stack(&old_id, next_item_nonce(), table_ref)),
                 Ok(None) => {
                     send_sector0_to_player(
                         packets,
@@ -3350,9 +3553,9 @@ fn handle_weapon_attach_swap_request(
             }
         };
 
-        let Some(detached_stack) = detached_stack else {
+        if free_slot.is_some() && detached_stack.is_none() {
             return;
-        };
+        }
         let Some(weapon_stack) =
             build_weapon_stack_catalog(&weapon, weapon_nonce, catalog, table_ref)
         else {
@@ -3369,16 +3572,19 @@ fn handle_weapon_attach_swap_request(
             fallback_src,
             commands,
         );
-        let ok_d = replace_slot_stack(
-            sender_entity,
-            dest_slot,
-            Some((detached_stack, 1)),
-            gm,
-            true,
-            vanilla_present,
-            fallback_src,
-            commands,
-        );
+        let ok_d = match (free_slot, detached_stack) {
+            (Some(dest_slot), Some(stack)) => replace_slot_stack(
+                sender_entity,
+                dest_slot,
+                Some((stack, 1)),
+                gm,
+                true,
+                vanilla_present,
+                fallback_src,
+                commands,
+            ),
+            _ => true,
+        };
         if !ok_w || !ok_d {
             return;
         }
@@ -4144,6 +4350,12 @@ fn handle_player_stance_request(
 
     let transition_ms = match outcome {
         StanceTransitionOutcome::Started { to, duration_s, .. } => {
+            if to == PlayerStance::Prone {
+                // Non-sprint drops settle with residual walk momentum; prevent false crawl lockout.
+                if !req.from_sprint {
+                    stance.pushback_grace_s = stance.pushback_grace_s.max(0.35);
+                }
+            }
             if to == PlayerStance::Prone
                 && let Some(q) = voxel_query
             {
@@ -4275,15 +4487,24 @@ fn scale_draw_timing_for_weapon(
         return;
     };
     let mult = def.handling_feel.equip_speed_mult;
-    if !mult.is_finite() || (mult - 1.0).abs() <= 1e-4 {
-        return;
+    let scale = if mult.is_finite() {
+        (1.0 / mult.clamp(0.4, 2.5)).clamp(0.4, 2.5)
+    } else {
+        1.0
+    };
+    // Shotguns share a single 0.70 s authored draw clip (no long first-draw bolt rack), so match
+    // the client's `draw_ready_s = 0.70 / equip_mult` minus 1 server tick to avoid silent rejects.
+    if def.weapon_class == WeaponClass::Shotgun {
+        runtime.draw_lockout_s = (DRAW_FIRE_LOCKOUT_S * scale - FIXED_TICK_DT_S).clamp(0.25, 1.15);
+    } else if (scale - 1.0).abs() > 1e-4 {
+        runtime.draw_lockout_s = (runtime.draw_lockout_s * scale).clamp(0.15, 3.0);
     }
-    let scale = (1.0 / mult.clamp(0.4, 2.5)).clamp(0.4, 2.5);
-    runtime.draw_lockout_s = (runtime.draw_lockout_s * scale).clamp(0.15, 3.0);
-    if matches!(
-        runtime.active_action_kind,
-        BODY_ACTION_DRAW | BODY_ACTION_DRAW_FIRST
-    ) {
+    if (scale - 1.0).abs() > 1e-4
+        && matches!(
+            runtime.active_action_kind,
+            BODY_ACTION_DRAW | BODY_ACTION_DRAW_FIRST
+        )
+    {
         runtime.active_action_duration_s =
             (runtime.active_action_duration_s * scale).clamp(0.20, 3.2);
     }
@@ -6113,6 +6334,14 @@ pub(crate) fn step_small_arms_bullets(
         .map(|tb| tb.0.clone())
         .unwrap_or_default();
 
+    struct TickNpcImpulseState {
+        base_vel: Vec3,
+        accum_impulse: Vec3,
+        killed_this_tick: bool,
+        upright_capsule: Option<(f64, f64)>,
+    }
+    let mut tick_npc_impulses: HashMap<u32, TickNpcImpulseState> = HashMap::new();
+
     for (bullet_entity, mut bullet, npc_src) in &mut bullets {
         if !bullet.state.proj.alive {
             commands.entity(bullet_entity).despawn();
@@ -6124,6 +6353,7 @@ pub(crate) fn step_small_arms_bullets(
         };
 
         bullet.age_s += FIXED_TICK_DT_S;
+        let pre_step_speed = bullet.state.current_speed_mps();
         let (mut seg_start, mut seg_end) = bullet.state.step(FIXED_TICK_DT_S);
         let tick_origin = seg_start;
         let mut remaining_dt = FIXED_TICK_DT_S;
@@ -6279,7 +6509,13 @@ pub(crate) fn step_small_arms_bullets(
                 {
                     continue;
                 }
-                let hit_t = if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+                let tick_upright_capsule = tick_npc_impulses
+                    .get(&npc.npc_id)
+                    .and_then(|s| s.upright_capsule);
+                let hit_t = if let Some((h, r)) = tick_upright_capsule {
+                    let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
+                    ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
+                } else if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
                     let (h, r) = npc.capsule_dimensions();
                     let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
                     ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
@@ -6355,7 +6591,7 @@ pub(crate) fn step_small_arms_bullets(
                         seg_start,
                         seg_dir,
                         uav_stop,
-                        ammo.caliber_mm(),
+                        ammo.projectile_caliber_mm(),
                         0,
                         bullet.seed,
                         &mut spawned_uav_fragments,
@@ -6535,6 +6771,7 @@ pub(crate) fn step_small_arms_bullets(
 
                     // Emit directional combat flinch on EVERY player bullet hit (unarmored, armor-stopped,
                     // armor-penetrated, and ricochet), scaled by hit zone so head/chest hits feel unmistakable.
+                    let pellet_scale = 1.0 / f32::from(ammo.pellet_count.max(1)).sqrt();
                     let flinch_strength = match (anat.zone, eval.surface) {
                         (BodyZone::Head, ArmorSurfaceResult::RicochetedOffArmor) => 0.62,
                         (BodyZone::Head, ArmorSurfaceResult::StoppedByArmor) => 0.78,
@@ -6544,7 +6781,7 @@ pub(crate) fn step_small_arms_bullets(
                         (BodyZone::Thorax | BodyZone::Stomach, _) => 0.72,
                         (_, ArmorSurfaceResult::RicochetedOffArmor | ArmorSurfaceResult::StoppedByArmor) => 0.30,
                         (_, _) => 0.46,
-                    };
+                    } * pellet_scale;
                     send_sector0_to_player(
                         &mut packets,
                         target_owner.0,
@@ -6661,8 +6898,19 @@ pub(crate) fn step_small_arms_bullets(
                     && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
+                    let post_step_speed = bullet.state.current_speed_mps();
+                    let impact_speed = if solid_substeps == 0 && seg_len > 1e-6 {
+                        let frac = (t_hit / seg_len).clamp(0.0, 1.0) as f32;
+                        pre_step_speed + (post_step_speed - pre_step_speed) * frac
+                    } else {
+                        post_step_speed
+                    };
+                    let tick_upright_capsule = tick_npc_impulses
+                        .get(&npc.npc_id)
+                        .and_then(|s| s.upright_capsule);
                     let is_standing = matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
-                        || npc.is_staggering_upright();
+                        || npc.is_staggering_upright()
+                        || tick_upright_capsule.is_some();
                     let npc_stance = if is_standing {
                         PlayerStance::Standing
                     } else {
@@ -6696,7 +6944,7 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_side,
                         anat.surface_u,
                         anat.surface_v,
-                        npc.yaw_rad,
+                        body_yaw,
                         seg_dir.as_vec3(),
                     );
                     if npc.is_dead() {
@@ -6716,12 +6964,37 @@ pub(crate) fn step_small_arms_bullets(
                             }
                             npc.destroyed_zones_mask |= BodyZone::Head.bit();
                         }
-                        // Repeatable finishing shot impulse (`добивание`): visibly snaps/drops
-                        // staggering NPCs and jolts settled corpses on every subsequent hit.
-                        let push_h = if anat.zone == BodyZone::Head { 3.1 } else { 2.35 };
-                        let twitch = horiz * push_h + Vec3::Y * 0.42;
-                        npc.impulse = twitch;
-                        npc.vel = (npc.vel * 0.35 + horiz * 1.15).clamp_length_max(3.2);
+                        // Repeatable finishing shot impulse (`добивание`): scales with real impact
+                        // energy/momentum and accumulates same-tick multi-pellet shotgun blasts.
+                        let entry = tick_npc_impulses.entry(npc.npc_id).or_insert_with(|| {
+                            TickNpcImpulseState {
+                                base_vel: if npc.vel.is_finite() {
+                                    npc.vel
+                                } else {
+                                    Vec3::ZERO
+                                },
+                                accum_impulse: Vec3::ZERO,
+                                killed_this_tick: false,
+                                upright_capsule: None,
+                            }
+                        });
+                        let kb_mode = if entry.killed_this_tick {
+                            BallisticKnockbackMode::Lethal
+                        } else {
+                            BallisticKnockbackMode::DeadCorpse
+                        };
+                        let (kb_h, kb_v) =
+                            compute_ballistic_knockback(ammo, impact_speed, anat.zone, kb_mode);
+                        let ric_scale = if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                            0.25
+                        } else {
+                            1.0
+                        };
+                        entry.accum_impulse += (horiz * kb_h + Vec3::Y * kb_v) * ric_scale;
+                        let max_len = if entry.killed_this_tick { 8.8 } else { 7.2 };
+                        let total_imp = entry.accum_impulse.clamp_length_max(max_len);
+                        npc.impulse = total_imp;
+                        npc.vel = (entry.base_vel * 0.35 + total_imp).clamp_length_max(max_len);
                         npc.bump_event();
 
                         if eval.surface == ArmorSurfaceResult::Unarmored {
@@ -6745,6 +7018,14 @@ pub(crate) fn step_small_arms_bullets(
                             );
                         }
                     } else {
+                        let pre_vel = if npc.vel.is_finite() {
+                            npc.vel
+                        } else {
+                            Vec3::ZERO
+                        };
+                        let upright_cap =
+                            matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
+                                .then(|| npc.capsule_dimensions());
                         let rng_u01 = next_unit_f32(&mut bullet.seed);
                         let RagdollNpc { medical, armor, .. } = &mut *npc;
                         let eval =
@@ -6791,13 +7072,40 @@ pub(crate) fn step_small_arms_bullets(
                             )
                         };
                         npc.record_hit_context(anat.zone, horiz, false);
-                        let imp = if anat.zone == BodyZone::Head {
-                            (horiz * 3.6 - Vec3::Y * 0.35).clamp_length_max(4.2)
+                        let incapacitated = outcome.life_state != LifeState::Alive;
+                        let kb_mode = if incapacitated {
+                            BallisticKnockbackMode::Lethal
                         } else {
-                            (horiz * 2.1 + Vec3::Y * 0.18).clamp_length_max(3.5)
+                            BallisticKnockbackMode::NonLethal
                         };
-                        npc.impulse = imp;
-                        npc.vel = (npc.vel + imp).clamp_length_max(4.2);
+                        let (kb_h, kb_v) =
+                            compute_ballistic_knockback(ammo, impact_speed, anat.zone, kb_mode);
+                        let ric_scale = if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                            0.25
+                        } else {
+                            1.0
+                        };
+                        let entry = tick_npc_impulses.entry(npc.npc_id).or_insert_with(|| {
+                            TickNpcImpulseState {
+                                base_vel: pre_vel,
+                                accum_impulse: Vec3::ZERO,
+                                killed_this_tick: false,
+                                upright_capsule: upright_cap,
+                            }
+                        });
+                        entry.accum_impulse += (horiz * kb_h + Vec3::Y * kb_v) * ric_scale;
+                        if incapacitated {
+                            entry.killed_this_tick = true;
+                        }
+                        let (max_len, vel_base_scale) = if entry.killed_this_tick {
+                            (8.8, 0.35)
+                        } else {
+                            (3.8, 1.0)
+                        };
+                        let total_imp = entry.accum_impulse.clamp_length_max(max_len);
+                        npc.impulse = total_imp;
+                        npc.vel =
+                            (entry.base_vel * vel_base_scale + total_imp).clamp_length_max(max_len);
                         if outcome.life_state != LifeState::Alive {
                             npc.lean_dir_rad = angle_of_xz(horiz);
                         }
@@ -7096,8 +7404,6 @@ pub(crate) fn step_small_arms_bullets(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use super::*;
     use bevy_app::Update;
     use bevy_ecs::message::Messages;
@@ -7367,6 +7673,221 @@ mod tests {
             .unwrap();
         assert_eq!(rifle_optic.as_deref(), Some(ITEM_ID_OPTIC_EOTECH_EXPS3));
         assert_eq!(slot1_att, ITEM_ID_OPTIC_1P87);
+    }
+
+    #[test]
+    fn creative_catalog_attach_swap_mounts_without_bag_items_and_survival_rejects() {
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+
+        let sorted_compat = |slot_kind: AttachSlotKind| -> Vec<String> {
+            let wdef = catalog.weapon(ITEM_ID_AK12_2023).expect("ak12 def");
+            let iface = wdef.slot_interfaces.for_slot(slot_kind);
+            let mut ids: Vec<String> = catalog
+                .attachments
+                .iter()
+                .filter(|a| a.slot == slot_kind && !iface.is_empty() && a.mount_interface == iface)
+                .map(|a| a.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        let optics = sorted_compat(AttachSlotKind::Optic);
+        let muzzles = sorted_compat(AttachSlotKind::Muzzle);
+        let mags = sorted_compat(AttachSlotKind::Mag);
+        assert!(!optics.is_empty() && muzzles.len() >= 2 && !mags.is_empty());
+
+        // Equip stock AK-12 in slot 0 with NO attachments anywhere in inventory.
+        let catalog_init = catalog.clone();
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).expect("player");
+                    let ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog_init,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_PP),
+                    )
+                    .expect("ak12");
+                    let ak_stack = build_weapon_stack(&ak12, next_item_nonce(), &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((ak_stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+
+        let send_swap = |app: &mut App, slot_kind: AttachSlotKind, target_inv_slot: i8| {
+            app.world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>()
+                .write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::WeaponAttachSwapRequest(WeaponAttachSwapRequestMsg {
+                        weapon_slot: 0,
+                        slot_kind: slot_kind.wire_tag(),
+                        target_inv_slot,
+                    }),
+                });
+            app.world_mut()
+                .run_system_cached(process_weapon_client_packets)
+                .unwrap();
+            app.update();
+            decode_outbound_sector0(app)
+        };
+
+        let read_ak12 = |app: &mut App| -> WeaponInstanceState {
+            app.world_mut()
+                .run_system_once(
+                    move |players: Query<&Slots>,
+                          cd: Query<&CustomData>,
+                          reg: Res<WeaponServerRegistry>| {
+                        let slots = players.get(player).unwrap();
+                        read_slot_weapon(slots, 0, &cd, reg.catalog()).unwrap().0
+                    },
+                )
+                .unwrap()
+        };
+
+        // 1) Survival MUST reject catalog index (`<= -2`) with REJECT_INVALID_SLOT.
+        let surv_msgs = send_swap(&mut app, AttachSlotKind::Optic, -2);
+        assert!(
+            surv_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s) if s.reject_reason == REJECT_INVALID_SLOT
+            )),
+            "Survival mode must reject target_inv_slot <= -2 with REJECT_INVALID_SLOT"
+        );
+        assert_eq!(read_ak12(&mut app).attachment_id(AttachSlotKind::Optic), None);
+
+        // 2) Switch to Creative -> catalog equip optic (`-2`), muzzle (`-3`), and full mag (`-2`) without bag items!
+        app.world_mut()
+            .entity_mut(player)
+            .insert(PlayerGameMode(GameMode::Creative));
+
+        let optic_msgs = send_swap(&mut app, AttachSlotKind::Optic, -2);
+        assert!(
+            optic_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reject_reason == REJECT_NONE
+                    && s.equipped_attachments[AttachSlotKind::Optic.index()] == optics[0]
+            )),
+            "Creative catalog optic swap (-2) must mount {}",
+            optics[0]
+        );
+        assert!(
+            optic_msgs
+                .iter()
+                .any(|m| matches!(m, ServerMessage::PlayerWeaponVisualSync(_))),
+            "Creative catalog swap must broadcast PlayerWeaponVisualSync"
+        );
+
+        let muzzle_msgs = send_swap(&mut app, AttachSlotKind::Muzzle, -3);
+        assert!(
+            muzzle_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reject_reason == REJECT_NONE
+                    && s.equipped_attachments[AttachSlotKind::Muzzle.index()] == muzzles[1]
+            )),
+            "Creative catalog muzzle swap (-3) must mount {}",
+            muzzles[1]
+        );
+
+        let mag_msgs = send_swap(&mut app, AttachSlotKind::Mag, -2);
+        assert!(
+            mag_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reject_reason == REJECT_NONE
+                    && s.equipped_attachments[AttachSlotKind::Mag.index()] == mags[0]
+            )),
+            "Creative catalog mag swap (-2) must mount {}",
+            mags[0]
+        );
+        let equipped_ak = read_ak12(&mut app);
+        assert_eq!(
+            equipped_ak.attachment_id(AttachSlotKind::Optic),
+            Some(optics[0].as_str())
+        );
+        assert_eq!(
+            equipped_ak.attachment_id(AttachSlotKind::Muzzle),
+            Some(muzzles[1].as_str())
+        );
+        assert_eq!(
+            equipped_ak.attachment_id(AttachSlotKind::Mag),
+            Some(mags[0].as_str())
+        );
+        assert!(
+            equipped_ak.mag.as_ref().is_some_and(MagazineStack::is_full),
+            "Creative catalog mag swap must load a full magazine"
+        );
+
+        // 3) Creative out-of-bounds (`i8::MIN`) cleanly rejects without overflow panic.
+        let oob_msgs = send_swap(&mut app, AttachSlotKind::Optic, i8::MIN);
+        assert!(oob_msgs.iter().any(|m| matches!(
+            m,
+            ServerMessage::WeaponStateSync(s) if s.reject_reason == REJECT_INVALID_SLOT
+        )));
+
+        // 4) Creative detach (`-1`) succeeds even when all 36 inventory slots are occupied!
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).expect("player");
+                    for slot in 1..36u16 {
+                        let filler = build_attachment_stack(
+                            ITEM_ID_GRIP_RK1_VERT,
+                            next_item_nonce(),
+                            &table,
+                        )
+                        .unwrap();
+                        assert!(replace_slot_stack(
+                            player,
+                            slot,
+                            Some((filler, 1)),
+                            gm,
+                            true,
+                            false,
+                            Some(eq_src.0),
+                            &mut commands
+                        ));
+                    }
+                },
+            )
+            .unwrap();
+        app.update();
+
+        let detach_msgs = send_swap(&mut app, AttachSlotKind::Optic, -1);
+        assert!(
+            detach_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::WeaponStateSync(s)
+                    if s.reject_reason == REJECT_NONE
+                    && s.equipped_attachments[AttachSlotKind::Optic.index()].is_empty()
+            )),
+            "Creative detach (-1) at full 36/36 inventory must still detach cleanly"
+        );
+        assert_eq!(read_ak12(&mut app).attachment_id(AttachSlotKind::Optic), None);
     }
 
     #[test]
@@ -9846,5 +10367,383 @@ mod tests {
         let _ = step_ticks(&mut app, 60); // > 2.35 s reload_tactical_s
         let (ch_m, tube_m, _) = read_shell_totals(&mut app, &shotgun_catalog);
         assert_eq!((ch_m, tube_m), (1, 8), "box-fed shotgun must swap to full 8-shell magazine");
+    }
+
+    #[test]
+    fn shotgun_fire_spawns_8_buckshot_pellets_or_1_slug_with_single_shot_broadcast() {
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app.world().resource::<WeaponServerRegistry>().catalog().clone();
+
+        let send_client = |app: &mut App, msg: ClientMessage| -> Vec<ServerMessage> {
+            app.world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>()
+                .write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: msg,
+                });
+            app.world_mut()
+                .run_system_cached(process_weapon_client_packets)
+                .unwrap();
+            let out = decode_outbound_sector0(app);
+            app.update();
+            out
+        };
+
+        let equip_shotgun = |app: &mut App, ammo_id: u8| {
+            let cat = catalog.clone();
+            app.world_mut()
+                .run_system_once(
+                    move |mut commands: Commands,
+                          table: Res<ItemTable>,
+                          eq_src: Res<EquipmentRequestSource>,
+                          q: Query<&PlayerGameMode>| {
+                        let gm = q.get(player).ok();
+                        let w = WeaponInstanceState::from_catalog_default(
+                            &cat,
+                            "s0_nocturne",
+                            Some(ammo_id),
+                        )
+                        .expect("s0_nocturne");
+                        let stack = build_weapon_stack_catalog(&w, next_item_nonce(), &cat, &table)
+                            .expect("weapon stack");
+                        assert!(replace_slot_stack(
+                            player,
+                            0,
+                            Some((stack, 1)),
+                            gm,
+                            true,
+                            false,
+                            Some(eq_src.0),
+                            &mut commands,
+                        ));
+                    },
+                )
+                .unwrap();
+            app.update();
+            let _ = decode_outbound_sector0(app);
+        };
+
+        // 1) 12g_buck (ammo_id=16) must spawn 8 independent pellets in a cone with 1 shot broadcast.
+        equip_shotgun(&mut app, 16);
+        let msgs_buck = send_client(
+            &mut app,
+            ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                shot_seq: 1,
+                aim_dir: [0.0, 0.0, -1.0],
+                muzzle_world: [0.0, 1.62, -0.5],
+                ads_active: true,
+                mounted: false,
+                obstruction_q: 0,
+            }),
+        );
+        let shot_broadcasts = msgs_buck
+            .iter()
+            .filter(|m| matches!(m, ServerMessage::WeaponShotBroadcast(_)))
+            .count();
+        assert_eq!(
+            shot_broadcasts, 1,
+            "buckshot blast must emit exactly one shot broadcast"
+        );
+
+        let mut q = app.world_mut().query::<(Entity, &ActiveSmallArmsBullet)>();
+        let buck_bullets: Vec<(Entity, DVec3)> = q
+            .iter(app.world())
+            .map(|(e, b)| (e, b.state.proj.vel.normalize()))
+            .collect();
+        assert_eq!(buck_bullets.len(), 8, "12g_buck must spawn 8 independent pellets");
+        let max_pair_angle = buck_bullets
+            .iter()
+            .flat_map(|(_, a)| {
+                buck_bullets
+                    .iter()
+                    .map(move |(_, b)| a.dot(*b).clamp(-1.0, 1.0).acos())
+            })
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_pair_angle > 0.015 && max_pair_angle < 0.12,
+            "buckshot pellets must form a real spread cone, max_pair_angle={max_pair_angle}"
+        );
+
+        // 2) 12g_slug (ammo_id=17) must spawn exactly 1 projectile right after draw_ready_s (~0.78 s).
+        for (e, _) in buck_bullets {
+            app.world_mut().despawn(e);
+        }
+        equip_shotgun(&mut app, 17);
+        // 16 fixed ticks = 0.80 s (>= client draw_ready_s = 0.70 / 0.90 = 0.778 s).
+        for _ in 0..16 {
+            app.world_mut()
+                .run_system_cached(tick_weapon_runtimes)
+                .unwrap();
+            app.update();
+        }
+        let _ = decode_outbound_sector0(&mut app);
+
+        let msgs_slug = send_client(
+            &mut app,
+            ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                shot_seq: 2,
+                aim_dir: [0.0, 0.0, -1.0],
+                muzzle_world: [0.0, 1.62, -0.5],
+                ads_active: true,
+                mounted: false,
+                obstruction_q: 0,
+            }),
+        );
+        let slug_broadcasts = msgs_slug
+            .iter()
+            .filter(|m| matches!(m, ServerMessage::WeaponShotBroadcast(_)))
+            .count();
+        assert_eq!(
+            slug_broadcasts, 1,
+            "first shotgun shot right after client draw_ready_s must not be rejected"
+        );
+        let slug_count = app
+            .world_mut()
+            .query::<&ActiveSmallArmsBullet>()
+            .iter(app.world())
+            .count();
+        assert_eq!(slug_count, 1, "12g_slug must spawn exactly 1 projectile");
+
+        // 3) Non-sprint drop into Prone with residual deceleration must not falsely block firing.
+        let _ = send_client(
+            &mut app,
+            ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+                target_stance: PlayerStance::Prone.wire_tag(),
+                from_sprint: false,
+            }),
+        );
+        // Advance clock past RPM cooldown (165 RPM -> 364 ms) and verify prone fire succeeds.
+        for _ in 0..8 {
+            app.world_mut()
+                .run_system_cached(tick_weapon_runtimes)
+                .unwrap();
+            app.update();
+        }
+        let _ = decode_outbound_sector0(&mut app);
+        let msgs_prone = send_client(
+            &mut app,
+            ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
+                shot_seq: 3,
+                aim_dir: [0.0, 0.0, -1.0],
+                muzzle_world: [0.0, 0.42, -0.42],
+                ads_active: false,
+                mounted: false,
+                obstruction_q: 0,
+            }),
+        );
+        assert!(
+            msgs_prone
+                .iter()
+                .any(|m| matches!(m, ServerMessage::WeaponShotBroadcast(_))),
+            "prone shotgun fire must emit WeaponShotBroadcast without false lockout"
+        );
+    }
+
+    #[test]
+    fn shotgun_buckshot_and_slug_lethal_knockback_scales_with_distance_and_accumulates_pellets() {
+        let (mut app, shooter, shooter_session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let buck = catalog.ammo(16).expect("12g_buck");
+        let slug = catalog.ammo(17).expect("12g_slug");
+        let shooter_net = player_network_id(shooter_session) as u32;
+
+        // 1) Point-blank 8-pellet 12g_buck lethal blast accumulates across all pellets (>= 5.5 m/s)
+        //    and cancels upright stagger so the ragdoll launches backward off its feet.
+        let npc_pb = app
+            .world_mut()
+            .spawn(RagdollNpc::new(901, DVec3::new(0.0, 0.0, 0.0), 0.0))
+            .id();
+        let pb_dirs = sample_pellet_directions(
+            DVec3::Z,
+            buck.pellet_count,
+            buck.pellet_spread_deg,
+            0x1234_5678,
+        );
+        for (i, dir) in pb_dirs.into_iter().enumerate() {
+            app.world_mut().spawn(ActiveSmallArmsBullet {
+                shooter,
+                shooter_session,
+                shooter_net_id: shooter_net,
+                state: BulletFlightState::spawn(DVec3::new(0.0, 1.25, -2.5), dir, buck, 1.0),
+                seed: 500 + i as u64,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            });
+        }
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let pb_after = app.world().get::<RagdollNpc>(npc_pb).unwrap();
+        assert!(pb_after.is_dead(), "point-blank 8-pellet 12g_buck must kill NPC");
+        assert!(pb_after.impulse.is_finite());
+        assert!(
+            pb_after.impulse.length() >= 5.5,
+            "point-blank 8-pellet 12g_buck lethal hit must impart >= 5.5 m/s knockback, got {:?}",
+            pb_after.impulse
+        );
+        assert_eq!(
+            pb_after.fall.and_then(|f| f.stagger),
+            None,
+            "high-impulse shotgun blast must launch ragdoll instead of upright stagger"
+        );
+
+        // 2) Distant 35 m 12g_buck pellets (after aerodynamic drag) impart mild knockback (< 2.5 m/s).
+        let npc_far = app
+            .world_mut()
+            .spawn(RagdollNpc::new(902, DVec3::new(10.0, 0.0, 0.0), 0.0))
+            .id();
+        let mut far_probe = BulletFlightState::spawn(DVec3::ZERO, DVec3::Z, buck, 1.0);
+        for _ in 0..400 {
+            far_probe.step(0.01);
+            if far_probe.traveled_m >= 35.0 {
+                break;
+            }
+        }
+        let vel_mult_35m = far_probe.current_speed_mps() / buck.muzzle_velocity_mps;
+        for (i, x_off) in [0.0_f64, 0.12].into_iter().enumerate() {
+            app.world_mut().spawn(ActiveSmallArmsBullet {
+                shooter,
+                shooter_session,
+                shooter_net_id: shooter_net,
+                state: BulletFlightState::spawn(
+                    DVec3::new(10.0 + x_off, 1.22, -1.5),
+                    DVec3::Z,
+                    buck,
+                    vel_mult_35m,
+                ),
+                seed: 600 + i as u64,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            });
+        }
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let far_after = app.world().get::<RagdollNpc>(npc_far).unwrap();
+        assert!(
+            far_after.impulse.length() > 0.2 && far_after.impulse.length() < 2.5,
+            "distant 35 m buckshot must produce mild knockback (< 2.5 m/s), got {:?}",
+            far_after.impulse
+        );
+
+        // 3) Point-blank 12g_slug lethal hit imparts strong knockback (>= 6.0 m/s).
+        let npc_slug = app
+            .world_mut()
+            .spawn(RagdollNpc::new(903, DVec3::new(20.0, 0.0, 0.0), 0.0))
+            .id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: shooter_net,
+            state: BulletFlightState::spawn(DVec3::new(20.0, 1.65, -2.5), DVec3::Z, slug, 1.0),
+            seed: 700,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let slug_after = app.world().get::<RagdollNpc>(npc_slug).unwrap();
+        assert!(slug_after.is_dead(), "point-blank 12g_slug headshot must kill NPC");
+        assert!(
+            slug_after.impulse.length() >= 6.0,
+            "point-blank 12g_slug lethal hit must impart >= 6.0 m/s knockback, got {:?}",
+            slug_after.impulse
+        );
+
+        // 4) Point-blank 8-pellet 12g_buck on already-dead corpse kicks/slides corpse (>= 5.0 m/s).
+        let mut dead_corpse = RagdollNpc::new(904, DVec3::new(30.0, 0.0, 0.0), 0.0);
+        dead_corpse.medical.life_state = LifeState::Dead;
+        dead_corpse.posture = NpcPosture::DeadIntact;
+        dead_corpse.lean_dir_rad = 0.0;
+        let corpse_ent = app.world_mut().spawn(dead_corpse).id();
+        let corpse_dirs = sample_pellet_directions(
+            DVec3::Z,
+            buck.pellet_count,
+            buck.pellet_spread_deg,
+            0x5678_1234,
+        );
+        for (i, dir) in corpse_dirs.into_iter().enumerate() {
+            app.world_mut().spawn(ActiveSmallArmsBullet {
+                shooter,
+                shooter_session,
+                shooter_net_id: shooter_net,
+                state: BulletFlightState::spawn(DVec3::new(30.0, 0.22, -2.0), dir, buck, 1.0),
+                seed: 800 + i as u64,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            });
+        }
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let corpse_after = app.world().get::<RagdollNpc>(corpse_ent).unwrap();
+        assert!(
+            corpse_after.impulse.length() >= 5.0 && corpse_after.impulse.length() <= 7.21,
+            "point-blank 12g_buck on dead corpse must kick corpse >= 5.0 m/s, got {:?}",
+            corpse_after.impulse
+        );
+    }
+
+    #[test]
+    fn armor_graze_angle_keeps_direct_front_side_and_back_headshots_above_30_deg() {
+        // Direct forehead shot (side=0, front face normal -Z, bullet going +Z).
+        let (front_deg, _) =
+            estimate_armor_graze_angle_deg(BodyZone::Head, 0, 0.5, 0.78, 0.0, Vec3::Z);
+        assert!(
+            front_deg > 30.0,
+            "direct forehead helmet shot must have graze_deg > 30, got {front_deg}"
+        );
+
+        // Direct back-of-head shot (side=1, normal +Z, bullet going -Z).
+        let (back_deg, _) =
+            estimate_armor_graze_angle_deg(BodyZone::Head, 1, 0.5, 0.78, 0.0, Vec3::NEG_Z);
+        assert!(
+            back_deg > 30.0,
+            "direct back-of-head helmet shot must have graze_deg > 30, got {back_deg}"
+        );
+
+        // Direct right-side temple shot (side=2 Outer on Head = +X, bullet going -X).
+        let (right_deg, right_n) =
+            estimate_armor_graze_angle_deg(BodyZone::Head, 2, 0.5, 0.65, 0.0, Vec3::NEG_X);
+        assert!(
+            right_deg > 30.0 && right_n.x > 0.5,
+            "direct right temple shot must have graze_deg > 30 and +X normal, got {right_deg} / {right_n:?}"
+        );
+
+        // Direct left-side temple shot (side=3 Inner on Head = -X, bullet going +X).
+        let (left_deg, left_n) =
+            estimate_armor_graze_angle_deg(BodyZone::Head, 3, 0.5, 0.65, 0.0, Vec3::X);
+        assert!(
+            left_deg > 30.0 && left_n.x < -0.5,
+            "direct left temple shot must have graze_deg > 30 and -X normal, got {left_deg} / {left_n:?}"
+        );
+
+        // Shallow grazing skim on helmet outer front edge stays < 20 deg so ricochet still works.
+        let (skim_deg, _) = estimate_armor_graze_angle_deg(
+            BodyZone::Head,
+            0,
+            0.85,
+            0.85,
+            0.0,
+            Vec3::new(0.75, 0.0, 0.66).normalize(),
+        );
+        assert!(
+            skim_deg < 20.0,
+            "shallow helmet edge skim must remain < 20 deg, got {skim_deg}"
+        );
     }
 }

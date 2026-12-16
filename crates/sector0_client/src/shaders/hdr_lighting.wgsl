@@ -488,6 +488,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ao = clamp(albedo_ao.a, 0.25, 1.0);
     let n_raw = octahedral_decode(norm_mot.xy);
     let is_diag_foliage = light_gb.a > 0.5 && abs(n_raw.y) < 0.12 && abs(n_raw.x) > 0.45 && abs(n_raw.z) > 0.45;
+    let is_foliage = light_gb.a > 0.5 && (light_gb.r > 0.05 || is_diag_foliage);
     let n = select(n_raw, vec3<f32>(0.0, 1.0, 0.0), is_diag_foliage);
     // mcrs entity shading.wgsl applies two fixed lights to the sRGB texel
     // before our HDR pass. Undo that baked factor once, before linearization.
@@ -526,11 +527,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let rain = clamp(u.fog_params.z, 0.0, 1.0);
     let wetness = clamp(u.sky_ambient.w, 0.0, 1.0) * smoothstep(0.77, 0.99, sky_light);
     // A fixed filter orientation keeps a stationary shadow edge stable while panning.
+    // Skip per-pixel IGN contact shadows on thin swaying foliage so grass blades never speckle or shimmer.
     let shadow_dist = distance(world_pos, shadow_u.focus_relative.xyz);
-    let sun_shadow = min(
-        eval_sun_shadow(world_pos, n, shadow_dist, 0.0),
+    let csm_shadow = eval_sun_shadow(world_pos, n, shadow_dist, 0.0, is_foliage);
+    let contact_shadow = select(
         eval_contact_shadow(world_pos, n, sun_dir, dist_cam, ign),
-    ) * eval_cloud_shadow(world_pos, sun_dir, dist_cam);
+        1.0,
+        is_foliage,
+    );
+    let sun_shadow = min(csm_shadow, contact_shadow) * eval_cloud_shadow(world_pos, sun_dir, dist_cam);
 
     let ndotl_raw = dot(n, sun_dir);
     let ndotl = max(ndotl_raw, 0.0);
@@ -609,8 +614,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let direct = sun_direct * select(1.0, select(0.45, 0.34, field), equipment)
         * (1.0 - 0.12 * bright_albedo);
     let gloss = select(1.0, mix(0.18, 0.46, up_wet), paint);
-    // Multi-bounce colored GTAO modulates indirect/ambient bounce only, never direct sunlight.
-    let gtao_mb = eval_gtao_multibounce(in.uv, albedo);
+    // Multi-bounce colored GTAO modulates indirect/ambient bounce on solid surfaces only;
+    // thin cutout foliage skips half-res AO so wind sway never creates 2x2 dark pixel shimmer.
+    let gtao_mb = select(eval_gtao_multibounce(in.uv, albedo), vec3<f32>(1.0), is_foliage);
     let indirect = (ambient + equipment_fill) * gtao_mb;
     let damp = select(1.0, 1.0 - 0.18 * up_wet, field && !character);
     let sss = eval_foliage_sss(

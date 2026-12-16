@@ -322,8 +322,8 @@ fn armor_hook_stops_sub_pen_round_and_applies_blunt_without_bleed() {
     assert!((state.zone(BodyZone::Thorax).hp - 77.5).abs() < 0.05);
     assert!(!state.zone(BodyZone::Thorax).bleeding);
     assert_eq!(state.zone(BodyZone::Thorax).wound_count(), 0);
-    // Material destructibility wear: 12.0 * 0.35 * 0.40 (Aramid) = 1.68 -> 48.32
-    assert!((armor.front_plate.unwrap().durability - 48.32).abs() < 0.05);
+    // Material destructibility wear: 12.0 * 0.55 * 0.50 (Aramid) = 3.30 -> 46.70
+    assert!((armor.front_plate.unwrap().durability - 46.70).abs() < 0.05);
 
     // Verify all 6 dressing bitflags are distinct non-zero powers of two.
     let masks = [
@@ -615,8 +615,12 @@ fn block5_open_face_ears_ricochet_independent_plates_and_environmental_mitigatio
         surface_v: 0.40,
         ..face_hit
     };
+    let mut helm_6b47_ear = ArmorLoadout {
+        helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+        ..ArmorLoadout::default()
+    };
     assert_eq!(
-        evaluate_armored_hit(&mut helm_6b47, ear_hit).surface,
+        evaluate_armored_hit(&mut helm_6b47_ear, ear_hit).surface,
         ArmorSurfaceResult::StoppedByArmor
     );
     let mut helm_fast = ArmorLoadout {

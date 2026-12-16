@@ -259,17 +259,19 @@
       "display_name": "12/70 Test Buckshot",
       "caliber": "18.5x70",
       "muzzle_velocity_mps": 405.0,
-      "mass_g": 32.0,
-      "drag_coeff": 0.0045,
-      "flesh_damage": 85.0,
+      "mass_g": 3.5,
+      "drag_coeff": 0.0145,
+      "flesh_damage": 34.0,
       "pen_power": 12.0,
-      "armor_damage": 24.0,
-      "bleed_chance": 0.72,
-      "fracture_chance": 0.32,
-      "ricochet_mult": 0.45,
+      "armor_damage": 6.0,
+      "bleed_chance": 0.22,
+      "fracture_chance": 0.10,
+      "ricochet_mult": 0.35,
       "tracer_rgb": null,
       "tracer_ignition_m": 0.0,
-      "supersonic": true
+      "supersonic": true,
+      "pellet_count": 8,
+      "pellet_spread_deg": 2.0
     },
     {
       "ammo_id": 202,
@@ -278,7 +280,7 @@
       "caliber": "18.5x70",
       "muzzle_velocity_mps": 465.0,
       "mass_g": 30.0,
-      "drag_coeff": 0.0028,
+      "drag_coeff": 0.0062,
       "flesh_damage": 110.0,
       "pen_power": 24.0,
       "armor_damage": 42.0,
@@ -287,7 +289,9 @@
       "ricochet_mult": 0.60,
       "tracer_rgb": null,
       "tracer_ignition_m": 0.0,
-      "supersonic": true
+      "supersonic": true,
+      "pellet_count": 1,
+      "pellet_spread_deg": 0.0
     }
   ],
   "attachments": [

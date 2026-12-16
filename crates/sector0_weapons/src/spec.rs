@@ -508,6 +508,10 @@ impl WeaponDef {
     }
 }
 
+fn default_pellet_count() -> u8 {
+    1
+}
+
 /// Cartridge / projectile specification synchronized with `sector0_medical::armor_hook`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmmoDef {
@@ -528,12 +532,28 @@ pub struct AmmoDef {
     pub tracer_rgb: Option<[u8; 3]>,
     pub tracer_ignition_m: f32,
     pub supersonic: bool,
+    /// Number of sub-projectiles fired per cartridge (`1` for rifle/pistol/slug, `8` for 00 buckshot).
+    #[serde(default = "default_pellet_count")]
+    pub pellet_count: u8,
+    /// Half-angle cone radius (degrees) of the buckshot pattern at the muzzle (`0.0` for single rounds).
+    #[serde(default)]
+    pub pellet_spread_deg: f32,
 }
 
 impl AmmoDef {
     /// Extracts nominal bore diameter in millimeters from `caliber` (e.g. `"5.45x39"` -> `5.45`).
     pub fn caliber_mm(&self) -> f32 {
         parse_caliber_mm(&self.caliber).unwrap_or(5.56)
+    }
+
+    /// Per-projectile diameter in millimeters (individual buckshot pellet rather than full bore).
+    pub fn projectile_caliber_mm(&self) -> f32 {
+        let bore = self.caliber_mm();
+        if self.pellet_count <= 1 {
+            bore
+        } else {
+            (bore / (f32::from(self.pellet_count) * 0.61).sqrt()).clamp(2.5, bore)
+        }
     }
 }
 
@@ -982,6 +1002,13 @@ fn validate_ammo(a: &AmmoDef) -> Result<(), WeaponError> {
     require_range_finite(a.fracture_chance, 0.0, 1.0, "ammo.fracture_chance")?;
     require_non_neg_finite(a.ricochet_mult, "ammo.ricochet_mult")?;
     require_non_neg_finite(a.tracer_ignition_m, "ammo.tracer_ignition_m")?;
+    if !(1..=32).contains(&a.pellet_count) {
+        return Err(WeaponError::Validation(format!(
+            "ammo `{}` pellet_count {} must be in 1..=32",
+            a.id, a.pellet_count
+        )));
+    }
+    require_range_finite(a.pellet_spread_deg, 0.0, 25.0, "ammo.pellet_spread_deg")?;
     Ok(())
 }
 

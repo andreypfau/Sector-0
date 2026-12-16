@@ -41,12 +41,15 @@ use sector0_weapons::{
 
 use super::item_use::{Kind, Use};
 use super::roll::Roll;
-use crate::audio::PlaySoundRequest;
+use crate::audio::{
+    InterfaceCue, LocalShotAudioDedupe, PlaySoundRequest, ballistics as audio_ballistics,
+    infantry_shot_clip, weapon_kind_for_client,
+};
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::state::{
     ActiveParkourAction, InfantryControlState, LOCAL_PLAYER_CASTER_ID, ParkourActionKind,
-    compute_viewmodel_pose, tactical_has_flashlight, tactical_mode_from_u8, tactical_mode_label,
-    tactical_mode_to_u8, verbal_mag_fullness,
+    compute_viewmodel_pose, tactical_has_flashlight, tactical_mode_from_u8, tactical_mode_to_u8,
+    verbal_mag_fullness,
 };
 use crate::protocol_bridge::{
     Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
@@ -61,6 +64,52 @@ use crate::tactical::physics::BlastWaveArrivalEvent;
 use crate::vehicle::camera::mc_orientation;
 use crate::vehicle::control::{VehicleControlState, mc_look_dir, raycast_solid_voxels};
 
+/// Resolves `U` (`cycle = false`) or `Shift+U` (`cycle = true`) strictly from the mounted
+/// `tactical_side` attachment's `tactical_modes`, matching server `weapon_plugin.rs` 1:1.
+/// Returns `None` when no tactical module is mounted or it exposes no modes.
+#[must_use]
+fn resolve_tactical_mode_action(
+    catalog: &ClientWeaponCatalog,
+    tactical_attachment_id: &str,
+    current: TacticalMode,
+    cycle: bool,
+) -> Option<TacticalMode> {
+    let modes = &catalog.attachment_def(tactical_attachment_id)?.tactical_modes;
+    if modes.is_empty() {
+        return None;
+    }
+    let next = if !cycle {
+        if current.is_active() {
+            TacticalMode::Off
+        } else {
+            modes
+                .iter()
+                .copied()
+                .find(|m| m.is_active())
+                .unwrap_or(TacticalMode::Off)
+        }
+    } else {
+        let cur = modes
+            .iter()
+            .position(|&m| m == current)
+            .unwrap_or(modes.len().saturating_sub(1));
+        modes[(cur + 1) % modes.len()]
+    };
+    Some(next)
+}
+
+#[must_use]
+fn tactical_mode_toast_ru(mode: TacticalMode) -> &'static str {
+    match mode {
+        TacticalMode::Off => "ТАКТ. БЛОК: ВЫКЛ",
+        TacticalMode::LaserVis => "ЛАЗЕР",
+        TacticalMode::LaserIr => "ИК-ЛАЗЕР (ПНВ)",
+        TacticalMode::Flashlight => "ФОНАРЬ",
+        TacticalMode::FlashlightLaser => "ФОНАРЬ + ЛАЗЕР",
+        TacticalMode::IrFlood => "ИК-ПОДСВЕТКА (ПНВ)",
+    }
+}
+
 /// Horizontal camera basis `(cam_fwd, cam_right)` in Minecraft yaw convention (`yaw=0°` faces `+Z`,
 /// right is `-X`, matching `mc_look_dir` and `audio::propagation::pan`).
 #[must_use]
@@ -70,6 +119,29 @@ pub(crate) fn mc_cam_horizontal_basis(yaw_deg: f32) -> (DVec3, DVec3) {
     let fwd = DVec3::new(-f64::from(sin), 0.0, f64::from(cos));
     let right = DVec3::new(-f64::from(cos), 0.0, -f64::from(sin));
     (fwd, right)
+}
+
+/// Computes shouldered ADS cheek-weld head lean `(world_eye_offset_m, roll_deg)`.
+/// Negative camera Z roll tilts the head clockwise onto the right-shoulder stock comb.
+#[must_use]
+pub(crate) fn compute_ads_cheek_weld(
+    yaw_deg: f32,
+    ads_t: f32,
+    shouldered: bool,
+    magnified_optic: bool,
+) -> (Vec3, f32) {
+    if !shouldered || !ads_t.is_finite() || ads_t <= 0.001 {
+        return (Vec3::ZERO, 0.0);
+    }
+    let cheek_w = ads_t.clamp(0.0, 1.0);
+    let (_, cam_right) = mc_cam_horizontal_basis(yaw_deg);
+    let offset = cam_right.as_vec3() * (0.032 * cheek_w) + Vec3::new(0.0, -0.022 * cheek_w, 0.0);
+    let roll_deg = if magnified_optic { -1.4 } else { -2.2 } * cheek_w;
+    if offset.is_finite() && roll_deg.is_finite() {
+        (offset, roll_deg)
+    } else {
+        (Vec3::ZERO, 0.0)
+    }
 }
 
 /// Returns `+1.0` when `event_pos` is to the listener's right and `-1.0` when to the left.
@@ -604,11 +676,17 @@ pub fn poll_infantry_controls(
     mut inf: ResMut<InfantryControlState>,
     mut world: InfantryWorldParams,
     tactical: TacticalInputGuard,
-    mut sound_requests: MessageWriter<PlaySoundRequest>,
+    (mut sound_requests, mut ballistic_sounds, mut cues, mut local_shot_dedupe): (
+        MessageWriter<PlaySoundRequest>,
+        Option<MessageWriter<audio_ballistics::BallisticSound>>,
+        Option<MessageWriter<InterfaceCue>>,
+        Option<ResMut<LocalShotAudioDedupe>>,
+    ),
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.1);
     inf.breath_phase_s += dt;
     inf.fire_cooldown_s = (inf.fire_cooldown_s - dt).max(0.0);
+    inf.dive_fire_lockout_s = (inf.dive_fire_lockout_s - dt).max(0.0);
     inf.muzzle_flash_s = (inf.muzzle_flash_s - dt).max(0.0);
     inf.roll_cooldown_s = (inf.roll_cooldown_s - dt).max(0.0);
     if inf.roll_cooldown_s == 0. {
@@ -680,6 +758,7 @@ pub fn poll_infantry_controls(
         }
         inf.ads_held = false;
         inf.ads_progress_01 = 0.0;
+        inf.customize_blend_01 = 0.0;
         inf.hold_breath_active = false;
         inf.pending_bolt_cycle_delay_s = 0.0;
         inf.bolt_cycle_elapsed_s = None;
@@ -755,8 +834,10 @@ pub fn poll_infantry_controls(
     let equip_mult = active_feel.equip_speed_mult.clamp(0.4, 2.5);
     let draw_ready_s = (0.70 / equip_mult).clamp(0.28, 1.75);
     let post_return_mult = active_feel.post_action_return_mult.clamp(0.4, 2.5);
+    let held_slot = world.selected_q.iter().next().map(|s| s.0);
     if let Some(ref ws) = active_ws {
-        if ws.weapon_id != inf.last_weapon_id {
+        let slot_changed = held_slot.is_some() && held_slot != inf.last_weapon_slot;
+        if ws.weapon_id != inf.last_weapon_id || slot_changed {
             let had_prev = !inf.last_weapon_id.is_empty();
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
@@ -767,6 +848,7 @@ pub fn poll_infantry_controls(
             inf.bolt_cycle_elapsed_s = None;
             inf.pending_bolt_casing_eject = false;
             inf.last_weapon_id = ws.weapon_id.clone();
+            inf.last_weapon_slot = held_slot;
             inf.reset_sway = true;
             inf.stow_remaining_s = if had_prev {
                 (0.19 / equip_mult).clamp(0.08, 0.48)
@@ -1009,6 +1091,7 @@ pub fn poll_infantry_controls(
         }
     } else {
         inf.last_weapon_id.clear();
+        inf.last_weapon_slot = None;
         inf.last_reload_state = 0;
         inf.reload_elapsed_s = 0.0;
         inf.reload_foley_queue.clear();
@@ -1699,6 +1782,22 @@ pub fn poll_infantry_controls(
     } else {
         inf.ads_progress_01 = (inf.ads_progress_01 - dt * 1.3 / ads_dur).max(0.0);
     }
+    let cust_target = if inf.customize_open && !reloading && active_ws.is_some() {
+        1.0
+    } else {
+        0.0
+    };
+    let cust_alpha = 1.0 - (-dt * 10.0).exp();
+    let next_cust = inf.customize_blend_01 + (cust_target - inf.customize_blend_01) * cust_alpha;
+    inf.customize_blend_01 = if next_cust.is_finite() {
+        if cust_target == 0.0 && next_cust < 1e-4 {
+            0.0
+        } else {
+            next_cust.clamp(0.0, 1.0)
+        }
+    } else {
+        0.0
+    };
 
     // Hold breath (`LCtrl` while ADS; shortened when arms are fractured/blacked out).
     let hold_breath_limit_s = match inf.med_impaired_arm_flags.count_ones() {
@@ -1793,14 +1892,18 @@ pub fn poll_infantry_controls(
             };
             inf.stance = next;
             inf.stance_grace_s = 0.22;
+            let from_sprint = keys.pressed(KeyCode::ControlLeft);
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
                     target_stance: next as u8,
-                    from_sprint: keys.pressed(KeyCode::ControlLeft),
+                    from_sprint,
                 }),
             );
             if next == PlayerStance::Prone {
+                if from_sprint {
+                    inf.dive_fire_lockout_s = sector0_weapons::SPRINT_DIVE_FIRE_LOCKOUT_S;
+                }
                 sound_requests.write(PlaySoundRequest {
                     relative_path: "player/prone_drop.ogg".to_owned(),
                 });
@@ -2154,26 +2257,30 @@ pub fn poll_infantry_controls(
             // Tactical toggle / cycle (`U` / `Shift+U`).
             if keys.just_pressed(KeyCode::KeyU) {
                 let cycle = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
-                        action: if cycle { 4 } else { 3 },
-                        preferred_mag_slot: -1,
-                    }),
-                );
-                inf.tactical_mode = if cycle {
-                    tactical_mode_from_u8((tactical_mode_to_u8(inf.tactical_mode) + 1) % 6)
-                } else if inf.tactical_mode == TacticalMode::Off {
-                    TacticalMode::Flashlight
+                let tac_id = ws.equipped_attachments[3].as_str();
+                if let Some(next_mode) =
+                    resolve_tactical_mode_action(&catalog, tac_id, inf.tactical_mode, cycle)
+                {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
+                            action: if cycle { 4 } else { 3 },
+                            preferred_mag_slot: -1,
+                        }),
+                    );
+                    inf.tactical_mode = next_mode;
+                    inf.tactical_optimistic_s = 0.45;
+                    inf.show_toast(tactical_mode_toast_ru(next_mode), [0.45, 0.92, 1.0, 1.0]);
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "weapon/tactical_switch.ogg".to_owned(),
+                    });
                 } else {
-                    TacticalMode::Off
-                };
-                inf.tactical_optimistic_s = 0.45;
-                let tac_lbl = tactical_mode_label(inf.tactical_mode);
-                inf.show_toast(tac_lbl, [0.45, 0.92, 1.0, 1.0]);
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: "weapon/tactical_switch.ogg".to_owned(),
-                });
+                    inf.tactical_mode = TacticalMode::Off;
+                    inf.show_toast("НЕТ ТАКТ. БЛОКА (НАЖМИ [C])", [0.95, 0.72, 0.28, 1.0]);
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "weapon/selector_click.ogg".to_owned(),
+                    });
+                }
             }
             // Mag check (`J`) — strictly diegetic verbal toast.
             if keys.just_pressed(KeyCode::KeyJ) {
@@ -2261,6 +2368,7 @@ pub fn poll_infantry_controls(
             }
             if trigger_fire
                 && inf.fire_cooldown_s <= 0.0
+                && inf.dive_fire_lockout_s <= 0.0
                 && inf.stow_remaining_s <= 0.0
                 && inf.draw_elapsed_s >= draw_ready_s
                 && !reloading
@@ -2289,15 +2397,20 @@ pub fn poll_infantry_controls(
                         ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
                         ptf.translation.z,
                     );
-                    // Retract muzzle safely from any tight center-ray wall hit so corner-peeking
-                    // and firing while pressed up against cover pass server anti-cheat cleanly.
+                    // Retract muzzle safely from any tight center-ray wall hit; use 0.42 m when prone
+                    // (< server 0.45 m pen_depth cap) so slabs/curbs/slopes never trigger wall rejects.
+                    let max_muzzle = if inf.stance == PlayerStance::Prone {
+                        0.42
+                    } else {
+                        0.65
+                    };
                     let muzzle_dist = world
                         .columns
                         .as_deref()
                         .zip(world.blocks.as_deref())
-                        .and_then(|(cols, blks)| raycast_solid_voxels(eye, dir, 0.65, cols, blks))
-                        .map(|hit| ((hit.distance(eye) as f32) - 0.04).clamp(0.05, 0.65))
-                        .unwrap_or(0.65);
+                        .and_then(|(cols, blks)| raycast_solid_voxels(eye, dir, max_muzzle, cols, blks))
+                        .map(|hit| ((hit.distance(eye) as f32) - 0.04).clamp(0.05, max_muzzle))
+                        .unwrap_or(max_muzzle);
                     let muzzle = eye + (dir * muzzle_dist).as_dvec3();
                     let _ = send_sector0_client_message(
                         &mut conn,
@@ -2312,6 +2425,49 @@ pub fn poll_infantry_controls(
                     );
                     let suppressed = !ws.equipped_attachments[1].is_empty()
                         && ws.equipped_attachments[1].contains("supp");
+                    // Play local 1P gunshot immediately (0 ms delay, locked to recoil & muzzle flash)
+                    // and record dedupe so the echoing server WeaponShotBroadcast does not double-play.
+                    let weapon_kind = weapon_kind_for_client(
+                        &ws.weapon_id,
+                        catalog.is_shotgun(&ws.weapon_id),
+                    );
+                    let shot_hash = inf.shot_seq.wrapping_mul(73856093)
+                        ^ (time.elapsed_secs() * 1000.0) as u32;
+                    let shot_clip =
+                        infantry_shot_clip(weapon_kind, suppressed, true, (shot_hash & 1) as usize);
+                    let shot_jitter = ((shot_hash >> 4) & 31) as f32 / 31.0;
+                    let shot_rate = 0.965 + shot_jitter * 0.07;
+                    if let Some(bw) = ballistic_sounds.as_mut() {
+                        bw.write(audio_ballistics::BallisticSound {
+                            clip: shot_clip,
+                            pos: muzzle,
+                            max_range_m: audio_ballistics::infantry_shot_range_m(
+                                weapon_kind,
+                                suppressed,
+                            ),
+                            base_gain: 1.0,
+                            rate: shot_rate,
+                            enclosure_01: 0.0,
+                            is_local: true,
+                        });
+                        if let Some(dedupe) = local_shot_dedupe.as_deref_mut() {
+                            dedupe.record(time.elapsed_secs());
+                        }
+                    }
+                    if weapon_kind != 2
+                        && let Some(cw) = cues.as_mut()
+                    {
+                        let clack = [
+                            "weapon/bolt_clack_1.ogg",
+                            "weapon/bolt_clack_2.ogg",
+                            "weapon/bolt_clack_3.ogg",
+                        ][(shot_hash as usize) % 3];
+                        cw.write(InterfaceCue {
+                            clip: clack,
+                            gain: if suppressed { 0.36 } else { 0.24 },
+                            rate: 0.96 + shot_jitter * 0.08,
+                        });
+                    }
                     let arm_recoil_mult = det_med
                         .map(|d| d.weapon_mods.recoil_mult)
                         .filter(|v| v.is_finite())
@@ -2457,31 +2613,33 @@ pub fn sync_infantry_visuals_and_fx(
         && tactical_has_flashlight(inf.tactical_mode)
         && let Some(ptf) = player_q.iter().next()
     {
-        let (origin, dir) = live_muzzle_pose.unwrap_or_else(|| {
-            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-            let eye = DVec3::new(
-                ptf.translation.x,
-                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-                ptf.translation.z,
-            );
-            (eye + (dir * 0.45).as_dvec3(), dir)
-        });
+        let fallback_dir =
+            mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or(Vec3::NEG_Z);
+        let fallback_eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+            ptf.translation.z,
+        );
+        let (origin, raw_dir) = live_muzzle_pose
+            .filter(|(p, d)| p.is_finite() && d.is_finite() && d.length_squared() > 1e-4)
+            .unwrap_or_else(|| (fallback_eye + (fallback_dir * 0.45).as_dvec3(), fallback_dir));
+        let dir = raw_dir.normalize_or(fallback_dir);
         let is_ir = inf.tactical_mode == TacticalMode::IrFlood;
         let visible = !is_ir || inf.infantry_nvg_active;
-        if visible {
+        if visible && origin.is_finite() && dir.is_finite() && dir.length_squared() > 0.5 {
             lights.infantry_flashlight = Some(DynamicLightInput {
                 pos_world: [origin.x, origin.y, origin.z],
-                radius: 28.0,
+                radius: 38.0,
                 dir: [dir.x, dir.y, dir.z],
-                cos_outer: 24.0_f32.to_radians().cos(),
-                cos_inner: 14.0_f32.to_radians().cos(),
+                cos_outer: 26.0_f32.to_radians().cos(),
+                cos_inner: 13.0_f32.to_radians().cos(),
                 color_hdr: if is_ir {
                     [0.75, 1.0, 0.80]
                 } else {
                     [0.933, 0.961, 1.0]
                 },
-                intensity: 2.6,
-                volumetric_strength: 0.45,
+                intensity: if is_ir { 3.8 } else { 5.8 },
+                volumetric_strength: if is_ir { 0.35 } else { 0.65 },
                 cast_shadow: true,
                 exclude_caster_id: LOCAL_PLAYER_CASTER_ID,
                 ttl_sec: None,
@@ -2494,7 +2652,7 @@ pub fn sync_infantry_visuals_and_fx(
         lights.infantry_flashlight = None;
     }
 
-    // 1b. Tactical Laser beam & impact dot (anchored to live animated weapon muzzle!).
+    // 1b. Continuous Tactical Laser beam & wall impact dot (anchored to live side-rail emitter).
     let has_vis_laser = matches!(
         inf.tactical_mode,
         TacticalMode::LaserVis | TacticalMode::FlashlightLaser
@@ -2505,66 +2663,137 @@ pub fn sync_infantry_visuals_and_fx(
         && (has_vis_laser || has_ir_laser)
         && let Some(ptf) = player_q.iter().next()
     {
-        let (origin, dir) = live_muzzle_pose.unwrap_or_else(|| {
-            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-            let eye = DVec3::new(
-                ptf.translation.x,
-                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-                ptf.translation.z,
-            );
-            (eye + (dir * 0.4).as_dvec3(), dir)
-        });
+        let look_dir =
+            mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or(Vec3::NEG_Z);
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+            ptf.translation.z,
+        );
+        let (mut origin, barrel_dir) = live_muzzle_pose
+            .filter(|(p, d)| p.is_finite() && d.is_finite() && d.length_squared() > 1e-4)
+            .map(|(p, d)| (p, d.normalize_or(look_dir)))
+            .unwrap_or_else(|| (eye + (look_dir * 0.40).as_dvec3(), look_dir));
+        // Prevent the side-rail emitter from spawning behind doorframes or thin corners.
+        if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref()) {
+            let to_orig = (origin - eye).as_vec3();
+            let dist_to_orig = to_orig.length();
+            if dist_to_orig.is_finite()
+                && dist_to_orig > 0.08
+                && let Some(block_hit) =
+                    raycast_solid_voxels(eye, to_orig / dist_to_orig, dist_to_orig, cols, blks)
+            {
+                let safe_d = (eye.distance(block_hit) as f32 - 0.08).max(0.04);
+                origin = eye + ((to_orig / dist_to_orig) * safe_d).as_dvec3();
+            }
+        }
         let max_len = 120.0_f32;
+        let ads_blend = if first_person && inf.ads_progress_01.is_finite() {
+            inf.ads_progress_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Blend cleanly from live barrel ray (hipfire) to converged crosshair impact point (ADS)
+        // so the laser exits the PEQ-15/Klesh bezel and lands dead-on the aimed target.
+        let beam_ray_dir = if ads_blend > 0.01 {
+            let aim_target = if let (Some(cols), Some(blks)) =
+                (columns.as_deref(), blocks.as_deref())
+            {
+                raycast_solid_voxels(eye, look_dir, max_len, cols, blks)
+                    .unwrap_or(eye + (look_dir * max_len).as_dvec3())
+            } else {
+                eye + (look_dir * max_len).as_dvec3()
+            };
+            let aim_dist = (eye.distance(aim_target) as f32).clamp(1.0, max_len);
+            let conv_pt = eye + (look_dir * aim_dist).as_dvec3();
+            let conv_dir = (conv_pt - origin).as_vec3().normalize_or(look_dir);
+            barrel_dir.lerp(conv_dir, ads_blend).normalize_or(look_dir)
+        } else {
+            barrel_dir
+        };
         let hit_pos = if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref()) {
-            raycast_solid_voxels(origin, dir, max_len, cols, blks)
+            raycast_solid_voxels(origin, beam_ray_dir, max_len, cols, blks)
         } else {
             None
         };
-        let end = hit_pos.unwrap_or(origin + (dir * max_len).as_dvec3());
-        let laser_col = if has_ir_laser {
-            [1.6, 5.2, 2.0]
-        } else {
-            [0.6, 5.5, 0.9]
-        };
-        // Crisp emissive target dot + 3 near-muzzle beam glints (1-frame lifetime).
-        let dot_pos = end - (dir * 0.06).as_dvec3();
-        vfx.push(Particle {
-            pos_world: [dot_pos.x, dot_pos.y, dot_pos.z],
-            vel: [0.0; 3],
-            size: 0.09,
-            grow_rate: 0.0,
-            color_hdr: laser_col,
-            alpha: 0.95,
-            kind: ParticleKind::Spark,
-            rot_rad: 0.0,
-            gravity: 0.0,
-            drag: 0.0,
-            age: 0.0,
-            lifetime: 0.04,
-            soft_fade: 0.1,
-        });
-        for step_m in [2.5_f32, 6.0, 12.0] {
-            let p = origin + (dir * step_m).as_dvec3();
-            if p.distance_squared(origin) < end.distance_squared(origin) {
-                vfx.push(Particle {
-                    pos_world: [p.x, p.y, p.z],
-                    vel: [0.0; 3],
-                    size: 0.03,
-                    grow_rate: 0.0,
-                    color_hdr: [
-                        laser_col[0] * 0.45,
-                        laser_col[1] * 0.45,
-                        laser_col[2] * 0.45,
-                    ],
-                    alpha: 0.45,
-                    kind: ParticleKind::Spark,
-                    rot_rad: 0.0,
-                    gravity: 0.0,
-                    drag: 0.0,
-                    age: 0.0,
-                    lifetime: 0.035,
-                    soft_fade: 0.2,
-                });
+        let end = hit_pos.unwrap_or(origin + (beam_ray_dir * max_len).as_dvec3());
+        let raw_len = origin.distance(end) as f32;
+        if origin.is_finite() && end.is_finite() && raw_len.is_finite() && raw_len >= 0.12 {
+            let beam_len = raw_len.clamp(0.12, max_len);
+            let beam_dir = ((end - origin) / f64::from(raw_len.max(0.01)))
+                .as_vec3()
+                .normalize_or(beam_ray_dir);
+            if beam_dir.is_finite() && beam_dir.length_squared() > 0.5 {
+                let beam_start_m = 0.12_f32;
+                let vis_end_m = beam_len.min(48.0);
+                if vis_end_m > beam_start_m + 0.08 {
+                    let beam_col = if has_ir_laser {
+                        [0.9, 4.8, 1.3]
+                    } else {
+                        [0.35, 4.6, 0.65]
+                    };
+                    let beam_size = if has_ir_laser { 0.012 } else { 0.0085 };
+                    let beam_alpha = if has_ir_laser { 0.72 } else { 0.42 };
+                    // Contiguous overlapping Tracer ribbons (half_len <= 5.0 m -> <= 10.0 m each)
+                    // cover near/mid air seamlessly without gaps across Tracer end-tapers.
+                    let span_m = vis_end_m - beam_start_m;
+                    let seg_count = ((span_m / 8.5).ceil() as usize).clamp(1, 8);
+                    let step_m = span_m / seg_count as f32;
+                    for i in 0..seg_count {
+                        let s0 = beam_start_m + i as f32 * step_m;
+                        let s1 = (s0 + step_m).min(vis_end_m);
+                        let pad_back = if i > 0 { (step_m * 0.14).min(0.65) } else { 0.0 };
+                        let pad_fwd = if i + 1 < seg_count {
+                            (step_m * 0.14).min(0.65)
+                        } else {
+                            0.0
+                        };
+                        let a = (s0 - pad_back).max(beam_start_m);
+                        let b = (s1 + pad_fwd).min(vis_end_m);
+                        let seg_half = ((b - a) * 0.5).clamp(0.25, 5.0);
+                        let seg_mid = origin + (beam_dir * ((a + b) * 0.5)).as_dvec3();
+                        let vel = beam_dir * seg_half;
+                        vfx.push(Particle {
+                            pos_world: [seg_mid.x, seg_mid.y, seg_mid.z],
+                            vel: [vel.x, vel.y, vel.z],
+                            size: beam_size,
+                            grow_rate: 0.0,
+                            color_hdr: beam_col,
+                            alpha: beam_alpha,
+                            kind: ParticleKind::Tracer,
+                            rot_rad: 0.0,
+                            gravity: 0.0,
+                            drag: 0.0,
+                            age: 0.0,
+                            lifetime: 0.032,
+                            soft_fade: 0.05,
+                        });
+                    }
+                }
+                if hit_pos.is_some() {
+                    let dot_pos = end - (beam_dir * 0.04).as_dvec3();
+                    let dot_size = (0.045 + beam_len * 0.0014).clamp(0.045, 0.14);
+                    let dot_col = if has_ir_laser {
+                        [1.8, 8.5, 2.4]
+                    } else {
+                        [0.9, 8.2, 1.4]
+                    };
+                    vfx.push(Particle {
+                        pos_world: [dot_pos.x, dot_pos.y, dot_pos.z],
+                        vel: [0.0; 3],
+                        size: dot_size,
+                        grow_rate: 0.0,
+                        color_hdr: dot_col,
+                        alpha: 0.98,
+                        kind: ParticleKind::Spark,
+                        rot_rad: 0.0,
+                        gravity: 0.0,
+                        drag: 0.0,
+                        age: 0.0,
+                        lifetime: 0.035,
+                        soft_fade: 0.0,
+                    });
+                }
             }
         }
     }
@@ -2631,7 +2860,11 @@ pub fn handle_infantry_server_events(
     mut flybys: MessageReader<crate::tactical::physics::BulletFlybyEvent>,
     mut blast_arrivals: Option<MessageReader<BlastWaveArrivalEvent>>,
     mut sounds: MessageWriter<PlaySoundRequest>,
-    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
+    (columns, blocks, catalog): (
+        Option<Res<ColumnStore>>,
+        Option<Res<Blocks>>,
+        Option<Res<ClientWeaponCatalog>>,
+    ),
     joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     vehicle_ctrl: Option<Res<VehicleControlState>>,
@@ -2748,6 +2981,7 @@ pub fn handle_infantry_server_events(
             }
         }
     }
+    let mut close_wall_dust_this_frame = 0u8;
     for ev in events.read() {
         match &ev.message {
             ServerMessage::PlayerBodyAnimSync(s)
@@ -2876,11 +3110,17 @@ pub fn handle_infantry_server_events(
                                     .sin()
                                     .abs()
                                     * 31.0) as f32;
+                                let is_pellet = catalog
+                                    .as_deref()
+                                    .and_then(|c| c.catalog.as_ref())
+                                    .and_then(|cat| cat.ammo(imp.ammo_id))
+                                    .is_some_and(|a| a.pellet_count > 1);
+                                let hole_r = if is_pellet { 0.062 } else { 0.095 };
                                 decals.push(DecalEntry {
                                     pos_world: imp.pos,
                                     yaw_rad: (imp.pos[0] * 2.3 + imp.pos[2] * 3.7) as f32,
                                     normal: imp.normal,
-                                    half_extents: [0.095, 0.095, 0.095],
+                                    half_extents: [hole_r, hole_r, hole_r],
                                     kind: if is_metal {
                                         DecalKind::ArmorHitDecal
                                     } else {
@@ -2927,11 +3167,13 @@ pub fn handle_infantry_server_events(
                         }
                         spawn_material_impact_vfx(&mut vfx, imp.pos, n, imp.material_class);
                     }
-                    if imp.material_class != 8
+                    if close_wall_dust_this_frame < 2
+                        && imp.material_class != 8
                         && imp.material_class != sector0_weapons::VoxelMaterialClass::Foliage.wire_tag()
                         && let Some((eye, _)) = listener_pose
                         && eye.distance_squared(DVec3::from_array(imp.pos)) <= 3.5 * 3.5
                     {
+                        close_wall_dust_this_frame += 1;
                         vfx.spawn_close_wall_dust(
                             imp.pos,
                             imp.normal,
@@ -3796,6 +4038,16 @@ pub fn apply_infantry_camera_effects(
 
     // 2. World FOV zoom during infantry ADS (3D ocular optics, never fullscreen black mask).
     let active_ws = active_weapon_state(&world_state, &inf);
+    let shouldered_weapon = active_ws.is_some_and(|ws| {
+        catalog
+            .weapon_def(&ws.weapon_id)
+            .is_none_or(|w| !matches!(w.weapon_class, WeaponClass::Pistol))
+    });
+    let magnified_optic = active_ws.is_some_and(|ws| {
+        catalog
+            .attachment_def(&ws.equipped_attachments[0])
+            .is_some_and(|a| a.magnification > 1.5)
+    });
     let target_mult = if is_first_person && let Some(ws) = active_ws {
         catalog
             .attachment_def(&ws.equipped_attachments[0])
@@ -3909,15 +4161,20 @@ pub fn apply_infantry_camera_effects(
                 );
                 (angle, drop, 0.)
             });
+        let (cheek_offset, cheek_roll_deg) =
+            compute_ads_cheek_weld(yaw, ads_t, shouldered_weapon, magnified_optic);
         let target_eye = 1.62
             + inf.smooth_eye_offset_m
             + inf.landing_dip_m * (1.0 - 0.38 * ads_t)
             + dip
             - drop * brace
             + step_y
-            - treat_drop;
-        let delta = mc_look_dir(yaw, 0.) * reach + glam::Vec3::Y * (target_eye - mcrs_eye);
-        if delta.length_squared() > 1e-12 {
+            - treat_drop
+            + cheek_offset.y;
+        let delta = mc_look_dir(yaw, 0.) * reach
+            + Vec3::new(cheek_offset.x, 0.0, cheek_offset.z)
+            + glam::Vec3::Y * (target_eye - mcrs_eye);
+        if delta.is_finite() && delta.length_squared() > 1e-12 {
             tf.translation += bevy::math::Vec3::from_array(delta.to_array());
             if let Some(ref mut origin) = origin_res {
                 let position = bevy::math::DVec3::new(
@@ -3956,6 +4213,7 @@ pub fn apply_infantry_camera_effects(
             + inf.reload_cam_rot_deg.z * reload_cam_scale
             + step_roll
             + downed_roll_deg
+            + cheek_roll_deg
             + inf.recoil.camera_shock_roll_deg * 1.35)
             .to_radians();
         let extra_yaw = inf.flinch_yaw_deg;
@@ -4132,5 +4390,87 @@ mod medical_input_tests {
         let (pf, _, _) = compute_blast_camera_flinch_deg(eye, 0.0, [0.0, 65.0, 10.0], 12.0, 0.6);
         let (pb, _, _) = compute_blast_camera_flinch_deg(eye, 0.0, [0.0, 65.0, -10.0], 12.0, 0.6);
         assert!(pf < 0.0 && pb > 0.0, "front={pf} rear={pb}");
+    }
+
+    #[test]
+    fn ads_cheek_weld_leans_head_down_and_right_only_for_shouldered_guns() {
+        assert_eq!(compute_ads_cheek_weld(0.0, 0.0, true, false), (Vec3::ZERO, 0.0));
+        assert_eq!(compute_ads_cheek_weld(0.0, 1.0, false, false), (Vec3::ZERO, 0.0));
+        assert_eq!(compute_ads_cheek_weld(0.0, f32::NAN, true, false), (Vec3::ZERO, 0.0));
+
+        // Yaw 0° faces +Z, so camera right is -X.
+        let (off0, roll0) = compute_ads_cheek_weld(0.0, 1.0, true, false);
+        assert!((off0.x - -0.032).abs() < 1e-5 && (off0.y - -0.022).abs() < 1e-5 && off0.z.abs() < 1e-5);
+        assert!((roll0 - -2.2).abs() < 1e-5);
+
+        // Yaw 180° faces -Z, so camera right is +X; magnified scope uses subtler roll.
+        let (off180, roll180) = compute_ads_cheek_weld(180.0, 1.0, true, true);
+        assert!((off180.x - 0.032).abs() < 1e-5 && (off180.y - -0.022).abs() < 1e-5);
+        assert!((roll180 - -1.4).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resolve_tactical_toggle_matches_attachment_modes() {
+        let cat = ClientWeaponCatalog::load_from_assets(
+            &crate::vehicle::catalog::default_assets_root(),
+        );
+
+        // Missing / non-tactical attachment stays Off (`None`).
+        assert_eq!(resolve_tactical_mode_action(&cat, "", TacticalMode::Off, false), None);
+        assert_eq!(resolve_tactical_mode_action(&cat, "", TacticalMode::Off, true), None);
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "grip_rk1_vert", TacticalMode::Off, false),
+            None
+        );
+
+        // Perst-4 (`[LaserVis, LaserIr, Off]`): `U` turns on `LaserVis` (NEVER `Flashlight`!).
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_perst4", TacticalMode::Off, false),
+            Some(TacticalMode::LaserVis)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_perst4", TacticalMode::LaserVis, false),
+            Some(TacticalMode::Off)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_perst4", TacticalMode::LaserVis, true),
+            Some(TacticalMode::LaserIr)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_perst4", TacticalMode::LaserIr, true),
+            Some(TacticalMode::Off)
+        );
+
+        // PEQ-15 (`[LaserVis, IrFlood, Off]`): `U` turns on `LaserVis`, `Shift+U` cycles to `IrFlood` -> `Off`.
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_peq15", TacticalMode::Off, false),
+            Some(TacticalMode::LaserVis)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_peq15", TacticalMode::LaserVis, true),
+            Some(TacticalMode::IrFlood)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_peq15", TacticalMode::IrFlood, true),
+            Some(TacticalMode::Off)
+        );
+
+        // Klesh-2PS (`[Flashlight, FlashlightLaser, Off]`): `U` turns on `Flashlight`, `Shift+U` cycles to `FlashlightLaser` -> `Off`.
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_klesh2ps", TacticalMode::Off, false),
+            Some(TacticalMode::Flashlight)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_klesh2ps", TacticalMode::Flashlight, true),
+            Some(TacticalMode::FlashlightLaser)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_klesh2ps", TacticalMode::FlashlightLaser, true),
+            Some(TacticalMode::Off)
+        );
+        assert_eq!(
+            resolve_tactical_mode_action(&cat, "tac_klesh2ps", TacticalMode::FlashlightLaser, false),
+            Some(TacticalMode::Off)
+        );
     }
 }

@@ -11,14 +11,17 @@ pub(super) fn skin_mesh(slim: bool) -> BakedGeoMesh {
 }
 
 pub(super) fn visible_skin(slim: bool, first_person_arms: Option<bool>) -> BakedGeoMesh {
-    build_skin(slim, first_person_arms, None, 0)
+    build_skin(slim, first_person_arms, None, 0, false)
 }
 
 /// Builds a corpse skin mesh omitting any destroyed limb/head/torso zones
 /// (`BodyZone::bit()` mask) and paints bloody pixel stumps onto exposed sockets.
+/// When `crushed` is true (tank tracks), torso/arms/legs stay visible to pancake-flatten
+/// with uniform-preserving blood splatters and tread bruises (only omitting a popped head).
 pub(super) fn dismembered_skin(
     slim: bool,
     destroyed_mask: u8,
+    crushed: bool,
     pixels: &mut image::RgbaImage,
 ) -> BakedGeoMesh {
     let paint = |pixels: &mut image::RgbaImage, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>, bone: bool| {
@@ -59,45 +62,117 @@ pub(super) fn dismembered_skin(
         paint(pixels, 22..26, 20..22, false);
         paint(pixels, 34..38, 20..22, false);
     }
-    // Torso rupture / full crush: expose mangled visceral meat & ribs (keep torso remnant mesh
-    // so fully-crushed 0x7F corpses remain visible on the ground and never bake an empty buffer).
-    if destroyed_mask & 0x06 == 0x06 {
-        paint(pixels, 16..40, 16..32, false);
-        paint(pixels, 21..27, 21..27, true);
-        paint(pixels, 33..39, 21..27, true);
-        clear_overlay(pixels, 16..40, 32..48);
-    } else if destroyed_mask & 0x06 == 0x02 {
-        paint(pixels, 21..27, 21..26, true);
-        paint(pixels, 33..39, 21..26, false);
-        clear_overlay(pixels, 21..27, 37..42);
-    } else if destroyed_mask & 0x06 == 0x04 {
-        paint(pixels, 21..27, 26..31, false);
-        paint(pixels, 33..39, 26..31, false);
-        clear_overlay(pixels, 21..27, 42..47);
+    if crushed {
+        // Keep the soldier's uniform intact under tank tracks; blend dark-crimson
+        // crush splatters, tread bruises, and side-edge blood seepage onto crushed parts.
+        let blend_px =
+            |pixels: &mut image::RgbaImage, x: u32, y: u32, tint: [u8; 3], strength: u16| {
+                let Some(p) = pixels.get_pixel_mut_checked(x, y) else {
+                    return;
+                };
+                if p.0[3] == 0 {
+                    return;
+                }
+                let inv = 255 - strength;
+                p.0[0] = ((u16::from(p.0[0]) * inv + u16::from(tint[0]) * strength + 127) / 255)
+                    as u8;
+                p.0[1] = ((u16::from(p.0[1]) * inv + u16::from(tint[1]) * strength + 127) / 255)
+                    as u8;
+                p.0[2] = ((u16::from(p.0[2]) * inv + u16::from(tint[2]) * strength + 127) / 255)
+                    as u8;
+            };
+        let stain_crushed_region = |pixels: &mut image::RgbaImage,
+                                    (u, v): (u32, u32),
+                                    (ou, ov): (u32, u32),
+                                    w: u32,
+                                    d: u32,
+                                    ys: std::ops::Range<u32>,
+                                    seed: u32| {
+            let total_w = 2 * (w + d);
+            for ly in ys {
+                for lx in 0..total_w {
+                    let h = (lx * 37 + ly * 17 + seed * 13) % 29;
+                    let is_side = lx < d || (d + w..d + w + d).contains(&lx);
+                    let stain = if is_side {
+                        (h % 5 != 0).then_some(([112u8, 14, 18], 185u16))
+                    } else if h < 2 {
+                        Some(([84u8, 10, 14], 220u16))
+                    } else if h < 6 {
+                        Some(([124u8, 14, 18], 190u16))
+                    } else if (ly + seed) % 4 == 0 && h % 2 == 0 {
+                        Some(([46u8, 22, 22], 90u16))
+                    } else {
+                        None
+                    };
+                    if let Some((tint, strength)) = stain {
+                        blend_px(pixels, u + lx, v + d + ly, tint, strength);
+                        blend_px(pixels, ou + lx, ov + d + ly, tint, strength);
+                    }
+                }
+            }
+        };
+        let arm_w = if slim { 3 } else { 4 };
+        if destroyed_mask & 0x06 != 0 || destroyed_mask == 0 {
+            let torso_ys = match destroyed_mask & 0x06 {
+                0x02 => 0..6,
+                0x04 => 6..12,
+                _ => 0..12,
+            };
+            stain_crushed_region(pixels, (16, 16), (16, 32), 8, 4, torso_ys, 1);
+        }
+        if destroyed_mask & 0x10 != 0 {
+            stain_crushed_region(pixels, (40, 16), (40, 32), arm_w, 4, 0..12, 2);
+        }
+        if destroyed_mask & 0x08 != 0 {
+            stain_crushed_region(pixels, (32, 48), (48, 48), arm_w, 4, 0..12, 3);
+        }
+        if destroyed_mask & 0x40 != 0 {
+            stain_crushed_region(pixels, (0, 16), (0, 32), 4, 4, 0..12, 4);
+        }
+        if destroyed_mask & 0x20 != 0 {
+            stain_crushed_region(pixels, (16, 48), (0, 48), 4, 4, 0..12, 5);
+        }
+    } else {
+        // Torso rupture: expose mangled visceral meat & ribs (keep torso remnant mesh
+        // so fully torn-open 0x7F corpses remain visible on the ground and never bake an empty buffer).
+        if destroyed_mask & 0x06 == 0x06 {
+            paint(pixels, 16..40, 16..32, false);
+            paint(pixels, 21..27, 21..27, true);
+            paint(pixels, 33..39, 21..27, true);
+            clear_overlay(pixels, 16..40, 32..48);
+        } else if destroyed_mask & 0x06 == 0x02 {
+            paint(pixels, 21..27, 21..26, true);
+            paint(pixels, 33..39, 21..26, false);
+            clear_overlay(pixels, 21..27, 37..42);
+        } else if destroyed_mask & 0x06 == 0x04 {
+            paint(pixels, 21..27, 26..31, false);
+            paint(pixels, 33..39, 26..31, false);
+            clear_overlay(pixels, 21..27, 42..47);
+        }
+        // Right arm destroyed (0x10): right torso shoulder socket (+X side face u=16..20, y=20..26).
+        if destroyed_mask & 0x10 != 0 {
+            paint(pixels, 16..20, 20..26, true);
+            clear_overlay(pixels, 16..20, 36..42);
+        }
+        // Left arm destroyed (0x08): left torso shoulder socket (-X side face u=28..32, y=20..26).
+        if destroyed_mask & 0x08 != 0 {
+            paint(pixels, 28..32, 20..26, true);
+            clear_overlay(pixels, 28..32, 36..42);
+        }
+        // Right leg destroyed (0x40): right hip bottom cap (u=28..32, y=16..20).
+        if destroyed_mask & 0x40 != 0 {
+            paint(pixels, 28..32, 16..20, true);
+            paint(pixels, 20..24, 29..32, false);
+            clear_overlay(pixels, 28..32, 32..36);
+        }
+        // Left leg destroyed (0x20): left hip bottom cap (u=32..36, y=16..20).
+        if destroyed_mask & 0x20 != 0 {
+            paint(pixels, 32..36, 16..20, true);
+            paint(pixels, 24..28, 29..32, false);
+            clear_overlay(pixels, 32..36, 32..36);
+        }
     }
-    // Right arm destroyed (0x10): right torso shoulder socket (+X side face u=16..20, y=20..26).
-    if destroyed_mask & 0x10 != 0 {
-        paint(pixels, 16..20, 20..26, true);
-        clear_overlay(pixels, 16..20, 36..42);
-    }
-    // Left arm destroyed (0x08): left torso shoulder socket (-X side face u=28..32, y=20..26).
-    if destroyed_mask & 0x08 != 0 {
-        paint(pixels, 28..32, 20..26, true);
-        clear_overlay(pixels, 28..32, 36..42);
-    }
-    // Right leg destroyed (0x40): right hip bottom cap (u=28..32, y=16..20).
-    if destroyed_mask & 0x40 != 0 {
-        paint(pixels, 28..32, 16..20, true);
-        paint(pixels, 20..24, 29..32, false);
-        clear_overlay(pixels, 28..32, 32..36);
-    }
-    // Left leg destroyed (0x20): left hip bottom cap (u=32..36, y=16..20).
-    if destroyed_mask & 0x20 != 0 {
-        paint(pixels, 32..36, 16..20, true);
-        paint(pixels, 24..28, 29..32, false);
-        clear_overlay(pixels, 32..36, 32..36);
-    }
-    build_skin(slim, None, None, destroyed_mask)
+    build_skin(slim, None, None, destroyed_mask, crushed)
 }
 
 /// At cab distances two offset layers visibly split at tight bends. Flatten
@@ -118,7 +193,7 @@ pub(super) fn seated_skin(slim: bool, first: bool, pixels: &mut image::RgbaImage
             }
         }
     }
-    build_skin(slim, first.then_some(true), Some(pixels), 0)
+    build_skin(slim, first.then_some(true), Some(pixels), 0, false)
 }
 
 fn build_skin(
@@ -126,6 +201,7 @@ fn build_skin(
     first_person_arms: Option<bool>,
     mut seated: Option<&mut image::RgbaImage>,
     destroyed_mask: u8,
+    crushed: bool,
 ) -> BakedGeoMesh {
     let mut mesh = BakedGeoMesh {
         vertices: vec![],
@@ -146,21 +222,27 @@ fn build_skin(
         if first_person_arms.is_some_and(|arms| first == 0 || (!arms && matches!(first, 5 | 8))) {
             continue;
         }
-        let destroyed = match first {
-            0 => destroyed_mask & 0x01 != 0,
-            // Keep mangled torso core even when both thorax & stomach are destroyed (e.g. tank crush 0x7F).
-            2 => false,
-            5 => destroyed_mask & 0x10 != 0,
-            8 => destroyed_mask & 0x08 != 0,
-            11 => destroyed_mask & 0x40 != 0,
-            14 => destroyed_mask & 0x20 != 0,
-            _ => false,
+        let destroyed = if crushed {
+            // Keep torso, arms, and legs visible so the entire soldier body flattens
+            // like a pancake under tank tracks; only omit the head if popped (0x01).
+            first == 0 && (destroyed_mask & 0x01) != 0
+        } else {
+            match first {
+                0 => destroyed_mask & 0x01 != 0,
+                // Keep mangled torso core even when both thorax & stomach are destroyed (e.g. 0x7F).
+                2 => false,
+                5 => destroyed_mask & 0x10 != 0,
+                8 => destroyed_mask & 0x08 != 0,
+                11 => destroyed_mask & 0x40 != 0,
+                14 => destroyed_mask & 0x20 != 0,
+                _ => false,
+            }
         };
         if destroyed {
             continue;
         }
         add_part(&mut mesh, first, dim, uv, 0.);
-        if first == 2 && destroyed_mask & 0x06 == 0x06 {
+        if !crushed && first == 2 && destroyed_mask & 0x06 == 0x06 {
             continue;
         }
         if first != 0
@@ -453,18 +535,61 @@ mod tests {
     #[test]
     fn dismembered_skin_omits_destroyed_head_and_paints_bloody_neck_stump() {
         let mut pixels = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
-        let mesh = dismembered_skin(false, 0x01 | 0x40, &mut pixels);
+        let mesh = dismembered_skin(false, 0x01 | 0x40, false, &mut pixels);
         assert!(mesh.vertices.iter().all(|v| v.bone_idx >= 2));
         assert!(mesh.vertices.iter().all(|v| !(11..=13).contains(&v.bone_idx)));
         assert!(mesh.vertices.iter().any(|v| (14..=16).contains(&v.bone_idx)));
         // Neck stump crimson + pale bone center
         assert!(pixels.get_pixel(21, 16).0[0] >= 80 && pixels.get_pixel(21, 16).0[1] <= 30);
         assert!(pixels.get_pixel(24, 18).0[0] >= 180 && pixels.get_pixel(24, 18).0[2] >= 150);
-        // Fully crushed corpse (all 7 zones 0x7F) must keep a non-empty mangled torso remnant
-        // so GPU buffer upload never panics on a zero-sized vertex/index buffer.
+        // Fully torn-open corpse (all 7 zones 0x7F, non-crushed) keeps a non-empty mangled torso
+        // remnant so GPU buffer upload never panics on a zero-sized vertex/index buffer.
         let mut full_px = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
-        let crushed = dismembered_skin(false, 0x7F, &mut full_px);
-        assert!(!crushed.vertices.is_empty() && !crushed.indices.is_empty());
-        assert!(crushed.vertices.iter().all(|v| (2..=4).contains(&v.bone_idx)));
+        let torn = dismembered_skin(false, 0x7F, false, &mut full_px);
+        assert!(!torn.vertices.is_empty() && !torn.indices.is_empty());
+        assert!(torn.vertices.iter().all(|v| (2..=4).contains(&v.bone_idx)));
+    }
+
+    #[test]
+    fn crushed_skin_keeps_full_body_and_uniform_instead_of_red_meat_block() {
+        // Crushed body with intact head (0x7E): head, torso, arms, and legs all stay visible.
+        let mut px = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
+        let intact_head = dismembered_skin(false, 0x7E, true, &mut px);
+        for range in [0..=1, 2..=4, 5..=7, 8..=10, 11..=13, 14..=16] {
+            assert!(
+                intact_head.vertices.iter().any(|v| range.contains(&v.bone_idx)),
+                "crushed corpse must keep bone range {range:?} visible"
+            );
+        }
+        // Front/back torso uniform must remain mostly recognizable green instead of wiped solid red,
+        // while still carrying localized dark-crimson crush blood splatters.
+        let mut uniform_kept = 0usize;
+        let mut blood_stained = 0usize;
+        for y in 20..32 {
+            for x in (20..28).chain(32..40) {
+                let [r, g, _, _] = px.get_pixel(x, y).0;
+                if g > r + 20 {
+                    uniform_kept += 1;
+                } else if r > g + 20 {
+                    blood_stained += 1;
+                }
+            }
+        }
+        assert!(uniform_kept >= 100, "expected intact uniform shading, got {uniform_kept}/192");
+        assert!(blood_stained >= 16, "expected crimson crush splatters, got {blood_stained}/192");
+
+        // Crushed body with popped head (0x7F): omit head only; torso, arms, legs stay present.
+        let mut headless_px = image::RgbaImage::from_pixel(64, 64, image::Rgba([40, 120, 60, 255]));
+        let headless = dismembered_skin(false, 0x7F, true, &mut headless_px);
+        assert!(headless.vertices.iter().all(|v| v.bone_idx >= 2));
+        for range in [2..=4, 5..=7, 8..=10, 11..=13, 14..=16] {
+            assert!(
+                headless.vertices.iter().any(|v| range.contains(&v.bone_idx)),
+                "headless crushed corpse must keep bone range {range:?} visible"
+            );
+        }
+        // Bloody neck stump + pale bone center painted on torso top when head popped.
+        assert!(headless_px.get_pixel(21, 16).0[0] >= 80 && headless_px.get_pixel(21, 16).0[1] <= 30);
+        assert!(headless_px.get_pixel(24, 18).0[0] >= 180 && headless_px.get_pixel(24, 18).0[2] >= 150);
     }
 }

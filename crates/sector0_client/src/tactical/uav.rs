@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use bevy::camera::CameraUpdateSystems;
 use bevy::ecs::system::SystemParam;
@@ -50,8 +51,254 @@ pub const UAV_TABLET_ALT_MAX_M: f32 = 420.0;
 pub const UAV_TABLET_ALT_DEFAULT_M: f32 = 105.0;
 pub const UAV_TABLET_PITCH_DEG: f32 = 62.0;
 pub const UAV_TABLET_FOV_DEG: f32 = crate::tactical::artillery::ARTY_FOV_DEG;
-pub const UAV_SIDEBAR_W: f32 = 286.0;
+pub const UAV_SIDEBAR_W: f32 = 316.0;
 pub const LAUNCHER_REMOTE_RANGE_M: f64 = 25.0;
+
+const LAUNCHER_HINT_NONE: u8 = 0;
+const LAUNCHER_HINT_RMB_LOAD: u8 = 1;
+const LAUNCHER_HINT_E_EMPTY: u8 = 2;
+const LAUNCHER_HINT_E_DECK: u8 = 3;
+
+static LAUNCHER_CROSSHAIR_HINT: AtomicU8 = AtomicU8::new(LAUNCHER_HINT_NONE);
+
+fn set_launcher_crosshair_hint(code: u8) {
+    LAUNCHER_CROSSHAIR_HINT.store(code, Ordering::Relaxed);
+}
+
+/// Live on-foot crosshair hint when aiming at a deployed Shahed/Lancet launcher.
+#[must_use]
+pub(crate) fn live_launcher_crosshair_hint() -> Option<&'static str> {
+    match LAUNCHER_CROSSHAIR_HINT.load(Ordering::Relaxed) {
+        LAUNCHER_HINT_RMB_LOAD => Some("[ПКМ] ЗАРЯДИТЬ БПЛА"),
+        LAUNCHER_HINT_E_EMPTY => Some("[E] ПУЛЬТ / ЗАРЯДИТЬ"),
+        LAUNCHER_HINT_E_DECK => Some("[E] ПУЛЬТ ПУСКОВОЙ"),
+        _ => None,
+    }
+}
+
+/// Responsive layout & typography metrics shared identically between `build_uav_tablet_layout`
+/// (hit-testing) and `draw_uav_mission_tablet` (`hud_draw.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UavTabletMetrics {
+    pub scale: f32,
+    pub margin: f32,
+    pub top_bar_y: f32,
+    pub top_bar_h: f32,
+    pub sidebar_y: f32,
+    pub sidebar_w: f32,
+    pub pad: f32,
+    pub gap: f32,
+    pub sec_h: f32,
+    pub row_h: f32,
+    pub row_step: f32,
+    pub btn_h: f32,
+    pub primary_h: f32,
+    pub step_w: f32,
+    pub del_w: f32,
+    pub warn_h: f32,
+    pub hint_bar_h: f32,
+    pub font_title: f32,
+    pub font_status: f32,
+    pub font_section: f32,
+    pub font_value: f32,
+    pub font_hint: f32,
+    pub font_wp_num: f32,
+    pub font_wp_alt: f32,
+}
+
+#[must_use]
+pub fn uav_tablet_metrics(h: f32) -> UavTabletMetrics {
+    let safe_h = if h.is_finite() { h.max(360.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(1.0, 1.55);
+    let margin = (12.0 * scale).round();
+    let top_bar_y = (10.0 * scale).round();
+    let top_bar_h = (44.0 * scale).round();
+    let sidebar_y = top_bar_y + top_bar_h + (8.0 * scale).round();
+    let sidebar_w = (316.0 * scale).clamp(300.0, 440.0).round();
+    let pad = (14.0 * scale).round();
+    let gap = (6.0 * scale).round();
+    let sec_h = (18.0 * scale).round();
+    let row_h = (30.0 * scale).round();
+    let row_step = row_h + (4.0 * scale).round();
+    let btn_h = (34.0 * scale).round();
+    let primary_h = (42.0 * scale).round();
+    let step_w = (38.0 * scale).round();
+    let del_w = (30.0 * scale).round();
+    let warn_h = (28.0 * scale).round();
+    let hint_bar_h = (30.0 * scale).round();
+    UavTabletMetrics {
+        scale,
+        margin,
+        top_bar_y,
+        top_bar_h,
+        sidebar_y,
+        sidebar_w,
+        pad,
+        gap,
+        sec_h,
+        row_h,
+        row_step,
+        btn_h,
+        primary_h,
+        step_w,
+        del_w,
+        warn_h,
+        hint_bar_h,
+        font_title: 1.85 * scale,
+        font_status: 1.50 * scale,
+        font_section: 1.35 * scale,
+        font_value: 1.70 * scale,
+        font_hint: 1.30 * scale,
+        font_wp_num: 1.40 * scale,
+        font_wp_alt: 1.25 * scale,
+    }
+}
+
+/// Computes deterministic visible `(selector_rows, waypoint_rows)` caps so the top sidebar stack
+/// never overlaps the bottom Launch / Reload / Warning controls at any viewport height.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn uav_tablet_visible_counts(
+    h: f32,
+    entries_len: usize,
+    show_selector: bool,
+    is_in_flight: bool,
+    opened_from_launcher: bool,
+    profile: UavProfile,
+    terminal_mode: u8,
+    waypoints_len: usize,
+    has_target: bool,
+    launcher_empty: bool,
+) -> (usize, usize) {
+    let m = uav_tablet_metrics(h);
+    let safe_h = if h.is_finite() { h.max(360.0) } else { 720.0 };
+    let sh = (safe_h - m.sidebar_y - m.margin).max(360.0);
+
+    let bottom_h = if is_in_flight {
+        let mut bh = m.pad + m.gap;
+        if profile.supports_rth {
+            bh += m.btn_h + m.gap;
+        }
+        bh += m.btn_h + m.gap;
+        if profile.supports_direct_dive {
+            bh += m.btn_h + m.gap;
+        }
+        if profile.supports_camera {
+            bh += m.primary_h + m.gap;
+        }
+        bh
+    } else {
+        let mut bh = m.pad + m.primary_h + m.gap + m.warn_h + m.gap;
+        if launcher_empty {
+            bh += m.btn_h + m.gap;
+        }
+        bh
+    };
+
+    let mut fixed_top = m.pad;
+    if opened_from_launcher {
+        fixed_top += m.row_h + m.gap;
+    }
+    if show_selector {
+        fixed_top += m.sec_h + m.gap;
+    }
+    if !is_in_flight {
+        fixed_top += m.sec_h;
+        if has_target {
+            fixed_top += m.row_step;
+        }
+        fixed_top += m.sec_h + m.btn_h + m.gap;
+        let show_orbit = !profile.supports_direct_dive
+            || (terminal_mode == 1 && (profile.max_orbit_r_m - profile.min_orbit_r_m) > 1.0);
+        if show_orbit {
+            fixed_top += m.sec_h + m.btn_h + m.gap;
+        }
+        fixed_top += m.btn_h + m.gap;
+        if profile.supports_direct_dive {
+            fixed_top += m.btn_h + m.gap;
+        }
+    } else {
+        fixed_top += (130.0 * m.scale).round();
+    }
+
+    let avail = (sh - fixed_top - bottom_h).max(0.0);
+    let total_rows = (avail / m.row_step.max(1.0)).floor().max(0.0) as usize;
+    let want_sel = if show_selector { entries_len.min(5) } else { 0 };
+    let want_wp = if is_in_flight {
+        0
+    } else {
+        waypoints_len.min(5usize.min(profile.max_waypoints))
+    };
+
+    if want_sel + want_wp <= total_rows {
+        (want_sel, want_wp)
+    } else if is_in_flight {
+        (want_sel.min(total_rows.max(usize::from(show_selector))), 0)
+    } else {
+        let min_sel = usize::from(show_selector && want_sel > 0);
+        let sel_cap = want_sel.min(total_rows.saturating_sub(want_wp.min(2)).max(min_sel));
+        let wp_cap = want_wp.min(total_rows.saturating_sub(sel_cap));
+        (sel_cap, wp_cap)
+    }
+}
+
+fn required_launcher_spec_for_drone(drone_id: &str) -> Option<&'static str> {
+    match drone_id {
+        "shahed_136" => Some("shahed_launcher_rail"),
+        "lancet_3" => Some("lancet_3_catapult"),
+        _ => None,
+    }
+}
+
+fn resolve_quad_ground_payload_id(
+    drone_id: &str,
+    bench_item_id: Option<&str>,
+    carries_og7v: bool,
+    carries_pg7vl: bool,
+    is_creative: bool,
+) -> String {
+    if let Some(item) = bench_item_id {
+        return item.to_owned();
+    }
+    if drone_id == "fpv_quad_10" {
+        if carries_og7v {
+            return "og7v_warhead".to_owned();
+        }
+        if carries_pg7vl || is_creative {
+            return "pg7vl_warhead".to_owned();
+        }
+    }
+    String::new()
+}
+
+fn find_aimed_empty_catapult_launcher(
+    world_state: &Sector0ClientWorldState,
+    eye: DVec3,
+    look: Vec3,
+    drone_id: &str,
+) -> Option<(u32, f32)> {
+    let req_spec = required_launcher_spec_for_drone(drone_id)?;
+    if !eye.is_finite() || !look.is_finite() || look.length_squared() < 1e-4 {
+        return None;
+    }
+    let look_n = look.normalize_or_zero();
+    world_state
+        .uav_launchers
+        .values()
+        .filter(|l| l.state == 3 && l.spec_id == req_spec)
+        .filter_map(|l| {
+            let lp = DVec3::from_array(l.pos) + DVec3::Y * 0.6;
+            if !lp.is_finite() {
+                return None;
+            }
+            let d = eye.distance(lp);
+            let dot = look_n.dot((lp - eye).as_vec3().normalize_or_zero());
+            (d.is_finite() && d <= 6.5 && dot.is_finite() && dot > 0.55)
+                .then_some((l.launcher_id, l.yaw_rad, d))
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(lid, lyaw, _)| (lid, lyaw))
+}
 
 /// Server UAV / gimbal forward direction (`uav_plugin.rs`: yaw=0 -> -Z, +yaw -> CCW/left).
 #[must_use]
@@ -266,6 +513,7 @@ pub enum UavTabletAction {
     RetargetInFlight,
     ReturnHome,
     ResetPlan,
+    ReloadLauncher,
     BackToLauncherDeck,
 }
 
@@ -924,6 +1172,7 @@ pub struct UavControlState {
     pub(crate) held_display: Option<super::presentation::Device>,
     pub(crate) held_model: Option<&'static str>,
     pub(crate) held_launcher: Option<&'static str>,
+    pub(crate) held_catapult_drone: Option<&'static str>,
     /// Camera selection is committed at hand contact, cancellable on a slot change.
     pub(crate) camera_press: Option<(u32, f32)>,
     /// Active live camera feed UAV id (`None` when not viewing a UAV feed).
@@ -987,6 +1236,7 @@ impl Default for UavControlState {
             held_display: None,
             held_model: None,
             held_launcher: None,
+            held_catapult_drone: None,
             camera_press: None,
             live_feed_uav_id: None,
             impact_static_s: 0.0,
@@ -1384,41 +1634,68 @@ pub fn build_uav_tablet_layout(
     player_pos: [f64; 3],
     carries_puma: bool,
 ) -> (UiRect, Vec<UavTabletButton>) {
-    let sx = 12.0;
-    let sy = 52.0;
-    let sw = UAV_SIDEBAR_W;
-    let sh = (h - sy - 14.0).max(360.0);
+    let m = uav_tablet_metrics(h);
+    let safe_h = if h.is_finite() { h.max(360.0) } else { 720.0 };
+    let sx = m.margin;
+    let sy = m.sidebar_y;
+    let sw = m.sidebar_w;
+    let sh = (safe_h - sy - m.margin).max(360.0);
     let sidebar = UiRect::new(sx, sy, sw, sh);
-    let inner_x = sx + 12.0;
-    let inner_w = sw - 24.0;
-    let mut y = sy + 10.0;
+    let inner_x = sx + m.pad;
+    let inner_w = sw - m.pad * 2.0;
+    let mut y = sy + m.pad;
     let mut btns = Vec::new();
 
     if opened_from_launcher {
         btns.push(UavTabletButton {
             action: UavTabletAction::BackToLauncherDeck,
-            rect: UiRect::new(inner_x, y, inner_w, 24.0),
-            label: "< ПУЛЬТ ПУСКОВОЙ".to_owned(),
+            rect: UiRect::new(inner_x, y, inner_w, m.row_h),
+            label: "ПУЛЬТ ПУСКОВОЙ".to_owned(),
             sub_label: String::new(),
             style: UiBtnStyle::Normal,
             enabled: true,
         });
-        y += 30.0;
+        y += m.row_h + m.gap;
     }
 
-    // 1. Selector list (up to 5 visible units, prioritized: active UAVs -> Puma -> armed launchers).
-    if entries.len() > 1
+    let is_in_flight = matches!(selection, Some(UavTabletSelection::ActiveUav(_)));
+    let show_selector = entries.len() > 1
         || matches!(
             selection,
             Some(UavTabletSelection::Launcher(_) | UavTabletSelection::ActiveUav(_))
-        )
-    {
-        y += 14.0; // section label
-        for entry in entries.iter().take(5) {
+        );
+    let launcher_empty = !is_in_flight && launcher.is_some_and(|l| l.state == 3);
+    let (vis_sel, vis_wps) = uav_tablet_visible_counts(
+        safe_h,
+        entries.len(),
+        show_selector,
+        is_in_flight,
+        opened_from_launcher,
+        profile,
+        terminal_mode,
+        waypoints.len(),
+        target_pos.is_some(),
+        launcher_empty,
+    );
+
+    // 1. Selector list (keep selected unit visible, prioritized: active UAVs -> Puma -> armed launchers).
+    if show_selector {
+        y += m.sec_h;
+        let sel_idx = selection
+            .and_then(|s| entries.iter().position(|e| e.selection == s))
+            .unwrap_or(0);
+        let sel_start = if vis_sel == 0 {
+            0
+        } else {
+            (sel_idx + 1)
+                .saturating_sub(vis_sel)
+                .min(entries.len().saturating_sub(vis_sel))
+        };
+        for entry in entries.iter().skip(sel_start).take(vis_sel) {
             let is_sel = selection == Some(entry.selection);
             btns.push(UavTabletButton {
                 action: UavTabletAction::SelectUnit(entry.selection),
-                rect: UiRect::new(inner_x, y, inner_w, 22.0),
+                rect: UiRect::new(inner_x, y, inner_w, m.row_h),
                 label: entry.label.clone(),
                 sub_label: String::new(),
                 style: if is_sel {
@@ -1428,24 +1705,20 @@ pub fn build_uav_tablet_layout(
                 },
                 enabled: true,
             });
-            y += 25.0;
+            y += m.row_step;
         }
-        y += 4.0;
+        y += m.gap;
     }
-
-    let is_in_flight = matches!(selection, Some(UavTabletSelection::ActiveUav(_)));
 
     // 2. Real Waypoint List (pre-launch route planning) or Active Flight Summary.
     if !is_in_flight {
-        y += 16.0; // section label "МАРШРУТ"
-        let max_rows = 5usize.min(profile.max_waypoints);
-        let start_idx = waypoints.len().saturating_sub(max_rows);
+        y += m.sec_h; // section label "МАРШРУТ"
+        let start_idx = waypoints.len().saturating_sub(vis_wps);
         for (idx, wp) in waypoints.iter().enumerate().skip(start_idx) {
             let is_sel = selected_wp == Some(idx);
-            let del_w = 24.0;
             btns.push(UavTabletButton {
                 action: UavTabletAction::SelectWaypoint(idx),
-                rect: UiRect::new(inner_x, y, inner_w - del_w - 4.0, 24.0),
+                rect: UiRect::new(inner_x, y, inner_w - m.del_w - m.gap, m.row_h),
                 label: format!("[{}] ТОЧКА {}", idx + 1, idx + 1),
                 sub_label: format!("{:.0}М", wp.cruise_alt_m),
                 style: if is_sel {
@@ -1457,16 +1730,15 @@ pub fn build_uav_tablet_layout(
             });
             btns.push(UavTabletButton {
                 action: UavTabletAction::DeleteWaypoint(idx),
-                rect: UiRect::new(inner_x + inner_w - del_w, y, del_w, 24.0),
+                rect: UiRect::new(inner_x + inner_w - m.del_w, y, m.del_w, m.row_h),
                 label: "X".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Danger,
                 enabled: true,
             });
-            y += 27.0;
+            y += m.row_step;
         }
         if target_pos.is_some() {
-            let del_w = 24.0;
             let tgt_lbl = if !profile.supports_direct_dive || terminal_mode == 1 {
                 "[О] ЦЕНТР ОРБИТЫ"
             } else {
@@ -1474,7 +1746,7 @@ pub fn build_uav_tablet_layout(
             };
             btns.push(UavTabletButton {
                 action: UavTabletAction::SelectTargetPin,
-                rect: UiRect::new(inner_x, y, inner_w - del_w - 4.0, 24.0),
+                rect: UiRect::new(inner_x, y, inner_w - m.del_w - m.gap, m.row_h),
                 label: tgt_lbl.to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Selected,
@@ -1482,24 +1754,23 @@ pub fn build_uav_tablet_layout(
             });
             btns.push(UavTabletButton {
                 action: UavTabletAction::ClearTargetPin,
-                rect: UiRect::new(inner_x + inner_w - del_w, y, del_w, 24.0),
+                rect: UiRect::new(inner_x + inner_w - m.del_w, y, m.del_w, m.row_h),
                 label: "X".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Danger,
                 enabled: true,
             });
-            y += 28.0;
+            y += m.row_step;
         }
 
         // 3. Altitude stepper (edits selected WP alt or route cruise alt).
-        y += 18.0; // "ВЫСОТА" label drawn above stepper
+        y += m.sec_h; // "ВЫСОТА" label drawn above stepper
         let edited_alt = selected_wp
             .and_then(|i| waypoints.get(i))
             .map_or(cruise_alt_m, |w| w.cruise_alt_m);
-        let step_w = 34.0;
         btns.push(UavTabletButton {
             action: UavTabletAction::AltMinus,
-            rect: UiRect::new(inner_x, y, step_w, 28.0),
+            rect: UiRect::new(inner_x, y, m.step_w, m.btn_h),
             label: "-".to_owned(),
             sub_label: String::new(),
             style: UiBtnStyle::Normal,
@@ -1507,22 +1778,22 @@ pub fn build_uav_tablet_layout(
         });
         btns.push(UavTabletButton {
             action: UavTabletAction::AltPlus,
-            rect: UiRect::new(inner_x + inner_w - step_w, y, step_w, 28.0),
+            rect: UiRect::new(inner_x + inner_w - m.step_w, y, m.step_w, m.btn_h),
             label: "+".to_owned(),
             sub_label: String::new(),
             style: UiBtnStyle::Normal,
             enabled: edited_alt < profile.max_alt_m - 0.5,
         });
-        y += 36.0;
+        y += m.btn_h + m.gap;
 
         // 4. Orbit radius stepper (RQ-20 Puma always, Lancet when Loiter mode).
         let show_orbit_stepper = !profile.supports_direct_dive
             || (terminal_mode == 1 && (profile.max_orbit_r_m - profile.min_orbit_r_m) > 1.0);
         if show_orbit_stepper {
-            y += 16.0; // "РАДИУС ОРБИТЫ" label
+            y += m.sec_h; // "РАДИУС ОРБИТЫ" label
             btns.push(UavTabletButton {
                 action: UavTabletAction::OrbitMinus,
-                rect: UiRect::new(inner_x, y, step_w, 26.0),
+                rect: UiRect::new(inner_x, y, m.step_w, m.btn_h),
                 label: "-".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Normal,
@@ -1530,21 +1801,21 @@ pub fn build_uav_tablet_layout(
             });
             btns.push(UavTabletButton {
                 action: UavTabletAction::OrbitPlus,
-                rect: UiRect::new(inner_x + inner_w - step_w, y, step_w, 26.0),
+                rect: UiRect::new(inner_x + inner_w - m.step_w, y, m.step_w, m.btn_h),
                 label: "+".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Normal,
                 enabled: orbit_radius_m < profile.max_orbit_r_m - 0.5,
             });
-            y += 34.0;
+            y += m.btn_h + m.gap;
         }
 
         // 5. Add WP / Set Target mode buttons.
-        let half_w = (inner_w - 6.0) * 0.5;
+        let half_w = (inner_w - m.gap) * 0.5;
         let can_add_wp = waypoints.len() < profile.max_waypoints;
         btns.push(UavTabletButton {
             action: UavTabletAction::ArmAddWaypoint,
-            rect: UiRect::new(inner_x, y, half_w, 26.0),
+            rect: UiRect::new(inner_x, y, half_w, m.btn_h),
             label: "+ ТОЧКА".to_owned(),
             sub_label: String::new(),
             style: if !can_add_wp {
@@ -1558,7 +1829,7 @@ pub fn build_uav_tablet_layout(
         });
         btns.push(UavTabletButton {
             action: UavTabletAction::ArmSetTarget,
-            rect: UiRect::new(inner_x + half_w + 6.0, y, half_w, 26.0),
+            rect: UiRect::new(inner_x + half_w + m.gap, y, half_w, m.btn_h),
             label: if !profile.supports_direct_dive {
                 "ОРБИТА".to_owned()
             } else {
@@ -1572,7 +1843,7 @@ pub fn build_uav_tablet_layout(
             },
             enabled: true,
         });
-        y += 32.0;
+        y += m.btn_h + m.gap;
 
         // 6. Terminal mode toggle (Shahed / Lancet ONLY — Puma is always Loiter).
         if profile.supports_direct_dive {
@@ -1583,7 +1854,7 @@ pub fn build_uav_tablet_layout(
             };
             btns.push(UavTabletButton {
                 action: UavTabletAction::ToggleTerminalMode,
-                rect: UiRect::new(inner_x, y, inner_w, 26.0),
+                rect: UiRect::new(inner_x, y, inner_w, m.btn_h),
                 label: term_lbl,
                 sub_label: String::new(),
                 style: UiBtnStyle::Normal,
@@ -1593,22 +1864,22 @@ pub fn build_uav_tablet_layout(
     }
 
     // Bottom pinned action buttons inside left sidebar (matches Variant 3 bottom stack!).
-    let mut by = sidebar.y + sidebar.h - 12.0;
+    let mut by = sidebar.y + sidebar.h - m.pad;
     if is_in_flight {
         // In-flight controls (strictly gated by profile!).
         if profile.supports_rth {
-            by -= 30.0;
+            by -= m.btn_h;
             btns.push(UavTabletButton {
                 action: UavTabletAction::ReturnHome,
-                rect: UiRect::new(inner_x, by, inner_w, 30.0),
+                rect: UiRect::new(inner_x, by, inner_w, m.btn_h),
                 label: "ВОЗВРАТ / RTB".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Normal,
                 enabled: true,
             });
-            by -= 6.0;
+            by -= m.gap;
         }
-        by -= 30.0;
+        by -= m.btn_h;
         let retarget_lbl = if !profile.supports_direct_dive {
             "ПЕРЕНЕСТИ ОРБИТУ"
         } else {
@@ -1616,7 +1887,7 @@ pub fn build_uav_tablet_layout(
         };
         btns.push(UavTabletButton {
             action: UavTabletAction::RetargetInFlight,
-            rect: UiRect::new(inner_x, by, inner_w, 30.0),
+            rect: UiRect::new(inner_x, by, inner_w, m.btn_h),
             label: retarget_lbl.to_owned(),
             sub_label: String::new(),
             style: if target_pos.is_some() {
@@ -1626,25 +1897,25 @@ pub fn build_uav_tablet_layout(
             },
             enabled: target_pos.is_some(),
         });
-        by -= 6.0;
+        by -= m.gap;
         if profile.supports_direct_dive {
-            by -= 32.0;
+            by -= m.btn_h;
             btns.push(UavTabletButton {
                 action: UavTabletAction::PrimaryLaunchOrDive,
-                rect: UiRect::new(inner_x, by, inner_w, 32.0),
+                rect: UiRect::new(inner_x, by, inner_w, m.btn_h),
                 label: "АТАКА СЕЙЧАС [ПРОБЕЛ]".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::Danger,
                 enabled: true,
             });
-            by -= 6.0;
+            by -= m.gap;
         }
         // Camera button ONLY where supported (RQ-20 Puma & Lancet-3, NEVER Shahed-136!).
         if profile.supports_camera {
-            by -= 34.0;
+            by -= m.primary_h;
             btns.push(UavTabletButton {
                 action: UavTabletAction::TakeCamera,
-                rect: UiRect::new(inner_x, by, inner_w, 34.0),
+                rect: UiRect::new(inner_x, by, inner_w, m.primary_h),
                 label: "КАМЕРА [I]".to_owned(),
                 sub_label: String::new(),
                 style: UiBtnStyle::PrimaryGreen,
@@ -1652,22 +1923,23 @@ pub fn build_uav_tablet_layout(
             });
         }
     } else {
-        // Pre-launch bottom stack: Primary Launch + Reset (matching Variant 3!).
+        // Pre-launch bottom stack: Primary Launch + Reset (plus prominent Reload when empty!).
         let has_any = target_pos.is_some() || !waypoints.is_empty();
         let disabled_reason =
             uav_launch_disabled_reason(selection, launcher, player_pos, has_any, carries_puma);
         let can_launch = disabled_reason.is_none();
 
-        by -= 36.0;
-        let launch_w = inner_w - 86.0;
+        by -= m.primary_h;
+        let reset_w = (96.0 * m.scale).round();
+        let launch_w = (inner_w - reset_w - m.gap).max(80.0);
         let launch_lbl = if matches!(selection, Some(UavTabletSelection::HandPuma)) {
-            "> ЗАПУСК [ПРОБЕЛ]"
+            "ЗАПУСК [ПРОБЕЛ]"
         } else {
-            "> ПУСК [ПРОБЕЛ]"
+            "ПУСК [ПРОБЕЛ]"
         };
         btns.push(UavTabletButton {
             action: UavTabletAction::PrimaryLaunchOrDive,
-            rect: UiRect::new(inner_x, by, launch_w, 36.0),
+            rect: UiRect::new(inner_x, by, launch_w, m.primary_h),
             label: launch_lbl.to_owned(),
             sub_label: String::new(),
             style: if can_launch {
@@ -1679,7 +1951,7 @@ pub fn build_uav_tablet_layout(
         });
         btns.push(UavTabletButton {
             action: UavTabletAction::ResetPlan,
-            rect: UiRect::new(inner_x + launch_w + 6.0, by, 80.0, 36.0),
+            rect: UiRect::new(inner_x + launch_w + m.gap, by, reset_w, m.primary_h),
             label: "СБРОС".to_owned(),
             sub_label: String::new(),
             style: if has_any {
@@ -1689,6 +1961,18 @@ pub fn build_uav_tablet_layout(
             },
             enabled: has_any,
         });
+
+        if launcher_empty {
+            by -= m.gap + m.btn_h;
+            btns.push(UavTabletButton {
+                action: UavTabletAction::ReloadLauncher,
+                rect: UiRect::new(inner_x, by, inner_w, m.btn_h),
+                label: "ЗАРЯДИТЬ БПЛА [R]".to_owned(),
+                sub_label: String::new(),
+                style: UiBtnStyle::PrimaryGreen,
+                enabled: true,
+            });
+        }
     }
 
     (sidebar, btns)
@@ -2160,6 +2444,23 @@ fn apply_uav_tablet_action(
         UavTabletAction::ResetPlan => {
             uav.reset_current_plan(profile);
         }
+        UavTabletAction::ReloadLauncher => {
+            if let Some(l) = launcher
+                && l.state == 3
+            {
+                let _ = send_sector0_client_message(
+                    conn,
+                    &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                        launcher_id: l.launcher_id,
+                        action: 2, // RELOAD_DRONE
+                        target_yaw_rad: l.yaw_rad,
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "uav/drop_servo_click.ogg".to_owned(),
+                });
+            }
+        }
         UavTabletAction::BackToLauncherDeck => {
             let lid = uav.opened_from_launcher_id;
             close_uav_tablet(uav, Some(conn));
@@ -2199,15 +2500,19 @@ pub(crate) fn poll_uav_controls(
     if uav.impact_static_s > 0.0 {
         uav.impact_static_s = (uav.impact_static_s - dt).max(0.0);
     }
+    set_launcher_crosshair_hint(LAUNCHER_HINT_NONE);
 
-    // Track carried RQ-20 Puma & UAV tablet from player inventory.
+    // Track carried RQ-20 Puma, UAV tablet, warheads & held catapult drones from player inventory.
     let mut carries_puma = false;
     let mut carries_tablet = false;
     let mut carries_uav_battery = false;
+    let mut carries_og7v = false;
+    let mut carries_pg7vl = false;
     let active_slot = other_ui.selected.iter().next().map(|s| usize::from(s.0));
     uav.held_display = None;
     uav.held_model = None;
     uav.held_launcher = None;
+    uav.held_catapult_drone = None;
     if let Some(slots) = other_ui.player_slots.iter().next() {
         for i in 0..36usize {
             if let Some(ent) = slots.get(i)
@@ -2227,6 +2532,11 @@ pub(crate) fn poll_uav_controls(
                         "lancet_3_catapult" => Some("lancet_3_catapult"),
                         _ => None,
                     };
+                    uav.held_catapult_drone = match item_id {
+                        "shahed_136" => Some("shahed_136"),
+                        "lancet_3" => Some("lancet_3"),
+                        _ => None,
+                    };
                 }
                 if item_id == "rq20_puma" {
                     carries_puma = true;
@@ -2234,6 +2544,10 @@ pub(crate) fn poll_uav_controls(
                     carries_tablet = true;
                 } else if item_id == "uav_battery" {
                     carries_uav_battery = true;
+                } else if item_id == "og7v_warhead" {
+                    carries_og7v = true;
+                } else if item_id == "pg7vl_warhead" {
+                    carries_pg7vl = true;
                 }
             }
         }
@@ -2276,6 +2590,45 @@ pub(crate) fn poll_uav_controls(
         .map(|p| [p.translation.x, p.translation.y, p.translation.z])
         .unwrap_or([0.0, -60.0, 0.0]);
 
+    if cursor_grabbed
+        && !uav.is_live_feed()
+        && !uav.tablet_open
+        && !uav.launcher_panel_open
+        && !world_state.uav_launchers.is_empty()
+        && let Some(ptf) = player_q.iter().next()
+    {
+        let eye = DVec3::new(
+            ptf.translation.x,
+            ptf.translation.y + 1.62,
+            ptf.translation.z,
+        );
+        let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+        if let Some(drone_id) = uav.held_catapult_drone
+            && find_aimed_empty_catapult_launcher(&world_state, eye, look, drone_id).is_some()
+        {
+            set_launcher_crosshair_hint(LAUNCHER_HINT_RMB_LOAD);
+        } else if let Some(lstate) = world_state
+            .uav_launchers
+            .values()
+            .filter(|l| l.state != 4)
+            .filter_map(|l| {
+                let lp = DVec3::from_array(l.pos) + DVec3::Y * 0.6;
+                let d = eye.distance(lp);
+                let dot = look.dot((lp - eye).as_vec3().normalize_or_zero());
+                (d.is_finite() && d <= 5.5 && dot.is_finite() && dot > 0.72)
+                    .then_some((l.state, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(st, _)| st)
+        {
+            set_launcher_crosshair_hint(if lstate == 3 {
+                LAUNCHER_HINT_E_EMPTY
+            } else {
+                LAUNCHER_HINT_E_DECK
+            });
+        }
+    }
+
     let use_prop = cursor_grabbed
         && !uav.is_live_feed()
         && !uav.tablet_open
@@ -2289,6 +2642,29 @@ pub(crate) fn poll_uav_controls(
     {
         let look = mc_look_dir(p.rotation.yaw(), p.rotation.pitch()).normalize_or_zero();
         let eye_pos = [ppos[0], ppos[1] + 1.62, ppos[2]];
+        if let Some(drone_id) = uav.held_catapult_drone
+            && let Some((lid, lyaw)) = find_aimed_empty_catapult_launcher(
+                &world_state,
+                DVec3::from_array(eye_pos),
+                look,
+                drone_id,
+            )
+        {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::UavLauncherInteract(UavLauncherInteractMsg {
+                    launcher_id: lid,
+                    action: 2, // RELOAD_DRONE
+                    target_yaw_rad: lyaw,
+                }),
+            );
+            cues.write(InterfaceCue {
+                clip: "uav/drop_servo_click.ogg",
+                gain: 0.72,
+                rate: 1.0,
+            });
+            return;
+        }
         if let Some(id @ ("mavic_3t" | "fpv_quad_10")) = uav.held_model {
             let is_creative = other_ui
                 .game_mode
@@ -2302,7 +2678,13 @@ pub(crate) fn poll_uav_controls(
             let battery_installed = snap.map_or(is_creative || carries_uav_battery, |s| {
                 s.battery_installed || is_creative || carries_uav_battery
             });
-            let payload_id = snap.map_or_else(String::new, |s| s.item_id.clone());
+            let payload_id = resolve_quad_ground_payload_id(
+                id,
+                snap.map(|s| s.item_id.as_str()),
+                carries_og7v,
+                carries_pg7vl,
+                is_creative,
+            );
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::UavEquipmentAction(UavEquipmentActionMsg {
@@ -2947,7 +3329,13 @@ pub(crate) fn poll_uav_controls(
             ppos,
             uav.carries_rq20_puma,
         );
-        let top_bar_rect = UiRect::new(0.0, 0.0, viewport_px.x, 46.0);
+        let tablet_m = uav_tablet_metrics(viewport_px.y);
+        let top_bar_rect = UiRect::new(
+            0.0,
+            0.0,
+            viewport_px.x,
+            tablet_m.top_bar_y + tablet_m.top_bar_h + 2.0,
+        );
         let over_ui =
             cursor_pos.is_some_and(|p| sidebar_rect.contains(p) || top_bar_rect.contains(p));
 
@@ -3246,6 +3634,22 @@ pub(crate) fn poll_uav_controls(
                     &mut sound_requests,
                 );
                 return;
+            }
+            if keys.just_pressed(KeyCode::KeyR)
+                && !is_in_flight
+                && selected_launcher.is_some_and(|l| l.state == 3)
+            {
+                apply_uav_tablet_action(
+                    UavTabletAction::ReloadLauncher,
+                    &mut uav,
+                    &world_state,
+                    &entries,
+                    profile,
+                    ppos,
+                    selected_launcher,
+                    &mut conn,
+                    &mut sound_requests,
+                );
             }
             if keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter) {
                 apply_uav_tablet_action(
@@ -4395,5 +4799,145 @@ mod tests {
         );
         assert!(pred.predicted_mavic_yaw_rad < -0.05);
         assert!(pred.smooth_mavic_pitch_deg < -27.0);
+    }
+
+    #[test]
+    fn uav_tablet_metrics_scale_responsively_and_empty_launcher_exposes_reload_button() {
+        let m720 = uav_tablet_metrics(720.0);
+        let m1080 = uav_tablet_metrics(1080.0);
+        assert!((m720.scale - 1.0).abs() < 1e-4);
+        assert!((m1080.scale - 1.5).abs() < 1e-4);
+        assert!(m1080.sidebar_w > m720.sidebar_w && m1080.sidebar_w <= 440.0);
+        assert!(m1080.font_title > m720.font_title);
+        assert!(m1080.btn_h > m720.btn_h);
+
+        let empty_launcher = UavLauncherStateMsg {
+            launcher_id: 7,
+            team_id: 1,
+            spec_id: "shahed_launcher_rail".to_owned(),
+            pos: [0.0, -60.0, 0.0],
+            yaw_rad: 0.0,
+            state: 3, // Empty
+            reload_progress: 0.0,
+            reserve_drones: 1,
+        };
+        let armed_launcher = UavLauncherStateMsg {
+            state: 0,
+            ..empty_launcher.clone()
+        };
+        let prof = UavProfile::for_spec("shahed_136");
+
+        let (sb_empty, btns_empty) = build_uav_tablet_layout(
+            1080.0,
+            &[],
+            Some(UavTabletSelection::Launcher(7)),
+            prof,
+            &[],
+            None,
+            None,
+            70.0,
+            120.0,
+            0,
+            false,
+            false,
+            Some(&empty_launcher),
+            [0.0, -60.0, 2.0],
+            false,
+        );
+        assert_eq!(sb_empty.w, m1080.sidebar_w);
+        let reload_btn = btns_empty
+            .iter()
+            .find(|b| b.action == UavTabletAction::ReloadLauncher)
+            .expect("empty launcher must show clickable ReloadLauncher button");
+        assert!(reload_btn.enabled);
+        assert_eq!(reload_btn.label, "ЗАРЯДИТЬ БПЛА [R]");
+        let launch_btn = btns_empty
+            .iter()
+            .find(|b| b.action == UavTabletAction::PrimaryLaunchOrDive)
+            .expect("launch button");
+        assert!(reload_btn.rect.y + reload_btn.rect.h < launch_btn.rect.y);
+
+        let (_, btns_armed) = build_uav_tablet_layout(
+            1080.0,
+            &[],
+            Some(UavTabletSelection::Launcher(7)),
+            prof,
+            &[],
+            None,
+            None,
+            70.0,
+            120.0,
+            0,
+            false,
+            false,
+            Some(&armed_launcher),
+            [0.0, -60.0, 2.0],
+            false,
+        );
+        assert!(
+            !btns_armed
+                .iter()
+                .any(|b| b.action == UavTabletAction::ReloadLauncher)
+        );
+    }
+
+    #[test]
+    fn creative_default_fpv_warhead_and_catapult_loading_match_rules() {
+        // Explicit bench selection always wins (even empty).
+        assert_eq!(
+            resolve_quad_ground_payload_id("fpv_quad_10", Some(""), true, true, true),
+            ""
+        );
+        assert_eq!(
+            resolve_quad_ground_payload_id("fpv_quad_10", Some("og7v_warhead"), false, false, false),
+            "og7v_warhead"
+        );
+        // Without bench: prefer carried OG-7V, then PG-7VL, then Creative PG-7VL default.
+        assert_eq!(
+            resolve_quad_ground_payload_id("fpv_quad_10", None, true, true, false),
+            "og7v_warhead"
+        );
+        assert_eq!(
+            resolve_quad_ground_payload_id("fpv_quad_10", None, false, true, false),
+            "pg7vl_warhead"
+        );
+        assert_eq!(
+            resolve_quad_ground_payload_id("fpv_quad_10", None, false, false, true),
+            "pg7vl_warhead"
+        );
+        assert_eq!(
+            resolve_quad_ground_payload_id("fpv_quad_10", None, false, false, false),
+            ""
+        );
+        assert_eq!(
+            resolve_quad_ground_payload_id("mavic_3t", None, true, true, true),
+            ""
+        );
+
+        // Catapult RMB matcher pairs shahed_136 -> shahed_launcher_rail and lancet_3 -> lancet_3_catapult.
+        let mut world = Sector0ClientWorldState::default();
+        world.uav_launchers.insert(
+            11,
+            UavLauncherStateMsg {
+                launcher_id: 11,
+                team_id: 1,
+                spec_id: "lancet_3_catapult".to_owned(),
+                pos: [0.0, 0.0, -4.0],
+                yaw_rad: 0.5,
+                state: 3,
+                reload_progress: 0.0,
+                reserve_drones: 0,
+            },
+        );
+        let eye = DVec3::new(0.0, 1.62, 0.0);
+        let look = Vec3::new(0.0, -0.2, -1.0).normalize();
+        assert_eq!(
+            find_aimed_empty_catapult_launcher(&world, eye, look, "lancet_3"),
+            Some((11, 0.5))
+        );
+        assert_eq!(
+            find_aimed_empty_catapult_launcher(&world, eye, look, "shahed_136"),
+            None
+        );
     }
 }

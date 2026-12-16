@@ -232,6 +232,9 @@ impl Bodies {
             if f.destroyed_mask != 0 {
                 skin.key.push_str(&format!(":d{:02x}", f.destroyed_mask));
             }
+            if f.crushed {
+                skin.key.push_str(":c");
+            }
             out.push(PeerDraw {
                 local: None,
                 flinch: None,
@@ -355,17 +358,14 @@ impl Bodies {
             }
             let crushed = c.dismemberment == DismembermentKind::Crushed;
             let obliterated = c.dismemberment == DismembermentKind::FullBlastScatter;
-            if age < 0.25 && (destroyed_mask != 0 || crushed || obliterated) {
+            if age < 0.6 && (destroyed_mask != 0 || crushed || obliterated) {
                 let burst_mask = if obliterated {
                     destroyed_mask | 0x80
                 } else {
                     destroyed_mask
                 };
-                let gore_pos = if burst_mask == 0x01 {
-                    origin + body.palette()[0].w_axis.truncate().as_dvec3()
-                } else {
-                    origin + body.chest().as_dvec3()
-                };
+                let pal = body.palette();
+                let gore_pos = gore_origin_for_mask(origin, Some(&pal), burst_mask, crushed);
                 self.gore_bursts.push((
                     gore_pos,
                     Vec3::from_array(c.impulse),
@@ -684,6 +684,46 @@ fn ground_mark(at: DVec3, b: IVec3, seed: f32) -> DecalEntry {
     }
 }
 
+pub(super) fn gore_origin_for_mask(
+    pos: DVec3,
+    palette: Option<&super::avatar::Palette>,
+    newly_mask: u8,
+    crushed: bool,
+) -> DVec3 {
+    let (bone_idx, fallback_y) =
+        if (newly_mask & 0x01) != 0 && (!crushed || (newly_mask & 0x06) == 0) {
+            (0usize, if crushed { 0.18 } else { 1.55 })
+        } else if (newly_mask & 0x06) != 0 && (crushed || newly_mask.count_ones() > 1) {
+            (2usize, if crushed { 0.18 } else { 0.85 })
+        } else if (newly_mask & 0x10) != 0 {
+            (5usize, if crushed { 0.16 } else { 1.25 })
+        } else if (newly_mask & 0x08) != 0 {
+            (8usize, if crushed { 0.16 } else { 1.25 })
+        } else if (newly_mask & 0x40) != 0 {
+            (11usize, if crushed { 0.14 } else { 0.55 })
+        } else if (newly_mask & 0x20) != 0 {
+            (14usize, if crushed { 0.14 } else { 0.55 })
+        } else {
+            (2usize, if crushed { 0.18 } else { 0.85 })
+        };
+    if let Some(p) = palette {
+        let local = p[bone_idx].w_axis.truncate();
+        if local.is_finite() {
+            let adj = if crushed {
+                Vec3::new(
+                    local.x * 1.28,
+                    (local.y * 0.19).clamp(0.10, 0.26),
+                    local.z * 1.28,
+                )
+            } else {
+                local
+            };
+            return pos + adj.as_dvec3();
+        }
+    }
+    pos + DVec3::Y * fallback_y
+}
+
 pub(super) fn spawn_dismemberment_gore(
     vfx: &mut Sector0VfxPool,
     decals: &mut Sector0DecalStore,
@@ -694,7 +734,7 @@ pub(super) fn spawn_dismemberment_gore(
     crushed: bool,
     seed: u32,
 ) {
-    if newly_mask == 0 && !crushed {
+    if (newly_mask == 0 && !crushed) || !origin.is_finite() {
         return;
     }
     let mut rng = seed.wrapping_mul(0x9e37_79b9) ^ 0x85eb_ca6b;
@@ -702,147 +742,272 @@ pub(super) fn spawn_dismemberment_gore(
         rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         ((rng >> 8) as f32) * (1.0 / 16_777_216.0)
     };
-    let dir = if raw_dir.length_squared() > 0.04 {
+    let dir = if raw_dir.is_finite() && raw_dir.length_squared() > 0.04 {
         raw_dir.normalize()
     } else {
         Vec3::Y
     };
+    let horiz = Vec3::new(dir.x, 0.0, dir.z);
+    let lateral_axis = if horiz.length_squared() > 0.01 {
+        horiz.normalize()
+    } else {
+        Vec3::X
+    };
+    let forward_axis = Vec3::new(-lateral_axis.z, 0.0, lateral_axis.x);
     let head_pop = (newly_mask & 0x01) != 0;
-    let heavy_viscera = crushed || (newly_mask & 0xFE) != 0;
+    let obliterated = (newly_mask & 0x80) != 0;
 
-    if head_pop {
-        // Fine crimson arterial mist around the popped head.
-        for _ in 0..7 {
-            let spread = Vec3::new(next_f32() - 0.5, next_f32() - 0.3, next_f32() - 0.5) * 1.4;
-            let vel = dir * (0.8 + next_f32() * 1.4) + spread;
+    if crushed {
+        // Dark-crimson blood mist squelched laterally out from under tank tracks.
+        for i in 0..8 {
+            let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+            let lat_spd = 1.4 + next_f32() * 1.8;
+            let fwd_spd = (next_f32() - 0.5) * 1.6;
+            let vel = lateral_axis * (side * lat_spd)
+                + forward_axis * fwd_spd
+                + Vec3::Y * (0.25 + next_f32() * 0.70);
             vfx.push(Particle {
-                pos_world: origin.to_array(),
+                pos_world: [
+                    origin.x + f64::from(lateral_axis.x * side * 0.22),
+                    origin.y + 0.10,
+                    origin.z + f64::from(lateral_axis.z * side * 0.22),
+                ],
                 vel: vel.to_array(),
-                size: 0.16 + next_f32() * 0.14,
-                grow_rate: 0.42,
-                color_hdr: [0.40, 0.018, 0.022],
-                alpha: 0.62,
+                size: 0.24 + next_f32() * 0.22,
+                grow_rate: 0.62,
+                color_hdr: [0.34, 0.012, 0.016],
+                alpha: 0.72,
                 kind: ParticleKind::Smoke,
                 rot_rad: next_f32() * std::f32::consts::TAU,
-                gravity: 1.2,
-                drag: 2.4,
+                gravity: 1.0,
+                drag: 2.0,
                 age: 0.0,
-                lifetime: 0.34 + next_f32() * 0.22,
-                soft_fade: 0.12,
+                lifetime: 0.48 + next_f32() * 0.34,
+                soft_fade: 0.14,
             });
         }
-        // Brain tissue chunks flying out along the shot trajectory.
-        for i in 0..12 {
-            let spread = Vec3::new(next_f32() - 0.5, next_f32() * 0.85, next_f32() - 0.5) * 2.2;
-            let vel = dir * (2.2 + next_f32() * 3.4) + spread + Vec3::Y * (0.8 + next_f32() * 1.3);
-            let col = if i % 3 == 0 {
-                [0.58, 0.33, 0.36]
-            } else {
-                [0.74, 0.45, 0.48]
+        // 22 meat/tissue/bone chunks ejected strongly from both sides of the treads (2.2..5.5 m/s).
+        for i in 0..22 {
+            let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+            let lat_spd = 2.2 + next_f32() * 3.3;
+            let fwd_spd = (next_f32() - 0.5) * 2.4;
+            let up_spd = 0.65 + next_f32() * 1.85;
+            let vel = lateral_axis * (side * lat_spd)
+                + forward_axis * fwd_spd
+                + Vec3::Y * up_spd;
+            let col = match i % 4 {
+                0 => [0.28, 0.020, 0.024], // dark crimson organ
+                1 => [0.64, 0.24, 0.26],   // pink tissue
+                2 => [0.46, 0.08, 0.10],   // muscle chunk
+                _ => [0.84, 0.78, 0.68],   // crushed bone shard
             };
             vfx.push(Particle {
-                pos_world: origin.to_array(),
+                pos_world: [
+                    origin.x + f64::from(lateral_axis.x * side * 0.18),
+                    origin.y + 0.08,
+                    origin.z + f64::from(lateral_axis.z * side * 0.18),
+                ],
                 vel: vel.to_array(),
-                size: 0.036 + next_f32() * 0.032,
+                size: 0.045 + next_f32() * 0.050,
                 grow_rate: -0.008,
                 color_hdr: col,
                 alpha: 0.98,
                 kind: ParticleKind::VoxelClod,
                 rot_rad: next_f32() * std::f32::consts::TAU,
-                gravity: 11.2,
-                drag: 0.42,
+                gravity: 11.4,
+                drag: 0.36,
                 age: 0.0,
-                lifetime: 0.55 + next_f32() * 0.45,
+                lifetime: 0.65 + next_f32() * 0.55,
                 soft_fade: 0.06,
             });
         }
-        // Ivory skull bone shards.
-        for _ in 0..6 {
-            let spread = Vec3::new(next_f32() - 0.5, next_f32() * 0.9, next_f32() - 0.5) * 2.5;
-            let vel = dir * (2.6 + next_f32() * 3.8) + spread + Vec3::Y * (1.0 + next_f32() * 1.4);
+        // 30 high-velocity arterial droplets spraying out from under the treads.
+        for i in 0..30 {
+            let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+            let lat_spd = 2.2 + next_f32() * 3.3;
+            let fwd_spd = (next_f32() - 0.5) * 2.6;
+            let up_spd = 0.45 + next_f32() * 1.90;
+            let vel = lateral_axis * (side * lat_spd)
+                + forward_axis * fwd_spd
+                + Vec3::Y * up_spd;
             vfx.push(Particle {
-                pos_world: origin.to_array(),
+                pos_world: [
+                    origin.x + f64::from(lateral_axis.x * side * 0.16),
+                    origin.y + 0.06,
+                    origin.z + f64::from(lateral_axis.z * side * 0.16),
+                ],
                 vel: vel.to_array(),
-                size: 0.028 + next_f32() * 0.022,
-                grow_rate: -0.005,
-                color_hdr: [0.86, 0.80, 0.70],
-                alpha: 0.98,
-                kind: ParticleKind::VoxelClod,
-                rot_rad: next_f32() * std::f32::consts::TAU,
-                gravity: 12.0,
-                drag: 0.35,
-                age: 0.0,
-                lifetime: 0.50 + next_f32() * 0.40,
-                soft_fade: 0.05,
-            });
-        }
-        // High-velocity crimson spray droplets.
-        for _ in 0..20 {
-            let spread = Vec3::new(next_f32() - 0.5, next_f32() - 0.25, next_f32() - 0.5) * 2.6;
-            let vel = dir * (1.8 + next_f32() * 3.2) + spread + Vec3::Y * (0.4 + next_f32() * 1.1);
-            vfx.push(Particle {
-                pos_world: origin.to_array(),
-                vel: vel.to_array(),
-                size: 0.022 + next_f32() * 0.018,
-                grow_rate: -0.012,
-                color_hdr: [0.34, 0.010, 0.014],
+                size: 0.026 + next_f32() * 0.024,
+                grow_rate: -0.011,
+                color_hdr: [0.30, 0.008, 0.012],
                 alpha: 0.96,
                 kind: ParticleKind::VoxelClod,
                 rot_rad: next_f32() * std::f32::consts::TAU,
-                gravity: 10.2,
-                drag: 0.45,
+                gravity: 10.6,
+                drag: 0.42,
                 age: 0.0,
-                lifetime: 0.36 + next_f32() * 0.34,
+                lifetime: 0.45 + next_f32() * 0.40,
                 soft_fade: 0.04,
             });
         }
-    }
+        // If head also popped under the track, eject visible brain/skull shards laterally.
+        if head_pop {
+            for i in 0..8 {
+                let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                let lat_spd = 2.6 + next_f32() * 3.1;
+                let fwd_spd = (next_f32() - 0.5) * 2.0;
+                let vel = lateral_axis * (side * lat_spd)
+                    + forward_axis * fwd_spd
+                    + Vec3::Y * (0.75 + next_f32() * 1.65);
+                let col = if i % 3 == 0 {
+                    [0.88, 0.82, 0.72] // ivory skull shard
+                } else {
+                    [0.72, 0.43, 0.46] // brain tissue
+                };
+                vfx.push(Particle {
+                    pos_world: [origin.x, origin.y + 0.10, origin.z],
+                    vel: vel.to_array(),
+                    size: 0.036 + next_f32() * 0.030,
+                    grow_rate: -0.007,
+                    color_hdr: col,
+                    alpha: 0.98,
+                    kind: ParticleKind::VoxelClod,
+                    rot_rad: next_f32() * std::f32::consts::TAU,
+                    gravity: 11.6,
+                    drag: 0.36,
+                    age: 0.0,
+                    lifetime: 0.60 + next_f32() * 0.45,
+                    soft_fade: 0.05,
+                });
+            }
+        }
+    } else if (newly_mask & 0x7F) != 0 {
+        // Dramatic directional exit-cone burst for cannon/ballistic head pop or severed limb/torso.
+        let ref_up = if dir.y.abs() < 0.92 { Vec3::Y } else { Vec3::X };
+        let cone_right = dir.cross(ref_up).normalize_or_zero();
+        let cone_up = cone_right.cross(dir).normalize_or_zero();
 
-    if heavy_viscera {
-        let obliterated = (newly_mask & 0x80) != 0;
-        let organ_count = if crushed || obliterated { 18 } else { 10 };
-        let drop_count = if crushed || obliterated { 24 } else { 14 };
-        // Dense crimson mist burst.
-        for _ in 0..6 {
+        // Arterial exit mist cloud bursting along the shot vector.
+        for _ in 0..8 {
             let ang = next_f32() * std::f32::consts::TAU;
-            let spd = 0.7 + next_f32() * 1.6;
+            let spd = 1.4 + next_f32() * 2.2;
+            let spread = (cone_right * ang.cos() + cone_up * ang.sin()) * (0.25 + next_f32() * 0.75);
+            let vel = dir * spd + spread + Vec3::Y * (0.10 + next_f32() * 0.45);
             vfx.push(Particle {
                 pos_world: origin.to_array(),
-                vel: [ang.sin() * spd, 0.35 + next_f32() * 0.9, ang.cos() * spd],
-                size: 0.22 + next_f32() * 0.18,
-                grow_rate: 0.55,
+                vel: vel.to_array(),
+                size: 0.18 + next_f32() * 0.16,
+                grow_rate: 0.48,
+                color_hdr: [0.42, 0.016, 0.020],
+                alpha: 0.68,
+                kind: ParticleKind::Smoke,
+                rot_rad: next_f32() * std::f32::consts::TAU,
+                gravity: 1.1,
+                drag: 2.2,
+                age: 0.0,
+                lifetime: 0.38 + next_f32() * 0.26,
+                soft_fade: 0.12,
+            });
+        }
+        // 16 flesh/brain/skull/bone chunks blasting out along the exit cone (3.2..7.5 m/s).
+        for i in 0..16 {
+            let ang = next_f32() * std::f32::consts::TAU;
+            let spd = 3.2 + next_f32() * 4.3;
+            let cone_r = (0.12 + next_f32() * 0.30) * spd;
+            let vel = dir * spd
+                + (cone_right * ang.cos() + cone_up * ang.sin()) * cone_r
+                + Vec3::Y * (0.45 + next_f32() * 1.15);
+            let col = if head_pop {
+                match i % 4 {
+                    0 => [0.74, 0.45, 0.48], // brain tissue
+                    1 => [0.58, 0.33, 0.36], // deep brain/blood tissue
+                    2 => [0.88, 0.82, 0.72], // ivory skull shard
+                    _ => [0.36, 0.024, 0.028], // crimson flesh
+                }
+            } else {
+                match i % 4 {
+                    0 => [0.48, 0.08, 0.10],   // muscle chunk
+                    1 => [0.64, 0.24, 0.26],   // pink tissue
+                    2 => [0.86, 0.80, 0.70],   // bone splinter
+                    _ => [0.32, 0.022, 0.026], // dark crimson flesh
+                }
+            };
+            vfx.push(Particle {
+                pos_world: origin.to_array(),
+                vel: vel.to_array(),
+                size: 0.034 + next_f32() * 0.036,
+                grow_rate: -0.007,
+                color_hdr: col,
+                alpha: 0.98,
+                kind: ParticleKind::VoxelClod,
+                rot_rad: next_f32() * std::f32::consts::TAU,
+                gravity: 11.4,
+                drag: 0.36,
+                age: 0.0,
+                lifetime: 0.55 + next_f32() * 0.55,
+                soft_fade: 0.06,
+            });
+        }
+        // 28 high-speed crimson droplets shooting through the exit cone (3.2..7.5 m/s).
+        for _ in 0..28 {
+            let ang = next_f32() * std::f32::consts::TAU;
+            let spd = 3.2 + next_f32() * 4.3;
+            let cone_r = (0.10 + next_f32() * 0.34) * spd;
+            let vel = dir * spd
+                + (cone_right * ang.cos() + cone_up * ang.sin()) * cone_r
+                + Vec3::Y * (0.30 + next_f32() * 0.95);
+            vfx.push(Particle {
+                pos_world: origin.to_array(),
+                vel: vel.to_array(),
+                size: 0.022 + next_f32() * 0.020,
+                grow_rate: -0.011,
+                color_hdr: [0.34, 0.009, 0.013],
+                alpha: 0.96,
+                kind: ParticleKind::VoxelClod,
+                rot_rad: next_f32() * std::f32::consts::TAU,
+                gravity: 10.4,
+                drag: 0.40,
+                age: 0.0,
+                lifetime: 0.55 + next_f32() * 0.55,
+                soft_fade: 0.04,
+            });
+        }
+    } else if obliterated {
+        // Pure full-blast obliteration scatter (0x80).
+        for _ in 0..6 {
+            let ang = next_f32() * std::f32::consts::TAU;
+            let spd = 0.8 + next_f32() * 1.8;
+            vfx.push(Particle {
+                pos_world: origin.to_array(),
+                vel: [ang.sin() * spd, 0.4 + next_f32() * 1.0, ang.cos() * spd],
+                size: 0.24 + next_f32() * 0.20,
+                grow_rate: 0.58,
                 color_hdr: [0.36, 0.016, 0.020],
-                alpha: 0.65,
+                alpha: 0.68,
                 kind: ParticleKind::Smoke,
                 rot_rad: ang,
                 gravity: 1.0,
                 drag: 2.2,
                 age: 0.0,
-                lifetime: 0.42 + next_f32() * 0.28,
+                lifetime: 0.44 + next_f32() * 0.30,
                 soft_fade: 0.14,
             });
         }
-        // Organs / viscera / flesh chunks squelched outward (especially under tank tracks).
-        for i in 0..organ_count {
+        for i in 0..18 {
             let ang = next_f32() * std::f32::consts::TAU;
-            let radial = 1.6 + next_f32() * if crushed { 3.4 } else { 2.8 };
-            let up = if crushed {
-                0.55 + next_f32() * 1.45
-            } else {
-                1.0 + next_f32() * 2.1
-            };
-            let vel = Vec3::new(ang.sin() * radial, up, ang.cos() * radial)
-                + dir * if crushed { 0.8 } else { 1.8 };
+            let radial = 1.8 + next_f32() * 3.4;
+            let vel = Vec3::new(ang.sin() * radial, 1.1 + next_f32() * 2.2, ang.cos() * radial)
+                + dir * 1.8;
             let col = match i % 4 {
-                0 => [0.30, 0.025, 0.028], // dark liver/crimson organ
-                1 => [0.64, 0.24, 0.26],   // pink intestine/tissue
-                2 => [0.46, 0.09, 0.11],   // muscle chunk
-                _ => [0.84, 0.78, 0.68],   // bone shard
+                0 => [0.30, 0.025, 0.028],
+                1 => [0.64, 0.24, 0.26],
+                2 => [0.46, 0.09, 0.11],
+                _ => [0.84, 0.78, 0.68],
             };
             vfx.push(Particle {
                 pos_world: [origin.x, origin.y + 0.08, origin.z],
                 vel: vel.to_array(),
-                size: 0.044 + next_f32() * 0.046,
+                size: 0.045 + next_f32() * 0.045,
                 grow_rate: -0.008,
                 color_hdr: col,
                 alpha: 0.98,
@@ -855,13 +1020,12 @@ pub(super) fn spawn_dismemberment_gore(
                 soft_fade: 0.06,
             });
         }
-        // Dark arterial splatter drops.
-        for _ in 0..drop_count {
+        for _ in 0..24 {
             let ang = next_f32() * std::f32::consts::TAU;
-            let spd = 1.1 + next_f32() * 3.0;
+            let spd = 1.4 + next_f32() * 3.2;
             vfx.push(Particle {
                 pos_world: [origin.x, origin.y + 0.06, origin.z],
-                vel: [ang.sin() * spd, 0.5 + next_f32() * 1.6, ang.cos() * spd],
+                vel: [ang.sin() * spd, 0.6 + next_f32() * 1.8, ang.cos() * spd],
                 size: 0.024 + next_f32() * 0.020,
                 grow_rate: -0.012,
                 color_hdr: [0.31, 0.009, 0.013],
@@ -871,46 +1035,86 @@ pub(super) fn spawn_dismemberment_gore(
                 gravity: 10.6,
                 drag: 0.44,
                 age: 0.0,
-                lifetime: 0.38 + next_f32() * 0.36,
+                lifetime: 0.42 + next_f32() * 0.38,
                 soft_fade: 0.04,
             });
         }
     }
 
-    // Ground blood splatter & crush pool decals.
+    // Ground blood splatter trail & crush smear decals.
     if let Some((cols, blocks)) = terrain {
-        if heavy_viscera
-            && let Some((b, top)) = surface(cols, blocks, origin)
-            && !landing::wet(cols, blocks, origin.with_y(top + 0.02))
-        {
-            let mut pool = ground_mark(origin.with_y(top), b, next_f32() * std::f32::consts::TAU);
-            let r = if crushed || (newly_mask & 0x80) != 0 {
-                0.68
-            } else {
-                0.38
-            };
-            pool.half_extents = [r, 0.09, r * 0.88];
-            pool.alpha = 0.94;
-            decals.push(pool);
-        }
-        let spray_count = if head_pop { 6 } else { 5 };
-        for i in 0..spray_count {
-            let ang = next_f32() * std::f32::consts::TAU;
-            let dist = 0.28 + next_f32() * if head_pop { 1.15 } else { 1.05 };
-            let bias = if head_pop {
-                DVec3::new(f64::from(dir.x), 0.0, f64::from(dir.z)) * (0.35 + f64::from(i) * 0.14)
-            } else {
-                DVec3::ZERO
-            };
-            let at = origin + bias + DVec3::new(f64::from(ang.sin()), 0.0, f64::from(ang.cos())) * f64::from(dist);
-            if let Some((b, top)) = surface(cols, blocks, at)
-                && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+        if crushed {
+            if let Some((b, top)) = surface(cols, blocks, origin)
+                && !landing::wet(cols, blocks, origin.with_y(top + 0.02))
             {
-                let mut mark = ground_mark(at.with_y(top), b, ang);
-                let r = 0.08 + next_f32() * 0.14;
-                mark.half_extents = [r, 0.06, r * (1.1 + next_f32() * 0.5)];
-                mark.alpha = 0.86;
-                decals.push(mark);
+                let mut pool =
+                    ground_mark(origin.with_y(top), b, next_f32() * std::f32::consts::TAU);
+                pool.half_extents = [0.85, 0.09, 0.78];
+                pool.color = [0.20, 0.006, 0.010];
+                pool.alpha = 0.96;
+                decals.push(pool);
+            }
+            for step in [-0.48f64, 0.48f64] {
+                let at = origin
+                    + DVec3::new(f64::from(forward_axis.x), 0.0, f64::from(forward_axis.z)) * step;
+                if let Some((b, top)) = surface(cols, blocks, at)
+                    && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+                {
+                    let yaw = forward_axis.x.atan2(forward_axis.z);
+                    let mut smear = ground_mark(at.with_y(top), b, yaw);
+                    smear.half_extents = [0.36, 0.07, 0.52];
+                    smear.color = [0.21, 0.006, 0.010];
+                    smear.alpha = 0.90;
+                    decals.push(smear);
+                }
+            }
+            for i in 0..6 {
+                let side = if i % 3 == 0 { -1.0f64 } else { 1.0f64 };
+                let lat = 0.55 + f64::from(next_f32()) * 1.00;
+                let fwd = (f64::from(next_f32()) - 0.5) * 1.2;
+                let at = origin
+                    + DVec3::new(f64::from(lateral_axis.x), 0.0, f64::from(lateral_axis.z))
+                        * (side * lat)
+                    + DVec3::new(f64::from(forward_axis.x), 0.0, f64::from(forward_axis.z)) * fwd;
+                if let Some((b, top)) = surface(cols, blocks, at)
+                    && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+                {
+                    let mut mark = ground_mark(at.with_y(top), b, next_f32() * std::f32::consts::TAU);
+                    let r = 0.11 + next_f32() * 0.16;
+                    mark.half_extents = [r, 0.06, r * (1.2 + next_f32() * 0.5)];
+                    mark.alpha = 0.88;
+                    decals.push(mark);
+                }
+            }
+        } else {
+            if ((newly_mask & 0x06) != 0 || obliterated)
+                && let Some((b, top)) = surface(cols, blocks, origin)
+                && !landing::wet(cols, blocks, origin.with_y(top + 0.02))
+            {
+                let mut pool =
+                    ground_mark(origin.with_y(top), b, next_f32() * std::f32::consts::TAU);
+                let r = if obliterated { 0.72 } else { 0.42 };
+                pool.half_extents = [r, 0.09, r * 0.88];
+                pool.alpha = 0.94;
+                decals.push(pool);
+            }
+            // Directional ground splatter trail along the shot exit vector.
+            let exit_yaw = lateral_axis.x.atan2(lateral_axis.z);
+            for i in 0..8 {
+                let along = 0.45 + f64::from(i as f32) * 0.28 + f64::from(next_f32()) * 0.24;
+                let perp = (f64::from(next_f32()) - 0.5) * (0.35 + along * 0.35);
+                let at = origin
+                    + DVec3::new(f64::from(lateral_axis.x), 0.0, f64::from(lateral_axis.z)) * along
+                    + DVec3::new(f64::from(forward_axis.x), 0.0, f64::from(forward_axis.z)) * perp;
+                if let Some((b, top)) = surface(cols, blocks, at)
+                    && !landing::wet(cols, blocks, at.with_y(top + 0.02))
+                {
+                    let mut mark = ground_mark(at.with_y(top), b, exit_yaw + (next_f32() - 0.5) * 0.4);
+                    let r = 0.08 + next_f32() * 0.14;
+                    mark.half_extents = [r, 0.06, r * (1.35 + next_f32() * 0.55)];
+                    mark.alpha = 0.88;
+                    decals.push(mark);
+                }
             }
         }
     }

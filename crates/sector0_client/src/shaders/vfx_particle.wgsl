@@ -51,8 +51,11 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
         world_rel = p.pos_size.xyz + vec3<f32>(c.x, 0.0, c.y) * p.pos_size.w;
     } else if (p.axis_len.w > 0.001) {
         // View-aligned directional ribbon along axis_len.xyz (tracer streaks & muzzle flame fins).
-        let axis = normalize(p.axis_len.xyz);
-        let to_cam = normalize(u.cam_pos_time.xyz - p.pos_size.xyz);
+        let axis_len_v = length(p.axis_len.xyz);
+        let axis = select(vec3<f32>(0.0, 0.0, -1.0), p.axis_len.xyz / max(axis_len_v, 0.0001), axis_len_v > 0.0001);
+        let to_cam_raw = u.cam_pos_time.xyz - p.pos_size.xyz;
+        let to_cam_len = length(to_cam_raw);
+        let to_cam = select(vec3<f32>(0.0, 0.0, 1.0), to_cam_raw / max(to_cam_len, 0.0001), to_cam_len > 0.0001);
         var side = cross(to_cam, axis);
         let side_len = length(side);
         if (side_len < 0.001) {
@@ -60,7 +63,31 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
         } else {
             side = side / side_len;
         }
-        world_rel = p.pos_size.xyz + axis * (c.x * p.axis_len.w) + side * (c.y * p.pos_size.w);
+        var half_w = p.pos_size.w;
+        var along_vec = axis * p.axis_len.w;
+        if (p.info.x > 4.5 && p.info.x < 5.5) {
+            // Keep tracer/bullet ribbons at >= 1.65 px half-width across mid-range distances (15-150 m)
+            // without bloating close-range shots or distant trajectories.
+            let center_clip = u.clip_from_relative * vec4<f32>(p.pos_size.xyz, 1.0);
+            if (center_clip.w > 0.05) {
+                let side_clip = u.clip_from_relative * vec4<f32>(side, 0.0);
+                let inv_w = 1.0 / center_clip.w;
+                let d_ndc = (side_clip.xy - center_clip.xy * (side_clip.w * inv_w)) * inv_w;
+                let vp = max(u.viewport.xy, vec2<f32>(1.0, 1.0));
+                let px_per_m = length(d_ndc * (0.5 * vp));
+                if (px_per_m > 0.001) {
+                    let min_half_w = clamp(1.65 / px_per_m, 0.0, 0.36);
+                    half_w = max(half_w, min_half_w);
+                }
+            }
+            // Keep end-on downrange shots visible instead of collapsing to sub-pixel length.
+            let view_axis_raw = cross(side, to_cam);
+            let view_axis_len = length(view_axis_raw);
+            let view_axis = select(u.cam_up.xyz, view_axis_raw / max(view_axis_len, 0.0001), view_axis_len > 0.001);
+            let end_on = clamp(abs(dot(to_cam, axis)), 0.0, 1.0);
+            along_vec = along_vec + view_axis * (half_w * 1.45 * end_on * end_on);
+        }
+        world_rel = p.pos_size.xyz + along_vec * c.x + side * (c.y * half_w);
     } else {
         let ca = cos(p.info.y);
         let sa = sin(p.info.y);
@@ -302,18 +329,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             col = mix(col, col * 1.35, core);
         }
     } else if (kind == 5u) {
-        // Minecraft / Sector-0 pixel-art tracer needle (u along flight axis, v across width).
-        let px = floor(in.uv * vec2<f32>(14.0, 4.0));
-        let u_step = (px.x + 0.5) / 14.0;
-        let center_rows = (px.y >= 1.0) && (px.y < 3.0);
-        let head = (px.x >= 9.5) && (px.x < 13.5);
-        let outer_ok = (px.x >= 5.5) && (px.x < 12.5);
-        let tail = round(clamp(smoothstep(0.0, 0.55, u_step) * smoothstep(1.0, 0.88, u_step), 0.0, 1.0) * 5.0) / 5.0;
-        let core_a = select(0.0, max(tail, select(0.0, 1.0, head)), center_rows);
-        let halo_a = select(0.0, tail * 0.40, !center_rows && outer_ok);
-        shape = max(core_a, halo_a);
-        let hot = select(0.0, 1.0, center_rows && head);
-        col = mix(col, vec3<f32>(1.9, 1.75, 1.35) * max(max(col.r, max(col.g, col.b)) * 0.42, 0.95), hot);
+        // Aerodynamic tracer / flying-bullet streak (u along flight axis, v across width):
+        // crisp hot core with tapered supersonic wake and soft antialiased edges.
+        let u_t = clamp(in.uv.x, 0.0, 1.0);
+        let v_abs = abs(in.uv.y - 0.5) * 2.0;
+        let tail_ramp = smoothstep(0.0, 0.78, u_t);
+        let nose_taper = 1.0 - smoothstep(0.86, 1.0, u_t);
+        let along = (0.18 + 0.82 * tail_ramp * tail_ramp) * smoothstep(0.0, 0.14, u_t) * nose_taper;
+        let half_profile = mix(0.45, 1.0, smoothstep(0.0, 0.70, u_t));
+        let v_norm = v_abs / max(half_profile, 0.15);
+        let core = exp(-v_norm * v_norm * 5.5) * (1.0 - smoothstep(0.18, 1.0, v_norm));
+        let sheath = (1.0 - smoothstep(0.08, 1.0, v_abs)) * 0.42;
+        shape = clamp(max(core, sheath) * along, 0.0, 1.0);
+        let head_hot = smoothstep(0.55, 0.86, u_t) * nose_taper * core;
+        let peak_c = max(max(col.r, max(col.g, col.b)), 0.85);
+        col = mix(col, vec3<f32>(1.55, 1.44, 1.18) * peak_c, clamp(head_hot * 0.85, 0.0, 0.85));
     } else if (kind == 6u) {
         // Java-style 24x24 pixelated directional muzzle flame jet / brake fin (crisp tapered silhouette).
         let cell_uv = (floor(in.uv * 24.0) + vec2<f32>(0.5)) / 24.0;

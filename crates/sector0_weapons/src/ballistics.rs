@@ -196,7 +196,9 @@ impl BulletFlightState {
     }
 }
 
-/// Velocity-scaled terminal flesh damage and armor penetration (`k_v^1.15` / `k_v^1.35`).
+/// Velocity-scaled terminal flesh damage and armor penetration.
+/// Multi-pellet spherical buckshot decays steeply with kinetic energy (`k_v^1.85` / `k_v^2.0`),
+/// while single spitzer/slug rounds keep the standard ballistic curve (`k_v^1.15` / `k_v^1.35`).
 pub fn effective_terminal_stats(ammo: &AmmoDef, current_speed_mps: f32) -> (f32, f32) {
     if !current_speed_mps.is_finite()
         || current_speed_mps <= 0.0
@@ -208,9 +210,90 @@ pub fn effective_terminal_stats(ammo: &AmmoDef, current_speed_mps: f32) -> (f32,
         return (0.0, 0.0);
     }
     let k_v = (current_speed_mps / ammo.muzzle_velocity_mps).clamp(0.0, 1.5);
-    let dmg = ammo.flesh_damage.max(0.0) * k_v.powf(1.15);
-    let pen = ammo.pen_power.max(0.0) * k_v.powf(1.35);
+    let (dmg_exp, pen_exp) = if ammo.pellet_count > 1 {
+        (1.85, 2.00)
+    } else {
+        (1.15, 1.35)
+    };
+    let dmg = ammo.flesh_damage.max(0.0) * k_v.powf(dmg_exp);
+    let pen = ammo.pen_power.max(0.0) * k_v.powf(pen_exp);
     (dmg, pen)
+}
+
+/// Scales shotgun pattern cone by barrel length (longer barrels tighten the shot column).
+pub fn shotgun_barrel_spread_mult(base_barrel_len_m: f32) -> f32 {
+    if !base_barrel_len_m.is_finite() || base_barrel_len_m <= 0.0 {
+        return 1.0;
+    }
+    (0.82 / base_barrel_len_m.clamp(0.55, 1.15))
+        .powf(0.95)
+        .clamp(0.82, 1.25)
+}
+
+/// Samples a deterministic stratified buckshot pattern around `center_dir`.
+/// Pellet 0 stays in the inner core while outer pellets fill golden-angle sectors with jitter so
+/// every blast produces an authentic, even shotgun spread instead of clumping on one side.
+pub fn sample_pellet_directions(
+    center_dir: DVec3,
+    pellet_count: u8,
+    spread_half_deg: f32,
+    seed: u64,
+) -> Vec<DVec3> {
+    let dir = if center_dir.is_finite() && center_dir.length_squared() > 1e-12 {
+        center_dir.normalize()
+    } else {
+        DVec3::NEG_Z
+    };
+    let count = pellet_count.clamp(1, 32) as usize;
+    if count == 1 || !spread_half_deg.is_finite() || spread_half_deg <= 0.0 {
+        return vec![dir];
+    }
+
+    let ref_up = if dir.y.abs() < 0.9 {
+        DVec3::Y
+    } else {
+        DVec3::X
+    };
+    let basis_u = dir.cross(ref_up).normalize_or_zero();
+    let basis_v = basis_u.cross(dir).normalize_or_zero();
+    let max_rad = f64::from(spread_half_deg.clamp(0.0, 25.0).to_radians());
+
+    let mut state = seed ^ 0xA076_1D64_78BD_642F;
+    let mut next_u01 = || -> f64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    };
+
+    let base_phi = next_u01() * std::f64::consts::TAU;
+    let outer_n = (count - 1).max(1) as f64;
+    let mut dirs = Vec::with_capacity(count);
+    for i in 0..count {
+        let u_r = next_u01();
+        let u_a = next_u01();
+        let (r_norm, phi) = if i == 0 {
+            // Inner core pellet stays near center of aim.
+            (0.36 * u_r.sqrt(), u_a * std::f64::consts::TAU)
+        } else {
+            let sector = (i - 1) as f64;
+            let sector_step = std::f64::consts::TAU / outer_n;
+            let phi = base_phi + (sector + 0.18 + 0.64 * u_a) * sector_step;
+            let r_norm = (0.34 * 0.34 + (1.0 - 0.34 * 0.34) * u_r).sqrt();
+            (r_norm, phi)
+        };
+        let theta = r_norm * max_rad;
+        let offset = theta.tan();
+        let out = (dir + (basis_u * phi.cos() + basis_v * phi.sin()) * offset).normalize_or_zero();
+        dirs.push(if out.is_finite() && out.length_squared() > 1e-12 {
+            out
+        } else {
+            dir
+        });
+    }
+    dirs
 }
 
 /// Outcome of resolving a bullet hit against a voxel surface or solid chord.
@@ -436,7 +519,8 @@ pub fn to_medical_hit_input(
     } else {
         0.0
     };
-    let armor_damage = (ammo.armor_damage.max(0.0) * k_v.powf(1.25) * pen_mult).max(0.0);
+    let armor_exp = if ammo.pellet_count > 1 { 1.85 } else { 1.25 };
+    let armor_damage = (ammo.armor_damage.max(0.0) * k_v.powf(armor_exp) * pen_mult).max(0.0);
 
     BallisticHitInput {
         zone,
@@ -451,7 +535,7 @@ pub fn to_medical_hit_input(
         } else {
             0.5
         },
-        caliber_mm: ammo.caliber_mm(),
+        caliber_mm: ammo.projectile_caliber_mm(),
         pen_power: (base_pen * pen_mult).max(0.0),
         flesh_damage: (base_dmg * dmg_mult).max(0.0),
         armor_damage,

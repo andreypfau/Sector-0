@@ -884,15 +884,18 @@ pub(crate) fn spawn_surface_kinetic_terrain_impact(
     }
 }
 
-/// Emits client-tracked infantry tracers, ricochet streaks, and subtle non-tracer bullet glints.
+/// Emits client-tracked infantry tracers, ricochet streaks, and readable non-tracer bullet streaks.
 pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Particle>) {
     for b in &phys.bullets {
+        if !b.pos.is_finite() || !b.vel.is_finite() || !b.dist_traveled_m.is_finite() {
+            continue;
+        }
         let speed = b.vel.length();
-        if speed < 15.0 {
+        if !speed.is_finite() || speed < 15.0 {
             continue;
         }
         let dir = b.vel / speed;
-        if b.ricochet_glow_s > 0.0 {
+        if b.ricochet_glow_s.is_finite() && b.ricochet_glow_s > 0.0 {
             let fade = (b.ricochet_glow_s / 0.28).clamp(0.0, 1.0);
             let half_len = (0.75 + speed * 0.0022).clamp(0.65, 1.55);
             out.push(Particle {
@@ -913,18 +916,24 @@ pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Pa
             continue;
         }
         if let Some(rgb) = b.tracer_rgb {
-            if b.dist_traveled_m < b.tracer_ignition_m {
+            let ign = if b.tracer_ignition_m.is_finite() {
+                b.tracer_ignition_m.clamp(0.0, 5.0)
+            } else {
+                5.0
+            };
+            if b.dist_traveled_m < ign {
                 continue;
             }
-            let ignite = ((b.dist_traveled_m - b.tracer_ignition_m) / 6.0).clamp(0.25, 1.0);
-            let half_len = (1.15 + speed * 0.0014).clamp(0.95, 2.25);
+            let ignite = ((b.dist_traveled_m - ign) / 5.0).clamp(0.30, 1.0);
+            let base_half_len = (1.35 + speed * 0.0018).clamp(1.25, 2.65);
+            let half_len = base_half_len.min((b.dist_traveled_m * 0.45).max(0.45));
             out.push(Particle {
                 pos_world: [b.pos.x, b.pos.y, b.pos.z],
                 vel: (dir * half_len).to_array(),
-                size: 0.034,
+                size: 0.042,
                 grow_rate: 0.0,
                 color_hdr: rgb,
-                alpha: 0.95 * ignite,
+                alpha: 0.98 * ignite,
                 kind: ParticleKind::Tracer,
                 rot_rad: 0.0,
                 gravity: 0.0,
@@ -933,21 +942,24 @@ pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Pa
                 lifetime: 1.0,
                 soft_fade: 0.08,
             });
-        } else if b.dist_traveled_m >= 5.5 {
-            // Subtle non-tracer air/brass glint (never a glowing laser).
-            let heavy = b.caliber_mm >= 7.5;
-            let half_len = if heavy { 0.85 } else { 0.52 };
+        } else if b.dist_traveled_m >= 1.2 {
+            // Warm brass / supersonic air-wake streak so non-tracer rounds remain visible in flight.
+            let heavy = b.caliber_mm.is_finite() && b.caliber_mm >= 7.5;
+            let fade_in = ((b.dist_traveled_m - 1.2) / 1.8).clamp(0.18, 1.0);
+            let base_half_len =
+                (if heavy { 0.88 } else { 0.72 } + speed * 0.00145).clamp(0.72, 1.95);
+            let half_len = base_half_len.min((b.dist_traveled_m * 0.45).max(0.35));
             out.push(Particle {
                 pos_world: [b.pos.x, b.pos.y, b.pos.z],
                 vel: (dir * half_len).to_array(),
-                size: if heavy { 0.020 } else { 0.014 },
+                size: if heavy { 0.032 } else { 0.025 },
                 grow_rate: 0.0,
                 color_hdr: if heavy {
-                    [1.55, 1.42, 1.18]
+                    [4.2, 3.35, 2.05]
                 } else {
-                    [1.25, 1.15, 0.96]
+                    [3.4, 2.85, 1.95]
                 },
-                alpha: if heavy { 0.34 } else { 0.22 },
+                alpha: (if heavy { 0.84 } else { 0.74 }) * fade_in,
                 kind: ParticleKind::Tracer,
                 rot_rad: 0.0,
                 gravity: 0.0,
@@ -1096,13 +1108,13 @@ mod tests {
     fn tracer_ignites_only_after_ignition_distance_and_ricochet_always_glows() {
         let mut phys = SecondaryPhysicsState::default();
         phys.spawn_bullet(ClientBullet {
-            pos: DVec3::new(0.0, 2.0, 6.0),
+            pos: DVec3::new(0.0, 2.0, 3.0),
             prev_pos: DVec3::new(0.0, 2.0, 0.0),
             vel: Vec3::new(0.0, 0.0, 880.0),
             drag_coeff: 0.0015,
             tracer_rgb: Some([1.9, 7.1, 3.0]),
             tracer_ignition_m: 12.0,
-            dist_traveled_m: 6.0,
+            dist_traveled_m: 3.0,
             supersonic: true,
             caliber_mm: 5.45,
             shooter_entity_id: 1,
@@ -1125,6 +1137,39 @@ mod tests {
         emit_bullet_tracers(&phys, &mut out);
         assert_eq!(out.len(), 1);
         assert!(out[0].color_hdr[0] > 6.0);
+    }
+
+    #[test]
+    fn non_tracer_rifle_round_emits_visible_streak_from_close_to_mid_range() {
+        let mut phys = SecondaryPhysicsState::default();
+        phys.spawn_bullet(ClientBullet {
+            pos: DVec3::new(0.0, 2.0, 2.0),
+            prev_pos: DVec3::new(0.0, 2.0, 0.0),
+            vel: Vec3::new(0.0, 0.0, 880.0),
+            drag_coeff: 0.0015,
+            tracer_rgb: None,
+            tracer_ignition_m: 12.0,
+            dist_traveled_m: 2.0,
+            supersonic: true,
+            caliber_mm: 5.45,
+            shooter_entity_id: 1,
+            ricochet_glow_s: 0.0,
+            age_s: 0.003,
+            flyby_emitted: false,
+        });
+        let mut out = Vec::new();
+        emit_bullet_tracers(&phys, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, ParticleKind::Tracer);
+        assert!(out[0].alpha >= 0.30, "expected alpha >= 0.30 at 2m, got {}", out[0].alpha);
+        assert!(out[0].size >= 0.02, "expected size >= 0.02 at 2m, got {}", out[0].size);
+
+        phys.bullets[0].dist_traveled_m = 20.0;
+        out.clear();
+        emit_bullet_tracers(&phys, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, ParticleKind::Tracer);
+        assert!(out[0].alpha >= 0.70, "expected alpha >= 0.70 at 20m, got {}", out[0].alpha);
     }
 
     #[test]

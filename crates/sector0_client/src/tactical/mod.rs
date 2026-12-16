@@ -8,6 +8,9 @@ pub mod radio_ew;
 pub(crate) mod radio_ui;
 pub mod uav;
 
+pub use gear_ui::{CustomizeSlotOption, project_weapon_customize_slots};
+pub use uav::{UavTabletMetrics, uav_tablet_metrics};
+
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};

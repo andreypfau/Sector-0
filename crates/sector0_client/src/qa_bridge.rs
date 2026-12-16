@@ -2318,11 +2318,12 @@ fn process_qa_requests(
                 let kind = match panel.to_ascii_lowercase().as_str() {
                     "plate" | "plate_carrier" | "gear" => GearPanelKind::PlateCarrier,
                     "backpack" | "pack" => GearPanelKind::Backpack,
-                    "customize" => GearPanelKind::WeaponCustomize,
+                    "customize" | "weapon_customize" => GearPanelKind::WeaponCustomize,
                     "mag_pack" | "mag" => GearPanelKind::MagPacking,
                     _ => GearPanelKind::None,
                 };
                 infantry.gear_ui.active_panel = kind;
+                infantry.inf.customize_open = kind == GearPanelKind::WeaponCustomize;
                 if kind == GearPanelKind::None {
                     infantry.gear_ui.qa = Default::default();
                 } else {

@@ -617,12 +617,87 @@ struct KiraAudioInner {
     master_gain_atomic: Arc<std::sync::atomic::AtomicU32>,
     concussion_01_atomic: Arc<std::sync::atomic::AtomicU32>,
     active_crew_voice: Option<StaticSoundHandle>,
+    active_local_vocal: Option<(StaticSoundHandle, u8)>,
+    last_local_vocal_finished_at: Option<std::time::Instant>,
     /// Keeps transient `persist_until_sounds_finish` sub-tracks alive for a few frames so
     /// Kira's mixer processes queued `.play()` before checking `is_marked_for_removal()`.
     transient_tracks: Vec<(kira::track::TrackHandle, u8)>,
 }
 
-#[derive(Default)]
+const LOCAL_VOCAL_LOW_COOLDOWN_S: f32 = 0.65;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VocalGateDecision {
+    Play,
+    PreemptAndPlay,
+    Skip,
+}
+
+#[must_use]
+pub(crate) fn local_vocal_priority(clip: &str) -> Option<u8> {
+    if clip.starts_with("med/voice/pain_sharp_hit_")
+        || clip.starts_with("med/voice/pain_fracture_")
+        || clip.starts_with("med/voice/vomit_retch_")
+    {
+        Some(3)
+    } else if clip.starts_with("med/voice/cough_stomach_")
+        || clip.starts_with("med/voice/pain_bleed_weak_")
+        || clip.starts_with("med/voice/pain_burn_")
+        || clip.starts_with("med/voice/pain_stomach_nausea_")
+    {
+        Some(2)
+    } else if clip.starts_with("med/voice/pain_groan_")
+        || clip.starts_with("med/voice/limp_step_grunt_")
+        || clip.starts_with("player/voice/exertion_breath_")
+        || clip.starts_with("player/voice/jump_effort_")
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+#[must_use]
+pub(crate) fn should_play_local_vocal(
+    active_playing: Option<u8>,
+    new_prio: u8,
+    since_last_end_s: f32,
+) -> VocalGateDecision {
+    if let Some(cur_prio) = active_playing {
+        if new_prio > cur_prio {
+            VocalGateDecision::PreemptAndPlay
+        } else {
+            VocalGateDecision::Skip
+        }
+    } else if new_prio <= 1
+        && (since_last_end_s.is_nan() || since_last_end_s < LOCAL_VOCAL_LOW_COOLDOWN_S)
+    {
+        VocalGateDecision::Skip
+    } else {
+        VocalGateDecision::Play
+    }
+}
+
+fn poll_local_vocal(audio: &mut KiraAudioInner) -> Option<u8> {
+    if let Some((handle, prio)) = audio.active_local_vocal.as_ref() {
+        if handle.state() == kira::sound::PlaybackState::Playing {
+            return Some(*prio);
+        }
+        audio.active_local_vocal = None;
+        audio.last_local_vocal_finished_at = Some(std::time::Instant::now());
+    }
+    None
+}
+
+fn check_local_vocal_gate(audio: &mut KiraAudioInner, new_prio: u8) -> VocalGateDecision {
+    let active_playing = poll_local_vocal(audio);
+    let since_last_end_s = audio
+        .last_local_vocal_finished_at
+        .map_or(f32::MAX, |t| t.elapsed().as_secs_f32());
+    should_play_local_vocal(active_playing, new_prio, since_last_end_s)
+}
+
+#[derive(Resource, Default)]
 struct MedAudioWatch {
     last_pain: f32,
     next_pain_groan_s: f32,
@@ -889,6 +964,120 @@ fn ext_linear_atten(dist: f32, att_m: f32) -> f32 {
     }
 }
 
+/// Tracks local 1P gunshots already played immediately on trigger pull so the echoing
+/// server `WeaponShotBroadcast` does not double-play the same shot.
+#[derive(Resource, Default, Debug)]
+pub struct LocalShotAudioDedupe {
+    timestamps_s: std::collections::VecDeque<f32>,
+}
+
+impl LocalShotAudioDedupe {
+    const WINDOW_S: f32 = 0.40;
+    const MAX_PENDING: usize = 8;
+
+    pub fn record(&mut self, now_s: f32) {
+        if !now_s.is_finite() {
+            return;
+        }
+        while self
+            .timestamps_s
+            .front()
+            .is_some_and(|&t| now_s - t > Self::WINDOW_S || now_s < t)
+        {
+            self.timestamps_s.pop_front();
+        }
+        if self.timestamps_s.len() >= Self::MAX_PENDING {
+            self.timestamps_s.pop_front();
+        }
+        self.timestamps_s.push_back(now_s);
+    }
+
+    pub fn consume_if_fresh(&mut self, now_s: f32) -> bool {
+        if !now_s.is_finite() {
+            return false;
+        }
+        while let Some(front) = self.timestamps_s.pop_front() {
+            let age = now_s - front;
+            if (0.0..=Self::WINDOW_S).contains(&age) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Maps client weapon ID + shotgun class flag to the wire `weapon_kind` index used by gunshot audio.
+#[must_use]
+pub(crate) fn weapon_kind_for_client(weapon_id: &str, is_shotgun: bool) -> u8 {
+    if is_shotgun {
+        return 6;
+    }
+    match weapon_id {
+        "ak12_2023" => 0,
+        "m4a1_block2" => 1,
+        "awm_338" => 2,
+        "svds" => 3,
+        "glock17" => 4,
+        "deagle_50" => 5,
+        _ => 0,
+    }
+}
+
+/// Resolves the on-disk `.ogg` relative path for an infantry gunshot.
+#[must_use]
+pub(crate) fn infantry_shot_clip(
+    weapon_kind: u8,
+    suppressed: bool,
+    is_local: bool,
+    variant_bit: usize,
+) -> &'static str {
+    let v2 = variant_bit & 1;
+    match (weapon_kind, suppressed, is_local) {
+        (0, true, true) => {
+            ["weapon/tarkov_ak_silence_1p_1.ogg", "weapon/tarkov_ak_silence_1p_2.ogg"][v2]
+        }
+        (0, true, false) => "weapon/tarkov_ak_silence_3p.ogg",
+        (0, false, true) => {
+            ["weapon/tarkov_ak_shot_1p_1.ogg", "weapon/tarkov_ak_shot_1p_2.ogg"][v2]
+        }
+        (0, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
+        (1, true, true) => {
+            ["weapon/tarkov_m4_silence_1p_1.ogg", "weapon/tarkov_m4_silence_1p_2.ogg"][v2]
+        }
+        (1, true, false) => "weapon/tarkov_m4_silence_3p.ogg",
+        (1, false, true) => {
+            ["weapon/tarkov_m4_shot_1p_1.ogg", "weapon/tarkov_m4_shot_1p_2.ogg"][v2]
+        }
+        (1, false, false) => "weapon/tarkov_m4_shot_3p.ogg",
+        (2, true, true) => "weapon/awm_silence_1p.ogg",
+        (2, true, false) => "weapon/awm_silence_3p.ogg",
+        (2, false, true) => "weapon/awm_shot_1p.ogg",
+        (2, false, false) => "weapon/awm_shot_3p.ogg",
+        (3, true, true) => "weapon/svds_silence_1p.ogg",
+        (3, true, false) => "weapon/svds_silence_3p.ogg",
+        (3, false, true) => "weapon/svds_shot_1p.ogg",
+        (3, false, false) => "weapon/svds_shot_3p.ogg",
+        (4, true, true) => "weapon/glock17_silence_1p.ogg",
+        (4, true, false) => "weapon/glock17_silence_3p.ogg",
+        (4, false, true) => "weapon/glock17_shot_1p.ogg",
+        (4, false, false) => "weapon/glock17_shot_3p.ogg",
+        (5, true, true) => "weapon/deagle_silence_1p.ogg",
+        (5, true, false) => "weapon/deagle_silence_3p.ogg",
+        (5, false, true) => "weapon/deagle_shot_1p.ogg",
+        (5, false, false) => "weapon/deagle_shot_3p.ogg",
+        (6, true, true) => "weapon/tarkov_art09/m3_sil_1p.ogg",
+        (6, true, false) => "weapon/tarkov_art09/m3_sil_3p.ogg",
+        (6, false, true) => [
+            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+            "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+        ][v2],
+        (6, false, false) => "weapon/tarkov_art09/shotgun_shot_3p.ogg",
+        (_, true, _) => "weapon/tarkov_ak_silence_3p.ogg",
+        (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
+        (_, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
+    }
+}
+
 pub struct Sector0AudioPlugin {
     pub sounds_root: PathBuf,
     pub muted: bool,
@@ -938,6 +1127,23 @@ impl Plugin for Sector0AudioPlugin {
                 })
                 .ok()
         });
+        // Pre-warm shotgun 1P clips at startup so the first shotgun blast never stalls on Vorbis decode.
+        let mut initial_cache = HashMap::new();
+        for prewarm in [
+            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+            "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+            "weapon/tarkov_art09/m3_sil_1p.ogg",
+            "weapon/svds_draw.ogg",
+        ] {
+            let p = resolve_sound_path(&self.sounds_root, prewarm);
+            if p.is_file()
+                && let Ok(data) = StaticSoundData::from_file(&p)
+            {
+                initial_cache.insert(prewarm.to_owned(), data);
+            }
+        }
+        metrics.cached_clips = initial_cache.len();
+
         app.add_message::<PlaySoundRequest>()
             .add_message::<InterfaceCue>()
             .add_message::<CrewVoiceRequest>()
@@ -947,13 +1153,15 @@ impl Plugin for Sector0AudioPlugin {
             .add_message::<crate::tactical::physics::BlastWaveArrivalEvent>()
             .add_message::<PlayPcmFrameRequest>()
             .init_resource::<VehicleAudioWatch>()
+            .init_resource::<MedAudioWatch>()
+            .init_resource::<LocalShotAudioDedupe>()
             .insert_resource(metrics)
             .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
                 manager,
                 room,
                 radio_pcm: None,
                 sounds_root: self.sounds_root.clone(),
-                cache: HashMap::new(),
+                cache: initial_cache,
                 vehicle_loops: HashMap::new(),
                 tactical_loops: TacticalLoopHandles::default(),
                 weather: weather::WeatherAudio::default(),
@@ -962,6 +1170,8 @@ impl Plugin for Sector0AudioPlugin {
                 master_gain_atomic,
                 concussion_01_atomic,
                 active_crew_voice: None,
+                active_local_vocal: None,
+                last_local_vocal_finished_at: None,
                 transient_tracks: Vec::new(),
             })))
             .add_systems(
@@ -973,7 +1183,8 @@ impl Plugin for Sector0AudioPlugin {
                     watch_tactical_and_medical_loops,
                     weather::update_weather_audio,
                     ballistics::play_ballistic_audio
-                        .after(crate::tactical::physics::step_secondary_physics),
+                        .after(crate::tactical::physics::step_secondary_physics)
+                        .after(crate::infantry::control::poll_infantry_controls),
                     steps::emit.after(crate::infantry::control::poll_infantry_controls),
                     drain_sound_requests,
                 )
@@ -1053,12 +1264,18 @@ fn trigger_server_sounds(
     world_state: Res<Sector0ClientWorldState>,
     catalog: Option<Res<VehicleSpecCatalog>>,
     joined: Query<&JoinedGame>,
-    mut watch: Option<ResMut<VehicleAudioWatch>>,
+    (mut watch, mut med_watch): (
+        Option<ResMut<VehicleAudioWatch>>,
+        Option<ResMut<MedAudioWatch>>,
+    ),
     mut voice_counter: Local<u32>,
     mut vocal_counter: Local<[[u32; 8]; 2]>,
     mut requests: MessageWriter<PlaySoundRequest>,
     mut spatial: MessageWriter<SpatialSound>,
-    mut ballistic: Option<MessageWriter<ballistics::BallisticSound>>,
+    (mut ballistic, mut local_shot_dedupe): (
+        Option<MessageWriter<ballistics::BallisticSound>>,
+        Option<ResMut<LocalShotAudioDedupe>>,
+    ),
     mut cues: Option<MessageWriter<InterfaceCue>>,
     mut crew_voices: Option<MessageWriter<CrewVoiceRequest>>,
 ) {
@@ -1068,6 +1285,7 @@ fn trigger_server_sounds(
         .iter()
         .next()
         .and_then(|j| u32::try_from(j.player_id).ok());
+    let mut impact_sfx_this_frame = 0usize;
     for ev in events.read() {
         match &ev.message {
             ServerMessage::ProjectileSpawn(proj) => {
@@ -1599,6 +1817,14 @@ fn trigger_server_sounds(
             }
             ServerMessage::WeaponShotBroadcast(shot) => {
                 let is_local = local_player_id == Some(shot.shooter_entity_id);
+                if is_local
+                    && local_shot_dedupe
+                        .as_deref_mut()
+                        .is_some_and(|d| d.consume_if_fresh(now_s))
+                {
+                    // Local 1P gunshot + bolt clack already fired with 0 ms delay on trigger pull.
+                    continue;
+                }
                 let hash = shot
                     .shooter_entity_id
                     .wrapping_mul(73856093)
@@ -1606,52 +1832,7 @@ fn trigger_server_sounds(
                     ^ shot.muzzle_world[2].to_bits() as u32
                     ^ (time.elapsed_secs() * 1000.0) as u32;
                 let v2 = (hash & 1) as usize;
-                let v4 = (hash & 3) as usize;
-                let path = match (shot.weapon_kind, shot.suppressed, is_local) {
-                    (0, true, true) => {
-                        ["weapon/tarkov_ak_silence_1p_1.ogg", "weapon/tarkov_ak_silence_1p_2.ogg"][v2]
-                    }
-                    (0, true, false) => "weapon/tarkov_ak_silence_3p.ogg",
-                    (0, false, true) => {
-                        ["weapon/tarkov_ak_shot_1p_1.ogg", "weapon/tarkov_ak_shot_1p_2.ogg"][v2]
-                    }
-                    (0, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
-                    (1, true, true) => {
-                        ["weapon/tarkov_m4_silence_1p_1.ogg", "weapon/tarkov_m4_silence_1p_2.ogg"][v2]
-                    }
-                    (1, true, false) => "weapon/tarkov_m4_silence_3p.ogg",
-                    (1, false, true) => {
-                        ["weapon/tarkov_m4_shot_1p_1.ogg", "weapon/tarkov_m4_shot_1p_2.ogg"][v2]
-                    }
-                    (1, false, false) => "weapon/tarkov_m4_shot_3p.ogg",
-                    (2, true, true) => "weapon/awm_silence_1p.ogg",
-                    (2, true, false) => "weapon/awm_silence_3p.ogg",
-                    (2, false, true) => "weapon/awm_shot_1p.ogg",
-                    (2, false, false) => "weapon/awm_shot_3p.ogg",
-                    (3, true, true) => "weapon/svds_silence_1p.ogg",
-                    (3, true, false) => "weapon/svds_silence_3p.ogg",
-                    (3, false, true) => "weapon/svds_shot_1p.ogg",
-                    (3, false, false) => "weapon/svds_shot_3p.ogg",
-                    (4, true, true) => "weapon/glock17_silence_1p.ogg",
-                    (4, true, false) => "weapon/glock17_silence_3p.ogg",
-                    (4, false, true) => "weapon/glock17_shot_1p.ogg",
-                    (4, false, false) => "weapon/glock17_shot_3p.ogg",
-                    (5, true, true) => "weapon/deagle_silence_1p.ogg",
-                    (5, true, false) => "weapon/deagle_silence_3p.ogg",
-                    (5, false, true) => "weapon/deagle_shot_1p.ogg",
-                    (5, false, false) => "weapon/deagle_shot_3p.ogg",
-                    (6, true, true) => "weapon/tarkov_art09/m3_sil_1p.ogg",
-                    (6, true, false) => "weapon/tarkov_art09/m3_sil_3p.ogg",
-                    (6, false, true) => [
-                        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
-                        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
-                    ][v2],
-                    (6, false, false) => "weapon/tarkov_art09/shotgun_shot_3p.ogg",
-                    (_, true, _) => "weapon/tarkov_ak_silence_3p.ogg",
-                    (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
-                    (_, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
-                };
-                let _ = v4;
+                let path = infantry_shot_clip(shot.weapon_kind, shot.suppressed, is_local, v2);
                 let jitter = ((hash >> 4) & 31) as f32 / 31.0;
                 let base_rate = 1.0;
                 let rate = (0.965 + jitter * 0.07) * base_rate;
@@ -1688,13 +1869,20 @@ fn trigger_server_sounds(
                 if imp.material_class == sector0_weapons::VoxelMaterialClass::Foliage.wire_tag() {
                     continue;
                 }
+                // Cap simultaneous multi-pellet buckshot impacts to 3 layered hits per frame to avoid clipping.
+                if impact_sfx_this_frame >= 3 {
+                    continue;
+                }
+                let gain = [0.85_f32, 0.56, 0.38][impact_sfx_this_frame];
+                let rate = [1.00_f32, 1.07, 0.94][impact_sfx_this_frame];
+                impact_sfx_this_frame += 1;
                 let path = impact_sound(imp.material_class);
                 emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
                     clip: path,
                     pos: glam::DVec3::from_array(imp.pos),
                     max_range_m: 140.0,
-                    base_gain: 0.85,
-                    rate: 1.0,
+                    base_gain: gain,
+                    rate,
                     enclosure_01: 0.0,
                     is_local: false,
                 });
@@ -1822,6 +2010,11 @@ fn trigger_server_sounds(
                     requests.write(PlaySoundRequest {
                         relative_path: path.to_owned(),
                     });
+                    if let Some(mw) = med_watch.as_mut()
+                        && now_s.is_finite()
+                    {
+                        mw.next_pain_groan_s = mw.next_pain_groan_s.max(now_s + 3.5);
+                    }
                 } else {
                     spatial.write(SpatialSound {
                         npc_fall: None,
@@ -2483,7 +2676,7 @@ fn watch_tactical_and_medical_loops(
     mut changes: MessageReader<mcrs_minecraft_client_world::column_change::ColumnChange>,
     preview: Option<Res<AcousticPreview>>,
     mut field: Local<propagation::Field>,
-    mut med_watch: Local<MedAudioWatch>,
+    mut med_watch: ResMut<MedAudioWatch>,
     ears: listener::Listener,
     world_state: Res<Sector0ClientWorldState>,
     uav: Option<Res<UavControlState>>,
@@ -2703,6 +2896,10 @@ fn watch_tactical_and_medical_loops(
                         gain: 0.65,
                         rate: 1.0,
                     });
+                    if now_s.is_finite() {
+                        med_watch.next_pain_groan_s =
+                            med_watch.next_pain_groan_s.max(now_s + 3.5);
+                    }
                 }
                 if d.vomit_event_seq != 0 && d.vomit_event_seq != med_watch.last_vomit_seq {
                     med_watch.last_vomit_seq = d.vomit_event_seq;
@@ -2716,6 +2913,10 @@ fn watch_tactical_and_medical_loops(
                         gain: 0.72,
                         rate: 1.0,
                     });
+                    if now_s.is_finite() {
+                        med_watch.next_pain_groan_s =
+                            med_watch.next_pain_groan_s.max(now_s + 3.5);
+                    }
                 }
                 let pain_delta = eff_pain - med_watch.last_pain;
                 med_watch.last_pain = eff_pain;
@@ -2941,6 +3142,7 @@ fn drain_sound_requests(
         }
     }
     metrics.npc_voices_active = voices.len();
+    poll_local_vocal(&mut audio);
     let local = requests.read().map(|r| (r.relative_path.as_str(), None));
     let controls = cues.read().map(|cue| (cue.clip, Some(*cue)));
     for (path, cue) in local.chain(controls) {
@@ -2949,6 +3151,15 @@ fn drain_sound_requests(
         if gain <= 0.001 {
             continue;
         }
+        let vocal_gate = if let Some(prio) = local_vocal_priority(path) {
+            let decision = check_local_vocal_gate(&mut audio, prio);
+            if decision == VocalGateDecision::Skip {
+                continue;
+            }
+            Some((prio, decision))
+        } else {
+            None
+        };
         let clip = load_or_cache_clip(&mut audio, path, &mut metrics);
         if let Some(clip) = clip {
             let clip = if let Some(cue) = cue {
@@ -2961,6 +3172,14 @@ fn drain_sound_requests(
             };
             let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
+                if let Some((_, VocalGateDecision::PreemptAndPlay)) = vocal_gate
+                    && let Some((mut prev, _)) = audio.active_local_vocal.take()
+                {
+                    prev.stop(Tween {
+                        duration: std::time::Duration::from_millis(45),
+                        ..Default::default()
+                    });
+                }
                 let result = if let Some(track) = audio
                     .room
                     .as_mut()
@@ -2970,11 +3189,17 @@ fn drain_sound_requests(
                 } else {
                     mgr.play(clip)
                 };
-                if let Err(err) = result {
-                    metrics.last_error = Some(err.to_string());
-                    tracing::warn!(%err, "failed to play clip via kira");
-                } else {
-                    metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+                match result {
+                    Ok(handle) => {
+                        if let Some((prio, _)) = vocal_gate {
+                            audio.active_local_vocal = Some((handle, prio));
+                        }
+                        metrics.sounds_played_total = metrics.sounds_played_total.saturating_add(1);
+                    }
+                    Err(err) => {
+                        metrics.last_error = Some(err.to_string());
+                        tracing::warn!(%err, "failed to play clip via kira");
+                    }
                 }
             } else {
                 // Muted/headless still validates decoding via StaticSoundData::from_file.
@@ -3379,5 +3604,135 @@ mod tests {
         assert!(eng && vol > 0.20 && pitch > 0.92);
         step_traverse_envelope(&mut sm, &mut eng, &mut vol, &mut pitch, 0.0, true, false, 0.05);
         assert!(vol > 0.15, "traverse must coast down smoothly, got {vol}");
+    }
+
+    #[test]
+    fn shotgun_shot_and_draw_clips_decode_with_prompt_onset() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("sounds");
+        for rel in [
+            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+            "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+            "weapon/tarkov_art09/shotgun_shot_3p.ogg",
+            "weapon/tarkov_art09/m3_sil_1p.ogg",
+            "weapon/svds_draw.ogg",
+            "weapon/tarkov_ak_shot_1p_1.ogg",
+            "weapon/tarkov_ak_draw.ogg",
+            "player/prone_drop.ogg",
+        ] {
+            let clip = StaticSoundData::from_file(root.join(rel))
+                .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
+            let peak = clip
+                .frames
+                .iter()
+                .map(|f| f.left.abs().max(f.right.abs()))
+                .fold(0.0_f32, f32::max);
+            let thr = (peak * 0.10).max(0.02);
+            let onset_idx = clip
+                .frames
+                .iter()
+                .position(|f| f.left.abs().max(f.right.abs()) >= thr)
+                .unwrap_or(clip.frames.len());
+            let onset_ms = (onset_idx as f64 / f64::from(clip.sample_rate)) * 1000.0;
+            eprintln!(
+                "{rel}: sr={} dur={:.3}s peak={peak:.3} onset_ms={onset_ms:.1}",
+                clip.sample_rate,
+                clip.duration().as_secs_f64()
+            );
+            if rel.contains("shotgun_shot") || rel.contains("m3_sil_1p") {
+                assert!(
+                    onset_ms < 20.0,
+                    "{rel} must have crisp onset (<20 ms), got {onset_ms:.1} ms"
+                );
+            }
+            assert!(peak > 0.05, "{rel} is nearly silent (peak={peak})");
+        }
+
+        // Local shot dedupe consumes a fresh local trigger pull once and expires stale entries.
+        let mut dedupe = LocalShotAudioDedupe::default();
+        assert!(!dedupe.consume_if_fresh(1.0));
+        dedupe.record(1.0);
+        assert!(dedupe.consume_if_fresh(1.08));
+        assert!(!dedupe.consume_if_fresh(1.10));
+        dedupe.record(2.0);
+        assert!(!dedupe.consume_if_fresh(2.60));
+        assert_eq!(weapon_kind_for_client("s0_taiga", true), 6);
+        assert_eq!(
+            infantry_shot_clip(6, false, true, 0),
+            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg"
+        );
+    }
+
+    #[test]
+    fn local_vocal_priority_and_gate_prevent_overlapping_groans() {
+        for clip in [
+            "med/voice/pain_sharp_hit_1.ogg",
+            "med/voice/pain_fracture_4.ogg",
+            "med/voice/vomit_retch_2.ogg",
+        ] {
+            assert_eq!(local_vocal_priority(clip), Some(3), "{clip}");
+        }
+        for clip in [
+            "med/voice/cough_stomach_1.ogg",
+            "med/voice/pain_bleed_weak_3.ogg",
+            "med/voice/pain_burn_2.ogg",
+            "med/voice/pain_stomach_nausea_4.ogg",
+        ] {
+            assert_eq!(local_vocal_priority(clip), Some(2), "{clip}");
+        }
+        for clip in [
+            "med/voice/pain_groan_1.ogg",
+            "med/voice/limp_step_grunt_2.ogg",
+            "player/voice/exertion_breath_5.ogg",
+            "player/voice/jump_effort_1.ogg",
+        ] {
+            assert_eq!(local_vocal_priority(clip), Some(1), "{clip}");
+        }
+        for non_vocal in [
+            "weapon/ak12_shot_near_1.ogg",
+            "ui/click.ogg",
+            "player/prone_drop.ogg",
+            "med/voice/heartbeat_loop.ogg",
+            "med/voice/heavy_breath_loop.ogg",
+            "abrams/cannon_120mm_ext.ogg",
+        ] {
+            assert_eq!(local_vocal_priority(non_vocal), None, "{non_vocal}");
+        }
+
+        // Active vocal blocks equal/lower priority and preempts only on strictly higher priority.
+        assert_eq!(should_play_local_vocal(Some(1), 1, 10.0), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(Some(2), 1, 10.0), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(Some(2), 2, 10.0), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(Some(3), 2, 10.0), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(Some(3), 3, 10.0), VocalGateDecision::Skip);
+        assert_eq!(
+            should_play_local_vocal(Some(1), 2, 0.0),
+            VocalGateDecision::PreemptAndPlay
+        );
+        assert_eq!(
+            should_play_local_vocal(Some(1), 3, 0.0),
+            VocalGateDecision::PreemptAndPlay
+        );
+        assert_eq!(
+            should_play_local_vocal(Some(2), 3, 0.0),
+            VocalGateDecision::PreemptAndPlay
+        );
+
+        // Idle low-priority vocals enforce the 0.65 s cooldown; medium/acute vocals play immediately.
+        assert_eq!(should_play_local_vocal(None, 1, 0.0), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(None, 1, 0.64), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(None, 1, f32::NAN), VocalGateDecision::Skip);
+        assert_eq!(should_play_local_vocal(None, 1, 0.65), VocalGateDecision::Play);
+        assert_eq!(should_play_local_vocal(None, 1, f32::MAX), VocalGateDecision::Play);
+        assert_eq!(should_play_local_vocal(None, 2, 0.0), VocalGateDecision::Play);
+        assert_eq!(should_play_local_vocal(None, 3, 0.0), VocalGateDecision::Play);
     }
 }

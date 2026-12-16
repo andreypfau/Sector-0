@@ -40,14 +40,15 @@ pub enum ArmorMaterial {
 }
 
 impl ArmorMaterial {
-    /// Material destructibility scalar per Block 5 Spec §7.2 (`eff_armor_dmg = armor_dmg * 0.35 * d`).
+    /// Material destructibility scalar governing ballistic wear
+    /// (`base_wear = armor_dmg * 0.55 * d`, amplified near/above ballistic limit).
     #[inline]
     pub const fn destructibility(self) -> f32 {
         match self {
-            Self::Steel => 0.28,
-            Self::Aramid => 0.40,
-            Self::Uhmwpe => 0.45,
-            Self::Ceramic => 0.55,
+            Self::Steel => 0.36,
+            Self::Aramid => 0.50,
+            Self::Uhmwpe => 0.52,
+            Self::Ceramic => 0.68,
         }
     }
 
@@ -288,6 +289,7 @@ impl ArmorZonePlate {
     pub fn from_gear_id(id: &str, durability_override: Option<f32>) -> Option<Self> {
         let spec = lookup_gear_spec(id)?;
         let dur = durability_override
+            .filter(|d| d.is_finite())
             .unwrap_or(spec.max_durability)
             .clamp(0.0, spec.max_durability);
         match id {
@@ -299,8 +301,8 @@ impl ArmorZonePlate {
                 blunt_throughput: 0.20,
                 material: spec.material,
                 covers_ears: true,
-                ricochet_max_angle_deg: 28.0,
-                ricochet_base_chance: 0.65,
+                ricochet_max_angle_deg: 20.0,
+                ricochet_base_chance: 0.38,
             }),
             GEAR_ID_HELMET_OPSCORE_FAST => Some(Self {
                 zone_mask: Self::zone_bit(BodyZone::Head),
@@ -310,8 +312,8 @@ impl ArmorZonePlate {
                 blunt_throughput: 0.22,
                 material: spec.material,
                 covers_ears: false,
-                ricochet_max_angle_deg: 26.0,
-                ricochet_base_chance: 0.60,
+                ricochet_max_angle_deg: 18.0,
+                ricochet_base_chance: 0.32,
             }),
             GEAR_ID_VEST_6B45 => Some(Self {
                 zone_mask: Self::zone_bit(BodyZone::Thorax) | Self::zone_bit(BodyZone::Stomach),
@@ -365,8 +367,8 @@ impl ArmorZonePlate {
                 blunt_throughput: 0.10,
                 material: spec.material,
                 covers_ears: false,
-                ricochet_max_angle_deg: 18.0,
-                ricochet_base_chance: 0.35,
+                ricochet_max_angle_deg: 14.0,
+                ricochet_base_chance: 0.25,
             }),
             _ => None,
         }
@@ -380,7 +382,11 @@ impl ArmorZonePlate {
     /// Class 2 = `22.0`, Class 3 = `32.0`, Class 4 = `44.5`, Class 5 = `54.0`,
     /// scaled by `(0.42 + 0.58 * dur_ratio)`.
     pub fn effective_stop_threshold(&self) -> f32 {
-        if self.durability <= 0.0 || self.max_durability <= 0.0 {
+        if !self.durability.is_finite()
+            || !self.max_durability.is_finite()
+            || self.durability <= 0.0
+            || self.max_durability <= 0.0
+        {
             return 0.0;
         }
         let dur_ratio = (self.durability / self.max_durability).clamp(0.0, 1.0);
@@ -600,6 +606,11 @@ pub fn evaluate_armored_hit_with_angle(
     } else {
         0.0
     };
+    let safe_caliber = if hit.caliber_mm.is_finite() {
+        hit.caliber_mm.max(0.0)
+    } else {
+        0.0
+    };
     let safe_angle = if graze_angle_deg.is_finite() {
         graze_angle_deg.clamp(0.0, 90.0)
     } else {
@@ -625,21 +636,40 @@ pub fn evaluate_armored_hit_with_angle(
             } else {
                 0.0
             };
-            let eff_armor_dmg = if raw_armor_dmg > 0.0 {
-                (raw_armor_dmg * 0.35 * mat.destructibility()).max(0.25)
+            let base_armor_dmg = if raw_armor_dmg > 0.0 {
+                (raw_armor_dmg * 0.55 * mat.destructibility()).max(0.25)
             } else {
                 0.0
             };
+            let pen_ratio = if stop_threshold > 1e-4 {
+                (pen / stop_threshold).clamp(0.0, 2.5)
+            } else {
+                2.5
+            };
 
-            // Grazing ricochet on curved helmet dome or steel plate (0 flesh damage, 15% dur loss).
-            if plate.ricochet_max_angle_deg > 0.0
-                && plate.ricochet_base_chance > 0.0
-                && safe_angle <= plate.ricochet_max_angle_deg
-            {
-                let frac = (1.0 - safe_angle / plate.ricochet_max_angle_deg).clamp(0.0, 1.0);
-                let p_ric = (plate.ricochet_base_chance * frac.powf(0.65)).clamp(0.0, 0.90);
+            // Grazing ricochet on curved helmet dome or steel plate (0 flesh damage, 15% base wear).
+            let ric_max_deg = if plate.ricochet_max_angle_deg.is_finite() {
+                plate.ricochet_max_angle_deg.clamp(0.0, 45.0)
+            } else {
+                0.0
+            };
+            let ric_base = if plate.ricochet_base_chance.is_finite() {
+                plate.ricochet_base_chance.clamp(0.0, 0.90)
+            } else {
+                0.0
+            };
+            let mut p_ric = 0.0f32;
+            if ric_max_deg > 0.0 && ric_base > 0.0 && safe_angle <= ric_max_deg {
+                let frac = (1.0 - safe_angle / ric_max_deg).clamp(0.0, 1.0);
+                // Heavy overmatch (sniper / AP vs lighter helmet) strongly suppresses ricochet deflection.
+                let overmatch_mult = if stop_threshold > 1e-4 && pen >= stop_threshold * 1.35 {
+                    0.35
+                } else {
+                    1.0
+                };
+                p_ric = (ric_base * frac.powf(0.65) * overmatch_mult).clamp(0.0, 0.90);
                 if safe_rng < p_ric {
-                    plate.durability = (plate.durability - eff_armor_dmg * 0.15).max(0.0);
+                    plate.durability = (plate.durability - base_armor_dmg * 0.15).max(0.0);
                     return EvaluatedArmorHit {
                         surface: ArmorSurfaceResult::RicochetedOffArmor,
                         exit_armored: true,
@@ -653,11 +683,53 @@ pub fn evaluate_armored_hit_with_angle(
                 }
             }
 
+            // Rescale rng conditionally only after an attempted ricochet roll so partial-pen stays uniform.
+            let pen_rng = if p_ric > 0.0 {
+                ((safe_rng - p_ric) / (1.0 - p_ric).max(1e-4)).clamp(0.0, 1.0)
+            } else {
+                safe_rng
+            };
+
+            let wear_match_mult = if pen_ratio > 0.65 {
+                1.0 + 0.45 * ((pen_ratio - 0.65) / 0.50).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let eff_armor_dmg = if base_armor_dmg > 0.0 {
+                (base_armor_dmg * wear_match_mult).max(0.25)
+            } else {
+                0.0
+            };
             plate.durability = (plate.durability - eff_armor_dmg).max(0.0);
 
-            if pen < stop_threshold {
-                // Stopped by plate/helmet: blunt trauma only, guaranteed zero bleeding or blood trace.
-                let blunt = (raw_dmg * plate.blunt_throughput.clamp(0.05, 0.35)).max(0.0);
+            const PARTIAL_PEN_MARGIN: f32 = 6.5;
+            const PARTIAL_PEN_MAX_CHANCE: f32 = 0.72;
+            let penetrated = if pen >= stop_threshold {
+                true
+            } else if pen > stop_threshold - PARTIAL_PEN_MARGIN {
+                let t = ((pen - (stop_threshold - PARTIAL_PEN_MARGIN)) / PARTIAL_PEN_MARGIN)
+                    .clamp(0.0, 1.0);
+                let p_pen =
+                    (t.powf(2.2) * PARTIAL_PEN_MAX_CHANCE).clamp(0.0, PARTIAL_PEN_MAX_CHANCE);
+                pen_rng < p_pen
+            } else {
+                false
+            };
+
+            if !penetrated {
+                // Stopped by plate/helmet: blunt trauma rises smoothly near the ballistic limit, zero bleed.
+                let base_blunt = if plate.blunt_throughput.is_finite() {
+                    plate.blunt_throughput.clamp(0.05, 0.35)
+                } else {
+                    0.16
+                };
+                let blunt_mult = if pen_ratio > 0.65 {
+                    let near = ((pen_ratio - 0.65) / 0.35).clamp(0.0, 1.0);
+                    1.0 + 0.85 * near.powf(1.35)
+                } else {
+                    1.0
+                };
+                let blunt = (raw_dmg * base_blunt * blunt_mult).clamp(0.0, raw_dmg * 0.65);
                 EvaluatedArmorHit {
                     surface: ArmorSurfaceResult::StoppedByArmor,
                     exit_armored: true,
@@ -674,9 +746,9 @@ pub fn evaluate_armored_hit_with_angle(
                 EvaluatedArmorHit {
                     surface: ArmorSurfaceResult::PenetratedArmor,
                     exit_armored: false,
-                    effective_damage: raw_dmg * atten,
+                    effective_damage: (raw_dmg * atten).max(0.0),
                     effective_cause: hit.cause,
-                    effective_caliber_mm: hit.caliber_mm,
+                    effective_caliber_mm: safe_caliber,
                     bleed_chance: raw_bleed,
                     fracture_chance: raw_frac,
                     hit_material: Some(mat),
@@ -688,7 +760,7 @@ pub fn evaluate_armored_hit_with_angle(
                 exit_armored: false,
                 effective_damage: raw_dmg,
                 effective_cause: hit.cause,
-                effective_caliber_mm: hit.caliber_mm,
+                effective_caliber_mm: safe_caliber,
                 bleed_chance: raw_bleed,
                 fracture_chance: raw_frac,
                 hit_material: None,
@@ -805,4 +877,330 @@ pub fn resolve_armored_hit(
     rng_unit: f32,
 ) -> MedicalDamageOutcome {
     resolve_armored_hit_detailed(state, armor, hit, rng_unit).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zones::LifeState;
+
+    fn ballistic_hit(
+        zone: BodyZone,
+        surface_side: u8,
+        surface_v: f32,
+        caliber_mm: f32,
+        pen_power: f32,
+        flesh_damage: f32,
+        armor_damage: f32,
+    ) -> BallisticHitInput {
+        BallisticHitInput {
+            zone,
+            surface_side,
+            surface_u: 0.5,
+            surface_v,
+            caliber_mm,
+            pen_power,
+            flesh_damage,
+            armor_damage,
+            bleed_chance: 0.65,
+            fracture_chance: 0.35,
+            cause: DamageCause::Ballistic,
+        }
+    }
+
+    #[test]
+    fn sniper_rounds_penetrate_helmets_and_plates_and_suppress_ricochet() {
+        let mut helm_338 = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        let fmj_338_head = ballistic_hit(BodyZone::Head, 0, 0.82, 8.6, 47.0, 118.0, 64.0);
+        assert_eq!(
+            evaluate_armored_hit(&mut helm_338, fmj_338_head).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        let mut plate4_338 = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        let fmj_338_chest = ballistic_hit(BodyZone::Thorax, 0, 0.5, 8.6, 47.0, 118.0, 64.0);
+        assert_eq!(
+            evaluate_armored_hit(&mut plate4_338, fmj_338_chest).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        // 7.62x54R LPS pierces Class 3 helmet cleanly, rolls Tarkov partial-pen on fresh Class 4,
+        // and even if stopped on shot 1 delivers elevated backface trauma + shatters ceramic for shot 2.
+        let mut helm_54r = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        let lps_head = ballistic_hit(BodyZone::Head, 0, 0.82, 7.62, 42.0, 94.0, 54.0);
+        assert_eq!(
+            evaluate_armored_hit(&mut helm_54r, lps_head).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        let mut plate4_lucky = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        let lps_chest = ballistic_hit(BodyZone::Thorax, 0, 0.5, 7.62, 42.0, 94.0, 54.0);
+        assert_eq!(
+            evaluate_armored_hit_with_angle(&mut plate4_lucky, lps_chest, 90.0, 0.10).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        let mut plate4_stopped = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        let shot1 = evaluate_armored_hit_with_angle(&mut plate4_stopped, lps_chest, 90.0, 0.90);
+        assert_eq!(shot1.surface, ArmorSurfaceResult::StoppedByArmor);
+        assert!(shot1.effective_damage > 94.0 * 0.14 * 1.4);
+        assert_eq!(
+            evaluate_armored_hit(&mut plate4_stopped, lps_chest).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        // .338 AP & 7.62x54R SNB pierce Class 5 steel cleanly.
+        let mut steel5 = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_STEEL_5, None),
+            ..ArmorLoadout::default()
+        };
+        let ap_338_chest = ballistic_hit(BodyZone::Thorax, 0, 0.5, 8.6, 72.0, 112.0, 88.0);
+        assert_eq!(
+            evaluate_armored_hit(&mut steel5, ap_338_chest).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        // Overmatch suppresses grazing helmet ricochet, and direct hits (>20 deg) never ricochet.
+        let mut helm_overmatch = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        let ap_338_head = ballistic_hit(BodyZone::Head, 0, 0.82, 8.6, 72.0, 112.0, 88.0);
+        assert_eq!(
+            evaluate_armored_hit_with_angle(&mut helm_overmatch, ap_338_head, 12.0, 0.10).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+        let mut helm_direct = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        assert_ne!(
+            evaluate_armored_hit_with_angle(&mut helm_direct, fmj_338_head, 25.0, 0.01).surface,
+            ArmorSurfaceResult::RicochetedOffArmor
+        );
+    }
+
+    #[test]
+    fn shotgun_point_blank_defeats_soft_armor_and_cracks_ceramic_while_distant_is_stopped() {
+        // Point-blank 12g slug (pen 35) pierces Class 2 soft vest & Class 3 helmet, and cracks Class 4 ceramic.
+        let slug_chest = ballistic_hit(BodyZone::Thorax, 0, 0.5, 18.5, 35.0, 110.0, 48.0);
+        let slug_head = ballistic_hit(BodyZone::Head, 0, 0.82, 18.5, 35.0, 110.0, 48.0);
+
+        let mut soft_vest = ArmorLoadout {
+            soft_aramid: ArmorZonePlate::from_gear_id(GEAR_ID_VEST_JPC_AVS, None),
+            ..ArmorLoadout::default()
+        };
+        assert_eq!(
+            evaluate_armored_hit(&mut soft_vest, slug_chest).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        let mut helm = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        assert_eq!(
+            evaluate_armored_hit(&mut helm, slug_head).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        let mut ceramic = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        let s1 = evaluate_armored_hit(&mut ceramic, slug_chest);
+        assert_eq!(s1.surface, ArmorSurfaceResult::StoppedByArmor);
+        assert!(s1.effective_damage > 110.0 * 0.14);
+        assert!(ceramic.front_plate.unwrap().durability < 42.0);
+        let _s2 = evaluate_armored_hit(&mut ceramic, slug_chest);
+        assert_eq!(
+            evaluate_armored_hit(&mut ceramic, slug_chest).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+
+        // Point-blank 8-pellet 12g buckshot bursts shred Class 2 soft vest & Class 3 helmet and crack Class 4 ceramic.
+        let buck_close_chest = ballistic_hit(BodyZone::Thorax, 0, 0.5, 8.4, 16.0, 34.0, 12.0);
+        let buck_close_head = ballistic_hit(BodyZone::Head, 0, 0.82, 8.4, 16.0, 34.0, 12.0);
+
+        let mut jpc = ArmorLoadout {
+            soft_aramid: ArmorZonePlate::from_gear_id(GEAR_ID_VEST_JPC_AVS, None),
+            ..ArmorLoadout::default()
+        };
+        let mut jpc_breaches = 0usize;
+        for _ in 0..16 {
+            let ev = evaluate_armored_hit_with_angle(&mut jpc, buck_close_chest, 90.0, 0.50);
+            if matches!(
+                ev.surface,
+                ArmorSurfaceResult::PenetratedArmor | ArmorSurfaceResult::Unarmored
+            ) {
+                jpc_breaches += 1;
+            }
+        }
+        assert!(jpc_breaches > 0);
+        assert_eq!(jpc.soft_aramid.unwrap().durability, 0.0);
+
+        let mut fast = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_OPSCORE_FAST, None),
+            ..ArmorLoadout::default()
+        };
+        let mut fast_breaches = 0usize;
+        for _ in 0..16 {
+            let ev = evaluate_armored_hit_with_angle(&mut fast, buck_close_head, 90.0, 0.50);
+            if matches!(
+                ev.surface,
+                ArmorSurfaceResult::PenetratedArmor | ArmorSurfaceResult::Unarmored
+            ) {
+                fast_breaches += 1;
+            }
+        }
+        assert!(fast_breaches > 0);
+        assert_eq!(fast.helmet.unwrap().durability, 0.0);
+
+        let mut cer_buck = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        let mut total_blunt = 0.0f32;
+        for _ in 0..8 {
+            let ev = evaluate_armored_hit_with_angle(&mut cer_buck, buck_close_chest, 90.0, 0.50);
+            total_blunt += ev.effective_damage;
+        }
+        assert!(cer_buck.front_plate.unwrap().durability < 28.0);
+        assert!(total_blunt > 35.0);
+
+        // Distant buckshot (low velocity/pen) is safely stopped by Class 3 helmet & Class 4 plate.
+        let buck_far_head = ballistic_hit(BodyZone::Head, 0, 0.82, 8.4, 5.0, 10.0, 2.0);
+        let buck_far_chest = ballistic_hit(BodyZone::Thorax, 0, 0.5, 8.4, 5.0, 10.0, 2.0);
+        let mut helm_far = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        let mut plate4_far = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                evaluate_armored_hit_with_angle(&mut helm_far, buck_far_head, 90.0, 0.05).surface,
+                ArmorSurfaceResult::StoppedByArmor
+            );
+            assert_eq!(
+                evaluate_armored_hit_with_angle(&mut plate4_far, buck_far_chest, 90.0, 0.05)
+                    .surface,
+                ArmorSurfaceResult::StoppedByArmor
+            );
+        }
+        assert!(helm_far.helmet.unwrap().durability > 42.0);
+        assert!(plate4_far.front_plate.unwrap().durability > 55.0);
+    }
+
+    #[test]
+    fn pistol_9x19_pst_stopped_by_class_3_4_5_plates_and_ceramic_wears_on_545_pp() {
+        let pst = ballistic_hit(BodyZone::Thorax, 0, 0.5, 9.0, 20.0, 54.0, 26.0);
+        for plate_id in [
+            GEAR_ID_PLATE_UHMWPE_3,
+            GEAR_ID_PLATE_CERAMIC_4,
+            GEAR_ID_PLATE_STEEL_5,
+        ] {
+            let mut armor = ArmorLoadout {
+                front_plate: ArmorZonePlate::from_gear_id(plate_id, None),
+                ..ArmorLoadout::default()
+            };
+            let ev = evaluate_armored_hit_with_angle(&mut armor, pst, 90.0, 0.01);
+            assert_eq!(ev.surface, ArmorSurfaceResult::StoppedByArmor);
+            assert_eq!(ev.bleed_chance, 0.0);
+
+            let mut med = PlayerMedicalState::default();
+            let mut fresh = ArmorLoadout {
+                front_plate: ArmorZonePlate::from_gear_id(plate_id, None),
+                ..ArmorLoadout::default()
+            };
+            let out = resolve_armored_hit(&mut med, &mut fresh, pst, 0.05);
+            assert_eq!(out.life_state, LifeState::Alive);
+            assert!(med.zone(BodyZone::Thorax).hp > 70.0);
+            assert!(!med.zone(BodyZone::Thorax).bleeding);
+        }
+
+        // Class 4 ceramic stops initial 5.45 PP shots while cracking, then yields on follow-up shot 3.
+        let pp_545 = ballistic_hit(BodyZone::Thorax, 0, 0.5, 5.45, 34.0, 46.0, 38.0);
+        let mut ceramic = ArmorLoadout {
+            front_plate: ArmorZonePlate::from_gear_id(GEAR_ID_PLATE_CERAMIC_4, None),
+            ..ArmorLoadout::default()
+        };
+        assert_eq!(
+            evaluate_armored_hit(&mut ceramic, pp_545).surface,
+            ArmorSurfaceResult::StoppedByArmor
+        );
+        assert_eq!(
+            evaluate_armored_hit(&mut ceramic, pp_545).surface,
+            ArmorSurfaceResult::StoppedByArmor
+        );
+        assert_eq!(
+            evaluate_armored_hit(&mut ceramic, pp_545).surface,
+            ArmorSurfaceResult::PenetratedArmor
+        );
+    }
+
+    #[test]
+    fn open_face_high_cut_ears_grazing_ricochet_and_nan_guards() {
+        let mut helm_6b47 = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_6B47, None),
+            ..ArmorLoadout::default()
+        };
+        let mut helm_fast = ArmorLoadout {
+            helmet: ArmorZonePlate::from_gear_id(GEAR_ID_HELMET_OPSCORE_FAST, None),
+            ..ArmorLoadout::default()
+        };
+        let face_hit = ballistic_hit(BodyZone::Head, 0, 0.42, 9.0, 20.0, 54.0, 26.0);
+        let ear_hit = ballistic_hit(BodyZone::Head, 2, 0.40, 9.0, 20.0, 54.0, 26.0);
+        let dome_hit = ballistic_hit(BodyZone::Head, 0, 0.82, 9.0, 20.0, 54.0, 26.0);
+
+        assert_eq!(
+            evaluate_armored_hit(&mut helm_6b47, face_hit).surface,
+            ArmorSurfaceResult::Unarmored
+        );
+        assert_eq!(
+            evaluate_armored_hit(&mut helm_6b47, ear_hit).surface,
+            ArmorSurfaceResult::StoppedByArmor
+        );
+        assert_eq!(
+            evaluate_armored_hit(&mut helm_fast, ear_hit).surface,
+            ArmorSurfaceResult::Unarmored
+        );
+
+        let ric = evaluate_armored_hit_with_angle(&mut helm_6b47, dome_hit, 12.0, 0.10);
+        assert_eq!(ric.surface, ArmorSurfaceResult::RicochetedOffArmor);
+        assert_eq!(ric.effective_damage, 0.0);
+
+        // Back-of-helmet hit with NaN/Inf fields exercises plate-path finiteness guards.
+        let nan_hit = ballistic_hit(
+            BodyZone::Head,
+            1,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+        );
+        let nan_eval =
+            evaluate_armored_hit_with_angle(&mut helm_6b47, nan_hit, f32::NAN, f32::INFINITY);
+        assert!(nan_eval.effective_damage.is_finite());
+        assert!(nan_eval.effective_caliber_mm.is_finite());
+        assert!(helm_6b47.helmet.unwrap().durability.is_finite());
+    }
 }
