@@ -440,21 +440,61 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let peak_c = max(max(col.r, max(col.g, col.b)), 0.85);
         col = mix(col, vec3<f32>(1.55, 1.44, 1.18) * peak_c, clamp(head_hot * 0.85, 0.0, 0.85));
     } else if (kind == 6u) {
-        // Java-style 24x24 pixelated directional muzzle flame jet / brake fin (crisp tapered silhouette).
-        let cell_uv = (floor(in.uv * 24.0) + vec2<f32>(0.5)) / 24.0;
-        let u_pos = cell_uv.x;
-        let v_off = abs(cell_uv.y - 0.5) * 2.0;
-        let n = voxel_noise(cell_uv * 9.0 + vec2<f32>(rot * 2.3, rot * 1.7));
-        let env = smoothstep(0.0, 0.14, u_pos) * pow(max(1.0 - u_pos, 0.0), 0.95);
-        let flutter = 0.88 + 0.28 * n;
-        let cross_w = v_off / max(env * flutter, 0.04);
+        // Live animated supersonic flame jet / MLRS rocket exhaust plume:
+        // two-octave downstream plasma scroll, pulsating Mach shock diamonds,
+        // high-frequency combustion flicker, and progressive tail whip.
+        let t = u.cam_pos_time.w;
+        let u_pos = clamp(in.uv.x, 0.0, 1.0);
+        let v_signed = (in.uv.y - 0.5) * 2.0;
+
+        let whip_amp = 0.16 * pow(max(u_pos, 0.0001), 1.5);
+        let whip = (sin(u_pos * 10.5 - t * 34.0 + rot * 3.1) * 0.65
+            + sin(u_pos * 19.0 - t * 52.0 - rot * 2.3) * 0.35)
+            * whip_amp;
+        let v_whip = v_signed + whip;
+        let v_off = abs(v_whip);
+
+        // Two octaves of turbulence scrolling downstream from nozzle (u=0) toward tail (u=1).
+        let flow = u_pos * 4.0 - t * 28.0;
+        let n1 = voxel_noise(vec2<f32>(flow, v_whip * 2.6 + rot * 1.7));
+        let n2 = voxel_noise(vec2<f32>(flow * 1.85 + 5.7, v_whip * 5.0 - rot * 2.3));
+        let turb = n1 * 0.65 + n2 * 0.35;
+
+        let flicker = 0.88
+            + 0.08 * sin(t * 47.0 + rot * 6.3)
+            + 0.06 * sin(t * 83.0 - rot * 4.1);
+        let env = 0.80 * smoothstep(0.0, 0.09, u_pos) * pow(max(1.0 - u_pos, 0.0001), 0.82);
+        let flutter = (0.76 + 0.44 * turb) * (0.90 + 0.12 * flicker);
+        let cross_w = v_off / max(env * flutter, 0.035);
         if (cross_w >= 1.0) {
             discard;
         }
-        let raw_a = smoothstep(1.0, 0.12, cross_w) * smoothstep(0.0, 0.08, u_pos);
-        shape = round(clamp(raw_a, 0.0, 1.0) * 6.0) / 6.0;
-        let hot = round(clamp(smoothstep(0.62, 0.04, cross_w) * smoothstep(0.58, 0.06, u_pos), 0.0, 1.0) * 5.0) / 5.0;
-        col = mix(col, vec3<f32>(1.55, 1.38, 0.92) * max(col.r * 0.55, 0.95), hot);
+
+        // Standing pulsating Mach shock diamonds inside the supersonic inner core.
+        let sw = max(0.5 + 0.5 * sin(u_pos * 22.0 - 0.8 + sin(t * 28.0 + rot * 2.7) * 0.45), 0.0);
+        let shock_wave = sw * sw * sw;
+        let shock_env = smoothstep(0.02, 0.10, u_pos) * smoothstep(0.72, 0.14, u_pos);
+        let mach_diamond = shock_wave
+            * shock_env
+            * exp(-cross_w * cross_w * 9.0)
+            * (0.78 + 0.22 * sin(t * 53.0 + rot * 5.1));
+
+        let edge_guard = smoothstep(1.0, 0.86, abs(v_signed)) * smoothstep(1.0, 0.88, u_pos);
+        let raw_a = smoothstep(1.0, 0.10, cross_w)
+            * smoothstep(0.0, 0.07, u_pos)
+            * (0.72 + 0.38 * turb);
+        shape = clamp(max(raw_a, mach_diamond * 0.95) * edge_guard, 0.0, 1.0);
+
+        let peak_c = max(col.r, 1.0);
+        let tail_col = vec3<f32>(peak_c * 0.92, peak_c * 0.22, peak_c * 0.03);
+        let core_col = vec3<f32>(peak_c * 1.48, peak_c * 1.32, peak_c * 0.88);
+        let diamond_col = vec3<f32>(peak_c * 1.75, peak_c * 1.65, peak_c * 1.25);
+        let core_heat = smoothstep(0.68, 0.06, cross_w) * smoothstep(0.68, 0.06, u_pos);
+        let tail_cool = smoothstep(0.28, 0.92, u_pos) * (0.65 + 0.35 * smoothstep(0.25, 0.85, cross_w));
+        var flame_col = mix(col, tail_col, clamp(tail_cool, 0.0, 1.0));
+        flame_col = mix(flame_col, core_col, clamp(core_heat * 0.85, 0.0, 0.85));
+        flame_col = mix(flame_col, diamond_col, clamp(mach_diamond * 0.92, 0.0, 0.92));
+        col = flame_col * flicker;
     } else if (kind == 12u) {
         // Ballistic GlassShard: crisp 8x8 pixel-art 4 angular shard shapes (wedge, trapezoid, needle, diamond)
         // with translucent stained-glass body, 1-px beveled specular edge, and pulsing HDR tumbling glints.

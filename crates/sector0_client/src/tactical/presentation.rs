@@ -593,6 +593,167 @@ pub(crate) fn add_trails(mesh: &mut BakedGeoMesh) {
     }
 }
 
+/// Total RQ-20 Puma hand-launch animation duration (`0.70 s`: windup -> throw -> release -> follow-through -> settle).
+pub(crate) const PUMA_LAUNCH_DUR_S: f32 = 0.70;
+/// Normalized RQ-20 Puma hand-launch progress where the UAV leaves the operator's right hand (`0.245 s`).
+pub(crate) const PUMA_LAUNCH_RELEASE_U: f32 = 0.35;
+
+/// Unified 1P + 3P biomechanical sample for the RQ-20 Puma hand-launch throw (`u in 0..=1`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PumaLaunchSample {
+    pub right_hand_1p: Vec3,
+    pub left_hand_1p: Vec3,
+    pub right_hand_3p: Vec3,
+    pub left_hand_3p: Vec3,
+    pub prop_rot: Quat,
+    /// Torso coil/uncoil delta in YXZ radians (`[yaw, pitch, roll]`).
+    pub torso_angles: Vec3,
+    /// Subtle head gaze follow-up in YXZ radians (`[yaw, pitch, roll]`).
+    pub head_angles: Vec3,
+    /// Pelvis weight transfer in model space (`+X` right, `+Y` up, `-Z` forward).
+    pub pelvis_shift: Vec3,
+}
+
+type HermiteKey = (f32, [f32; 3], [f32; 3]);
+const HERMITE_STILL: [f32; 3] = [0.0; 3];
+
+// C1 cubic Hermite evaluator (matches `swallow.rs` tangent convention in units per normalized `u`).
+fn hermite_path(s: f32, keys: &[HermiteKey]) -> Vec3 {
+    for pair in keys.windows(2) {
+        let [(t0, p0, d0), (t1, p1, d1)] = pair else {
+            continue;
+        };
+        if s <= *t1 {
+            let dt = t1 - t0;
+            let u = ((s - t0) / dt).clamp(0.0, 1.0);
+            return Vec3::from_array(*p0).lerp((*p1).into(), u * u * (3.0 - 2.0 * u))
+                + (Vec3::from_array(*d0) * (1.0 - u) - Vec3::from_array(*d1) * u)
+                    * dt
+                    * u
+                    * (1.0 - u);
+        }
+    }
+    keys.last().map_or(Vec3::ZERO, |k| k.1.into())
+}
+
+/// Evaluates the continuous C1 RQ-20 Puma hand-launch choreography at normalized progress `u in 0..=1`:
+/// - `0.00..0.18`: coil torso right, lower left support hand, pull Puma back-right-up.
+/// - `0.18..0.35`: uncoil torso forward-left, drive Puma forward-upward with nose pitch-up.
+/// - `0.35`: release (Puma hides cleanly while empty right hand preserves full forward-upward tangent).
+/// - `0.35..0.52`: empty-hand follow-through apex & gaze tracking upward.
+/// - `0.52..1.00`: smooth return of body and hands to natural rest (zero snap at `u = 0` or `u = 1`).
+#[must_use]
+pub(crate) fn sample_puma_launch(u: f32) -> PumaLaunchSample {
+    if !u.is_finite() || u <= 0.0 {
+        return PumaLaunchSample {
+            prop_rot: Quat::IDENTITY,
+            ..Default::default()
+        };
+    }
+    let s = u.clamp(0.0, 1.0);
+    let right_hand_1p = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [0.130, 0.050, 0.095], [0.15, 0.15, 0.05]),
+            (0.35, [0.015, 0.185, -0.160], [-0.85, 0.90, -1.35]),
+            (0.50, [-0.060, 0.240, -0.220], [-0.05, -0.15, 0.15]),
+            (0.76, [0.068, 0.045, -0.008], [0.44, -0.62, 0.85]),
+            (1.00, [0.137, -0.041, 0.134], HERMITE_STILL),
+        ],
+    );
+    let left_hand_1p = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [-0.140, -0.180, 0.160], [-0.55, -0.75, 0.75]),
+            (0.35, [-0.200, -0.285, 0.265], [-0.20, -0.35, 0.35]),
+            (0.52, [-0.220, -0.320, 0.305], [0.02, -0.05, 0.04]),
+            (1.00, [-0.200, -0.325, 0.300], HERMITE_STILL),
+        ],
+    );
+    let right_hand_3p = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [0.240, 0.105, 0.080], [0.25, 0.20, 0.05]),
+            (0.35, [0.095, 0.285, -0.320], [-1.15, 1.15, -1.95]),
+            (0.50, [-0.035, 0.365, -0.405], [-0.10, -0.20, 0.25]),
+            (0.76, [0.140, -0.120, 0.080], [0.65, -1.65, 1.60]),
+            (1.00, [0.235, -0.380, 0.318], HERMITE_STILL),
+        ],
+    );
+    let left_hand_3p = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [-0.210, -0.210, 0.080], [-0.70, -0.85, 0.85]),
+            (0.35, [-0.265, -0.335, 0.340], [-0.20, -0.45, 1.35]),
+            (0.52, [-0.280, -0.375, 0.490], [0.05, -0.05, -0.15]),
+            (0.76, [-0.255, -0.380, 0.385], [0.10, -0.02, -0.45]),
+            (1.00, [-0.235, -0.380, 0.318], HERMITE_STILL),
+        ],
+    );
+    let prop_angles = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [-0.18, -0.06, -0.14], [-0.20, 0.10, -0.10]),
+            (0.35, [0.12, 0.36, 0.08], [1.40, 1.60, 0.85]),
+            (0.50, [0.22, 0.44, 0.14], [0.10, -0.20, -0.10]),
+            (1.00, [0.00, 0.00, 0.00], HERMITE_STILL),
+        ],
+    );
+    let torso_angles = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [-0.34, 0.05, -0.07], [-0.20, 0.05, -0.05]),
+            (0.35, [0.20, -0.13, 0.06], [2.40, -0.75, 0.55]),
+            (0.50, [0.38, -0.17, 0.09], [0.15, 0.05, -0.05]),
+            (0.76, [0.16, -0.06, 0.03], [-0.90, 0.42, -0.22]),
+            (1.00, [0.00, 0.00, 0.00], HERMITE_STILL),
+        ],
+    );
+    let head_angles = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [-0.08, -0.04, -0.03], [-0.05, 0.05, 0.00]),
+            (0.35, [0.04, 0.10, 0.02], [0.40, 0.65, 0.18]),
+            (0.52, [0.06, 0.16, 0.02], [-0.05, 0.05, -0.04]),
+            (0.78, [0.02, 0.06, 0.01], [-0.15, -0.38, -0.04]),
+            (1.00, [0.00, 0.00, 0.00], HERMITE_STILL),
+        ],
+    );
+    let pelvis_shift = hermite_path(
+        s,
+        &[
+            (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+            (0.18, [0.042, -0.025, 0.038], [0.04, -0.02, 0.04]),
+            (0.35, [-0.018, -0.022, -0.048], [-0.30, 0.02, -0.45]),
+            (0.50, [-0.036, -0.030, -0.068], [0.02, 0.02, 0.04]),
+            (0.76, [-0.012, -0.012, -0.024], [0.08, 0.07, 0.16]),
+            (1.00, [0.000, 0.000, 0.000], HERMITE_STILL),
+        ],
+    );
+    PumaLaunchSample {
+        right_hand_1p,
+        left_hand_1p,
+        right_hand_3p,
+        left_hand_3p,
+        prop_rot: Quat::from_euler(
+            glam::EulerRot::YXZ,
+            prop_angles.x,
+            prop_angles.y,
+            prop_angles.z,
+        ),
+        torso_angles,
+        head_angles,
+        pelvis_shift,
+    }
+}
+
 /// Slot transitions and operator actions share the same transform as the hand contacts.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Operator {
@@ -611,6 +772,8 @@ pub(crate) struct Operator {
     pub grenade_pin_w: f32,
     pub grenade_cook_w: f32,
     pub grenade_under_w: f32,
+    /// Normalized RQ-20 Puma hand-launch progress (`0.0` when inactive, `0.0..=1.0` while launching).
+    pub puma_launch: f32,
     live: bool,
 }
 fn smooth(x: f32) -> f32 {
@@ -697,6 +860,31 @@ impl Operator {
             || self.grenade_cook
     }
 
+    /// True once the hand-launched RQ-20 Puma has left the right hand (`u >= 0.35`).
+    #[must_use]
+    pub fn puma_launch_hides_prop(self) -> bool {
+        self.puma_launch >= PUMA_LAUNCH_RELEASE_U
+    }
+
+    /// Feeds normalized Puma hand-launch progress (`0.0` when idle, `(0.0..=1.0]` while active)
+    /// and prevents a ghost Puma from reappearing during stow once the empty-hand follow-through finishes.
+    pub fn sync_puma_launch(&mut self, progress_01: f32, resting_wanted: Option<Device>) {
+        let prev = self.puma_launch;
+        let next = if progress_01.is_finite() && progress_01 > 0.0 {
+            progress_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.puma_launch = next;
+        if next > 0.0 {
+            self.held = Some(Device::Puma);
+            self.raise = 1.0;
+        } else if prev > 0.0 && self.held == Some(Device::Puma) {
+            self.held = resting_wanted;
+            self.raise = 0.0;
+        }
+    }
+
     pub fn pose(
         self,
         d: Device,
@@ -706,6 +894,27 @@ impl Operator {
         motion: HandMotion,
     ) -> (Mat4, Vec3, Vec3) {
         let (mut base, mut r, mut l) = d.pose(eye, first, time, motion);
+        if d == Device::Puma && self.puma_launch > 0.0 {
+            let sample = sample_puma_launch(self.puma_launch);
+            let hand_shift = if first {
+                sample.right_hand_1p
+            } else {
+                sample.right_hand_3p
+            };
+            let left_shift = if first {
+                sample.left_hand_1p
+            } else {
+                sample.left_hand_3p
+            };
+            let c = base.w_axis.truncate();
+            let launch_shift = Mat4::from_rotation_translation(
+                sample.prop_rot,
+                c - sample.prop_rot * c + hand_shift,
+            );
+            base = launch_shift * base;
+            r = launch_shift.transform_point3(r);
+            l += left_shift;
+        }
         if d.is_grenade() {
             // Smooth continuous 1P/3P grenade state blending: idle <-> pin pull <-> cook windup
             // (overhand/underhand) -> smooth anticipation/whip/follow-through throw -> idle.
@@ -1221,5 +1430,60 @@ mod tests {
             assert_eq!(thrown[spoon_i], Mat4::ZERO);
             assert_ne!(thrown[body_i], Mat4::ZERO);
         }
+    }
+
+    #[test]
+    fn puma_hand_launch_pose_is_c1_smooth_hides_at_release_and_clears_without_ghost_pop() {
+        let mut op = Operator {
+            held: Some(Device::Puma),
+            raise: 1.0,
+            ..Default::default()
+        };
+        let idle = op.pose(Device::Puma, Vec3::ZERO, true, 0.0, HandMotion::default());
+        let steps = 42usize;
+        let mut prev_r = idle.1;
+        let mut prev_l = idle.2;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        for step in 1..=steps {
+            let u = step as f32 / steps as f32;
+            op.sync_puma_launch(u, None);
+            assert_eq!(op.held, Some(Device::Puma));
+            assert_eq!(op.puma_launch_hides_prop(), u >= PUMA_LAUNCH_RELEASE_U);
+            let (m, r, l) = op.pose(Device::Puma, Vec3::ZERO, true, 0.0, HandMotion::default());
+            assert!(m.is_finite() && r.is_finite() && l.is_finite());
+            assert!(
+                r.distance(prev_r) < 0.08,
+                "1P right hand snapped {:.4}m at u={u:.3}",
+                r.distance(prev_r)
+            );
+            assert!(
+                l.distance(prev_l) < 0.08,
+                "1P left hand snapped {:.4}m at u={u:.3}",
+                l.distance(prev_l)
+            );
+            max_y = max_y.max(r.y);
+            min_z = min_z.min(r.z);
+            prev_r = r;
+            prev_l = l;
+        }
+        // Right hand must surge visibly upward & forward during throw/follow-through,
+        // then settle smoothly onto the 1P unarmed free-hand rest position at u = 1.0.
+        assert!(max_y > idle.1.y + 0.18 && min_z < idle.1.z - 0.18);
+        let free_rest = sector0_medical::body_pose::gait::free_wrist_offset(0.0, 0.0, 0.0);
+        assert!(
+            prev_r.distance(free_rest) < 0.02,
+            "1P right hand should settle near unarmed free rest {free_rest:?}, got {prev_r:?}"
+        );
+        // Survival finish (resting_wanted = None): clears held cleanly with zero ghost Puma.
+        op.sync_puma_launch(0.0, None);
+        assert_eq!(op.held, None);
+        assert_eq!(op.raise, 0.0);
+        assert!(!op.puma_launch_hides_prop());
+        // Creative finish (resting_wanted = Some(Puma)): raises next Puma from below (raise = 0).
+        op.sync_puma_launch(0.5, Some(Device::Puma));
+        op.sync_puma_launch(0.0, Some(Device::Puma));
+        assert_eq!(op.held, Some(Device::Puma));
+        assert_eq!(op.raise, 0.0);
     }
 }

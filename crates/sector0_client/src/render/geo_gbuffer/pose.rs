@@ -92,6 +92,92 @@ pub(super) fn carrying_device(
     let pivot = body[2].w_axis.truncate();
     let q = Quat::from_mat4(&body[3]) * Quat::from_rotation_x(p.pitch.clamp(-0.5, 0.5) * 0.36);
     let tilt = Mat4::from_rotation_translation(q, pivot - q * pivot);
+    let puma_u = if device == crate::tactical::presentation::Device::Puma
+        && p.operator.puma_launch.is_finite()
+        && p.operator.puma_launch > 0.0
+    {
+        p.operator.puma_launch.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut torso_rot = Quat::IDENTITY;
+    let mut body_shift = Vec3::ZERO;
+    let mut settle_w = 0.0_f32;
+    let mut unarmed_rest: Option<[Vec3; 2]> = None;
+    if puma_u > 0.0 {
+        let launch = crate::tactical::presentation::sample_puma_launch(puma_u);
+        let stance_scale = (1.0 - p.prone).clamp(0.0, 1.0);
+        let pelvis_scale = stance_scale
+            * (1.0 - 0.5 * p.crouch).clamp(0.0, 1.0)
+            * (1.0 - p.airborne).clamp(0.0, 1.0);
+        torso_rot = Quat::from_euler(
+            EulerRot::YXZ,
+            launch.torso_angles.x * stance_scale,
+            launch.torso_angles.y * stance_scale,
+            launch.torso_angles.z * stance_scale,
+        );
+        let hips_delta = Quat::from_rotation_y(launch.torso_angles.x * 0.40 * stance_scale);
+        let head_delta = Quat::from_euler(
+            EulerRot::YXZ,
+            launch.head_angles.x * stance_scale,
+            launch.head_angles.y * stance_scale,
+            launch.head_angles.z * stance_scale,
+        );
+        body_shift = launch.pelvis_shift * pelvis_scale;
+        let orig_pelvis = body[4].w_axis.truncate();
+        let orig_neck = body[2].w_axis.truncate();
+        let orig_spine = Quat::from_mat4(&body[2]);
+        let orig_hips = Quat::from_mat4(&body[4]);
+        let orig_head_rot = Quat::from_mat4(&body[1]);
+        let head_mid_rel =
+            (body[0].w_axis.truncate() + body[1].w_axis.truncate()) * 0.5 - orig_neck;
+        let new_pelvis = orig_pelvis + body_shift;
+        let new_spine = torso_rot * orig_spine;
+        let new_hips = hips_delta * orig_hips;
+        let new_neck = new_pelvis + new_spine * Vec3::Y * 0.75;
+        let new_head_rot = head_delta * orig_head_rot;
+        let new_head_mid = new_neck + head_mid_rel;
+        body[0] = frame(new_head_mid + new_head_rot * Vec3::Y * 0.25, new_head_rot);
+        body[1] = frame(new_head_mid - new_head_rot * Vec3::Y * 0.25, new_head_rot);
+        body[2] = frame(new_neck, new_spine);
+        body[3] = frame(
+            new_pelvis.lerp(new_neck, 0.5),
+            new_hips.slerp(new_spine, 0.72),
+        );
+        body[4] = frame(new_pelvis, new_hips);
+        if pelvis_scale > 0.01
+            && (body_shift.length_squared() > 1e-8 || launch.torso_angles.x.abs() > 1e-4)
+        {
+            for (side, start) in [(1.0_f32, 11usize), (-1.0_f32, 14usize)] {
+                let foot = body[start + 2].w_axis.truncate();
+                let ankle_rot = Quat::from_mat4(&body[start + 2]);
+                let hip = new_pelvis + new_hips * Vec3::X * (0.125 * side);
+                let pole = hip + new_hips * Vec3::NEG_Z;
+                let leg = supported_limb(hip, foot, pole, 0.147);
+                let [a, b, _] = limb(leg.root, leg.mid, leg.tip);
+                let c = frame(leg.tip, ankle_rot);
+                if let Some(slice) = body.get_mut(start..start + 3) {
+                    slice.copy_from_slice(&[a, b, c]);
+                }
+            }
+        }
+        settle_w = ease((puma_u - 0.62) / 0.38);
+        if settle_w > 0.0001 {
+            let idle_body = unarmed(
+                Pose {
+                    free_hand: None,
+                    roll: None,
+                    ..p
+                },
+                slim,
+            );
+            unarmed_rest = Some([
+                idle_body[7].w_axis.truncate(),
+                idle_body[10].w_axis.truncate(),
+            ]);
+        }
+    }
+    let arm_pivot = body[2].w_axis.truncate();
     let peek = if p.lean_lat.is_finite() {
         p.lean_lat.clamp(-1.0, 1.0) * (1.0 - p.prone)
     } else {
@@ -99,18 +185,33 @@ pub(super) fn carrying_device(
     };
     let two_handed =
         !device.is_one_handed() || (device.is_grenade() && p.operator.show_grenade_left_hand());
+    let windup_env = if puma_u > 0.0 {
+        pulse(puma_u, 0.0, 0.18, 0.36)
+    } else {
+        0.0
+    };
+    let throw_env = if puma_u > 0.0 {
+        pulse(puma_u, 0.18, 0.42, 0.78)
+    } else {
+        0.0
+    };
     for (side, wrist, index) in [(1., right, 5), (-1., left, 8)] {
         if side < 0. && !two_handed && p.operator.worn <= 0. {
             continue;
         }
         let side_vec = Vec3::X * side * if slim { 0.33 } else { 0.37 };
-        let shoulder = pivot
-            + if peek != 0.0 {
-                Quat::from_rotation_z(-0.30 * peek) * side_vec
-            } else {
-                side_vec
-            };
-        let mut tip = tilt.transform_point3(wrist);
+        let shoulder = arm_pivot
+            + torso_rot
+                * if peek != 0.0 {
+                    Quat::from_rotation_z(-0.30 * peek) * side_vec
+                } else {
+                    side_vec
+                };
+        let mut tip = tilt.transform_point3(wrist) + body_shift * (1.0 - settle_w);
+        if let Some([rest_r, rest_l]) = unarmed_rest {
+            let rest = if side > 0.0 { rest_r } else { rest_l };
+            tip = tip.lerp(rest, settle_w);
+        }
         if side < 0. && p.operator.worn > 0. {
             let action = (p.operator.lowered * std::f32::consts::PI).sin().max(0.);
             let reach = (action * 1.6).min(1.);
@@ -118,7 +219,16 @@ pub(super) fn carrying_device(
                 body[1].transform_point3(Vec3::new(-0.31, 0.36 - 0.09 * p.operator.lowered, -0.23));
             tip = tip.lerp(temple, reach * reach * (3. - 2. * reach));
         }
-        let pole = shoulder + q * Vec3::new(side * 0.42, -0.75, 0.05);
+        let pole_offset = if puma_u > 0.0 && side > 0.0 {
+            Vec3::new(
+                side * 0.42 + 0.18 * throw_env,
+                -0.75 + 0.10 * throw_env,
+                0.05 + 0.22 * windup_env - 0.14 * throw_env,
+            )
+        } else {
+            Vec3::new(side * 0.42, -0.75, 0.05)
+        };
+        let pole = shoulder + q * pole_offset;
         let arm = supported_limb(shoulder, tip, pole, 0.142);
         if let Some(dst) = body.get_mut(index..index + 3) {
             dst.copy_from_slice(&limb(shoulder, arm.mid, arm.tip));
@@ -133,17 +243,20 @@ pub(super) fn carrying_device(
         Mat4::from_translation(Vec3::Y * lift) * turn
     });
     let wall = fit_core(&mut body, base_motion(p, slim), p.roll.is_some());
-    let hide_thrown = device.is_grenade()
+    let hide_thrown = (device.is_grenade()
         && p.operator.grenade_throw > 0.12
-        && p.operator.grenade_throw < 0.64;
+        && p.operator.grenade_throw < 0.64)
+        || (device == crate::tactical::presentation::Device::Puma
+            && p.operator.puma_launch_hides_prop());
     let prop_scale = if hide_thrown {
         0.0
     } else {
         device.world_scale_fix()
     };
+    let prop_shift = Mat4::from_translation(body_shift);
     (
         body,
-        wall * turn * tilt * base * Mat4::from_scale(Vec3::splat(prop_scale)),
+        wall * turn * prop_shift * tilt * base * Mat4::from_scale(Vec3::splat(prop_scale)),
     )
 }
 
@@ -1018,6 +1131,108 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn puma_hand_launch_3p_body_is_smooth_hides_prop_at_release_and_returns_to_idle() {
+        use crate::tactical::presentation::{Device, PUMA_LAUNCH_RELEASE_U};
+        for slim in [false, true] {
+            let mut idle_pose = Pose::default();
+            idle_pose.operator.held = Some(Device::Puma);
+            idle_pose.operator.raise = 1.0;
+            let (idle_body, idle_prop) = carrying_device(idle_pose, slim, Device::Puma);
+            let unarmed_idle = unarmed(Pose::default(), slim);
+            assert!(idle_prop.x_axis.truncate().length() > 0.1);
+
+            let steps = 60usize;
+            let mut prev = idle_body;
+            for step in 1..=steps {
+                let u = step as f32 / steps as f32;
+                let mut p = idle_pose;
+                p.operator.puma_launch = u;
+                let (body, prop) = carrying_device(p, slim, Device::Puma);
+                assert!(prop.is_finite(), "slim={slim} u={u} non-finite prop");
+                let prop_scale = prop.x_axis.truncate().length();
+                if u < PUMA_LAUNCH_RELEASE_U {
+                    assert!(
+                        prop_scale > 0.1,
+                        "Puma must stay visible before release at u={u:.3}"
+                    );
+                } else {
+                    assert!(
+                        prop_scale < 1e-5,
+                        "Puma must hide at/after release u={u:.3}, got scale={prop_scale}"
+                    );
+                }
+                for (j, (cur, last)) in body.iter().zip(prev.iter()).enumerate() {
+                    assert!(
+                        cur.is_finite() && (cur.determinant() - 1.0).abs() < 1e-4,
+                        "slim={slim} u={u} bone {j} invalid"
+                    );
+                    let dp = cur.w_axis.truncate().distance(last.w_axis.truncate());
+                    let dq = Quat::from_mat4(cur).angle_between(Quat::from_mat4(last));
+                    assert!(
+                        dp < 0.12 && dq < 0.25,
+                        "slim={slim} u={u:.3} bone {j} snapped dp={dp:.4} dq={dq:.4}"
+                    );
+                }
+                for &[a, b] in &[
+                    [5, 6],
+                    [6, 7],
+                    [8, 9],
+                    [9, 10],
+                    [11, 12],
+                    [12, 13],
+                    [14, 15],
+                    [15, 16],
+                ] {
+                    let span = body[a]
+                        .w_axis
+                        .truncate()
+                        .distance(body[b].w_axis.truncate());
+                    assert!(
+                        (span - 0.375).abs() < 0.001,
+                        "slim={slim} u={u:.3} segment {a}-{b} stretched to {span:.4}"
+                    );
+                }
+                // Torso coils right at windup (u ~= 0.183) and drives left during follow-through (u = 0.50).
+                if step == 11 {
+                    assert!(
+                        body[2].x_axis.z > 0.15,
+                        "expected right windup torso twist at u={u:.3}, x_axis.z={}",
+                        body[2].x_axis.z
+                    );
+                } else if step == 30 {
+                    assert!(
+                        body[2].x_axis.z < -0.15,
+                        "expected left follow-through torso twist at u={u:.3}, x_axis.z={}",
+                        body[2].x_axis.z
+                    );
+                }
+                prev = body;
+            }
+            // At u = 1.0, core skeleton & both wrists settle cleanly onto unarmed idle (zero snap).
+            for j in [0, 1, 2, 3, 4, 11, 12, 13, 14, 15, 16] {
+                let d = prev[j]
+                    .w_axis
+                    .truncate()
+                    .distance(unarmed_idle[j].w_axis.truncate());
+                assert!(
+                    d < 0.002,
+                    "slim={slim} bone {j} did not return to idle (dist={d:.4})"
+                );
+            }
+            for wrist in [7, 10] {
+                let d = prev[wrist]
+                    .w_axis
+                    .truncate()
+                    .distance(unarmed_idle[wrist].w_axis.truncate());
+                assert!(
+                    d < 0.01,
+                    "slim={slim} wrist {wrist} did not settle to unarmed idle (dist={d:.4})"
+                );
             }
         }
     }

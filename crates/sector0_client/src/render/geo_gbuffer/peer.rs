@@ -225,10 +225,56 @@ pub(crate) struct Rig {
     landing_vel: f32,
     bolt_cycle_delay_s: f32,
     bolt_cycle_s: f32,
+    puma_launch_s: f32,
     pub(super) yaw_state: sector0_medical::body_pose::footwork::BodyYawState,
     correction: f32,
     last_inspect_sample: Option<u8>,
     generation: u32,
+}
+
+// Returns the throwing peer's entity id for hand-launched RQ-20 Puma spawns (`owner_launcher_id == 0`).
+pub(super) fn puma_hand_launch_owner(msg: &ServerMessage) -> Option<u32> {
+    match msg {
+        ServerMessage::UavSpawn(spawn)
+            if spawn.spec_id == "rq20_puma" && spawn.owner_launcher_id == 0 =>
+        {
+            Some(spawn.owner_entity_id)
+        }
+        _ => None,
+    }
+}
+
+fn advance_remote_puma_launch(
+    timer_s: &mut f32,
+    operator: &mut crate::tactical::presentation::Operator,
+    dt: f32,
+    triggered: bool,
+    blocked: bool,
+    resting_device: Option<crate::tactical::presentation::Device>,
+    visual: Option<&sector0_protocol::messages::PeerUavVisualEntry>,
+) {
+    if blocked {
+        *timer_s = 0.0;
+    } else {
+        if *timer_s > 0.0 {
+            *timer_s = (*timer_s - dt.clamp(0.0, 0.25)).max(0.0);
+        }
+        if triggered {
+            *timer_s = crate::tactical::presentation::PUMA_LAUNCH_DUR_S;
+        }
+    }
+    let puma_u = if timer_s.is_finite() && *timer_s > 0.0 {
+        (1.0 - *timer_s / crate::tactical::presentation::PUMA_LAUNCH_DUR_S).clamp(0.0001, 1.0)
+    } else {
+        0.0
+    };
+    let wanted = if puma_u > 0.0 {
+        Some(crate::tactical::presentation::Device::Puma)
+    } else {
+        resting_device
+    };
+    operator.advance(wanted, visual, dt);
+    operator.sync_puma_launch(puma_u, resting_device);
 }
 
 // During assisted treatment a second full interpolation delay can put the
@@ -648,6 +694,7 @@ pub(super) fn animate(
     let mut updates = std::collections::HashMap::new();
     let mut shots = std::collections::HashSet::new();
     let mut uses = std::collections::HashMap::new();
+    let mut puma_launches = std::collections::HashSet::new();
     for event in events.read() {
         if let ServerMessage::PlayerBodyAnimSync(msg) = &event.message {
             updates.insert(msg.entity_id, msg);
@@ -660,6 +707,8 @@ pub(super) fn animate(
                 .filter(|k| s.anim_kind == 5 && *k != Kind::Syringe)
                 .map(|k| Use::new(k, 0));
             uses.insert(s.entity_id, item);
+        } else if let Some(owner_eid) = puma_hand_launch_owner(&event.message) {
+            puma_launches.insert(owner_eid);
         }
     }
     let dt = time.delta_secs().min(0.1);
@@ -705,6 +754,8 @@ pub(super) fn animate(
                 if let Ok((_, mut rig)) = rigs.get_mut(entity) {
                     rig.pose.native_body = false;
                     rig.stumble = Default::default();
+                    rig.puma_launch_s = 0.0;
+                    rig.pose.operator.puma_launch = 0.0;
                 }
                 keep.insert(entity);
                 continue;
@@ -738,14 +789,25 @@ pub(super) fn animate(
             let mut was_shadow_only = true;
             let carrying;
             let show_item;
+            let puma_triggered = puma_launches.contains(&eid);
+            let puma_blocked = treatment.is_some() || shots.contains(&eid);
             if let Ok((_, mut rig)) = rigs.get_mut(entity) {
                 was_shadow_only = rig.empty_hands() && rig.pose.native_body;
                 rig.pose.native_body = native && treatment.is_none();
                 rig.pose.treatment = treatment;
                 rig.pose.treatment_ns = treatment_ns;
                 rig.pose.dressings = dressings;
-                rig.pose.operator.advance(device, visual, dt);
-                if !weapon.is_empty() {
+                let rig_ref = &mut *rig;
+                advance_remote_puma_launch(
+                    &mut rig_ref.puma_launch_s,
+                    &mut rig_ref.pose.operator,
+                    dt,
+                    puma_triggered,
+                    puma_blocked,
+                    device,
+                    visual,
+                );
+                if !weapon.is_empty() && rig.puma_launch_s <= 0.0 {
                     rig.pose.operator.held = None;
                 }
                 carrying = rig.pose.operator.held.is_some();
@@ -844,6 +906,7 @@ pub(super) fn animate(
                     landing_vel: 0.,
                     bolt_cycle_delay_s: 0.,
                     bolt_cycle_s: -1.,
+                    puma_launch_s: 0.,
                     yaw_state: Default::default(),
                     correction: 0.,
                     last_inspect_sample: None,
@@ -851,7 +914,18 @@ pub(super) fn animate(
                 if let Some(msg) = updates.get(&eid) {
                     rig.receive(msg, &catalog, motion.current.yaw);
                 }
-                rig.pose.operator.advance(device, visual, dt);
+                advance_remote_puma_launch(
+                    &mut rig.puma_launch_s,
+                    &mut rig.pose.operator,
+                    dt,
+                    puma_triggered,
+                    puma_blocked,
+                    device,
+                    visual,
+                );
+                if !weapon.is_empty() && rig.puma_launch_s <= 0.0 {
+                    rig.pose.operator.held = None;
+                }
                 rig.pose.item = uses.get(&eid).copied().flatten();
                 rig.advance(dt, motion, partial, terrain, &world, &catalog);
                 carrying = rig.pose.operator.held.is_some();
@@ -1139,5 +1213,75 @@ mod tests {
             p
         };
         assert!((sample(60) - sample(144)).abs() < 0.00001);
+    }
+
+    #[test]
+    fn remote_uav_spawn_triggers_puma_hand_launch_only_for_hand_launched_puma() {
+        use crate::tactical::presentation::{Device, Operator, PUMA_LAUNCH_RELEASE_U};
+        use sector0_protocol::messages::UavSpawnMsg;
+
+        let make_spawn = |spec: &str, launcher_id: u32, owner_id: u32| {
+            ServerMessage::UavSpawn(UavSpawnMsg {
+                uav_id: 9,
+                owner_launcher_id: launcher_id,
+                owner_entity_id: owner_id,
+                team_id: 1,
+                spec_id: spec.to_owned(),
+                payload_id: String::new(),
+                flags: 0,
+                pos: [0.0; 3],
+                vel: [0.0; 3],
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                terminal_mode: 1,
+                orbit_radius_m: 90.0,
+                waypoints: Vec::new(),
+                target_pos: [0.0; 3],
+            })
+        };
+
+        assert_eq!(
+            puma_hand_launch_owner(&make_spawn("rq20_puma", 0, 42)),
+            Some(42)
+        );
+        // Catapult/rail-launched UAVs (owner_launcher_id != 0) must NOT trigger hand throw.
+        assert_eq!(puma_hand_launch_owner(&make_spawn("rq20_puma", 5, 42)), None);
+        // Non-Puma UAVs must NOT trigger Puma hand throw.
+        for spec in ["shahed_136", "lancet_3", "mavic_3t", "fpv_quad_10"] {
+            assert_eq!(puma_hand_launch_owner(&make_spawn(spec, 0, 42)), None);
+            assert_eq!(puma_hand_launch_owner(&make_spawn(spec, 3, 42)), None);
+        }
+
+        // Verify remote timer progression drives Operator from 0 -> 1, hides prop at u >= 0.35,
+        // and clears held cleanly without ghost-Puma pop when the throw ends.
+        let mut timer_s = 0.0_f32;
+        let mut op = Operator::default();
+        op.held = Some(Device::Puma);
+        op.raise = 1.0;
+        let dt = 1.0 / 60.0;
+        advance_remote_puma_launch(&mut timer_s, &mut op, dt, true, false, None, None);
+        assert!(timer_s > 0.69 && op.held == Some(Device::Puma));
+        assert!(op.puma_launch > 0.0 && !op.puma_launch_hides_prop());
+
+        let mut prev_u = op.puma_launch;
+        let mut hid_prop = false;
+        for _ in 0..41 {
+            advance_remote_puma_launch(&mut timer_s, &mut op, dt, false, false, None, None);
+            assert!(op.puma_launch > prev_u);
+            assert_eq!(op.held, Some(Device::Puma));
+            if op.puma_launch >= PUMA_LAUNCH_RELEASE_U {
+                assert!(op.puma_launch_hides_prop());
+                hid_prop = true;
+            }
+            prev_u = op.puma_launch;
+        }
+        assert!(hid_prop);
+        advance_remote_puma_launch(&mut timer_s, &mut op, dt, false, false, None, None);
+        advance_remote_puma_launch(&mut timer_s, &mut op, dt, false, false, None, None);
+        assert_eq!(timer_s, 0.0);
+        assert_eq!(op.puma_launch, 0.0);
+        assert_eq!(op.held, None);
+        assert_eq!(op.raise, 0.0);
     }
 }

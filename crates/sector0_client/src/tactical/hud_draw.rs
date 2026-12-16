@@ -1,3 +1,6 @@
+use std::sync::{OnceLock, RwLock};
+use std::time::Instant;
+
 use bevy::math::Vec2;
 use glam::{Mat4, Vec3};
 use sector0_data::vehicle::MlrsFireMode;
@@ -1639,6 +1642,232 @@ fn arty_c2_theme(ru: bool) -> ArtyC2Theme {
     }
 }
 
+/// Server `aim_bloom` spans `[1.0..=4.5]` (`1.0` = 100% converged, `4.5` = 0% converged).
+const ARTY_MAX_AIM_BLOOM: f32 = 4.5;
+const ARTY_SMOOTH_RATE: f32 = 14.0;
+const ARTY_BLOOM_PREDICT_MAX_WINDOW_S: f32 = 0.35;
+const ARTY_CEP_SEGMENTS: usize = 72;
+
+#[inline]
+#[must_use]
+pub(crate) fn wrap_angle_pi(rad: f32) -> f32 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
+    (rad + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// Maps server `aim_bloom ∈ [1.0..=4.5]` to convergence fraction `[0.0..=1.0]`
+/// (`4.5 -> 0%`, `2.75 -> 50%`, `1.0 -> 100%`).
+#[inline]
+#[must_use]
+pub(crate) fn arty_convergence_frac(aim_bloom: f32) -> f32 {
+    if !aim_bloom.is_finite() {
+        return 0.0;
+    }
+    ((ARTY_MAX_AIM_BLOOM - aim_bloom) / (ARTY_MAX_AIM_BLOOM - 1.0)).clamp(0.0, 1.0)
+}
+
+/// Sanitizes server-provided CEP semi-axes `(disp_lat_m, disp_long_m)` directly without
+/// re-applying `aim_bloom` (the server already multiplies base dispersion by `aim_bloom`).
+#[inline]
+#[must_use]
+pub(crate) fn arty_cep_radii_m(disp_lat_m: f32, disp_long_m: f32) -> (f32, f32) {
+    let lat = if disp_lat_m.is_finite() {
+        disp_lat_m.clamp(1.0, 180.0)
+    } else {
+        10.0
+    };
+    let long = if disp_long_m.is_finite() {
+        disp_long_m.clamp(1.0, 240.0)
+    } else {
+        16.0
+    };
+    (lat, long)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SmoothedArtySolution {
+    pub disp_lat_m: f32,
+    pub disp_long_m: f32,
+    pub target_yaw_rad: f32,
+    pub aim_bloom: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveArtySmoothSnapshot {
+    vehicle_id: u32,
+    smoothed: SmoothedArtySolution,
+    updated_at: Instant,
+}
+
+static LIVE_ARTY_SMOOTH: OnceLock<RwLock<Option<LiveArtySmoothSnapshot>>> = OnceLock::new();
+
+pub(crate) fn publish_arty_smooth_snapshot(vehicle_id: u32, smoothed: SmoothedArtySolution) {
+    let lock = LIVE_ARTY_SMOOTH.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(LiveArtySmoothSnapshot {
+            vehicle_id,
+            smoothed,
+            updated_at: Instant::now(),
+        });
+    }
+}
+
+pub(crate) fn clear_arty_smooth_snapshot() {
+    let Some(lock) = LIVE_ARTY_SMOOTH.get() else {
+        return;
+    };
+    if lock.read().ok().is_some_and(|g| g.is_none()) {
+        return;
+    }
+    if let Ok(mut guard) = lock.write() {
+        *guard = None;
+    }
+}
+
+#[must_use]
+fn live_arty_smooth_snapshot(vehicle_id: u32) -> Option<SmoothedArtySolution> {
+    let lock = LIVE_ARTY_SMOOTH.get()?;
+    let guard = lock.read().ok()?;
+    let snap = (*guard)?;
+    if snap.vehicle_id == vehicle_id && snap.updated_at.elapsed().as_secs_f32() < 0.25 {
+        Some(snap.smoothed)
+    } else {
+        None
+    }
+}
+
+/// Frame-rate-independent 60+ FPS smoother & local convergence predictor for artillery CEP/azimuth/bloom.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArtySolutionSmoother {
+    initialized: bool,
+    vehicle_id: u32,
+    last_srv_lat: f32,
+    last_srv_long: f32,
+    last_srv_yaw: f32,
+    last_srv_bloom: f32,
+    last_target: [f64; 3],
+    pred_bloom: f32,
+    since_srv_update_s: f32,
+    disp_lat_m: f32,
+    disp_long_m: f32,
+    disp_yaw_rad: f32,
+    disp_bloom: f32,
+}
+
+impl ArtySolutionSmoother {
+    pub(crate) fn reset(&mut self) {
+        self.initialized = false;
+    }
+
+    #[must_use]
+    pub(crate) fn step(
+        &mut self,
+        sol: Option<&IndirectSolutionMsg>,
+        aim_target: [f64; 3],
+        dt: f32,
+        settle_time_s: f32,
+        stationary_aligned: bool,
+    ) -> Option<SmoothedArtySolution> {
+        let Some(sol) = sol else {
+            self.initialized = false;
+            return None;
+        };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let srv_bloom = if sol.aim_bloom.is_finite() {
+            sol.aim_bloom.clamp(1.0, ARTY_MAX_AIM_BLOOM)
+        } else {
+            1.0
+        };
+        let (srv_lat, srv_long) = arty_cep_radii_m(sol.disp_lat_m, sol.disp_long_m);
+        let srv_yaw = wrap_angle_pi(sol.target_yaw_rad);
+
+        if !self.initialized || self.vehicle_id != sol.vehicle_id {
+            self.initialized = true;
+            self.vehicle_id = sol.vehicle_id;
+            self.last_srv_lat = srv_lat;
+            self.last_srv_long = srv_long;
+            self.last_srv_yaw = srv_yaw;
+            self.last_srv_bloom = srv_bloom;
+            self.last_target = aim_target;
+            self.pred_bloom = srv_bloom;
+            self.since_srv_update_s = 0.0;
+            self.disp_lat_m = srv_lat;
+            self.disp_long_m = srv_long;
+            self.disp_yaw_rad = srv_yaw;
+            self.disp_bloom = srv_bloom;
+            return Some(SmoothedArtySolution {
+                disp_lat_m: self.disp_lat_m,
+                disp_long_m: self.disp_long_m,
+                target_yaw_rad: self.disp_yaw_rad,
+                aim_bloom: self.disp_bloom,
+            });
+        }
+
+        let srv_changed = (srv_bloom - self.last_srv_bloom).abs() > 1e-4
+            || (srv_lat - self.last_srv_lat).abs() > 1e-4
+            || (srv_long - self.last_srv_long).abs() > 1e-4
+            || wrap_angle_pi(srv_yaw - self.last_srv_yaw).abs() > 1e-4;
+        let target_moved_sq = (aim_target[0] - self.last_target[0]).powi(2)
+            + (aim_target[1] - self.last_target[1]).powi(2)
+            + (aim_target[2] - self.last_target[2]).powi(2);
+        let target_stationary = target_moved_sq <= 0.04;
+        self.last_target = aim_target;
+
+        if srv_changed {
+            self.last_srv_lat = srv_lat;
+            self.last_srv_long = srv_long;
+            self.last_srv_yaw = srv_yaw;
+            self.last_srv_bloom = srv_bloom;
+            self.since_srv_update_s = 0.0;
+            self.pred_bloom = srv_bloom;
+        } else {
+            self.since_srv_update_s = (self.since_srv_update_s + dt).min(10.0);
+            if target_stationary
+                && stationary_aligned
+                && self.pred_bloom > 1.0
+                && self.since_srv_update_s <= ARTY_BLOOM_PREDICT_MAX_WINDOW_S
+            {
+                let settle_s = if settle_time_s.is_finite() {
+                    settle_time_s.clamp(0.5, 12.0)
+                } else {
+                    2.5
+                };
+                // Conservative 85% of server decay rate avoids overshooting ahead of the next 10 Hz push.
+                let pred_decay = 0.85 * ((ARTY_MAX_AIM_BLOOM - 1.0) / settle_s) * dt;
+                self.pred_bloom = (self.pred_bloom - pred_decay).max(1.0);
+            }
+        }
+
+        let bloom_ratio = if srv_bloom > 1.0 {
+            (self.pred_bloom / srv_bloom).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (target_lat, target_long) =
+            arty_cep_radii_m(srv_lat * bloom_ratio, srv_long * bloom_ratio);
+
+        let alpha = 1.0 - (-ARTY_SMOOTH_RATE * dt).exp();
+        self.disp_lat_m += (target_lat - self.disp_lat_m) * alpha;
+        self.disp_long_m += (target_long - self.disp_long_m) * alpha;
+        let yaw_delta = wrap_angle_pi(srv_yaw - self.disp_yaw_rad);
+        self.disp_yaw_rad = wrap_angle_pi(self.disp_yaw_rad + yaw_delta * alpha);
+        self.disp_bloom += (self.pred_bloom - self.disp_bloom) * alpha;
+
+        Some(SmoothedArtySolution {
+            disp_lat_m: self.disp_lat_m,
+            disp_long_m: self.disp_long_m,
+            target_yaw_rad: self.disp_yaw_rad,
+            aim_bloom: self.disp_bloom,
+        })
+    }
+}
+
 fn try_reserve_map_label(
     placed: &mut Vec<UiRect>,
     safe_map: UiRect,
@@ -1953,12 +2182,30 @@ fn draw_artillery_tactical_map(
     }
 
     // 4. Ballistic trajectory arc + CEP dispersion ellipse + target reticle.
+    let display_sol: Option<SmoothedArtySolution> = sol_ref.map(|sol| {
+        if let Some(smoothed) = live_arty_smooth_snapshot(sol.vehicle_id) {
+            smoothed
+        } else {
+            let (disp_lat_m, disp_long_m) = arty_cep_radii_m(sol.disp_lat_m, sol.disp_long_m);
+            SmoothedArtySolution {
+                disp_lat_m,
+                disp_long_m,
+                target_yaw_rad: wrap_angle_pi(sol.target_yaw_rad),
+                aim_bloom: if sol.aim_bloom.is_finite() {
+                    sol.aim_bloom
+                } else {
+                    1.0
+                },
+            }
+        }
+    });
     let feasible = sol_ref.is_none_or(|sol| sol.feasible);
     let ret_col = if feasible {
         theme.accent
     } else {
         TAC_DANGER_BORDER
     };
+    let dark_backing = [0.02, 0.03, 0.02, 0.62];
     let aim_target = t.arty_target_a.unwrap_or(t.arty_target_world);
     let apex_opt = sol_ref.map(|sol| f64::from(sol.apex_y));
     let arc_pts = sample_ballistic_arc(caps.own_pos, aim_target, apex_opt, t.arty_arc == 1, 28);
@@ -1966,56 +2213,78 @@ fn draw_artillery_tactical_map(
         project_world_pt(caps.own_pos, clip_from_rel, cam_sec, w, h),
         project_world_pt(aim_target, clip_from_rel, cam_sec, w, h),
     ) {
-        draw_dashed_line(b, gx, gy, tx, ty, 8.0, 6.0, 1.4, [theme.border[0], theme.border[1], theme.border[2], 0.44]);
+        draw_dashed_line(
+            b,
+            gx,
+            gy,
+            tx,
+            ty,
+            9.0 * s,
+            6.0 * s,
+            3.6 * s,
+            [0.02, 0.03, 0.02, 0.44],
+        );
+        draw_dashed_line(
+            b,
+            gx,
+            gy,
+            tx,
+            ty,
+            9.0 * s,
+            6.0 * s,
+            2.2 * s,
+            [theme.border[0], theme.border[1], theme.border[2], 0.68],
+        );
     }
-    for seg in arc_pts.windows(2) {
-        if let (Some((x0, y0)), Some((x1, y1))) = (
-            project_world_pt(seg[0], clip_from_rel, cam_sec, w, h),
-            project_world_pt(seg[1], clip_from_rel, cam_sec, w, h),
-        ) {
-            b.line(x0, y0, x1, y1, 2.2, [ret_col[0], ret_col[1], ret_col[2], 0.88]);
+    let arc_screen: Vec<Option<(f32, f32)>> = arc_pts
+        .iter()
+        .map(|&pt| project_world_pt(pt, clip_from_rel, cam_sec, w, h))
+        .collect();
+    for seg in arc_screen.windows(2) {
+        if let (Some((x0, y0)), Some((x1, y1))) = (seg[0], seg[1]) {
+            b.line(x0, y0, x1, y1, 4.4 * s, [0.02, 0.03, 0.02, 0.56]);
+        }
+    }
+    for seg in arc_screen.windows(2) {
+        if let (Some((x0, y0)), Some((x1, y1))) = (seg[0], seg[1]) {
+            b.line(x0, y0, x1, y1, 2.8 * s, [ret_col[0], ret_col[1], ret_col[2], 0.92]);
         }
     }
 
-    let (disp_lat, disp_long, yaw_rad, obstacle) = if let Some(sol) = sol_ref {
-        let bloom_mult = 1.0 + sol.aim_bloom.clamp(0.0, 2.5);
+    let (disp_lat, disp_long, yaw_rad, obstacle) = if let Some(dsol) = display_sol {
         (
-            f64::from((sol.disp_lat_m * bloom_mult).clamp(3.0, 95.0)),
-            f64::from((sol.disp_long_m * bloom_mult).clamp(4.0, 140.0)),
-            f64::from(sol.target_yaw_rad),
-            sol.obstacle_hit,
+            f64::from(dsol.disp_lat_m),
+            f64::from(dsol.disp_long_m),
+            f64::from(dsol.target_yaw_rad),
+            sol_ref.and_then(|sol| sol.obstacle_hit),
         )
     } else {
         (10.0, 16.0, 0.0, None)
     };
     let cyaw = yaw_rad.cos();
     let syaw = yaw_rad.sin();
+    let mut cep_ring: Vec<Option<(f32, f32)>> = Vec::with_capacity(ARTY_CEP_SEGMENTS + 1);
+    for i in 0..=ARTY_CEP_SEGMENTS {
+        let a = (i as f64 / ARTY_CEP_SEGMENTS as f64) * std::f64::consts::TAU;
+        let lx = a.cos() * disp_lat;
+        let lz = a.sin() * disp_long;
+        let p = [
+            aim_target[0] + lx * cyaw - lz * syaw,
+            aim_target[1] + 0.4,
+            aim_target[2] + lx * syaw + lz * cyaw,
+        ];
+        cep_ring.push(project_world_pt(p, clip_from_rel, cam_sec, w, h));
+    }
     let mut projected_any_cep = false;
-    for i in 0..40usize {
-        let a0 = (i as f64 / 40.0) * std::f64::consts::TAU;
-        let a1 = ((i + 1) as f64 / 40.0) * std::f64::consts::TAU;
-        let lx0 = a0.cos() * disp_lat;
-        let lz0 = a0.sin() * disp_long;
-        let lx1 = a1.cos() * disp_lat;
-        let lz1 = a1.sin() * disp_long;
-        let p0 = [
-            aim_target[0] + lx0 * cyaw - lz0 * syaw,
-            aim_target[1] + 0.4,
-            aim_target[2] + lx0 * syaw + lz0 * cyaw,
-        ];
-        let p1 = [
-            aim_target[0] + lx1 * cyaw - lz1 * syaw,
-            aim_target[1] + 0.4,
-            aim_target[2] + lx1 * syaw + lz1 * cyaw,
-        ];
-        if let (Some((x0, y0)), Some((x1, y1))) = (
-            project_world_pt(p0, clip_from_rel, cam_sec, w, h),
-            project_world_pt(p1, clip_from_rel, cam_sec, w, h),
-        ) {
+    for seg in cep_ring.windows(2) {
+        if let (Some((x0, y0)), Some((x1, y1))) = (seg[0], seg[1]) {
             projected_any_cep = true;
-            if i % 2 == 0 {
-                b.line(x0, y0, x1, y1, 2.0, [ret_col[0], ret_col[1], ret_col[2], 0.90]);
-            }
+            b.line(x0, y0, x1, y1, 4.6 * s, dark_backing);
+        }
+    }
+    for seg in cep_ring.windows(2) {
+        if let (Some((x0, y0)), Some((x1, y1))) = (seg[0], seg[1]) {
+            b.line(x0, y0, x1, y1, 3.0 * s, [ret_col[0], ret_col[1], ret_col[2], 0.94]);
         }
     }
     let map_cx = m.safe_map_rect.x + m.safe_map_rect.w * 0.5;
@@ -2023,12 +2292,16 @@ fn draw_artillery_tactical_map(
     let (rx, ry) =
         project_world_pt(aim_target, clip_from_rel, cam_sec, w, h).unwrap_or((map_cx, map_cy));
     if !projected_any_cep && m.safe_map_rect.contains(Vec2::new(rx, ry)) {
-        b.arc(rx, ry, 26.0, 0.0, 360.0, 32, 2.0, ret_col);
+        b.arc(rx, ry, 26.0 * s, 0.0, 360.0, 64, 4.6 * s, dark_backing);
+        b.arc(rx, ry, 26.0 * s, 0.0, 360.0, 64, 3.0 * s, ret_col);
     }
     if m.safe_map_rect.contains(Vec2::new(rx, ry)) {
-        draw_corner_bracket(b, rx, ry, 12.0, 5.0, 2.1, ret_col);
-        b.line(rx - 6.5, ry, rx + 6.5, ry, 1.6, ret_col);
-        b.line(rx, ry - 6.5, rx, ry + 6.5, 1.6, ret_col);
+        draw_corner_bracket(b, rx, ry, 12.0 * s, 5.0 * s, 3.6 * s, dark_backing);
+        b.line(rx - 6.5 * s, ry, rx + 6.5 * s, ry, 3.2 * s, dark_backing);
+        b.line(rx, ry - 6.5 * s, rx, ry + 6.5 * s, 3.2 * s, dark_backing);
+        draw_corner_bracket(b, rx, ry, 12.0 * s, 5.0 * s, 2.2 * s, ret_col);
+        b.line(rx - 6.5 * s, ry, rx + 6.5 * s, ry, 1.8 * s, ret_col);
+        b.line(rx, ry - 6.5 * s, rx, ry + 6.5 * s, 1.8 * s, ret_col);
     }
 
     // 5. Platform-specific pattern overlays (Grad Area, Grad Line A-B, HIMARS numbered pins).
@@ -2040,16 +2313,21 @@ fn draw_artillery_tactical_map(
     if caps.mlrs_mode == MlrsFireMode::AreaCreepingSalvo {
         if t.arty_fire_mode == 2 {
             let r = f64::from(t.arty_zone_radius_m.max(25.0));
-            for i in 0..36usize {
-                let a0 = (i as f64 / 36.0) * std::f64::consts::TAU;
-                let a1 = ((i + 1) as f64 / 36.0) * std::f64::consts::TAU;
-                let p0 = [aim_target[0] + a0.cos() * r, aim_target[1] + 0.5, aim_target[2] + a0.sin() * r];
-                let p1 = [aim_target[0] + a1.cos() * r, aim_target[1] + 0.5, aim_target[2] + a1.sin() * r];
-                if let (Some((x0, y0)), Some((x1, y1))) = (
-                    project_world_pt(p0, clip_from_rel, cam_sec, w, h),
-                    project_world_pt(p1, clip_from_rel, cam_sec, w, h),
-                ) {
-                    b.line(x0, y0, x1, y1, 1.8, [0.95, 0.78, 0.28, 0.74]);
+            const ZONE_SEGMENTS: usize = 64;
+            let mut zone_ring: Vec<Option<(f32, f32)>> = Vec::with_capacity(ZONE_SEGMENTS + 1);
+            for i in 0..=ZONE_SEGMENTS {
+                let a = (i as f64 / ZONE_SEGMENTS as f64) * std::f64::consts::TAU;
+                let p = [aim_target[0] + a.cos() * r, aim_target[1] + 0.5, aim_target[2] + a.sin() * r];
+                zone_ring.push(project_world_pt(p, clip_from_rel, cam_sec, w, h));
+            }
+            for seg in zone_ring.windows(2) {
+                if let (Some((x0, y0)), Some((x1, y1))) = (seg[0], seg[1]) {
+                    b.line(x0, y0, x1, y1, 3.6 * s, [0.02, 0.03, 0.02, 0.52]);
+                }
+            }
+            for seg in zone_ring.windows(2) {
+                if let (Some((x0, y0)), Some((x1, y1))) = (seg[0], seg[1]) {
+                    b.line(x0, y0, x1, y1, 2.2 * s, [0.95, 0.78, 0.28, 0.82]);
                 }
             }
         } else if t.arty_fire_mode == 3
@@ -2060,7 +2338,8 @@ fn draw_artillery_tactical_map(
                 project_world_pt(pa, clip_from_rel, cam_sec, w, h),
                 project_world_pt(pb, clip_from_rel, cam_sec, w, h),
             ) {
-                draw_dashed_line(b, ax, ay, bx, by, 10.0, 6.0, 2.4, TAC_AMBER_BORDER);
+                draw_dashed_line(b, ax, ay, bx, by, 10.0 * s, 6.0 * s, 4.0 * s, [0.02, 0.03, 0.02, 0.52]);
+                draw_dashed_line(b, ax, ay, bx, by, 10.0 * s, 6.0 * s, 2.6 * s, TAC_AMBER_BORDER);
                 for (px, py, ch) in [(ax, ay, "А"), (bx, by, "Б")] {
                     let br = UiRect::new(px - 11.0, py - 24.0, 22.0, 17.0);
                     if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, br) {
@@ -2075,7 +2354,8 @@ fn draw_artillery_tactical_map(
             if let Some((px, py)) = project_world_pt(*pt, clip_from_rel, cam_sec, w, h)
                 && m.safe_map_rect.contains(Vec2::new(px, py))
             {
-                draw_corner_bracket(b, px, py, 9.5, 4.0, 1.8, TAC_AMBER_BORDER);
+                draw_corner_bracket(b, px, py, 9.5 * s, 4.0 * s, 3.4 * s, dark_backing);
+                draw_corner_bracket(b, px, py, 9.5 * s, 4.0 * s, 2.0 * s, TAC_AMBER_BORDER);
                 let tag = format!("#{}", i + 1);
                 let br = UiRect::new(px - 14.0, py - 24.0, 28.0, 17.0);
                 if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, br) {
@@ -2091,8 +2371,11 @@ fn draw_artillery_tactical_map(
         let (ox_px, oy_px) =
             project_world_pt(obs, clip_from_rel, cam_sec, w, h).unwrap_or((rx, ry - 36.0));
         if m.safe_map_rect.contains(Vec2::new(ox_px, oy_px)) {
-            b.line(ox_px - 9.0, oy_px - 9.0, ox_px + 9.0, oy_px + 9.0, 2.2, TAC_DANGER_BORDER);
-            b.line(ox_px + 9.0, oy_px - 9.0, ox_px - 9.0, oy_px + 9.0, 2.2, TAC_DANGER_BORDER);
+            let d = 9.0 * s;
+            b.line(ox_px - d, oy_px - d, ox_px + d, oy_px + d, 4.0 * s, dark_backing);
+            b.line(ox_px + d, oy_px - d, ox_px - d, oy_px + d, 4.0 * s, dark_backing);
+            b.line(ox_px - d, oy_px - d, ox_px + d, oy_px + d, 2.4 * s, TAC_DANGER_BORDER);
+            b.line(ox_px + d, oy_px - d, ox_px - d, oy_px + d, 2.4 * s, TAC_DANGER_BORDER);
             let lbl = "РЕЛЬЕФ!";
             let ls = 1.1 * s;
             let lw = legible_text_width(lbl, ls);
@@ -2299,9 +2582,9 @@ fn draw_artillery_tactical_map(
     // Ballistic numbers (always drawn — warnings NEVER overwrite them!).
     let row_fs = if m.compact { 1.0 } else { (1.10 * s).max(1.0) };
     let row_step = if m.compact { 13.0 } else { (19.0 * s).round() };
-    let az_val = sol_ref.map_or_else(
+    let az_val = display_sol.map_or_else(
         || "—".to_owned(),
-        |sol| format!("{:05.1}°", sol.target_yaw_rad.to_degrees().rem_euclid(360.0)),
+        |dsol| format!("{:05.1}°", dsol.target_yaw_rad.to_degrees().rem_euclid(360.0)),
     );
     let el_val = sol_ref.map_or_else(
         || "—".to_owned(),
@@ -2315,9 +2598,9 @@ fn draw_artillery_tactical_map(
         || "—".to_owned(),
         |sol| format!("{:.0}М", sol.apex_y),
     );
-    let cep_val = sol_ref.map_or_else(
+    let cep_val = display_sol.map_or_else(
         || "—".to_owned(),
-        |sol| format!("{:.0}×{:.0}М", sol.disp_long_m, sol.disp_lat_m),
+        |dsol| format!("{:.0}×{:.0}М", dsol.disp_long_m, dsol.disp_lat_m),
     );
     for (lbl, val) in [
         ("АЗМ", az_val.as_str()),
@@ -2339,8 +2622,8 @@ fn draw_artillery_tactical_map(
     // Convergence progress bar (`СВЕДЕНИЕ`).
     if cy + 7.0 * row_fs <= content_max_y {
         let conv_lbl = if m.compact { "СВЕД." } else { "СВЕДЕНИЕ" };
-        let (conv_frac, conv_txt) = if let Some(sol) = sol_ref {
-            let f = (1.0 - sol.aim_bloom.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let (conv_frac, conv_txt) = if let Some(dsol) = display_sol {
+            let f = arty_convergence_frac(dsol.aim_bloom);
             (f, format!("{:.0}%", f * 100.0))
         } else {
             (0.0, "—".to_owned())
@@ -4715,6 +4998,166 @@ mod tests {
                 && v.pos_px[1].is_finite()
                 && (0.0..=1280.0).contains(&v.pos_px[0])
                 && (0.0..=720.0).contains(&v.pos_px[1])));
+        }
+    }
+
+    #[test]
+    fn artillery_convergence_formula_maps_bloom_range_accurately() {
+        assert!((arty_convergence_frac(4.5) - 0.0).abs() < 1e-6);
+        assert!((arty_convergence_frac(2.75) - 0.5).abs() < 1e-6);
+        assert!((arty_convergence_frac(1.0) - 1.0).abs() < 1e-6);
+        assert!((arty_convergence_frac(6.0) - 0.0).abs() < 1e-6);
+        assert!((arty_convergence_frac(0.5) - 1.0).abs() < 1e-6);
+        assert!((arty_convergence_frac(f32::NAN) - 0.0).abs() < 1e-6);
+
+        let base = sample_qa_artillery_preview().solution.expect("qa solution");
+        for (bloom, expected_pct) in [(4.5_f32, "0%"), (2.75_f32, "50%"), (1.0_f32, "100%")] {
+            let mut sol = base.clone();
+            sol.aim_bloom = bloom;
+            let st = ExtractedTacticalHud {
+                arty_open: true,
+                arty_altitude_m: 80.0,
+                arty_solution: Some(sol),
+                ..Default::default()
+            };
+            let mut b = HudBatch::new();
+            draw_tactical_hud_2d(&mut b, &st, 1280.0, 720.0, None, [0; 3]);
+            assert!(
+                has_hud_label(&b.verts, expected_pct),
+                "aim_bloom={bloom} must render `{expected_pct}` convergence"
+            );
+        }
+    }
+
+    #[test]
+    fn artillery_cep_does_not_double_multiply_aim_bloom() {
+        assert_eq!(arty_cep_radii_m(12.0, 24.0), (12.0, 24.0));
+
+        // Linear top-down projection: world (x, _, z) -> ndc (0.01*x, 0.01*z), w = 1.0.
+        let clip_from_rel = Mat4::from_cols(
+            glam::Vec4::new(0.01, 0.0, 0.0, 0.0),
+            glam::Vec4::ZERO,
+            glam::Vec4::new(0.0, 0.01, 0.0, 0.0),
+            glam::Vec4::W,
+        );
+        let make_span = |disp_lat_m: f32, disp_long_m: f32, aim_bloom: f32| -> (f32, f32) {
+            let mut sol = sample_qa_artillery_preview().solution.expect("qa solution");
+            sol.vehicle_id = 77;
+            sol.feasible = true;
+            sol.target_yaw_rad = 0.0;
+            sol.disp_lat_m = disp_lat_m;
+            sol.disp_long_m = disp_long_m;
+            sol.aim_bloom = aim_bloom;
+            let mut st = ExtractedTacticalHud {
+                arty_open: true,
+                arty_altitude_m: 80.0,
+                arty_target_world: [0.0, 0.0, 0.0],
+                arty_target_a: Some([0.0, 0.0, 0.0]),
+                arty_solution: Some(sol),
+                ..Default::default()
+            };
+            st.arty_caps.own_pos = [0.0, 0.0, -50.0];
+            let mut b = HudBatch::new();
+            draw_tactical_hud_2d(&mut b, &st, 1280.0, 720.0, Some(clip_from_rel), [0; 3]);
+            let accent = arty_c2_theme(false).accent;
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for v in &b.verts {
+                // Match the CEP ellipse foreground stroke alpha (0.94).
+                if v.mode == 0.0
+                    && (v.color[0] - accent[0]).abs() < 1e-3
+                    && (v.color[1] - accent[1]).abs() < 1e-3
+                    && (v.color[2] - accent[2]).abs() < 1e-3
+                    && (v.color[3] - 0.94).abs() < 1e-3
+                {
+                    min_x = min_x.min(v.pos_px[0]);
+                    max_x = max_x.max(v.pos_px[0]);
+                    min_y = min_y.min(v.pos_px[1]);
+                    max_y = max_y.max(v.pos_px[1]);
+                }
+            }
+            assert!(min_x.is_finite() && max_x > min_x, "CEP ellipse emitted no stroke verts");
+            (max_x - min_x, max_y - min_y)
+        };
+
+        let (w_bloom_1, h_bloom_1) = make_span(10.0, 20.0, 1.0);
+        let (w_bloom_45, h_bloom_45) = make_span(10.0, 20.0, 4.5);
+        assert!(
+            (w_bloom_1 - w_bloom_45).abs() < 0.05 && (h_bloom_1 - h_bloom_45).abs() < 0.05,
+            "CEP ellipse must NOT re-multiply by aim_bloom: bloom=1 -> ({w_bloom_1:.2}, {h_bloom_1:.2}) vs bloom=4.5 -> ({w_bloom_45:.2}, {h_bloom_45:.2})"
+        );
+        // Expected width for disp_lat=10m: 2 * 10 * 0.005 * 1280 = 128 px (+ ~3px stroke width).
+        assert!(
+            (w_bloom_1 - 131.0).abs() < 6.0 && (h_bloom_1 - 147.0).abs() < 6.0,
+            "unexpected CEP pixel span ({w_bloom_1:.2}, {h_bloom_1:.2})"
+        );
+    }
+
+    #[test]
+    fn artillery_solution_smoother_is_dt_independent_wraps_yaw_and_predicts_without_overshoot() {
+        let mut sol = sample_qa_artillery_preview().solution.expect("qa solution");
+        sol.vehicle_id = 42;
+        sol.disp_lat_m = 10.0;
+        sol.disp_long_m = 20.0;
+        sol.target_yaw_rad = 3.05;
+        sol.aim_bloom = 1.0;
+
+        // 1. dt-independence + shortest-arc yaw wrap across ±PI.
+        let mut single = ArtySolutionSmoother::default();
+        let mut multi = ArtySolutionSmoother::default();
+        let _ = single.step(Some(&sol), [0.0, 64.0, 0.0], 0.016, 2.0, true);
+        let _ = multi.step(Some(&sol), [0.0, 64.0, 0.0], 0.016, 2.0, true);
+
+        sol.disp_lat_m = 30.0;
+        sol.disp_long_m = 50.0;
+        sol.target_yaw_rad = -3.05;
+        let out_single = single
+            .step(Some(&sol), [0.0, 64.0, 0.0], 0.1, 2.0, true)
+            .expect("smoothed");
+        let mut out_multi = out_single;
+        for _ in 0..6 {
+            out_multi = multi
+                .step(Some(&sol), [0.0, 64.0, 0.0], 0.1 / 6.0, 2.0, true)
+                .expect("smoothed");
+        }
+        assert!((out_single.disp_lat_m - out_multi.disp_lat_m).abs() < 1e-3);
+        assert!((out_single.disp_long_m - out_multi.disp_long_m).abs() < 1e-3);
+        assert!(wrap_angle_pi(out_single.target_yaw_rad - out_multi.target_yaw_rad).abs() < 1e-3);
+        assert!(
+            out_single.target_yaw_rad.abs() > 3.0,
+            "yaw must wrap across ±PI, got {}",
+            out_single.target_yaw_rad
+        );
+
+        // 2. Local convergence prediction gently shrinks bloom toward 1.0 without overshooting below 1.0.
+        let mut conv = ArtySolutionSmoother::default();
+        sol.aim_bloom = 3.0;
+        sol.disp_lat_m = 30.0;
+        sol.disp_long_m = 60.0;
+        let first = conv
+            .step(Some(&sol), [10.0, 64.0, -20.0], 1.0 / 60.0, 2.0, true)
+            .expect("first");
+        assert!((first.aim_bloom - 3.0).abs() < 1e-5);
+        let mut prev = first.aim_bloom;
+        for _ in 0..10 {
+            let cur = conv
+                .step(Some(&sol), [10.0, 64.0, -20.0], 1.0 / 60.0, 2.0, true)
+                .expect("step");
+            assert!(cur.aim_bloom <= prev + 1e-5 && cur.aim_bloom >= 1.0);
+            prev = cur.aim_bloom;
+        }
+        assert!(prev < 3.0, "stationary aligned aim_bloom must smoothly converge locally");
+
+        // Even near 1.0, local convergence prediction never overshoots below 1.0.
+        sol.aim_bloom = 1.05;
+        let _ = conv.step(Some(&sol), [10.0, 64.0, -20.0], 1.0 / 60.0, 2.0, true);
+        for _ in 0..30 {
+            let cur = conv
+                .step(Some(&sol), [10.0, 64.0, -20.0], 1.0 / 60.0, 2.0, true)
+                .expect("clamp");
+            assert!(cur.aim_bloom >= 1.0 - 1e-5);
         }
     }
 }

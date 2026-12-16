@@ -43,7 +43,7 @@ use sector0_data::vehicle::VehicleSpec;
 use sector0_protocol::messages::{
     FLAG_FIRE_ACTIVE, FLAG_KNOCKED_OUT, GEAR_FLAG_BACKPACK_OPEN, SHELL_STYLE_AUTOCANNON_BULLET,
     SHELL_STYLE_HE_BLAST, SHELL_STYLE_HEAT, SHELL_STYLE_KINETIC_AP, UAV_FLAG_FIBER_OPTIC,
-    UAV_FLAG_PAYLOAD_ATTACHED, UavLauncherStateMsg,
+    UAV_FLAG_PAYLOAD_ATTACHED, UavFlightPhase, UavLauncherStateMsg,
 };
 
 use crate::geo_mesh::{
@@ -57,7 +57,7 @@ use crate::geo_mesh::{
 };
 use crate::protocol_bridge::{
     ClientProjectileRecord, ClientVehicleHitDecal, ClientVehicleRecord, DetachedTurretRecord,
-    Sector0ClientWorldState, shortest_angle_diff,
+    SampledVehiclePose, Sector0ClientWorldState, shortest_angle_diff,
 };
 use crate::render::config::Sector0RenderConfig;
 use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
@@ -398,6 +398,24 @@ struct ExtractedProjectileEntry {
     sky_light_240: f32,
 }
 
+/// Matches workbench (`tray.rs`) `0.38x` scale for Mavic drop munitions (`16.0 / 0.38 ≈ 42.105` upm).
+pub(crate) const UAV_DROP_MUNITION_UPM: f32 = 16.0 / 0.38;
+
+/// Server grounded-quad rest height above surface (`uav_plugin.rs`: `ground_y + 0.08 m`).
+const UAV_GROUNDED_BASE_OFFSET_M: f32 = 0.08;
+/// Small positive pad so grounded under-belly ordnance rests on top of asphalt without z-fighting.
+const UAV_GROUNDED_CLEARANCE_M: f32 = 0.002;
+/// `fiber_spool_module` lowest vertex at `spool_mount` (`(-0.45 - 1.27) / 16 = -0.1075 m`).
+const FPV_FIBER_SPOOL_LOCAL_MIN_Y_M: f32 = -0.1075;
+
+/// Local attachment pose (drone-local meters) and grounded render lift for a carried UAV payload.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UavPayloadMount {
+    pub local_offset: Vec3,
+    pub local_rot: Quat,
+    pub grounded_lift_m: f32,
+}
+
 #[inline]
 #[must_use]
 pub(crate) fn projectile_upm_for_spec(spec_id: &str) -> Option<f32> {
@@ -410,6 +428,8 @@ pub(crate) fn projectile_upm_for_spec(spec_id: &str) -> Option<f32> {
         "ordnance:casing_152_brass" => Some(35.6),
         "ordnance:casing_120_stub" => Some(58.2),
         "ordnance:casing_127_brass" => Some(100.0),
+        "ordnance:vog_17_drop" | "ordnance:hedp_drop_mun" => Some(UAV_DROP_MUNITION_UPM),
+        "ordnance:pg7vl_warhead" | "ordnance:og7v_warhead" => Some(16.0),
         _ => None,
     }
 }
@@ -434,7 +454,85 @@ pub(crate) fn resolve_uav_drop_spec_id(ordnance_id: &str) -> &'static str {
 pub(crate) fn should_render_uav_payload(spec_id: &str, payload_id: &str, flags: u16) -> bool {
     !payload_id.is_empty()
         && (flags & UAV_FLAG_PAYLOAD_ATTACHED) != 0
-        && matches!(spec_id, "fpv_quad_10" | "mavic_3t")
+        && (spec_id == "mavic_3t" || spec_id.starts_with("fpv_quad"))
+}
+
+/// Computes exact under-belly offset, orientation, and grounded lift for a carried UAV payload
+/// from `.geo.json` anchor pivots (`drop_mount` / `payload_mount`) and baked ordnance bounds.
+#[must_use]
+pub(crate) fn uav_payload_mount(uav_spec_id: &str, payload_spec_id: &str) -> UavPayloadMount {
+    if uav_spec_id.starts_with("fpv_quad") {
+        // Seat warhead mounting plate flush below `fpv_quad_10` belly straps (`+0.58 u = +0.03625 m`)
+        // at `payload_mount.z = -1.2 u = -0.075 m`; clears frame, arms, rotors, and corner feet.
+        const FPV_BELLY_CEILING_M: f32 = 0.035;
+        let (min_y_u, max_y_u) = match payload_spec_id {
+            "ordnance:og7v_warhead" => (-0.92_f32, 1.38_f32),
+            _ => (-1.32_f32, 1.42_f32),
+        };
+        let local_y = FPV_BELLY_CEILING_M - max_y_u / 16.0;
+        let local_min_y = local_y + min_y_u / 16.0;
+        let grounded_lift_m =
+            (UAV_GROUNDED_CLEARANCE_M - (UAV_GROUNDED_BASE_OFFSET_M + local_min_y)).max(0.0);
+        UavPayloadMount {
+            local_offset: Vec3::new(0.0, local_y, -1.2 / 16.0),
+            local_rot: Quat::IDENTITY,
+            grounded_lift_m,
+        }
+    } else {
+        // Cradle Mavic drop munitions horizontally fore-aft under `drop_mount` (`z = +0.2 u`,
+        // jaw bottom `-0.14 u = -0.00875 m`), rolled 45 deg into X-fins so fins clear the belly,
+        // drop jaws, camera gimbal, and rear landing nubs while keeping minimal grounded lift.
+        const MAVIC_MOUNT_CEILING_M: f32 = -0.010;
+        let (length_u, fin_diag_u) = match payload_spec_id {
+            "ordnance:vog_17_drop" => (
+                8.78_f32,
+                (2.25_f32 + 0.15_f32) * std::f32::consts::FRAC_1_SQRT_2,
+            ),
+            _ => (
+                9.625_f32,
+                (2.55_f32 + 0.16_f32) * std::f32::consts::FRAC_1_SQRT_2,
+            ),
+        };
+        let length_m = length_u / UAV_DROP_MUNITION_UPM;
+        let half_y_m = fin_diag_u / UAV_DROP_MUNITION_UPM;
+        let local_y = MAVIC_MOUNT_CEILING_M - half_y_m;
+        let local_z = 0.2 / 16.0 - length_m * 0.5;
+        let local_min_y = local_y - half_y_m;
+        let grounded_lift_m =
+            (UAV_GROUNDED_CLEARANCE_M - (UAV_GROUNDED_BASE_OFFSET_M + local_min_y)).max(0.0);
+        let local_rot = (Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)
+            * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4))
+        .normalize();
+        UavPayloadMount {
+            local_offset: Vec3::new(0.0, local_y, local_z),
+            local_rot,
+            grounded_lift_m,
+        }
+    }
+}
+
+/// Vertical render lift for a grounded quad + under-belly attachments so no munition or fiber
+/// spool clips into asphalt when parked at the server's `ground_y + 0.08 m` rest height.
+#[inline]
+#[must_use]
+pub(crate) fn uav_grounded_lift_m(
+    uav_spec_id: &str,
+    payload_spec_id: Option<&str>,
+    has_fiber_spool: bool,
+    flight_phase: UavFlightPhase,
+) -> f32 {
+    if flight_phase != UavFlightPhase::GroundedIdle {
+        return 0.0;
+    }
+    let pay_lift =
+        payload_spec_id.map_or(0.0, |spec| uav_payload_mount(uav_spec_id, spec).grounded_lift_m);
+    let spool_lift = if has_fiber_spool {
+        (UAV_GROUNDED_CLEARANCE_M - (UAV_GROUNDED_BASE_OFFSET_M + FPV_FIBER_SPOOL_LOCAL_MIN_Y_M))
+            .max(0.0)
+    } else {
+        0.0
+    };
+    pay_lift.max(spool_lift)
 }
 
 /// Returns true when an FPV drone carries the rear `fiber_spool_module` reel.
@@ -1430,13 +1528,20 @@ fn extract_geo_frame(
             }
             let pose = u.render_pose();
             let (yaw, pitch, roll) = pose.body.to_euler(glam::EulerRot::YXZ);
-            let (block_l, sky_l) = sample_voxel_light(columns, pose.pos.to_array());
+            let has_payload = should_render_uav_payload(&u.spec_id, &u.payload_id, u.flags);
+            let has_spool = should_render_uav_fiber_spool(&u.spec_id, u.flags);
+            let pay_spec = has_payload.then(|| resolve_uav_drop_spec_id(&u.payload_id));
+            let grounded_lift_m =
+                uav_grounded_lift_m(&u.spec_id, pay_spec, has_spool, u.flight_phase);
+            let uav_pos_dvec = pose.pos + glam::DVec3::Y * f64::from(grounded_lift_m);
+            let uav_pos = uav_pos_dvec.to_array();
+            let (block_l, sky_l) = sample_voxel_light(columns, uav_pos);
             extracted.vehicles.push(ExtractedVehicleEntry {
                 record: ClientVehicleRecord {
                     vehicle_id: uav_vid,
                     spec_id: format!("uav:{}", u.spec_id),
-                    pos: pose.pos.to_array(),
-                    prev_pos: pose.pos.to_array(),
+                    pos: uav_pos,
+                    prev_pos: uav_pos,
                     yaw_rad: yaw,
                     prev_yaw_rad: yaw,
                     pitch_rad: pitch,
@@ -1449,36 +1554,44 @@ fn extract_geo_frame(
                 block_light_240: block_l,
                 sky_light_240: sky_l,
             });
-            if should_render_uav_payload(&u.spec_id, &u.payload_id, u.flags) {
-                let hang_local = if u.spec_id == "fpv_quad_10" {
-                    Vec3::new(0.0, -0.09, -0.075)
-                } else {
-                    Vec3::new(0.0, -0.14, 0.01)
-                };
-                let pay_pos = (pose.pos + (pose.body * hang_local).as_dvec3()).to_array();
+            if let Some(pay_spec_id) = pay_spec {
+                let mount = uav_payload_mount(&u.spec_id, pay_spec_id);
+                let pay_pos =
+                    (uav_pos_dvec + (pose.body * mount.local_offset).as_dvec3()).to_array();
+                let pay_rot = (pose.body * mount.local_rot).normalize();
+                let (pay_yaw, pay_pitch, pay_roll) = pay_rot.to_euler(EulerRot::YXZ);
                 extracted.vehicles.push(ExtractedVehicleEntry {
                     record: ClientVehicleRecord {
                         vehicle_id: 0x4800_0000 | (u.uav_id & 0x07FF_FFFF),
-                        spec_id: resolve_uav_drop_spec_id(&u.payload_id).to_owned(),
+                        spec_id: pay_spec_id.to_owned(),
                         pos: pay_pos,
                         prev_pos: pay_pos,
-                        yaw_rad: yaw,
-                        prev_yaw_rad: yaw,
-                        pitch_rad: pitch,
-                        prev_pitch_rad: pitch,
-                        roll_rad: roll,
-                        prev_roll_rad: roll,
+                        yaw_rad: pay_yaw,
+                        prev_yaw_rad: pay_yaw,
+                        pitch_rad: pay_pitch,
+                        prev_pitch_rad: pay_pitch,
+                        roll_rad: pay_roll,
+                        prev_roll_rad: pay_roll,
                         state_interp_t: 1.0,
+                        sampled: SampledVehiclePose {
+                            valid: true,
+                            pos: pay_pos,
+                            hull_rot: pay_rot,
+                            yaw_rad: pay_yaw,
+                            pitch_rad: pay_pitch,
+                            roll_rad: pay_roll,
+                            ..SampledVehiclePose::default()
+                        },
                         ..ClientVehicleRecord::default()
                     },
                     block_light_240: block_l,
                     sky_light_240: sky_l,
                 });
             }
-            if should_render_uav_fiber_spool(&u.spec_id, u.flags) {
+            if has_spool {
                 // Mounted at `spool_mount` pivot `[0, -0.45, 3.6]` u on `fpv_quad_10.geo.json`.
                 let spool_local = Vec3::new(0.0, -0.45 / 16.0, 3.6 / 16.0);
-                let spool_pos = (pose.pos + (pose.body * spool_local).as_dvec3()).to_array();
+                let spool_pos = (uav_pos_dvec + (pose.body * spool_local).as_dvec3()).to_array();
                 extracted.vehicles.push(ExtractedVehicleEntry {
                     record: ClientVehicleRecord {
                         vehicle_id: 0x4C00_0000 | (u.uav_id & 0x03FF_FFFF),
@@ -3685,7 +3798,10 @@ mod tests {
         assert_eq!(heavy_casing_spec(CasingKind::Rifle545), None);
 
         for (stem, upm) in [
-            ("vog_17_drop", 16.0),
+            ("vog_17_drop", UAV_DROP_MUNITION_UPM),
+            ("hedp_drop_mun", UAV_DROP_MUNITION_UPM),
+            ("pg7vl_warhead", 16.0),
+            ("og7v_warhead", 16.0),
             ("fiber_spool_module", 16.0),
             ("casing_152_brass", 35.6),
             ("casing_120_stub", 58.2),
@@ -3697,6 +3813,194 @@ mod tests {
             let baked = bake_geo_model(&model, upm);
             assert!(!baked.vertices.is_empty(), "{stem} must bake non-empty vertices");
             assert!(!baked.indices.is_empty(), "{stem} must bake non-empty indices");
+        }
+    }
+
+    #[test]
+    fn uav_mounted_ordnance_clears_drone_chassis_and_ground_at_real_geo_bounds() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let load_baked = |folder: &str, stem: &str, upm: f32| {
+            let path = root.join(folder).join(stem).join(format!("{stem}.geo.json"));
+            let raw = std::fs::read_to_string(&path).expect("read geo");
+            let model = sector0_data::geo::parse_geo_json(&raw).expect("parse geo");
+            bake_geo_model(&model, upm)
+        };
+        let mesh_aabb = |mesh: &BakedGeoMesh, rot: Quat, off: Vec3| -> (Vec3, Vec3) {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for v in &mesh.vertices {
+                let p = rot * Vec3::from_array(v.pos) + off;
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            (lo, hi)
+        };
+        let bone_aabb = |mesh: &BakedGeoMesh, bone_name: &str| -> (Vec3, Vec3) {
+            let idx = *mesh.bone_by_name.get(bone_name).expect("bone present") as u32;
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for v in mesh.vertices.iter().filter(|v| v.bone_idx == idx) {
+                let p = Vec3::from_array(v.pos);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            (lo, hi)
+        };
+        let aabb_overlaps = |(a_lo, a_hi): (Vec3, Vec3), (b_lo, b_hi): (Vec3, Vec3)| {
+            a_lo.x < b_hi.x
+                && b_lo.x < a_hi.x
+                && a_lo.y < b_hi.y
+                && b_lo.y < a_hi.y
+                && a_lo.z < b_hi.z
+                && b_lo.z < a_hi.z
+        };
+
+        // 1) Mavic 3T + VOG-17 / 40mm HEDP drop munitions at 0.38x workbench scale (42.105 upm).
+        let mavic = load_baked("uav", "mavic_3t", 16.0);
+        let (mavic_lo, _mavic_hi) = mesh_aabb(&mavic, Quat::IDENTITY, Vec3::ZERO);
+        let (_gimbal_lo, gimbal_hi) = bone_aabb(&mavic, "gimbal_pitch");
+        for (stem, spec_id, expected_len) in [
+            ("vog_17_drop", "ordnance:vog_17_drop", 0.19_f32..=0.22_f32),
+            ("hedp_drop_mun", "ordnance:hedp_drop_mun", 0.21_f32..=0.24_f32),
+        ] {
+            let upm = projectile_upm_for_spec(spec_id).expect("drop munition upm");
+            assert!((upm - UAV_DROP_MUNITION_UPM).abs() < 1e-4);
+            let ord = load_baked("ordnance", stem, upm);
+            let (raw_lo, raw_hi) = mesh_aabb(&ord, Quat::IDENTITY, Vec3::ZERO);
+            assert!(
+                expected_len.contains(&(raw_hi.y - raw_lo.y)),
+                "{stem} height {}m outside {expected_len:?}",
+                raw_hi.y - raw_lo.y
+            );
+
+            let mount = uav_payload_mount("mavic_3t", spec_id);
+            let (pay_lo, pay_hi) = mesh_aabb(&ord, mount.local_rot, mount.local_offset);
+            assert!(
+                pay_hi.y < mavic_lo.y,
+                "{stem} top {}m must stay strictly beneath entire mavic_3t mesh bottom {}m",
+                pay_hi.y,
+                mavic_lo.y
+            );
+            assert!(
+                pay_lo.z > gimbal_hi.z,
+                "{stem} front {}m must clear mavic_3t gimbal_pitch {}m",
+                pay_lo.z,
+                gimbal_hi.z
+            );
+            let lift = uav_grounded_lift_m(
+                "mavic_3t",
+                Some(spec_id),
+                false,
+                UavFlightPhase::GroundedIdle,
+            );
+            let grounded_world_bottom = UAV_GROUNDED_BASE_OFFSET_M + lift + pay_lo.y;
+            assert!(
+                grounded_world_bottom >= 0.0,
+                "{stem} grounded world bottom {grounded_world_bottom}m clipped below ground"
+            );
+            assert_eq!(
+                uav_grounded_lift_m(
+                    "mavic_3t",
+                    Some(spec_id),
+                    false,
+                    UavFlightPhase::ManualHoverRecon,
+                ),
+                0.0
+            );
+        }
+
+        // 2) FPV Quad 10 + PG-7VL / OG-7V warheads at 1:1 (16.0 upm).
+        let fpv = load_baked("uav", "fpv_quad_10", 16.0);
+        for (stem, spec_id) in [
+            ("pg7vl_warhead", "ordnance:pg7vl_warhead"),
+            ("og7v_warhead", "ordnance:og7v_warhead"),
+        ] {
+            assert_eq!(projectile_upm_for_spec(spec_id), Some(16.0));
+            let ord = load_baked("ordnance", stem, 16.0);
+            let mount = uav_payload_mount("fpv_quad_10", spec_id);
+            let pay_aabb = mesh_aabb(&ord, mount.local_rot, mount.local_offset);
+            let (pay_lo, pay_hi) = pay_aabb;
+
+            // Zero triangle-AABB overlap with every part of fpv_quad_10 (frame, arms, feet, props).
+            for tri in fpv.indices.chunks_exact(3) {
+                let mut t_lo = Vec3::splat(f32::INFINITY);
+                let mut t_hi = Vec3::splat(f32::NEG_INFINITY);
+                for &vi in tri {
+                    let p = Vec3::from_array(fpv.vertices[vi as usize].pos);
+                    t_lo = t_lo.min(p);
+                    t_hi = t_hi.max(p);
+                }
+                assert!(
+                    !aabb_overlaps(pay_aabb, (t_lo, t_hi)),
+                    "{stem} AABB {pay_aabb:?} overlapped fpv_quad_10 triangle ({t_lo:?}..{t_hi:?})"
+                );
+            }
+            for bone_name in [
+                "fpv_cam",
+                "battery",
+                "vtx_antenna",
+                "rotor_fl",
+                "rotor_fr",
+                "rotor_rl",
+                "rotor_rr",
+            ] {
+                assert!(
+                    !aabb_overlaps(pay_aabb, bone_aabb(&fpv, bone_name)),
+                    "{stem} overlapped fpv_quad_10 bone `{bone_name}`"
+                );
+            }
+            let frame_idx = fpv.bone_by_name["frame"] as u32;
+            for v in fpv.vertices.iter().filter(|v| v.bone_idx == frame_idx) {
+                if v.pos[0].abs() <= 0.25 {
+                    assert!(
+                        v.pos[1] > pay_hi.y,
+                        "{stem} top {}m intruded into fpv_quad_10 belly vertex y={}m",
+                        pay_hi.y,
+                        v.pos[1]
+                    );
+                }
+            }
+            let lift = uav_grounded_lift_m(
+                "fpv_quad_10",
+                Some(spec_id),
+                false,
+                UavFlightPhase::GroundedIdle,
+            );
+            let grounded_world_bottom = UAV_GROUNDED_BASE_OFFSET_M + lift + pay_lo.y;
+            assert!(
+                grounded_world_bottom >= 0.0,
+                "{stem} grounded world bottom {grounded_world_bottom}m clipped below ground"
+            );
+            assert_eq!(
+                uav_grounded_lift_m(
+                    "fpv_quad_10",
+                    Some(spec_id),
+                    false,
+                    UavFlightPhase::ManualFpvFlight,
+                ),
+                0.0
+            );
+        }
+
+        // 3) SampledVehiclePose preserves exact +90 deg horizontal cradle orientation with zero gimbal drift.
+        let mount = uav_payload_mount("mavic_3t", "ordnance:vog_17_drop");
+        for (yaw, pitch, roll) in [(0.0_f32, 0.0_f32, 0.0_f32), (1.3, 0.35, -0.4), (-2.4, -0.25, 0.5)]
+        {
+            let body = Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll).normalize();
+            let pay_rot = (body * mount.local_rot).normalize();
+            let (py, pp, pr) = pay_rot.to_euler(EulerRot::YXZ);
+            let rec = ClientVehicleRecord {
+                sampled: SampledVehiclePose {
+                    valid: true,
+                    hull_rot: pay_rot,
+                    yaw_rad: py,
+                    pitch_rad: pp,
+                    roll_rad: pr,
+                    ..SampledVehiclePose::default()
+                },
+                ..ClientVehicleRecord::default()
+            };
+            assert!(rec.smooth_hull_quat().dot(pay_rot).abs() > 0.9999);
         }
     }
 

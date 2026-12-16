@@ -184,7 +184,10 @@ pub(super) fn animate(
     };
     let dead = super::fall::dead(&world, id);
     let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
-    let device = uav
+    let puma_u = uav
+        .as_deref()
+        .map_or(0.0, UavControlState::puma_launch_progress_01);
+    let resting_device = uav
         .as_deref()
         .and_then(|u| u.held_display)
         .or_else(|| {
@@ -196,6 +199,11 @@ pub(super) fn animate(
                 None
             }
         });
+    let device = if puma_u > 0.0 {
+        Some(crate::tactical::presentation::Device::Puma)
+    } else {
+        resting_device
+    };
     let treatment_ns = crate::protocol_bridge::monotonic_now_ns();
     let treatment = super::medicine::for_entity(&world, id, treatment_ns);
     let balance = super::fall::Stumble::state(&world, id);
@@ -364,6 +372,7 @@ pub(super) fn animate(
     body.local_sprint = inf.sprint_blend_01;
     p.operator
         .advance(device, world.peer_uav_visuals.get(&id), dt);
+    p.operator.sync_puma_launch(puma_u, resting_device);
     p.operator.grenade_pin = inf.grenade_pin_pulled;
     p.operator.grenade_cook = inf.grenade_cooking;
     p.operator.grenade_underhand = inf.grenade_underhand;
@@ -408,6 +417,7 @@ pub(super) fn animate(
         p.ledge = Some(inv * ((right + left) * 0.5 - body.pos).as_vec3());
         p.palm_side = Some(inv * (right - left).as_vec3().normalize_or_zero());
         p.operator.held = None;
+        p.operator.puma_launch = 0.0;
         let kind = match action.kind {
             ParkourActionKind::Climb2B => BODY_ACTION_CLIMB_2B,
             ParkourActionKind::Vault1B => BODY_ACTION_VAULT_1B,
@@ -465,7 +475,8 @@ pub(super) fn animate(
         || inf.punch_swing_s > 0.
         || inf.grenade_pin_pulled
         || inf.grenade_cooking
-        || inf.grenade_throw_anim_s > 0.;
+        || inf.grenade_throw_anim_s > 0.
+        || p.operator.puma_launch > 0.;
     let idle = !swallow_active
         && !impaired
         && !combat_busy
@@ -483,6 +494,7 @@ pub(super) fn animate(
     if p.gear_gesture.is_some() {
         // Temporarily stow any held prop while both hands handle the gear item.
         p.operator.held = None;
+        p.operator.puma_launch = 0.0;
     }
     body.stumble.advance(
         balance,

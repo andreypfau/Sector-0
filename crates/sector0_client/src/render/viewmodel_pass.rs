@@ -1163,8 +1163,9 @@ pub(super) fn extract_viewmodel_state(
         ex.customize_slot = Some(inf.customize_slot);
     }
     let current = active_weapon_state(world, inf);
-    let desired = main
-        .get_resource::<UavControlState>()
+    let uav_state = main.get_resource::<UavControlState>();
+    let puma_u = uav_state.map_or(0.0, UavControlState::puma_launch_progress_01);
+    let resting_desired = uav_state
         .and_then(|u| u.held_display)
         .or_else(|| {
             // Server consumes a 1-count grenade stack as soon as cooking starts (LMB+RMB) or on
@@ -1177,11 +1178,14 @@ pub(super) fn extract_viewmodel_state(
                 None
             }
         });
+    let desired = if puma_u > 0.0 {
+        Some(crate::tactical::presentation::Device::Puma)
+    } else {
+        resting_desired
+    };
     carry.advance(desired, None, frame_dt);
-    if let Some((_, progress)) = main
-        .get_resource::<UavControlState>()
-        .and_then(|u| u.camera_press)
-    {
+    carry.sync_puma_launch(puma_u, resting_desired);
+    if let Some((_, progress)) = uav_state.and_then(|u| u.camera_press) {
         carry.press = progress;
     }
     carry.grenade_pin = inf.grenade_pin_pulled;
@@ -2879,11 +2883,11 @@ fn draw_viewmodel_1p(
     // Each draw entry: (key, model_mat, tint_emissive, flags)
     let mut draw_list: Vec<(String, Mat4, [f32; 4], [f32; 4])> =
         Vec::with_capacity(MAX_VIEWMODEL_DRAWS);
-    let hide_thrown_grenade = extracted
-        .0
-        .display
-        .is_some_and(|(d, _, _, c)| d.is_grenade() && c.grenade_throw > 0.01 && c.grenade_throw < 0.85);
-    if !hide_thrown_grenade {
+    let hide_thrown_prop = extracted.0.display.is_some_and(|(d, _, _, c)| {
+        (d.is_grenade() && c.grenade_throw > 0.01 && c.grenade_throw < 0.85)
+            || (d == crate::tactical::presentation::Device::Puma && c.puma_launch_hides_prop())
+    });
+    if !hide_thrown_prop {
         draw_list.push((
             wkey.clone(),
             weapon_model,

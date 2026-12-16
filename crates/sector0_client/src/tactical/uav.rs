@@ -1255,6 +1255,8 @@ pub struct UavControlState {
     pub live_feed_uav_id: Option<u32>,
     /// Brief static hold (`0.65 s`) after live UAV detonation/crash.
     pub impact_static_s: f32,
+    /// Remaining RQ-20 Puma hand-launch throw animation timer (`0.70 s -> 0.0 s`).
+    pub puma_launch_anim_s: f32,
     pub zoom_index: u8,
     pub target_zoom: f32,
     pub flir_active: bool,
@@ -1317,6 +1319,7 @@ impl Default for UavControlState {
             camera_press: None,
             live_feed_uav_id: None,
             impact_static_s: 0.0,
+            puma_launch_anim_s: 0.0,
             zoom_index: 0,
             target_zoom: 1.0,
             flir_active: false,
@@ -1373,6 +1376,33 @@ impl UavControlState {
     #[must_use]
     pub fn is_live_feed(&self) -> bool {
         self.live_feed_uav_id.is_some() || self.impact_static_s > 0.0
+    }
+
+    /// Starts the `0.70 s` RQ-20 Puma hand-launch animation (RMB or tablet `HandPuma`).
+    pub fn start_puma_launch(&mut self) {
+        self.puma_launch_anim_s = super::presentation::PUMA_LAUNCH_DUR_S;
+    }
+
+    /// Advances the RQ-20 Puma hand-launch countdown by `dt` seconds.
+    pub fn advance_puma_launch(&mut self, dt: f32) {
+        if self.puma_launch_anim_s > 0.0 {
+            self.puma_launch_anim_s = (self.puma_launch_anim_s - dt.clamp(0.0, 0.25)).max(0.0);
+        }
+    }
+
+    #[must_use]
+    pub fn is_puma_launching(&self) -> bool {
+        self.puma_launch_anim_s.is_finite() && self.puma_launch_anim_s > 0.0
+    }
+
+    /// Normalized RQ-20 Puma hand-launch progress (`0.0` when idle, `(0.0..=1.0]` while active).
+    #[must_use]
+    pub fn puma_launch_progress_01(&self) -> f32 {
+        if !self.is_puma_launching() {
+            return 0.0;
+        }
+        (1.0 - self.puma_launch_anim_s / super::presentation::PUMA_LAUNCH_DUR_S)
+            .clamp(0.0001, 1.0)
     }
 
     #[must_use]
@@ -2566,6 +2596,9 @@ fn apply_uav_tablet_action(
                 );
                 if reason.is_none() {
                     send_uav_launch_from_plan(uav, sel, profile, ppos, launcher, conn);
+                    if sel == UavTabletSelection::HandPuma {
+                        uav.start_puma_launch();
+                    }
                     sound_requests.write(PlaySoundRequest {
                         relative_path: "ui/uav_launch_beep.ogg".to_owned(),
                     });
@@ -2668,6 +2701,7 @@ pub(crate) fn poll_uav_controls(
     if uav.impact_static_s > 0.0 {
         uav.impact_static_s = (uav.impact_static_s - dt).max(0.0);
     }
+    uav.advance_puma_launch(dt);
     set_launcher_crosshair_hint(LAUNCHER_HINT_NONE);
     uav.aimed_launcher = None;
     uav.aimed_landed_uav = None;
@@ -2746,8 +2780,8 @@ pub(crate) fn poll_uav_controls(
         .map(|(w, c)| {
             (
                 c.grab_mode != CursorGrabMode::None,
-                w.cursor_position(),
-                Vec2::new(w.width(), w.height()),
+                w.physical_cursor_position(),
+                w.physical_size().as_vec2().max(Vec2::ONE),
             )
         })
         .unwrap_or((false, None, Vec2::new(1280.0, 720.0)));
@@ -2901,6 +2935,7 @@ pub(crate) fn poll_uav_controls(
                     fiber_spool: false,
                 }),
             );
+            uav.start_puma_launch();
             sound_requests.write(PlaySoundRequest {
                 relative_path: "player/melee_punch_air_1.ogg".to_owned(),
             });
@@ -4877,5 +4912,38 @@ mod tests {
         assert!(is_uav_hard_landing(airborne, grounded, Vec3::new(0.0, -2.0, 0.0)));
         assert!(!is_uav_hard_landing(grounded, grounded, Vec3::new(0.0, -2.0, 0.0)));
         assert!(!is_uav_hard_landing(airborne, grounded, Vec3::new(0.0, -0.4, 0.0)));
+    }
+
+    #[test]
+    fn puma_launch_timer_progresses_cleanly_through_release_and_returns_to_idle() {
+        let mut st = UavControlState::default();
+        assert!(!st.is_puma_launching());
+        assert_eq!(st.puma_launch_progress_01(), 0.0);
+
+        st.start_puma_launch();
+        assert!(st.is_puma_launching());
+        assert!(st.puma_launch_progress_01() > 0.0 && st.puma_launch_progress_01() < 0.01);
+
+        let dt = 1.0 / 60.0;
+        let mut prev = 0.0_f32;
+        let mut saw_pre_release = false;
+        let mut saw_post_release = false;
+        for _ in 0..41 {
+            st.advance_puma_launch(dt);
+            let u = st.puma_launch_progress_01();
+            assert!(u > prev && u <= 1.0, "non-monotonic puma_launch u={u} prev={prev}");
+            if u < crate::tactical::presentation::PUMA_LAUNCH_RELEASE_U {
+                saw_pre_release = true;
+            } else {
+                saw_post_release = true;
+            }
+            prev = u;
+        }
+        assert!(saw_pre_release && saw_post_release);
+        // After full 0.70 s (42 * 1/60 = 0.70 s), timer finishes cleanly back to idle 0.0.
+        st.advance_puma_launch(dt);
+        st.advance_puma_launch(dt);
+        assert!(!st.is_puma_launching());
+        assert_eq!(st.puma_launch_progress_01(), 0.0);
     }
 }
