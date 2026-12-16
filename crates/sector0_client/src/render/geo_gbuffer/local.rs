@@ -355,11 +355,22 @@ pub(super) fn animate(
         dt,
         super::medicine::crouch_rate(treatment),
     );
-    approach(&mut p.pitch, -frame.pitch.to_radians(), dt, 30.);
+    let target_pitch = -frame.pitch.to_radians();
+    if first_person {
+        p.pitch = target_pitch;
+    } else {
+        approach(&mut p.pitch, target_pitch, dt, 30.);
+    }
     approach(&mut p.blocked, inf.obstruction_01, dt, 18.);
     p.sprint = inf.sprint_blend_01;
     p.carry_sprint = Some(inf.carry_sprint);
     p.moving = inf.walk_bob_strength;
+    let eff_lean = if inf.eff_lean_01.is_finite() {
+        inf.eff_lean_01.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    p.lean_lat = eff_lean * (1.0 - p.prone);
     body.feet.local(
         p,
         body.pos,
@@ -395,7 +406,11 @@ pub(super) fn animate(
     p.dressings = super::medicine::dressings(&world, id);
     p.roll = inf.roll;
     let vm = inf.viewmodel_pose;
-    p.ads = vm.ads_t;
+    p.ads = if held.is_some() && inf.ads_progress_01.is_finite() {
+        inf.ads_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let draw_ready_s = weapon_draw_ready_s(&catalog, held.map(|w| w.weapon_id.as_str()));
     p.lower = (1. - inf.draw_elapsed_s / draw_ready_s).clamp(0., 1.).powi(3);
     p.kick = (vm.bolt_kick_m / 0.09).clamp(0., 1.);
@@ -459,6 +474,7 @@ pub(super) fn animate(
     let weapon_busy = held.is_some()
         && (inf.ads_held
             || inf.ads_progress_01 >= 0.05
+            || inf.lean_01.abs() > 0.05
             || inf.fire_anim_s < 0.36
             || matches!(
                 vm.anim.clip,
@@ -715,7 +731,6 @@ pub(super) fn extract(
                 .stamp
                 .is_some_and(|s| s.action == sector0_protocol::motion::IDLE)
             && pose.prone < 0.01
-            && pose.crouch < 0.01
             && let Some(input) = main.get_resource::<InfantryControlState>()
         {
             draw.pose.phase = input.walk_bob_phase;
@@ -1326,5 +1341,169 @@ mod tests {
         let slow_lower = (1.0 - 0.65 / slow_ready).clamp(0.0, 1.0).powi(3);
         assert_eq!(fast_lower, 0.0);
         assert!(slow_lower > 0.02);
+    }
+
+    #[test]
+    fn first_person_crouch_walk_pitch_sync_and_third_person_ads_lean_wiring() {
+        use mcrs_minecraft_entity_render::{CULL_VALID, CullRecord, SkinImage};
+        use mcrs_minecraft_entity_visual::Placement;
+        use sector0_protocol::messages::PlayerGearSyncMsg;
+
+        // 1. Crouch-walking in unarmed 1P must stay on the local predicted gait stream
+        //    rather than reverting to the lagging server motion packet.
+        let mut world = world_with_body();
+        let state = Sector0ClientWorldState::default();
+        let packet = Pose {
+            phase: 5.10,
+            moving: 0.40,
+            sprint: 0.0,
+            crouch: 1.0,
+            stamp: Some(super::super::movement::Stamp {
+                from: 100,
+                tick: 101,
+                blend: 0.25,
+                action: sector0_protocol::motion::IDLE,
+                remote: None,
+            }),
+            ..Default::default()
+        };
+        world.resource_mut::<Body>().pose = packet;
+        {
+            let mut input = world.resource_mut::<InfantryControlState>();
+            input.walk_bob_phase = 1.75;
+            input.walk_bob_strength = 0.85;
+            input.sprint_blend_01 = 0.0;
+        }
+        let mut out = vec![];
+        extract(&world, &state, 23, false, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].pose.phase, packet.phase);
+        assert_eq!(out[1].pose.phase, 1.75);
+        assert_eq!(out[1].pose.moving, 0.85);
+
+        // 2. Verify animate(): 1P pitch syncs directly (zero lag), F5 3P ADS tracks
+        //    `inf.ads_progress_01` directly when armed, `lean_lat` tracks `eff_lean_01`
+        //    (suppressed when prone), and `lean_01.abs() > 0.05` marks `weapon_busy`.
+        let mut app = App::new();
+        let mut arena = SlotArena::default();
+        let slot = arena.allocate();
+        arena.write_cull(
+            slot,
+            CullRecord {
+                flags: CULL_VALID | EntityViews::WORLD.cull_flags(),
+                ..Default::default()
+            },
+        );
+        let mut world_state = equipped_state();
+        world_state.player_gear.insert(
+            57,
+            PlayerGearSyncMsg {
+                entity_id: 57,
+                helmet_id: String::new(),
+                helmet_dur_q: 0,
+                vest_id: String::new(),
+                vest_dur_q: 0,
+                front_plate_id: String::new(),
+                front_plate_dur_q: 0,
+                back_plate_id: String::new(),
+                back_plate_dur_q: 0,
+                backpack_id: "backpack_assault_small".into(),
+                gear_flags: 0,
+                active_action_kind: 0,
+                active_action_progress_q: 0,
+                total_gear_kg_q: 0,
+            },
+        );
+        app.insert_resource(arena)
+            .init_resource::<Time>()
+            .init_resource::<EntityAssets>()
+            .insert_resource(world_state)
+            .init_resource::<ClientWeaponCatalog>()
+            .init_resource::<InfantryControlState>()
+            .init_resource::<GearUiState>()
+            .insert_resource(CameraMode::FirstPerson)
+            .init_resource::<Body>()
+            .add_systems(PostUpdate, animate);
+        let w = app.world_mut();
+        w.spawn(JoinedGame {
+            player_id: 57,
+            dimensions: vec![],
+        });
+        w.spawn((Player, SyncedData::default()));
+        let mut motion = EntityMotion::new(Placement::default(), Default::default());
+        motion.current.pitch = 28.0;
+        let skin = SkinImage::from_rgba(64, 64, vec![255; 64 * 64 * 4]).unwrap();
+        w.spawn((
+            LocalPlayerBody,
+            motion,
+            PlayerSkin(skin),
+            PlayerModel::Wide,
+            EntitySlot {
+                slot,
+                definition: 0,
+            },
+            EntityViews::WORLD,
+        ));
+        w.resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        let expected_pitch = -28.0_f32.to_radians();
+        assert!(
+            (app.world().resource::<Body>().pose.pitch - expected_pitch).abs() < 1e-5,
+            "1P pitch must sync directly without lag"
+        );
+
+        // Switch to F5 ThirdPersonBack with Q/E lean ONLY (ads_progress_01 == 0) + backpack open
+        // to prove `lean_01.abs() > 0.05` independently marks `weapon_busy` and blocks gear gestures.
+        app.world_mut()
+            .insert_resource(CameraMode::ThirdPersonBack);
+        {
+            let mut inf = app.world_mut().resource_mut::<InfantryControlState>();
+            inf.ads_progress_01 = 0.0;
+            inf.viewmodel_pose.ads_t = 0.0;
+            inf.lean_01 = 0.85;
+            inf.eff_lean_01 = 0.72;
+        }
+        app.world_mut()
+            .resource_mut::<GearUiState>()
+            .active_panel = crate::tactical::gear_ui::GearPanelKind::Backpack;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        {
+            let body = app.world().resource::<Body>();
+            assert!((body.pose.lean_lat - 0.72).abs() < 1e-5);
+            assert!(
+                body.pose.gear_gesture.is_none(),
+                "Q/E lean must independently mark weapon_busy and prevent gear gestures in F5"
+            );
+        }
+
+        // Now verify F5 3P ADS tracks `inf.ads_progress_01` directly even when `viewmodel_pose.ads_t == 0.0`.
+        app.world_mut()
+            .resource_mut::<InfantryControlState>()
+            .ads_progress_01 = 0.82;
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        assert!((app.world().resource::<Body>().pose.ads - 0.82).abs() < 1e-5);
+
+        // Going prone suppresses lean_lat smoothly toward 0.0.
+        app.world_mut()
+            .resource_mut::<InfantryControlState>()
+            .stance = PlayerStance::Prone;
+        for _ in 0..90 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        }
+        assert!(
+            app.world().resource::<Body>().pose.lean_lat.abs() < 0.01,
+            "prone stance must suppress local lean_lat, got {}",
+            app.world().resource::<Body>().pose.lean_lat
+        );
     }
 }

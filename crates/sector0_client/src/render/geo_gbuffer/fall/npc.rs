@@ -510,6 +510,7 @@ impl Actor {
                         || (last.posture == e.posture && downed == f.downed))
                 {
                     f.followup_hits = f.followup_hits.saturating_add(1);
+                    let recorded_hit = self.last_hit_local.take().map(|(p, _)| p);
                     if raw_impulse.length() >= 4.5 && e.posture != NpcPosture::DeadCrushed {
                         f.body.kick_blast(impulse);
                     } else if e.posture != NpcPosture::DeadCrushed {
@@ -517,11 +518,7 @@ impl Actor {
                         // shot, or 2nd+ finishing shot drops them straight into directional ragdoll.
                         // Settled corpses visibly snap and rock on every follow-up shot.
                         let interrupt = raw_impulse.length() >= 2.85 || f.followup_hits >= 2;
-                        let local_hit = self
-                            .last_hit_local
-                            .take()
-                            .map(|(p, _)| p)
-                            .unwrap_or_else(|| f.body.chest());
+                        let local_hit = recorded_hit.unwrap_or_else(|| f.body.chest());
                         f.body.hit_joint_impulse(
                             local_hit,
                             raw_impulse.clamp_length_max(3.4),
@@ -567,6 +564,7 @@ impl Actor {
             }
         }
         if self.fall.take().is_some() || jump {
+            self.last_hit_local = None;
             self.feet = Default::default();
             self.pose = Pose::default();
             self.lean_lat = 0.0;
@@ -839,6 +837,96 @@ impl Actors {
             .or_else(|| self.skins.first())
     }
 
+    fn record_bullet_impact(&mut self, imp: &sector0_protocol::messages::WeaponBulletImpactMsg) {
+        if self.live.is_empty()
+            || imp.material_class != 8
+            || !imp.pos.iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        let hit = DVec3::from_array(imp.pos);
+        let Actors { live, skins, .. } = self;
+        let best = live
+            .iter_mut()
+            .filter_map(|(_, a)| {
+                if let Some(f) = a.fall.as_ref() {
+                    let local_hit = (hit - a.pos).as_vec3();
+                    let (zone, _, d2) = classify_fallen_hit_zone(&f.body.joints(), local_hit);
+                    (d2 <= 0.65 * 0.65).then_some((a, d2, Some((zone, local_hit))))
+                } else {
+                    let dx = hit.x - a.pos.x;
+                    let dz = hit.z - a.pos.z;
+                    let dy = hit.y - a.pos.y;
+                    let h2 = (dx * dx + dz * dz) as f32;
+                    (h2 <= 0.85 * 0.85 && (-0.25..=2.05).contains(&dy)).then_some((a, h2, None))
+                }
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((actor, _, fallen_hit)) = best {
+            let local = glam::Quat::from_rotation_y(-actor.yaw) * (hit - actor.pos).as_vec3();
+            let dy = hit.y - actor.pos.y;
+            let zone = if let Some((fallen_zone, _)) = fallen_hit {
+                fallen_zone
+            } else if dy >= 1.42 {
+                ProtoBodyZone::Head
+            } else if dy >= 0.72 {
+                if local.x > 0.22 {
+                    ProtoBodyZone::RightArm
+                } else if local.x < -0.22 {
+                    ProtoBodyZone::LeftArm
+                } else if dy >= 1.06 {
+                    ProtoBodyZone::Thorax
+                } else {
+                    ProtoBodyZone::Stomach
+                }
+            } else if local.x >= 0.0 {
+                ProtoBodyZone::RightLeg
+            } else {
+                ProtoBodyZone::LeftLeg
+            };
+            let side = if local.z.abs() >= local.x.abs() {
+                u8::from(local.z > 0.0)
+            } else if local.x > 0.0 {
+                2
+            } else {
+                3
+            };
+            let hash =
+                (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
+            let u = 48u8.saturating_add((hash % 160) as u8);
+            let v = 40u8.saturating_add(((hash >> 8) % 168) as u8);
+            if actor.wounds.len() < 16
+                && let Some(base_skin) = skins
+                    .get(usize::from(actor.msg.skin_visual_id))
+                    .or_else(|| skins.first())
+            {
+                actor.wounds.push((zone, side, u, v));
+                let skin = actor.stained_skin.get_or_insert_with(|| base_skin.clone());
+                super::paint_wound_mark(skin, zone, side, u, v);
+            }
+            // Store only the localized 15-bone hit point so actors.sync() drives a single
+            // impulse per bullet instead of double-striking the corpse.
+            if let Some((_, local_hit)) = fallen_hit {
+                actor.last_hit_local = Some((local_hit, zone));
+            }
+        }
+    }
+
+    fn sync_with_events<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = &'a sector0_protocol::messages::ServerMessage>,
+        world: &Sector0ClientWorldState,
+        dt: f32,
+        visible: impl Fn(DVec3) -> bool,
+    ) {
+        for msg in messages {
+            if let sector0_protocol::messages::ServerMessage::WeaponBulletImpact(imp) = msg {
+                self.record_bullet_impact(imp);
+            }
+        }
+        self.sync(world, dt, visible);
+    }
+
     fn sync(&mut self, world: &Sector0ClientWorldState, dt: f32, visible: impl Fn(DVec3) -> bool) {
         if self.dimension != world.npc_dimension {
             self.dimension.clone_from(&world.npc_dimension);
@@ -984,112 +1072,19 @@ pub(in crate::render::geo_gbuffer) fn step(
 ) {
     let dt = time.delta_secs();
     let terrain = columns.as_deref().zip(blocks.as_deref());
-    actors.sync(&world, dt, |pos| {
-        terrain.is_some_and(|(cols, _)| {
-            let p = pos.floor().as_ivec3();
-            cols.block(BlockPos::new(p.x, p.y, p.z)).is_ok()
-        })
-    });
-    // Record pixel blood/wound marks onto struck NPCs (living & dead ragdolls) on flesh impacts,
-    // projecting finishing shots on fallen bodies onto the nearest of the 15 real Verlet joints.
-    if !actors.skins.is_empty() {
-        use sector0_protocol::messages::{BodyZone, ServerMessage};
-        let Actors { live, skins, .. } = &mut *actors;
-        for ev in server_events.read() {
-            let ServerMessage::WeaponBulletImpact(imp) = &ev.message else {
-                continue;
-            };
-            if imp.material_class != 8 || !imp.pos.iter().all(|v| v.is_finite()) {
-                continue;
-            }
-            let hit = DVec3::from_array(imp.pos);
-            let best = live
-                .iter_mut()
-                .filter_map(|(_, a)| {
-                    if let Some(f) = a.fall.as_ref() {
-                        let local_hit = (hit - a.pos).as_vec3();
-                        let (zone, _, d2) = classify_fallen_hit_zone(&f.body.joints(), local_hit);
-                        (d2 <= 0.65 * 0.65).then_some((a, d2, Some((zone, local_hit))))
-                    } else {
-                        let dx = hit.x - a.pos.x;
-                        let dz = hit.z - a.pos.z;
-                        let dy = hit.y - a.pos.y;
-                        let h2 = (dx * dx + dz * dz) as f32;
-                        (h2 <= 0.85 * 0.85 && (-0.25..=2.05).contains(&dy))
-                            .then_some((a, h2, None))
-                    }
-                })
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((actor, _, fallen_hit)) = best {
-                let local = glam::Quat::from_rotation_y(-actor.yaw) * (hit - actor.pos).as_vec3();
-                let dy = hit.y - actor.pos.y;
-                let zone = if let Some((fallen_zone, _)) = fallen_hit {
-                    fallen_zone
-                } else if dy >= 1.42 {
-                    BodyZone::Head
-                } else if dy >= 0.72 {
-                    if local.x > 0.22 {
-                        BodyZone::RightArm
-                    } else if local.x < -0.22 {
-                        BodyZone::LeftArm
-                    } else if dy >= 1.06 {
-                        BodyZone::Thorax
-                    } else {
-                        BodyZone::Stomach
-                    }
-                } else if local.x >= 0.0 {
-                    BodyZone::RightLeg
-                } else {
-                    BodyZone::LeftLeg
-                };
-                let side = if local.z.abs() >= local.x.abs() {
-                    u8::from(local.z > 0.0)
-                } else if local.x > 0.0 {
-                    2
-                } else {
-                    3
-                };
-                let hash =
-                    (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
-                let u = 48u8.saturating_add((hash % 160) as u8);
-                let v = 40u8.saturating_add(((hash >> 8) % 168) as u8);
-                if actor.wounds.len() < 16
-                    && let Some(base_skin) = skins
-                        .get(usize::from(actor.msg.skin_visual_id))
-                        .or_else(|| skins.first())
-                {
-                    actor.wounds.push((zone, side, u, v));
-                    let skin = actor.stained_skin.get_or_insert_with(|| base_skin.clone());
-                    super::paint_wound_mark(skin, zone, side, u, v);
-                }
-                // Drive localized 15-bone impulse on dying/fallen NPCs matching exact hit joint.
-                if let Some(f) = actor.fall.as_mut()
-                    && let Some((_, local_hit)) = fallen_hit
-                {
-                    actor.last_hit_local = Some((local_hit, zone));
-                    if actor.msg.posture != NpcPosture::DeadCrushed {
-                        let exit_dir = imp
-                            .exit_pos
-                            .filter(|p| p.iter().all(|v| v.is_finite()))
-                            .map(|e| (DVec3::from_array(e) - hit).as_vec3().normalize_or_zero())
-                            .filter(|d| d.length_squared() > 0.01);
-                        let raw_n = Vec3::from_array(imp.normal);
-                        let normal_dir = (raw_n.is_finite() && raw_n.length_squared() > 0.01)
-                            .then(|| -raw_n.normalize());
-                        let shot_dir = exit_dir.or(normal_dir).unwrap_or_else(|| {
-                            (local_hit - f.body.chest())
-                                .with_y(0.0)
-                                .normalize_or(Vec3::Z)
-                        });
-                        let impulse = shot_dir * 2.4;
-                        f.body.hit_joint_impulse(local_hit, impulse, !f.downed);
-                    }
-                }
-            }
-        }
-    } else {
-        for _ in server_events.read() {}
-    }
+    // Read WeaponBulletImpact before actors.sync() so wound marks and last_hit_local are
+    // recorded first and Actor::update() applies a single localized impulse per bullet.
+    actors.sync_with_events(
+        server_events.read().map(|ev| &ev.message),
+        &world,
+        dt,
+        |pos| {
+            terrain.is_some_and(|(cols, _)| {
+                let p = pos.floor().as_ivec3();
+                cols.block(BlockPos::new(p.x, p.y, p.z)).is_ok()
+            })
+        },
+    );
     for a in actors.live.values_mut() {
         if let Some((wid, hand_pos, vel, yaw, delay_s, seed)) = a.pending_weapon_drop.take()
             && let Some(dropped) = fx.dropped_weapons.as_deref_mut()
@@ -2153,6 +2148,127 @@ mod tests {
         assert!(
             actors.live.get_mut(&13).unwrap().pending_weapon_drop.is_none(),
             "downed->dead must not spawn a duplicate dropped weapon"
+        );
+    }
+
+    #[test]
+    fn single_bullet_impact_and_sync_applies_localized_corpse_impulse_once() {
+        use sector0_protocol::messages::{NpcFall, WeaponBulletImpactMsg};
+
+        let floor = [terrain::Solid::new(
+            Vec3::new(-6., -1., -6.),
+            Vec3::new(6., 0., 6.),
+        )];
+        let mut world = Sector0ClientWorldState::default();
+        let mut actors = Actors::default();
+        let mut dead = entry(1, NpcPosture::DeadIntact);
+        dead.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 0,
+            stagger: None,
+        });
+        dead.impulse = [1.8, 0.0, 0.0];
+        send(&mut world, dead);
+        actors.sync(&world, 0.016, |_| true);
+
+        let f = actors.live.get_mut(&7).unwrap().fall.as_mut().unwrap();
+        for _ in 0..500 {
+            f.body.advance_on(0.01, &floor);
+        }
+        assert!(f.body.settled(), "corpse must settle before follow-up shot");
+        let before_joints = f.body.joints();
+        let head_local = before_joints[2];
+        let actor_pos = actors.live[&7].pos;
+        let head_world = actor_pos + head_local.as_dvec3();
+
+        // Identical reference corpse driven by exactly ONE localized hit_joint_impulse.
+        let mut ref_world = Sector0ClientWorldState::default();
+        let mut ref_actors = Actors::default();
+        send(&mut ref_world, dead);
+        ref_actors.sync(&ref_world, 0.016, |_| true);
+        let ref_body = &mut ref_actors
+            .live
+            .get_mut(&7)
+            .unwrap()
+            .fall
+            .as_mut()
+            .unwrap()
+            .body;
+        for _ in 0..500 {
+            ref_body.advance_on(0.01, &floor);
+        }
+        assert_eq!(ref_body.joints(), before_joints);
+        let server_impulse = Vec3::new(2.2, 0.8, 0.0);
+        ref_body.hit_joint_impulse(head_local, server_impulse, false);
+
+        // 1) WeaponBulletImpact alone records last_hit_local without applying any impulse.
+        let imp_msg = WeaponBulletImpactMsg {
+            pos: head_world.to_array(),
+            normal: [-1.0, 0.0, 0.0],
+            material_class: 8,
+            ammo_id: 1,
+            penetrated: true,
+            exit_pos: Some((head_world + DVec3::new(0.3, 0.0, 0.0)).to_array()),
+            break_block: false,
+        };
+        actors.record_bullet_impact(&imp_msg);
+        assert_eq!(
+            actors.live[&7].last_hit_local.map(|(_, z)| z),
+            Some(ProtoBodyZone::Head),
+            "impact near lying head must record localized Head hit"
+        );
+        assert!(
+            actors.live[&7].fall.as_ref().unwrap().body.settled(),
+            "WeaponBulletImpact alone must not apply a duplicate hit impulse"
+        );
+
+        // 2) Same-frame WeaponBulletImpact + server RagdollNpcBatch via sync_with_events
+        //    consumes last_hit_local and applies ONE localized hit_joint_impulse.
+        actors.live.get_mut(&7).unwrap().last_hit_local = None;
+        let mut shot = dead;
+        shot.event_seq = 2;
+        shot.impulse = server_impulse.to_array();
+        send(&mut world, shot);
+        actors.sync_with_events(
+            [&ServerMessage::WeaponBulletImpact(imp_msg)],
+            &world,
+            0.016,
+            |_| true,
+        );
+        assert!(
+            actors.live[&7].last_hit_local.is_none(),
+            "actors.sync must consume recorded last_hit_local"
+        );
+        let body = &mut actors.live.get_mut(&7).unwrap().fall.as_mut().unwrap().body;
+        assert!(!body.settled(), "server impulse must wake settled corpse");
+
+        let mut max_head_dy = 0.0_f32;
+        let mut max_pelvis_dy = 0.0_f32;
+        let mut max_head_move = 0.0_f32;
+        let mut max_foot_move = 0.0_f32;
+        for _ in 0..12 {
+            body.advance_on(0.01, &floor);
+            ref_body.advance_on(0.01, &floor);
+            let j = body.joints();
+            let rj = ref_body.joints();
+            for (i, (actual, expected)) in j.iter().zip(rj.iter()).enumerate() {
+                assert!(
+                    actual.distance(*expected) < 1e-5,
+                    "joint {i} diverged from single-impulse reference: actual={actual:?}, ref={expected:?}",
+                );
+            }
+            max_head_dy = max_head_dy.max(j[2].y - before_joints[2].y);
+            max_pelvis_dy = max_pelvis_dy.max(j[0].y - before_joints[0].y);
+            max_head_move = max_head_move.max(j[2].distance(before_joints[2]));
+            max_foot_move = max_foot_move.max(j[11].distance(before_joints[11]));
+        }
+        assert!(
+            max_head_move > 0.01 && max_head_move > max_foot_move * 1.5,
+            "localized head hit must displace head ({max_head_move}) far more than foot ({max_foot_move})"
+        );
+        assert!(
+            max_pelvis_dy < 0.05 && max_head_dy < 0.12,
+            "deduplicated corpse hit must stay grounded: pelvis_dy={max_pelvis_dy}, head_dy={max_head_dy}"
         );
     }
 }

@@ -71,6 +71,14 @@ fn pulse(t: f32, start: f32, peak: f32, end: f32) -> f32 {
     ease((t - start) / (peak - start)) * ease((end - t) / 0.12)
 }
 
+pub(super) fn weapon_scale_3p(length_m: f32, span: f32) -> f32 {
+    if !length_m.is_finite() || !span.is_finite() {
+        return 1.0;
+    }
+    let mult = if length_m < 0.50 { 1.50 } else { 1.40 };
+    (length_m * mult / span.max(0.01)).clamp(0.95, 1.60)
+}
+
 fn body_pose(p: Pose) -> Palette {
     base_motion(p, false).core()
 }
@@ -274,6 +282,39 @@ pub(super) fn unarmed(p: Pose, slim: bool) -> Palette {
         p.roll.map(crate::infantry::roll::Roll::turn),
         p.palm_side,
     );
+    // In unarmed 1P, dampen step-driven 3P left-arm swing so the off-hand stays
+    // calmly at the side instead of punching in front of the camera, while smoothly
+    // restoring full 3P arm motion on look-down or prone crawl.
+    if p.free_hand.is_some()
+        && p.roll.is_none()
+        && p.ledge.is_none()
+        && (p.steps[0].length_squared() > 1e-8 || p.steps[1].length_squared() > 1e-8)
+    {
+        let keep_3p = p.prone.clamp(0.0, 1.0).max(if p.free_hand_force_raise {
+            0.0
+        } else {
+            ease((-p.pitch - 0.12) / 0.88)
+        });
+        if keep_3p < 0.999 {
+            let calm = articulate(
+                base_motion(
+                    Pose {
+                        steps: p.steps.map(|s| s * keep_3p),
+                        ..p
+                    },
+                    slim,
+                ),
+                None,
+                p.palm_side,
+            );
+            let shift = (body[2].w_axis - calm[2].w_axis).truncate();
+            for idx in 8..11 {
+                let mut m = calm[idx];
+                m.w_axis += shift.extend(0.0);
+                body[idx] = m;
+            }
+        }
+    }
     if p.free_hand.is_none()
         && p.roll.is_none()
         && matches!(
@@ -334,7 +375,7 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
     };
     let rot = Quat::from_euler(
         EulerRot::YXZ,
-        (0.39 - 0.095 * ads + swing + run * 0.23 + 0.09 * cant - 0.11 * prone)
+        (0.40 - 0.33 * ads + swing + run * 0.23 + 0.09 * cant - 0.11 * prone)
             * (1. - 0.65 * ease(pitch / 0.85)),
         mix(
             (pitch * 0.82 - 0.026 * (1. - ads) * (1. - ready) - down + 0.102 * p.kick)
@@ -344,16 +385,20 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
         ),
         weapon_roll,
     );
-    // Socket just outside the shoulder, in front of the chest and to the
-    // side of the head even at maximum upward/downward pitch.
+    // Socket seated back in the shoulder pocket, clearing both chest and cheek-welded
+    // head across standing hipfire/ADS, crouch, prone, Q/E lean, and extreme pitches.
     let socket_offset = Vec3::new(
-        mix(0.323, 0.355, prone) + 0.008 * ads + 0.035 * ease(pitch / 0.85),
+        mix(0.372, 0.398, prone)
+            + 0.036 * ads
+            + 0.068 * ease(pitch / 0.85)
+            + 0.018 * ease(-pitch / 0.85)
+            + 0.012 * p.kick,
         mix(
-            -0.177 + 0.045 * ads.max(ready * 0.85) - 0.065 * run - 0.044 * cant,
+            -0.220 + 0.205 * ads - 0.065 * run - 0.044 * cant,
             0.063 + 0.047 * ads,
             prone,
         ) + 0.012 * bounce,
-        -0.11 - 0.125 * prone + 0.030 * p.kick,
+        -0.02 - 0.16 * prone + 0.022 * p.kick,
     );
     let socket = neck
         + if peek != 0.0 {
@@ -485,8 +530,8 @@ pub(super) fn solve(
         .bone_by_name
         .get("hand_right_ik")
         .and_then(|i| baked.bones.get(*i))
-        .map_or(0., |b| (0.32 - (rear - b.pivot_m.z) * scale).max(0.));
-    let anchor = neck + Vec3::new(-0.49, 0.14, -1.19) * reach_gap;
+        .map_or(0., |b| (0.28 - (rear - b.pivot_m.z) * scale).max(0.));
+    let anchor = neck + Vec3::new(-0.30, 0.02, -1.85) * reach_gap;
     let (mut held, mut rot) = placement(p, anchor, scale, rear, cant);
     if (inspect || authored_reload) && motion.is_finite() {
         // Preserve the silhouette in world space with a smaller arc than the
@@ -522,10 +567,23 @@ pub(super) fn solve(
     .0;
     let right = held.transform_point3(r) + rot * Vec3::new(0.014, -0.051, 0.);
     let left = held.transform_point3(l) + rot * Vec3::new(-0.046, -0.113, 0.);
+    let peek = if p.lean_lat.is_finite() {
+        p.lean_lat.clamp(-1.0, 1.0) * (1.0 - prone)
+    } else {
+        0.0
+    };
     for (side, target, start) in [(1., right, 5), (-1., left, 8)] {
         let shoulder =
             neck + spine * Vec3::new(side * if slim { 0.324 } else { 0.352 }, -0.115, -0.03);
-        let pole = shoulder + Vec3::new(side * (0.36 + 0.74 * prone), -1., 0.05);
+        let mut pole_offset = Vec3::new(side * (0.36 + 0.74 * prone), -1., 0.05);
+        if side > 0. {
+            pole_offset.x += side * 0.16 * p.ads;
+            pole_offset.y += 0.28 * p.ads;
+        }
+        if peek != 0.0 {
+            pole_offset = Quat::from_rotation_z(-0.24 * peek) * pole_offset;
+        }
+        let pole = shoulder + pole_offset;
         let mut clamped_target = target;
         if reload {
             if prone > 0.01 {
@@ -765,7 +823,7 @@ mod tests {
             let clips = load_weapon_animation_set(&root, id);
             let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
             let span = rear - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
-            let scale = (catalog.render_specs[id].length_m / span.max(0.01)).clamp(0.65, 1.35);
+            let scale = weapon_scale_3p(catalog.render_specs[id].length_m, span);
             for (prone, side) in [(false, 0.), (false, 1.), (true, -1.), (true, 1.)] {
                 for step in 1..20 {
                     let mut r = Roll::from_input(Vec3::NEG_Z, side, 0., prone);
@@ -862,7 +920,7 @@ mod tests {
             let clips = load_weapon_animation_set(&root, id);
             let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
             let span = rear - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
-            let scale = (catalog.render_specs[id].length_m / span.max(0.01)).clamp(0.65, 1.35);
+            let scale = weapon_scale_3p(catalog.render_specs[id].length_m, span);
             for pitch in [-1.25, -0.5, 0., 0.5, 1.25] {
                 for step in 0..=16 {
                     for (prone, crouch) in [(0., 0.), (0., 1.), (0.5, 0.), (1., 0.)] {
@@ -900,12 +958,15 @@ mod tests {
     #[test]
     fn compact_props_stay_in_front_of_both_wrists() {
         let root = default_assets_root();
+        let catalog = crate::infantry::catalog::ClientWeaponCatalog::load_from_assets(&root);
         for id in ["glock17", "deagle_50"] {
             let raw =
                 std::fs::read_to_string(root.join(format!("weapons/{id}/{id}.geo.json"))).unwrap();
             let mesh = bake_geo_model(&sector0_data::geo::parse_geo_json(&raw).unwrap(), 32.);
             let clips = load_weapon_animation_set(&root, id);
             let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
+            let span = rear - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
+            let scale = weapon_scale_3p(catalog.render_specs[id].length_m, span);
             for slim in [false, true] {
                 for (prone, ads, action) in [
                     (0., 0., 0),
@@ -920,7 +981,7 @@ mod tests {
                         progress: 0.45,
                         ..Default::default()
                     };
-                    let s = solve(p, slim, &mesh, &clips, false, 0.65, rear);
+                    let s = solve(p, slim, &mesh, &clips, false, scale, rear);
                     let neck = s.body[2].w_axis.truncate();
                     let hand = s.body[7].w_axis.truncate();
                     assert!(neck.z - hand.z > 0.38, "{id} {p:?} {hand:?}");
@@ -986,13 +1047,14 @@ mod tests {
         let span = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max)
             - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
         let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
+        let scale = weapon_scale_3p(0.945, span);
         let roll_axis = |progress| {
             let p = Pose {
                 action: BODY_ACTION_RELOAD_DRY,
                 progress,
                 ..Default::default()
             };
-            solve(p, false, &mesh, &clips, false, 0.945 / span, rear)
+            solve(p, false, &mesh, &clips, false, scale, rear)
                 .held
                 .y_axis
                 .truncate()
@@ -1032,26 +1094,10 @@ mod tests {
                         progress,
                         ..Default::default()
                     };
-                    let s = solve(
-                        p,
-                        false,
-                        &mesh,
-                        &clips,
-                        false,
-                        0.945 / span,
-                        mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max),
-                    );
+                    let s = solve(p, false, &mesh, &clips, false, scale, rear);
                     assert!(s.body.iter().all(|m| m.is_finite()));
                     if action == BODY_ACTION_INSPECT && pitch == 0. && prone == 0. && step == 9 {
-                        let idle = solve(
-                            Pose::default(),
-                            false,
-                            &mesh,
-                            &clips,
-                            false,
-                            0.945 / span,
-                            mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max),
-                        );
+                        let idle = solve(Pose::default(), false, &mesh, &clips, false, scale, rear);
                         assert!(
                             s.held.z_axis.distance(idle.held.z_axis) > 0.08,
                             "inspect must be visible to observers"
@@ -1088,7 +1134,7 @@ mod tests {
             let clips = load_weapon_animation_set(&root, id);
             let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
             let span = rear - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
-            let scale = (catalog.render_specs[id].length_m / span.max(0.01)).clamp(0.65, 1.35);
+            let scale = weapon_scale_3p(catalog.render_specs[id].length_m, span);
             for action in [BODY_ACTION_RELOAD_TAC, BODY_ACTION_RELOAD_DRY] {
                 for (prone, moving) in [(0., 0.), (0., 1.), (1., 0.), (1., 1.)] {
                     let mut prev_l: Option<Vec3> = None;
@@ -1235,5 +1281,259 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn weapon_scale_3p_uses_short_and_long_multipliers_and_clamps_bounds() {
+        assert!((weapon_scale_3p(0.24, 0.34) - (0.24 * 1.50 / 0.34)).abs() < 1e-5);
+        assert!((weapon_scale_3p(0.95, 1.12) - (0.95 * 1.40 / 1.12)).abs() < 1e-5);
+        assert!((weapon_scale_3p(0.90, 0.90) - 1.40).abs() < 1e-5);
+        assert_eq!(weapon_scale_3p(0.10, 2.00), 0.95);
+        assert_eq!(weapon_scale_3p(2.00, 0.50), 1.60);
+        assert_eq!(weapon_scale_3p(0.50, 0.0), 1.60);
+        assert_eq!(weapon_scale_3p(f32::NAN, 1.0), 1.0);
+    }
+
+    #[test]
+    fn all_15_weapons_clear_body_and_seat_support_hand_in_hipfire_ads_stances_and_lean() {
+        const ALL_WEAPONS: [&str; 15] = [
+            "ak12_2023",
+            "awm_338",
+            "deagle_50",
+            "glock17",
+            "m4a1_block2",
+            "s0_cinder",
+            "s0_dune",
+            "s0_ember",
+            "s0_nocturne",
+            "s0_ochre",
+            "s0_rift",
+            "s0_slate",
+            "s0_storm",
+            "s0_taiga",
+            "svds",
+        ];
+        let root = default_assets_root();
+        let catalog = crate::infantry::catalog::ClientWeaponCatalog::load_from_assets(&root);
+        for id in ALL_WEAPONS {
+            let raw =
+                std::fs::read_to_string(root.join(format!("weapons/{id}/{id}.geo.json"))).unwrap();
+            let mesh = bake_geo_model(&sector0_data::geo::parse_geo_json(&raw).unwrap(), 32.);
+            let clips = load_weapon_animation_set(&root, id);
+            let rear = mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::max);
+            let span = rear - mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min);
+            let scale = weapon_scale_3p(catalog.render_specs[id].length_m, span);
+            let l_idx = mesh.bone_by_name["hand_left_ik"];
+
+            for (ads, crouch, prone, lean_lat) in [
+                (0., 0., 0., 0.),
+                (1., 0., 0., 0.),
+                (0., 1., 0., 0.),
+                (1., 1., 0., 0.),
+                (0., 0., 1., 0.),
+                (1., 0., 1., 0.),
+                (0., 0., 0., -1.),
+                (0., 0., 0., 1.),
+                (1., 0., 0., -1.),
+                (1., 0., 0., 1.),
+                (1., 1., 0., -1.),
+                (1., 1., 0., 1.),
+            ] {
+                let p = Pose {
+                    ads,
+                    crouch,
+                    prone,
+                    lean_lat,
+                    ..Default::default()
+                };
+                let s = solve(p, false, &mesh, &clips, false, scale, rear);
+                assert!(s.body.iter().all(|m| m.is_finite()) && s.held.is_finite());
+                assert_clear(id, p, &s, &mesh);
+
+                // Support hand must stay seated on the handguard target (< 1.5 cm).
+                let l_at = s
+                    .held
+                    .transform_point3(s.bones[l_idx].transform_point3(mesh.bones[l_idx].pivot_m));
+                let (_, rot, _) = s.held.to_scale_rotation_translation();
+                let l_target = l_at + rot * Vec3::new(-0.046, -0.113, 0.0);
+                let wrist_dir = (s.body[10].w_axis.truncate() - s.body[9].w_axis.truncate())
+                    .normalize_or_zero();
+                let hand_anchor = s.body[10].w_axis.truncate() - wrist_dir * 0.032;
+                let hand_dist = hand_anchor.distance(l_target);
+                assert!(
+                    hand_dist < 0.015,
+                    "{id} floating support hand dist={hand_dist:.4} for {p:?}"
+                );
+                let palm = s.body[10].inverse().transform_point3(l_at);
+                assert!(
+                    palm.x.abs() < 0.13 && palm.z.abs() < 0.13 && palm.y.abs() < 0.16,
+                    "{id} support palm offset {palm:?} for {p:?}"
+                );
+            }
+
+            // ADS lifts gun noticeably above hipfire even when `ready == 1.0`, aligns barrel
+            // yaw to ~4 degrees, and flares + lifts the right firing elbow.
+            let hip = solve(
+                Pose {
+                    ready: 1.0,
+                    ..Default::default()
+                },
+                false,
+                &mesh,
+                &clips,
+                false,
+                scale,
+                rear,
+            );
+            let ads = solve(
+                Pose {
+                    ads: 1.0,
+                    ready: 1.0,
+                    ..Default::default()
+                },
+                false,
+                &mesh,
+                &clips,
+                false,
+                scale,
+                rear,
+            );
+            let lift_y = ads.held.w_axis.y - hip.held.w_axis.y;
+            assert!(
+                lift_y > 0.15,
+                "{id} expected significant ADS Y lift (>0.15 m), got {lift_y:.4}"
+            );
+            let (_, ads_rot, _) = ads.held.to_scale_rotation_translation();
+            let fwd = ads_rot * Vec3::NEG_Z;
+            let ads_yaw_deg = (-fwd.x).atan2(-fwd.z).to_degrees();
+            assert!(
+                (ads_yaw_deg - 4.0).abs() < 1.5,
+                "{id} expected ADS barrel yaw ~4 deg, got {ads_yaw_deg:.2}"
+            );
+            assert!(
+                ads.body[6].w_axis.x > hip.body[6].w_axis.x + 0.05
+                    && ads.body[6].w_axis.y > hip.body[6].w_axis.y + 0.05,
+                "{id} expected right firing elbow to flare/lift in ADS: hip={:?} ads={:?}",
+                hip.body[6].w_axis.truncate(),
+                ads.body[6].w_axis.truncate()
+            );
+
+            // Q/E lean shifts upper body & rotates elbow poles smoothly with zero joint snaps.
+            let mut prev: Option<Palette> = None;
+            for step in 0..=20 {
+                let lean_lat = -1.0 + 2.0 * (step as f32 / 20.0);
+                let cur = solve(
+                    Pose {
+                        ads: 1.0,
+                        lean_lat,
+                        ..Default::default()
+                    },
+                    false,
+                    &mesh,
+                    &clips,
+                    false,
+                    scale,
+                    rear,
+                )
+                .body;
+                if let Some(last) = prev {
+                    for (j, (a, b)) in cur.iter().zip(last.iter()).enumerate() {
+                        let dp = a.w_axis.truncate().distance(b.w_axis.truncate());
+                        assert!(
+                            dp < 0.08,
+                            "{id} lean_lat={lean_lat:.2} bone {j} snapped dp={dp:.4}"
+                        );
+                    }
+                }
+                prev = Some(cur);
+            }
+            let lean_l = solve(
+                Pose {
+                    ads: 1.0,
+                    lean_lat: -1.0,
+                    ..Default::default()
+                },
+                false,
+                &mesh,
+                &clips,
+                false,
+                scale,
+                rear,
+            )
+            .body;
+            let lean_r = solve(
+                Pose {
+                    ads: 1.0,
+                    lean_lat: 1.0,
+                    ..Default::default()
+                },
+                false,
+                &mesh,
+                &clips,
+                false,
+                scale,
+                rear,
+            )
+            .body;
+            assert!(
+                lean_r[2].w_axis.x > lean_l[2].w_axis.x + 0.40,
+                "{id} expected clear lateral torso lean shift"
+            );
+            assert!(
+                lean_r[6].w_axis.y < lean_l[6].w_axis.y - 0.10,
+                "{id} expected elbow poles to tilt with Q/E lean"
+            );
+        }
+    }
+
+    #[test]
+    fn unarmed_first_person_dampens_left_arm_swing_while_preserving_legs_and_look_down() {
+        let base = Pose {
+            moving: 1.0,
+            sprint: 1.0,
+            phase: std::f32::consts::FRAC_PI_2,
+            steps: [Vec3::new(0.0, 0.0, -0.40), Vec3::new(0.0, 0.0, 0.39)],
+            ..Default::default()
+        };
+        let third = unarmed(base, false);
+        let first = unarmed(
+            Pose {
+                free_hand: Some(Vec3::new(0.32, 1.38, -0.88)),
+                ..base
+            },
+            false,
+        );
+        // Left wrist in 1P stays pulled back compared to full 3P sprint forward punch.
+        assert!(
+            first[10].w_axis.z > third[10].w_axis.z + 0.18,
+            "expected damped 1P left arm (1P z={} vs 3P z={})",
+            first[10].w_axis.z,
+            third[10].w_axis.z
+        );
+        // Legs remain identical to full striding 3P, and left arm segments keep exact 0.375 m.
+        assert_eq!(&first[11..], &third[11..]);
+        for &[a, b] in &[[8, 9], [9, 10]] {
+            let span = first[a].w_axis.truncate().distance(first[b].w_axis.truncate());
+            assert!((span - 0.375).abs() < 0.001, "left arm segment {a}-{b} stretched: {span}");
+        }
+        assert!(
+            first[8].w_axis.truncate().distance(first[2].w_axis.truncate()) < 0.39,
+            "left shoulder must remain welded to neck"
+        );
+        // Looking straight down smoothly restores the unified 3P body.
+        let down = Pose {
+            pitch: -1.35,
+            ..base
+        };
+        assert_eq!(
+            unarmed(
+                Pose {
+                    free_hand: Some(Vec3::new(0.32, 1.38, -0.88)),
+                    ..down
+                },
+                false
+            ),
+            unarmed(down, false)
+        );
     }
 }

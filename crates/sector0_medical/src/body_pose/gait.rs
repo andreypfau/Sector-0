@@ -55,9 +55,10 @@ pub fn stride_view(phase: f32, moving: f32, run: f32) -> (f32, f32, f32) {
     if !phase.is_finite() || !moving.is_finite() || !run.is_finite() {
         return (0., 0., 0.);
     }
-    let dy = -(2. * phase).cos() * (0.011 + 0.013 * run) * moving;
-    let pitch = (2. * phase - 0.25).sin() * (0.11 + 0.18 * run) * moving;
-    let roll = phase.sin() * (0.30 + 0.44 * run) * moving;
+    const VIEW_BOB_SCALE: f32 = 0.60;
+    let dy = -(2. * phase).cos() * (0.011 + 0.013 * run) * moving * VIEW_BOB_SCALE;
+    let pitch = (2. * phase - 0.25).sin() * (0.11 + 0.18 * run) * moving * VIEW_BOB_SCALE;
+    let roll = phase.sin() * (0.30 + 0.44 * run) * moving * VIEW_BOB_SCALE;
     (dy, pitch, roll)
 }
 
@@ -188,6 +189,29 @@ pub fn sole_height(x: f32, z: f32, boxes: impl IntoIterator<Item = ([f32; 3], [f
 mod tests {
     use super::*;
     use glam::DVec3;
+
+    #[test]
+    fn stride_view_is_softened_by_forty_percent_while_stride_rate_stays_intact() {
+        assert!((stride_rate(4.3, 0.) - WALK_PHASE).abs() < 1e-4);
+        assert!((stride_rate(5.61, 0.) - RUN_PHASE).abs() < 1e-4);
+        assert!((stride_rate(2.0, 1.) - CRAWL_PHASE).abs() < 1e-4);
+
+        let (walk_dy, _, _) = stride_view(0., 1., 0.);
+        let (_, _, walk_roll) = stride_view(std::f32::consts::FRAC_PI_2, 1., 0.);
+        let (_, walk_pitch, _) = stride_view(0.125 + std::f32::consts::FRAC_PI_4, 1., 0.);
+        assert!((walk_dy.abs() - 0.011 * 0.60).abs() < 1e-5, "walk_dy={walk_dy}");
+        assert!((walk_pitch.abs() - 0.11 * 0.60).abs() < 1e-5, "walk_pitch={walk_pitch}");
+        assert!((walk_roll.abs() - 0.30 * 0.60).abs() < 1e-5, "walk_roll={walk_roll}");
+
+        let (run_dy, _, _) = stride_view(0., 1., 1.);
+        let (_, _, run_roll) = stride_view(std::f32::consts::FRAC_PI_2, 1., 1.);
+        let (_, run_pitch, _) = stride_view(0.125 + std::f32::consts::FRAC_PI_4, 1., 1.);
+        assert!((run_dy.abs() - 0.024 * 0.60).abs() < 1e-5, "run_dy={run_dy}");
+        assert!((run_pitch.abs() - 0.29 * 0.60).abs() < 1e-5, "run_pitch={run_pitch}");
+        assert!((run_roll.abs() - 0.74 * 0.60).abs() < 1e-5, "run_roll={run_roll}");
+
+        assert_eq!(stride_view(f32::NAN, 1., 0.), (0., 0., 0.));
+    }
 
     #[test]
     fn free_wrist_stays_readable_without_double_bob_or_elbow_snap() {

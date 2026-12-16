@@ -480,6 +480,10 @@ impl Rig {
             dt,
             18.,
         );
+        let target_lean = vis.map_or(0.0, |v| {
+            sector0_protocol::messages::unpack_tactical_lean(v.tactical_flags) * (1.0 - p.prone)
+        });
+        approach(&mut p.lean_lat, target_lean, dt, 16.0);
         let vy = (motion.movement().y * 20.0) as f32;
         let air_now = self.airborne_flag || vy.abs() > 1.8;
         let was_in_air = self.air_time_s > 0.08;
@@ -1283,5 +1287,114 @@ mod tests {
         assert_eq!(op.puma_launch, 0.0);
         assert_eq!(op.held, None);
         assert_eq!(op.raise, 0.0);
+    }
+
+    #[test]
+    fn remote_tactical_lean_unpacks_smoothly_and_suppresses_when_prone() {
+        use mcrs_minecraft_entity_visual::Placement;
+        use sector0_protocol::messages::{
+            PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, pack_tactical_lean,
+        };
+
+        let make_rig = || Rig {
+            eid: 99,
+            aid_turn: 0.0,
+            aid_shift: glam::DVec3::ZERO,
+            weapon: "ak12_2023".into(),
+            skin: Skin {
+                key: "skin:test".into(),
+                pixels: vec![255; 64 * 64 * 4].into(),
+                slim: false,
+            },
+            pose: Pose::default(),
+            stumble: Default::default(),
+            feet: Footwork::default(),
+            lip: None,
+            palm_side: glam::Vec3::X,
+            seq: None,
+            running: false,
+            airborne_flag: false,
+            air_time_s: 0.0,
+            peak_fall_mps: 0.0,
+            landing_vel: 0.0,
+            bolt_cycle_delay_s: 0.0,
+            bolt_cycle_s: -1.0,
+            puma_launch_s: 0.0,
+            yaw_state: Default::default(),
+            correction: 0.0,
+            last_inspect_sample: None,
+            generation: 0,
+        };
+
+        let mut rig = make_rig();
+        let motion = EntityMotion::new(Placement::default(), Default::default());
+        let catalog = ClientWeaponCatalog::default();
+        let mut world = Sector0ClientWorldState::default();
+        world.remote_weapon_visuals.insert(
+            99,
+            PlayerWeaponVisualSyncMsg {
+                entity_id: 99,
+                weapon_id: "ak12_2023".into(),
+                equipped_attachments: Default::default(),
+                tactical_flags: 0x05 | pack_tactical_lean(1.0),
+                obstruction_q: 0,
+                ads_01_q: 0,
+                heat_q: 0,
+                bolt_locked_open: false,
+            },
+        );
+
+        let dt = 1.0 / 60.0;
+        rig.advance(dt, &motion, 1.0, None, &world, &catalog);
+        // Smooth exponential approach at rate 16.0 (never snaps in 1 frame).
+        let expected_step1 = 1.0 - (-16.0 * dt).exp();
+        assert!(
+            (rig.pose.lean_lat - expected_step1).abs() < 1e-4,
+            "first step expected {expected_step1}, got {}",
+            rig.pose.lean_lat
+        );
+        for _ in 0..30 {
+            rig.advance(dt, &motion, 1.0, None, &world, &catalog);
+        }
+        assert!(rig.pose.lean_lat > 0.99, "lean_lat={}", rig.pose.lean_lat);
+
+        // Flip to left lean (-1.0) and verify smooth dt-independent convergence across 60 vs 144 Hz.
+        world.remote_weapon_visuals.get_mut(&99).unwrap().tactical_flags =
+            0x03 | pack_tactical_lean(-1.0);
+        let mut rig_60 = make_rig();
+        let mut rig_144 = make_rig();
+        for _ in 0..15 {
+            rig_60.advance(1.0 / 60.0, &motion, 1.0, None, &world, &catalog);
+        }
+        for _ in 0..36 {
+            rig_144.advance(1.0 / 144.0, &motion, 1.0, None, &world, &catalog);
+        }
+        assert!(
+            (rig_60.pose.lean_lat - rig_144.pose.lean_lat).abs() < 1e-4,
+            "remote lean must be dt-independent: 60Hz={} vs 144Hz={}",
+            rig_60.pose.lean_lat,
+            rig_144.pose.lean_lat
+        );
+        assert!(rig_60.pose.lean_lat < -0.95);
+
+        // When prone == 1.0, remote lean is suppressed smoothly back to 0.0.
+        world.player_stances.insert(
+            99,
+            PlayerStanceSyncMsg {
+                entity_id: 99,
+                stance: 2,
+                transition_ms: 0,
+                crawling: false,
+            },
+        );
+        rig.pose.prone = 1.0;
+        for _ in 0..35 {
+            rig.advance(dt, &motion, 1.0, None, &world, &catalog);
+        }
+        assert!(
+            rig.pose.lean_lat.abs() < 0.005,
+            "prone must suppress remote lean_lat, got {}",
+            rig.pose.lean_lat
+        );
     }
 }

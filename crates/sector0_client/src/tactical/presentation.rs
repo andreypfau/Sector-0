@@ -361,17 +361,22 @@ impl Device {
     ) -> (Mat4, Vec3, Vec3) {
         let walk = motion.walk_strength.clamp(0.0, 1.0);
         let run = motion.sprint.clamp(0.0, 1.0);
+        // Decouple 1P held-item bob cadence (0.58x) from 3P snow-footprint stride rate.
         let phase = if motion.walk_phase.abs() > 1e-4 {
-            motion.walk_phase
+            if first_person {
+                motion.walk_phase * 0.58
+            } else {
+                motion.walk_phase
+            }
         } else {
-            time * 4.5
+            time * if first_person { 2.6 } else { 4.5 }
         };
         let breath_x = (time * 1.9).sin() * 0.004;
         let breath_y = (time * 1.35 + 0.7).cos() * 0.003;
-        let bob_x = phase.sin() * walk * if first_person { 0.016 + 0.022 * run } else { 0.010 };
-        let bob_y = (2.0 * phase).cos() * walk * if first_person { 0.011 + 0.016 * run } else { 0.006 }
-            + phase.sin() * walk * if first_person { 0.004 } else { 0.0 };
-        let bob_z = (2.0 * phase).sin() * walk * if first_person { 0.006 + 0.011 * run } else { 0.0 };
+        let bob_x = phase.sin() * walk * if first_person { 0.0072 + 0.010 * run } else { 0.010 };
+        let bob_y = (2.0 * phase).cos() * walk * if first_person { 0.0050 + 0.0072 * run } else { 0.006 }
+            + phase.sin() * walk * if first_person { 0.0018 } else { 0.0 };
+        let bob_z = (2.0 * phase).sin() * walk * if first_person { 0.0027 + 0.0050 * run } else { 0.0 };
         let sway_x = if first_person {
             (-motion.sway_yaw_deg * 0.0036).clamp(-0.045, 0.045)
         } else {
@@ -394,13 +399,13 @@ impl Device {
         };
         let rot_yaw = if first_person {
             (motion.sway_yaw_deg * 0.011).clamp(-0.16, 0.16)
-                + phase.sin() * walk * (0.028 + 0.052 * run)
+                + phase.sin() * walk * (0.013 + 0.024 * run)
         } else {
             0.0
         };
         let rot_roll = if first_person {
             (-motion.strafe_lean_deg * 0.014).clamp(-0.16, 0.16)
-                + phase.sin() * walk * (0.032 + 0.062 * run)
+                + phase.sin() * walk * (0.015 + 0.028 * run)
                 + 0.09 * run
                 + breath_x * 1.5
         } else {
@@ -1216,11 +1221,11 @@ mod tests {
             let center_walk = m_walk.transform_point3(
                 Vec3::new(0.0, f32::from(prop.center_y_x10) * 0.1, 0.0) / 32.0,
             );
+            let walk_dist = center_walk.distance(center);
             assert!(
-                center_walk.distance(center) > 0.03,
-                "{}: prop center must move visibly when sprinting (dist={:.4})",
+                walk_dist > 0.012 && walk_dist < 0.028,
+                "{}: prop center sprint bob should stay calm yet alive (dist={walk_dist:.4})",
                 prop.id,
-                center_walk.distance(center)
             );
         }
     }

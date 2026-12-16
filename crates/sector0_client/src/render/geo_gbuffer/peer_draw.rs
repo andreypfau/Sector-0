@@ -470,7 +470,7 @@ impl PeerDraw {
             push(&self.weapon, 0x8200_0000, root * prop, &bones);
             return None;
         }
-        let scale = (self.length / gun.span.max(0.01)).clamp(0.65, 1.35);
+        let scale = pose::weapon_scale_3p(self.length, gun.span);
         let solved = pose::solve(
             self.pose,
             self.skin.slim,
@@ -674,5 +674,23 @@ mod tests {
             "armed 1P roll body must align with eye_motion chest-tucked roll pose"
         );
         assert_ne!(world_3p, unarmed_1p);
+    }
+
+    #[test]
+    fn third_person_weapon_scale_matches_short_and_long_multipliers_and_bounds() {
+        // Short weapons (< 0.50 m) use 1.50x multiplier; rifles (>= 0.50 m) use 1.40x.
+        let pistol = pose::weapon_scale_3p(0.28, 0.42);
+        assert!((pistol - 1.0).abs() < 1e-5, "pistol scale={pistol}");
+        let rifle = pose::weapon_scale_3p(0.945, 1.118);
+        assert!(
+            (rifle - (0.945 * 1.40 / 1.118)).abs() < 1e-5,
+            "rifle scale={rifle}"
+        );
+        let s0_rifle = pose::weapon_scale_3p(0.994, 0.994);
+        assert!((s0_rifle - 1.40).abs() < 1e-5, "s0 rifle scale={s0_rifle}");
+        // Clamped cleanly to [0.95, 1.60].
+        assert_eq!(pose::weapon_scale_3p(0.10, 3.0), 0.95);
+        assert_eq!(pose::weapon_scale_3p(1.50, 0.40), 1.60);
+        assert_eq!(pose::weapon_scale_3p(0.80, 0.0), 1.60);
     }
 }

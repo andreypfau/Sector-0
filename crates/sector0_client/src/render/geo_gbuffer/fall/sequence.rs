@@ -89,22 +89,17 @@ impl Fallen {
                 let local_hit = super::joint_pos_for_zone(&self.body, zone);
                 let dir = (local_hit - self.body.contact(super::solver::zone(zone), side))
                     .normalize_or(Vec3::Z);
-                self.body.twitch(super::solver::zone(zone), side);
-                self.body.hit_joint_impulse(local_hit, dir * 1.4, true);
+                self.body.hit_joint_impulse(local_hit, dir * 1.1, true);
             }
-            Effect::Kick(v, Some(zone)) => {
+            Effect::Kick(v, zone) => {
                 if v.length() >= 4.5 {
                     self.body.kick_blast(v);
                 } else {
-                    let local_hit = super::joint_pos_for_zone(&self.body, zone);
+                    let local_hit = zone.map_or_else(
+                        || self.body.chest(),
+                        |z| super::joint_pos_for_zone(&self.body, z),
+                    );
                     self.body.hit_joint_impulse(local_hit, v, true);
-                }
-            }
-            Effect::Kick(v, None) => {
-                if v.length() >= 4.5 {
-                    self.body.kick_blast(v);
-                } else {
-                    self.body.kick(v);
                 }
             }
             _ => {}
@@ -863,5 +858,135 @@ mod tests {
         bodies.extract(None, &mut draws);
         assert_eq!(draws[0].mutilation_mask, partial_head);
         assert!(draws[0].skin.key.ends_with(&format!(":d00:m{partial_head:04x}")));
+    }
+
+    #[test]
+    fn grounded_corpse_impact_cue_and_unknown_zone_kick_stay_bounded_without_upward_launch() {
+        let floor = [terrain::Solid::new(
+            Vec3::new(-6., -1., -6.),
+            Vec3::new(6., 0., 6.),
+        )];
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = receive(&[rag(0.), update(61, 1, 0., false)]);
+        let _ = draw(&mut bodies, "skin:grounded_cue");
+        for _ in 0..600 {
+            bodies.list[0].body.advance_on(0.01, &floor);
+        }
+        assert!(bodies.list[0].body.settled());
+        let before = bodies.list[0].body.joints();
+
+        // Identical reference corpse driven by ONE hit_joint_impulse (without upward twitch()).
+        let mut ref_bodies = receive(&[rag(0.), update(61, 1, 0., false)]);
+        let _ = draw(&mut ref_bodies, "skin:grounded_cue");
+        for _ in 0..600 {
+            ref_bodies.list[0].body.advance_on(0.01, &floor);
+        }
+        assert_eq!(ref_bodies.list[0].body.joints(), before);
+        let ref_hit = joint_pos_for_zone(&ref_bodies.list[0].body, BodyZone::Head);
+        let side = [0u8, 1, 2, 3]
+            .into_iter()
+            .max_by(|&a, &b| {
+                let horiz = |s| {
+                    (ref_hit - ref_bodies.list[0].body.contact(solver::zone(BodyZone::Head), s))
+                        .normalize_or(Vec3::Z)
+                        .with_y(0.)
+                        .length_squared()
+                };
+                horiz(a).total_cmp(&horiz(b))
+            })
+            .unwrap();
+        let ref_dir = (ref_hit - ref_bodies.list[0].body.contact(solver::zone(BodyZone::Head), side))
+            .normalize_or(Vec3::Z);
+        ref_bodies.list[0]
+            .body
+            .hit_joint_impulse(ref_hit, ref_dir * 1.1, true);
+
+        // PlayerImpactCue + matching CorpsePostMortemUpdate (same seq=2) must apply ONLY
+        // the single localized hit_joint_impulse — no upward-popping twitch() and no double kick.
+        bodies.receive(
+            &ServerMessage::PlayerImpactCue {
+                entity_id: 7,
+                corpse_id: 61,
+                event_seq: 2,
+                zone: BodyZone::Head,
+                side,
+            },
+            &world,
+        );
+        bodies.receive(
+            &ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+                owner_entity_id: 7,
+                corpse_id: 61,
+                posture: NpcPosture::DeadIntact,
+                destroyed_zones_mask: 0,
+                impulse: [2.4, 3.0, 0.0],
+                event_seq: 2,
+                mutilation_mask: 0,
+                hit_zone: BodyZone::Head as u8,
+            }),
+            &world,
+        );
+        assert!(!bodies.list[0].body.settled());
+
+        let mut max_head_dy = 0.0_f32;
+        let mut max_pelvis_dy = 0.0_f32;
+        let mut max_head_move = 0.0_f32;
+        let mut max_foot_move = 0.0_f32;
+        for _ in 0..20 {
+            bodies.list[0].body.advance_on(0.01, &floor);
+            ref_bodies.list[0].body.advance_on(0.01, &floor);
+            let j = bodies.list[0].body.joints();
+            let rj = ref_bodies.list[0].body.joints();
+            for (i, (actual, expected)) in j.iter().zip(rj.iter()).enumerate() {
+                assert!(
+                    actual.distance(*expected) < 1e-5,
+                    "cue joint {i} diverged from single hit_joint_impulse (no twitch): actual={actual:?}, ref={expected:?}",
+                );
+            }
+            max_head_dy = max_head_dy.max(j[2].y - before[2].y);
+            max_pelvis_dy = max_pelvis_dy.max(j[0].y - before[0].y);
+            max_head_move = max_head_move.max(j[2].distance(before[2]));
+            max_foot_move = max_foot_move.max(j[11].distance(before[11]));
+        }
+        assert!(
+            max_pelvis_dy < 0.05 && max_head_dy < 0.08,
+            "grounded corpse cue must not launch upward: pelvis_dy={max_pelvis_dy}, head_dy={max_head_dy}"
+        );
+        assert!(
+            max_head_move > 0.005 && max_head_move > max_foot_move * 1.5,
+            "localized head cue must jolt head ({max_head_move}) more than foot ({max_foot_move})"
+        );
+
+        // Non-localized Effect::Kick(v, None) with upward Y must also stay grounded and bounded.
+        for _ in 0..400 {
+            bodies.list[0].body.advance_on(0.01, &floor);
+        }
+        assert!(bodies.list[0].body.settled());
+        let before_kick = bodies.list[0].body.joints();
+        bodies.receive(
+            &ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+                owner_entity_id: 7,
+                corpse_id: 61,
+                posture: NpcPosture::DeadIntact,
+                destroyed_zones_mask: 0,
+                impulse: [2.0, 3.0, 0.0],
+                event_seq: 3,
+                mutilation_mask: 0,
+                hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
+            }),
+            &world,
+        );
+        let mut kick_pelvis_dy = 0.0_f32;
+        let mut kick_head_dy = 0.0_f32;
+        for _ in 0..20 {
+            bodies.list[0].body.advance_on(0.01, &floor);
+            let j = bodies.list[0].body.joints();
+            kick_pelvis_dy = kick_pelvis_dy.max(j[0].y - before_kick[0].y);
+            kick_head_dy = kick_head_dy.max(j[2].y - before_kick[2].y);
+        }
+        assert!(
+            kick_pelvis_dy < 0.05 && kick_head_dy < 0.12,
+            "non-localized grounded corpse kick must stay bounded: pelvis_dy={kick_pelvis_dy}, head_dy={kick_head_dy}"
+        );
     }
 }

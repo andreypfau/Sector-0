@@ -446,6 +446,8 @@ pub struct InfantryControlState {
     pub vertical_lag_m: f32,
     pub stance_grace_s: f32,
     pub was_on_ground: bool,
+    /// Seconds elapsed since raw `on_ground` dropped (`0.10 s` coyote hysteresis).
+    pub air_coyote_s: f32,
     pub air_blend_01: f32,
     pub vy_mps: f32,
     pub peak_air_fall_mps: f32,
@@ -473,6 +475,8 @@ pub struct InfantryControlState {
     /// Visual ADS sight wobble amplitude (`0.0..=1.0`) driven by `WeaponDispersionModel`.
     pub ads_wobble_01: f32,
     pub sync_accum_s: f32,
+    pub(crate) last_synced_lean_nibble: u8,
+    pub(crate) last_synced_ads_q: u8,
     pub was_space_pressed: bool,
     pub air_space_released: bool,
     pub active_fov_deg: f32,
@@ -515,6 +519,8 @@ pub struct InfantryControlState {
     /// Signed tactical lean spring state (`-1.0` = left `Q`, `+1.0` = right `E`).
     pub lean_01: f32,
     pub lean_vel: f32,
+    /// Wall-clamped effective tactical lean (`-1.0..=+1.0`) for 3P body & C2S protocol sync.
+    pub eff_lean_01: f32,
     /// Wall-clamped world-space lateral camera offset from tactical `Q`/`E` lean.
     pub lean_offset_world: [f32; 3],
     /// Camera roll in degrees from tactical `Q`/`E` lean (`±9°`).
@@ -637,6 +643,7 @@ impl Default for InfantryControlState {
             vertical_lag_m: 0.0,
             stance_grace_s: 0.0,
             was_on_ground: true,
+            air_coyote_s: 0.0,
             air_blend_01: 0.0,
             vy_mps: 0.0,
             peak_air_fall_mps: 0.0,
@@ -663,6 +670,8 @@ impl Default for InfantryControlState {
             flinch_yaw_deg: 0.0,
             ads_wobble_01: 0.0,
             sync_accum_s: 0.0,
+            last_synced_lean_nibble: 0,
+            last_synced_ads_q: 0,
             was_space_pressed: false,
             air_space_released: false,
             active_fov_deg: 70.0,
@@ -699,6 +708,7 @@ impl Default for InfantryControlState {
             med_pain_wince_deg: 0.0,
             lean_01: 0.0,
             lean_vel: 0.0,
+            eff_lean_01: 0.0,
             lean_offset_world: [0.0; 3],
             lean_roll_deg: 0.0,
             camera_shock_pitch_deg: 0.0,
@@ -1822,11 +1832,12 @@ pub fn compute_viewmodel_pose(
     let sprint_b = ctrl.carry_sprint.clamp(0.0, 1.0) * (1.0 - ads_t);
     let sprint_ads = ctrl.sprint_blend_01.clamp(0.0, 1.0);
     let walk_s = ctrl.walk_bob_strength.clamp(0.0, 1.0);
-    let ph = ctrl.walk_bob_phase;
+    // Decouple 1P weapon bob cadence (0.58x) from 3P snow-footprint stride rate.
+    let ph = ctrl.walk_bob_phase * 0.58;
     let crawl = ((-ctrl.smooth_eye_offset_m - 0.35) / 0.85).clamp(0., 1.);
     let lerp = |a: f32, b: f32, f: f32| a + (b - a) * f;
-    let walk_m = feel.walk_bob_mult.clamp(0.4, 2.5);
-    let sprint_m = feel.sprint_motion_mult.clamp(0.4, 2.5);
+    let walk_m = feel.walk_bob_mult.clamp(0.65, 1.20);
+    let sprint_m = feel.sprint_motion_mult.clamp(0.65, 1.20);
     let wobble = if ctrl.ads_wobble_01.is_finite() {
         ctrl.ads_wobble_01.clamp(0.0, 1.0)
     } else {
@@ -1834,41 +1845,41 @@ pub fn compute_viewmodel_pose(
     };
     let wobble_scale = 1.0 + wobble * if magnified_optic { 0.45 } else { 0.85 };
     let ads_x = if magnified_optic {
-        0.0046 * walk_m + 0.0040 * sprint_m * sprint_ads
+        0.0022 * walk_m + 0.0018 * sprint_m * sprint_ads
     } else {
-        0.0086 * walk_m + 0.0065 * sprint_m * sprint_ads
+        0.0040 * walk_m + 0.0030 * sprint_m * sprint_ads
     } * wobble_scale;
     let ads_y = if magnified_optic {
-        0.0044 * walk_m + 0.0038 * sprint_m * sprint_ads
+        0.0020 * walk_m + 0.0017 * sprint_m * sprint_ads
     } else {
-        0.0076 * walk_m + 0.0060 * sprint_m * sprint_ads
+        0.0035 * walk_m + 0.0028 * sprint_m * sprint_ads
     } * wobble_scale;
     let ads_z = if magnified_optic {
-        0.0026 * walk_m + 0.0020 * sprint_m * sprint_ads
+        0.0012 * walk_m + 0.0009 * sprint_m * sprint_ads
     } else {
-        0.0032 * walk_m + 0.0025 * sprint_m * sprint_ads
+        0.0015 * walk_m + 0.0011 * sprint_m * sprint_ads
     };
     let ads_roll = if magnified_optic {
-        0.95 * walk_m + 0.85 * sprint_m * sprint_ads
+        0.42 * walk_m + 0.36 * sprint_m * sprint_ads
     } else {
-        1.35 * walk_m + 1.10 * sprint_m * sprint_ads
+        0.60 * walk_m + 0.48 * sprint_m * sprint_ads
     } * wobble_scale;
     let ads_pitch = if magnified_optic {
-        0.56 * walk_m + 0.48 * sprint_m * sprint_ads
+        0.25 * walk_m + 0.21 * sprint_m * sprint_ads
     } else {
-        0.78 * walk_m + 0.65 * sprint_m * sprint_ads
+        0.35 * walk_m + 0.28 * sprint_m * sprint_ads
     } * wobble_scale;
     let ads_yaw = if magnified_optic {
-        0.36 * walk_m + 0.30 * sprint_m * sprint_ads
+        0.16 * walk_m + 0.13 * sprint_m * sprint_ads
     } else {
-        0.58 * walk_m + 0.45 * sprint_m * sprint_ads
+        0.25 * walk_m + 0.20 * sprint_m * sprint_ads
     } * wobble_scale;
-    let amp_x = lerp(0.0165 * walk_m + 0.026 * sprint_m * sprint_b, ads_x, ads_t);
-    let amp_y = lerp(0.0145 * walk_m + 0.018 * sprint_m * sprint_b, ads_y, ads_t);
-    let amp_z = lerp(0.0068 * walk_m + 0.010 * sprint_m * sprint_b, ads_z, ads_t);
-    let amp_roll = lerp(2.85 * walk_m + 5.8 * sprint_m * sprint_b, ads_roll, ads_t);
-    let amp_pitch = lerp(1.65 * walk_m + 3.0 * sprint_m * sprint_b, ads_pitch, ads_t);
-    let amp_yaw = lerp(1.45 * walk_m + 4.5 * sprint_m * sprint_b, ads_yaw, ads_t);
+    let amp_x = lerp(0.0075 * walk_m + 0.013 * sprint_m * sprint_b, ads_x, ads_t);
+    let amp_y = lerp(0.0065 * walk_m + 0.009 * sprint_m * sprint_b, ads_y, ads_t);
+    let amp_z = lerp(0.0030 * walk_m + 0.0045 * sprint_m * sprint_b, ads_z, ads_t);
+    let amp_roll = lerp(1.10 * walk_m + 2.4 * sprint_m * sprint_b, ads_roll, ads_t);
+    let amp_pitch = lerp(0.65 * walk_m + 1.2 * sprint_m * sprint_b, ads_pitch, ads_t);
+    let amp_yaw = lerp(0.55 * walk_m + 1.8 * sprint_m * sprint_b, ads_yaw, ads_t);
     pos.x += (ph.sin() * amp_x + crawl * (ph - 0.35).sin() * 0.015 * (1.0 - ads_t * 0.7)) * walk_s;
     // Two smooth contacts per stride. abs(cos(2p)) doubled the frequency
     // and introduced a sharp cusp on every quarter turn.
@@ -2347,8 +2358,8 @@ mod tests {
     fn visual_motion_zoomed_frame_bobs_naturally_within_eyebox_during_a_step() {
         let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
         for (id, optic, min_pos, max_pos, max_rot) in [
-            ("ak12_2023", "optic_1p87", 0.006, 0.032, 6.0),
-            ("awm_338", "optic_pm2_8x", 0.0035, 0.022, 4.5),
+            ("ak12_2023", "optic_1p87", 0.005, 0.024, 5.2),
+            ("awm_338", "optic_pm2_8x", 0.003, 0.018, 3.8),
         ] {
             let mut ctrl = InfantryControlState {
                 ads_progress_01: 1.,
@@ -3654,5 +3665,117 @@ mod tests {
         assert_eq!(weapon_stow_duration_s(10.0), 0.08);
         assert_eq!(weapon_stow_duration_s(0.1), 0.48);
         assert!((weapon_stow_duration_s(f32::NAN) - 0.19).abs() < 1e-5);
+    }
+
+    #[test]
+    fn calm_1p_walk_and_sprint_bob_stays_within_tight_bounds_and_wraps_continuously() {
+        let cat = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let idle = compute_viewmodel_pose("ak12_2023", "", 0, &InfantryControlState::default(), &cat);
+        let mut walk_pos = Vec3::ZERO;
+        let mut walk_rot = Vec3::ZERO;
+        for step in 0..=96 {
+            let ctrl = InfantryControlState {
+                walk_bob_strength: 1.0,
+                walk_bob_phase: step as f32 * (2.0 * std::f32::consts::TAU) / 96.0,
+                ..Default::default()
+            };
+            let pose = compute_viewmodel_pose("ak12_2023", "", 0, &ctrl, &cat);
+            walk_pos = walk_pos.max((pose.pos_m - idle.pos_m).abs());
+            walk_rot = walk_rot.max((pose.rot_deg - idle.rot_deg).abs());
+        }
+        assert!(
+            walk_pos.x > 0.0070 && walk_pos.x <= 0.0076
+                && walk_pos.y > 0.0060 && walk_pos.y <= 0.0066
+                && walk_pos.z > 0.0028 && walk_pos.z <= 0.0031,
+            "1P walk pos bob out of calm bounds: {walk_pos:?}"
+        );
+        assert!(
+            walk_rot.z > 1.05 && walk_rot.z <= 1.11
+                && walk_rot.x > 0.60 && walk_rot.x <= 0.66
+                && walk_rot.y > 0.50 && walk_rot.y <= 0.56,
+            "1P walk rot bob out of calm bounds: {walk_rot:?}"
+        );
+
+        let sprint_base = compute_viewmodel_pose(
+            "ak12_2023",
+            "",
+            0,
+            &InfantryControlState {
+                carry_sprint: 1.0,
+                sprint_blend_01: 1.0,
+                ..Default::default()
+            },
+            &cat,
+        );
+        let mut sprint_pos = Vec3::ZERO;
+        let mut sprint_rot = Vec3::ZERO;
+        for step in 0..=96 {
+            let ctrl = InfantryControlState {
+                walk_bob_strength: 1.0,
+                carry_sprint: 1.0,
+                sprint_blend_01: 1.0,
+                walk_bob_phase: step as f32 * (2.0 * std::f32::consts::TAU) / 96.0,
+                ..Default::default()
+            };
+            let pose = compute_viewmodel_pose("ak12_2023", "", 0, &ctrl, &cat);
+            sprint_pos = sprint_pos.max((pose.pos_m - sprint_base.pos_m).abs());
+            sprint_rot = sprint_rot.max((pose.rot_deg - sprint_base.rot_deg).abs());
+        }
+        assert!(
+            sprint_pos.x > 0.0195 && sprint_pos.x <= 0.0206
+                && sprint_pos.y > 0.0145 && sprint_pos.y <= 0.0156
+                && sprint_pos.z > 0.0070 && sprint_pos.z <= 0.0076,
+            "1P sprint pos bob out of calm bounds: {sprint_pos:?}"
+        );
+        assert!(
+            sprint_rot.z > 3.40 && sprint_rot.z <= 3.51
+                && sprint_rot.x > 1.75 && sprint_rot.x <= 1.86
+                && sprint_rot.y > 2.25 && sprint_rot.y <= 2.36,
+            "1P sprint rot bob out of calm bounds: {sprint_rot:?}"
+        );
+
+        // Heavy shotgun walk_bob_mult (1.32) is clamped to 1.20 so no weapon swings violently.
+        let taiga_idle =
+            compute_viewmodel_pose("s0_taiga", "", 0, &InfantryControlState::default(), &cat);
+        let mut taiga_max_x = 0.0_f32;
+        for step in 0..=96 {
+            let ctrl = InfantryControlState {
+                walk_bob_strength: 1.0,
+                walk_bob_phase: step as f32 * (2.0 * std::f32::consts::TAU) / 96.0,
+                ..Default::default()
+            };
+            let pose = compute_viewmodel_pose("s0_taiga", "", 0, &ctrl, &cat);
+            taiga_max_x = taiga_max_x.max((pose.pos_m.x - taiga_idle.pos_m.x).abs());
+        }
+        assert!(
+            taiga_max_x <= 0.0075 * 1.20 + 1e-4,
+            "heavy weapon walk_m clamp failed: taiga_max_x={taiga_max_x:.5}"
+        );
+
+        // 0.58x phase wraps smoothly at 50*TAU (50 * 0.58 = 29 exact cycles) with zero snap.
+        let before = compute_viewmodel_pose(
+            "ak12_2023",
+            "",
+            0,
+            &InfantryControlState {
+                walk_bob_strength: 1.0,
+                walk_bob_phase: 50.0 * std::f32::consts::TAU - 1e-4,
+                ..Default::default()
+            },
+            &cat,
+        );
+        let after = compute_viewmodel_pose(
+            "ak12_2023",
+            "",
+            0,
+            &InfantryControlState {
+                walk_bob_strength: 1.0,
+                walk_bob_phase: 1e-4,
+                ..Default::default()
+            },
+            &cat,
+        );
+        assert!(before.pos_m.distance(after.pos_m) < 1e-4);
+        assert!(before.rot_deg.distance(after.rot_deg) < 1e-2);
     }
 }

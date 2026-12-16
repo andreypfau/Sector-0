@@ -35,7 +35,7 @@ use sector0_protocol::messages::{
     RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, RagdollNpcEntry,
     STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
     STAMINA_FLAG_LEG_EXHAUSTED, ThrowGrenadeMsg, WeaponActionRequestMsg, WeaponFireRequestMsg,
-    WeaponObstructionSyncMsg, WeaponStateSyncMsg, reload_state_phase,
+    WeaponObstructionSyncMsg, WeaponStateSyncMsg, pack_tactical_lean, reload_state_phase,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 use sector0_weapons::{
@@ -382,6 +382,124 @@ pub(crate) fn leaned_eye_world(
         foot_pos[1] + 1.62 + f64::from(smooth_eye_offset_m - lean_drop),
         foot_pos[2] + f64::from(safe_lean.z),
     )
+}
+
+/// Scales and clamps authored reload `"camera"` tracks (`0.85x`, `±4.0°`) for 1P feel.
+#[must_use]
+fn scale_reload_cam_rot_deg(raw_deg: Vec3) -> Vec3 {
+    if !raw_deg.is_finite() {
+        return Vec3::ZERO;
+    }
+    (raw_deg * 0.85).clamp(Vec3::splat(-4.0), Vec3::splat(4.0))
+}
+
+/// Packs tactical mode (bits `0..=2`), NVG flag (bit `3`), and wall-clamped Q/E lean (bits `4..=7`).
+#[must_use]
+fn pack_weapon_tactical_flags(mode: TacticalMode, nvg_active: bool, eff_lean_01: f32) -> u8 {
+    (tactical_mode_to_u8(mode) & 0x07)
+        | if nvg_active { 0x08 } else { 0 }
+        | pack_tactical_lean(eff_lean_01)
+}
+
+/// Drops obstruction/ADS/lean sync interval to `25 ms` on quantized lean or ADS change, else `100 ms`.
+#[must_use]
+fn weapon_sync_interval_s(
+    lean_nibble: u8,
+    prev_lean_nibble: u8,
+    ads_q: u8,
+    prev_ads_q: u8,
+) -> f32 {
+    if lean_nibble != prev_lean_nibble || ads_q != prev_ads_q {
+        0.025
+    } else {
+        0.10
+    }
+}
+
+const GROUND_COYOTE_S: f32 = 0.10;
+const STEP_UP_MAX_DELTA_Y_M: f32 = 0.6;
+
+/// Applies `0.10 s` ground coyote hysteresis, jump/landing impulses, and stair/slab step-up
+/// (`|delta_y| <= 0.6 m` while grounded) suppression. Returns `(on_ground_now, land_sfx)`.
+fn step_ground_and_vertical_motion(
+    inf: &mut InfantryControlState,
+    raw_on_ground: bool,
+    delta_y_m: f32,
+    raw_vy_mps: f32,
+    dt: f32,
+) -> (bool, Option<&'static str>) {
+    let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    let on_ground_now = if raw_on_ground {
+        inf.air_coyote_s = 0.0;
+        true
+    } else {
+        inf.air_coyote_s = (inf.air_coyote_s + dt).min(10.0);
+        inf.was_on_ground && inf.air_coyote_s < GROUND_COYOTE_S
+    };
+    let step_up = on_ground_now && delta_y_m.is_finite() && delta_y_m.abs() <= STEP_UP_MAX_DELTA_Y_M;
+    let vy_now = if step_up {
+        0.0
+    } else if raw_vy_mps.is_finite() {
+        raw_vy_mps.clamp(-40.0, 20.0)
+    } else {
+        0.0
+    };
+    let mut land_sfx = None;
+    if inf.was_on_ground && !on_ground_now {
+        // Jump takeoff: reset air fall tracker and add subtle upward camera lift + weapon inertia.
+        inf.peak_air_fall_mps = if vy_now < 0.0 { -vy_now } else { 0.0 };
+        inf.air_time_s = inf.air_coyote_s.min(1.0);
+        if vy_now > 1.8 {
+            let jump_scale = (vy_now / 8.5).clamp(0.35, 1.15);
+            inf.landing_dip_vel -= 0.28 * jump_scale;
+            inf.cam_pitch_kick_vel -= 15.0 * jump_scale;
+        }
+    }
+    if !on_ground_now {
+        inf.air_time_s = (inf.air_time_s + dt).min(10.0);
+        if vy_now < 0.0 {
+            inf.peak_air_fall_mps = inf.peak_air_fall_mps.max(-vy_now);
+        }
+    } else if !inf.was_on_ground {
+        // Use peak air fall speed + air time so 20 Hz touchdown ticks and 1-block hops
+        // always trigger weighty 1P + 3P landing shock absorption (matching Java WeaponProceduralPhysics).
+        let fall_speed = inf.peak_air_fall_mps.max((-inf.vy_mps).max(0.0));
+        if fall_speed > 1.4 || inf.air_time_s > 0.16 {
+            let visual_speed = fall_speed.max(inf.air_time_s * 5.2);
+            let impact = ((visual_speed - 1.2) / 9.5).clamp(0.28, 1.0);
+            inf.vertical_lag_m *= 0.20;
+            inf.landing_dip_m = (inf.landing_dip_m - 0.018 * impact).clamp(-0.18, 0.05);
+            inf.landing_dip_vel -= 1.35 * impact;
+            inf.cam_pitch_kick_deg = (inf.cam_pitch_kick_deg + 0.85 * impact).clamp(-3.5, 6.0);
+            inf.cam_pitch_kick_vel += 32.0 * impact;
+            inf.landing_body_comp_01 = inf.landing_body_comp_01.max((impact * 0.62).min(1.0));
+            inf.landing_body_comp_vel = inf.landing_body_comp_vel.max(6.2 * impact);
+            inf.landing_pulse_01 = inf.landing_pulse_01.max(impact);
+            inf.land_anim_s = Some((fall_speed >= 6.5, 0.0));
+            if fall_speed >= 5.2 && inf.landing_sound_cd_s <= 0.0 {
+                inf.landing_sound_cd_s = 0.65;
+                let idx = ((inf.breath_phase_s * 17.0) as usize) % 3;
+                land_sfx = Some(
+                    [
+                        "player/land_heavy_1.ogg",
+                        "player/land_heavy_2.ogg",
+                        "player/land_heavy_3.ogg",
+                    ][idx],
+                );
+            }
+        }
+        inf.peak_air_fall_mps = 0.0;
+        inf.air_time_s = 0.0;
+    }
+    inf.was_on_ground = on_ground_now;
+    inf.vy_mps = vy_now;
+    let air_rate = if on_ground_now { 28.0 } else { 16.0 };
+    inf.air_blend_01 +=
+        (f32::from(!on_ground_now) - inf.air_blend_01) * (1.0 - (-air_rate * dt).exp());
+    inf.landing_pulse_01 *= (-7.5 * dt).exp();
+    let target_vlag = (-vy_now * 0.0075).clamp(-0.055, 0.055);
+    inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
+    (on_ground_now, land_sfx)
 }
 
 /// Smoothly interpolates hold-breath micro-zoom FOV delta (`0.0°` -> `-2.5°` in ADS).
@@ -1800,8 +1918,10 @@ pub fn poll_infantry_controls(
         inf.mounted = false;
         inf.lean_01 = 0.0;
         inf.lean_vel = 0.0;
+        inf.eff_lean_01 = 0.0;
         inf.lean_offset_world = [0.0; 3];
         inf.lean_roll_deg = 0.0;
+        inf.air_coyote_s = 0.0;
         inf.camera_shock_pitch_deg = 0.0;
         inf.obstruction_01 = 0.0;
         inf.obstruction_pose = ObstructionPose::Clear;
@@ -2034,12 +2154,11 @@ pub fn poll_infantry_controls(
                     (inf.reload_elapsed_s + dt * inf.reload_playback_rate).min(8.0);
             }
             let clip_name = clip_name_for_phase(cur_phase, inf.reload_is_empty);
-            let target_cam = (catalog.sample_clip_camera_deg(
+            let target_cam = scale_reload_cam_rot_deg(catalog.sample_clip_camera_deg(
                 &ws.weapon_id,
                 clip_name,
                 inf.reload_elapsed_s,
-            ) * 0.52)
-                .clamp(glam::Vec3::splat(-2.4), glam::Vec3::splat(2.4));
+            ));
             let cam_alpha = 1.0 - (-dt * 18.0).exp();
             inf.reload_cam_rot_deg = inf.reload_cam_rot_deg.lerp(target_cam, cam_alpha);
         } else {
@@ -2782,13 +2901,14 @@ pub fn poll_infantry_controls(
     // Sample the fixed-step displacement that mcrs interpolates for this frame.
     // A held movement key against a wall is not a stride. Never divide a full
     // physics tick by the render delta, which used to kick the hands at 20 Hz.
-    let (velocity, sprinting) = player_info.zip(world.movement.iter().next()).map_or(
-        (Vec3::ZERO, false),
+    let (delta_pos, velocity, sprinting) = player_info.zip(world.movement.iter().next()).map_or(
+        (Vec3::ZERO, Vec3::ZERO, false),
         |((ptf, _), (prev, sprint))| {
             let delta = Vec3::from_array((ptf.translation - **prev).as_vec3().to_array());
             let v = delta / world.fixed.timestep().as_secs_f32().max(0.001);
             let horiz_sq = v.x * v.x + v.z * v.z;
             (
+                if delta.is_finite() { delta } else { Vec3::ZERO },
                 if v.is_finite() && horiz_sq < 400. && v.y.abs() < 60. {
                     v
                 } else {
@@ -2798,9 +2918,17 @@ pub fn poll_infantry_controls(
             )
         },
     );
+    let raw_on_ground = player_info.is_none_or(|(_, g)| g);
+    let (on_ground_now, land_sfx) =
+        step_ground_and_vertical_motion(&mut inf, raw_on_ground, delta_pos.y, velocity.y, dt);
+    if let Some(sfx) = land_sfx {
+        sound_requests.write(PlaySoundRequest {
+            relative_path: sfx.to_owned(),
+        });
+    }
     let speed = if let Some(preview) = inf.preview_speed() {
         preview
-    } else if player_info.is_some_and(|(_, grounded)| grounded) {
+    } else if player_info.is_some() && on_ground_now {
         velocity.x.hypot(velocity.z)
     } else {
         0.
@@ -2832,79 +2960,30 @@ pub fn poll_infantry_controls(
     let target_lean = -strafe_input * 2.8;
     inf.strafe_lean_deg += (target_lean - inf.strafe_lean_deg) * (1.0 - (-10.0 * dt).exp());
 
-    let on_ground_now = player_info.is_none_or(|(_, g)| g);
-    let vy_now = velocity.y.clamp(-40.0, 20.0);
-    if inf.was_on_ground && !on_ground_now {
-        // Jump takeoff: reset air fall tracker and add subtle upward camera lift + weapon inertia.
-        inf.peak_air_fall_mps = 0.0;
-        inf.air_time_s = 0.0;
-        if vy_now > 1.8 {
-            let jump_scale = (vy_now / 8.5).clamp(0.35, 1.15);
-            inf.landing_dip_vel -= 0.28 * jump_scale;
-            inf.cam_pitch_kick_vel -= 15.0 * jump_scale;
-        }
-    }
-    if !on_ground_now {
-        inf.air_time_s = (inf.air_time_s + dt).min(10.0);
-        if vy_now < 0.0 {
-            inf.peak_air_fall_mps = inf.peak_air_fall_mps.max(-vy_now);
-        }
-    } else if !inf.was_on_ground {
-        // Use peak air fall speed + air time so 20 Hz touchdown ticks and 1-block hops
-        // always trigger weighty 1P + 3P landing shock absorption (matching Java WeaponProceduralPhysics).
-        let fall_speed = inf.peak_air_fall_mps.max((-inf.vy_mps).max(0.0));
-        if fall_speed > 1.4 || inf.air_time_s > 0.16 {
-            let visual_speed = fall_speed.max(inf.air_time_s * 5.2);
-            let impact = ((visual_speed - 1.2) / 9.5).clamp(0.28, 1.0);
-            inf.vertical_lag_m *= 0.20;
-            inf.landing_dip_m = (inf.landing_dip_m - 0.018 * impact).clamp(-0.18, 0.05);
-            inf.landing_dip_vel -= 1.35 * impact;
-            inf.cam_pitch_kick_deg = (inf.cam_pitch_kick_deg + 0.85 * impact).clamp(-3.5, 6.0);
-            inf.cam_pitch_kick_vel += 32.0 * impact;
-            inf.landing_body_comp_01 = inf.landing_body_comp_01.max((impact * 0.62).min(1.0));
-            inf.landing_body_comp_vel = inf.landing_body_comp_vel.max(6.2 * impact);
-            inf.landing_pulse_01 = inf.landing_pulse_01.max(impact);
-            inf.land_anim_s = Some((fall_speed >= 6.5, 0.0));
-            if fall_speed >= 5.2 && inf.landing_sound_cd_s <= 0.0 {
-                inf.landing_sound_cd_s = 0.65;
-                let idx = ((inf.breath_phase_s * 17.0) as usize) % 3;
-                let sfx = [
-                    "player/land_heavy_1.ogg",
-                    "player/land_heavy_2.ogg",
-                    "player/land_heavy_3.ogg",
-                ][idx];
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: sfx.to_owned(),
-                });
-            }
-        }
-        inf.peak_air_fall_mps = 0.0;
-        inf.air_time_s = 0.0;
-    }
-    inf.was_on_ground = on_ground_now;
-    inf.vy_mps = vy_now;
-    let air_rate = if on_ground_now { 28.0 } else { 16.0 };
-    inf.air_blend_01 += (f32::from(!on_ground_now) - inf.air_blend_01) * (1.0 - (-air_rate * dt).exp());
-    inf.landing_pulse_01 *= (-7.5 * dt).exp();
     let active_class = active_ws
         .as_ref()
         .and_then(|ws| catalog.weapon_def(&ws.weapon_id))
         .map_or(WeaponClass::Rifle, |w| w.weapon_class);
     let pose_trans_mult = active_feel.pose_transition_mult.clamp(0.4, 2.5);
-    let horiz_speed_mps = inf
+    let raw_horiz_speed_mps = inf
         .preview_speed()
         .unwrap_or_else(|| velocity.x.hypot(velocity.z));
+    // Smooth 20 Hz stepped physics speed before differentiating so 60-144 Hz render frames
+    // never turn a physics tick delta into a false acceleration micro-jolt.
+    let speed_alpha = 1.0 - (-16.0 * dt).exp();
+    let horiz_speed_mps =
+        inf.prev_horiz_speed_mps + (raw_horiz_speed_mps - inf.prev_horiz_speed_mps) * speed_alpha;
 
     // Longitudinal movement inertia on sudden sprint start/stop, rapid accel/decel, and strafe reversal.
     let inertia_w = active_feel.turn_inertia_mult.clamp(0.5, 2.2);
     if !inf.was_sprinting && run {
-        inf.move_inertia_z_vel += 0.22 * inertia_w;
-        inf.move_inertia_pitch_vel -= 14.0 * inertia_w;
+        inf.move_inertia_z_vel += 0.11 * inertia_w;
+        inf.move_inertia_pitch_vel -= 7.0 * inertia_w;
     } else if inf.was_sprinting && !run {
         inf.sprint_out_remaining_s =
             (sprint_out_duration_s(active_class) / pose_trans_mult).clamp(0.10, 0.65);
-        inf.move_inertia_z_vel -= 0.24 * inertia_w;
-        inf.move_inertia_pitch_vel += 16.0 * inertia_w;
+        inf.move_inertia_z_vel -= 0.12 * inertia_w;
+        inf.move_inertia_pitch_vel += 8.0 * inertia_w;
     }
     if dt > 1e-4 && on_ground_now {
         let accel = ((horiz_speed_mps - inf.prev_horiz_speed_mps) / dt).clamp(-24.0, 24.0);
@@ -2946,11 +3025,11 @@ pub fn poll_infantry_controls(
         }
 
         let w_mov = 16.0_f32;
-        let acc_mz = -(w_mov * w_mov) * inf.move_inertia_z_m - 2.0 * 0.78 * w_mov * inf.move_inertia_z_vel;
+        let acc_mz = -(w_mov * w_mov) * inf.move_inertia_z_m - 2.0 * 0.98 * w_mov * inf.move_inertia_z_vel;
         inf.move_inertia_z_vel += acc_mz * sub;
         inf.move_inertia_z_m = (inf.move_inertia_z_m + inf.move_inertia_z_vel * sub).clamp(-0.028, 0.028);
 
-        let acc_mp = -(w_mov * w_mov) * inf.move_inertia_pitch_deg - 2.0 * 0.78 * w_mov * inf.move_inertia_pitch_vel;
+        let acc_mp = -(w_mov * w_mov) * inf.move_inertia_pitch_deg - 2.0 * 0.98 * w_mov * inf.move_inertia_pitch_vel;
         inf.move_inertia_pitch_vel += acc_mp * sub;
         inf.move_inertia_pitch_deg =
             (inf.move_inertia_pitch_deg + inf.move_inertia_pitch_vel * sub).clamp(-2.8, 2.8);
@@ -2972,9 +3051,6 @@ pub fn poll_infantry_controls(
     inf.fire_selector_t = (inf.fire_selector_t
         + (inf.fire_selector_target - inf.fire_selector_t) * (1.0 - (-26.0 * dt).exp()))
     .clamp(0.0, 1.0);
-
-    let target_vlag = (-vy_now * 0.0075).clamp(-0.055, 0.055);
-    inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
 
     // Honest 3D ADS sight wobble driven by the shared server `WeaponDispersionModel`
     // (stationary fresh ADS evaluates to 0.0; moving, airborne, landing, or fatigued sways proportionally).
@@ -3047,6 +3123,8 @@ pub fn poll_infantry_controls(
     };
     inf.step_lean_spring(lean_target, dt);
     if inf.lean_01.abs() > 1e-4
+        && inf.stance != PlayerStance::Prone
+        && !incapacitated
         && let Some((ptf, _)) = player_info
     {
         let (_, cam_right) = mc_cam_horizontal_basis(ptf.rotation.yaw());
@@ -3064,9 +3142,11 @@ pub fn poll_infantry_controls(
             .and_then(|(cols, blks)| raycast_solid_voxels(eye, lean_dir, 0.52, cols, blks))
             .map(|h| h.distance(eye) as f32);
         let (offset_w, eff_lean) = compute_lean_wall_clamped_offset(right_v, inf.lean_01, wall_hit);
+        inf.eff_lean_01 = eff_lean;
         inf.lean_offset_world = offset_w.to_array();
         inf.lean_roll_deg = -eff_lean * 9.0;
     } else {
+        inf.eff_lean_01 = 0.0;
         inf.lean_offset_world = [0.0; 3];
         inf.lean_roll_deg = 0.0;
     }
@@ -4354,17 +4434,31 @@ pub fn poll_infantry_controls(
             }
         }
 
-        // 10 Hz obstruction/ADS/tactical sync packet.
+        // 10 Hz steady obstruction/ADS/tactical/lean sync, accelerating to 40 Hz (25 ms)
+        // whenever quantized lean or ADS state changes so peers see snappy peeking.
         inf.sync_accum_s += dt;
-        if inf.sync_accum_s >= 0.10 {
+        let lean_nibble = pack_tactical_lean(inf.eff_lean_01);
+        let ads_01_q = (inf.ads_progress_01.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let sync_interval_s = weapon_sync_interval_s(
+            lean_nibble,
+            inf.last_synced_lean_nibble,
+            ads_01_q,
+            inf.last_synced_ads_q,
+        );
+        if inf.sync_accum_s >= sync_interval_s {
             inf.sync_accum_s = 0.0;
-            let tac_flags = (tactical_mode_to_u8(inf.tactical_mode) & 0x07)
-                | if inf.infantry_nvg_active { 0x08 } else { 0 };
+            inf.last_synced_lean_nibble = lean_nibble;
+            inf.last_synced_ads_q = ads_01_q;
+            let tac_flags = pack_weapon_tactical_flags(
+                inf.tactical_mode,
+                inf.infantry_nvg_active,
+                inf.eff_lean_01,
+            );
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::WeaponObstructionSync(WeaponObstructionSyncMsg {
-                    obstruction_q: (inf.obstruction_01 * 255.0).round() as u8,
-                    ads_01_q: (inf.ads_progress_01 * 255.0).round() as u8,
+                    obstruction_q: (inf.obstruction_01.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ads_01_q,
                     tactical_flags: tac_flags,
                 }),
             );
@@ -6922,5 +7016,98 @@ mod medical_input_tests {
         assert!(cst.can_sprint() && cst.can_ads() && cst.can_roll() && cst.can_melee_bash());
         assert!(cst.peek_jump_profile().allowed);
         assert_eq!(cst.effective_move_speed_mult_for(true), 1.0);
+    }
+
+    #[test]
+    fn reload_cam_rot_scales_by_085_and_clamps_to_four_degrees() {
+        let scaled = scale_reload_cam_rot_deg(Vec3::new(2.0, -1.0, 3.0));
+        assert!((scaled - Vec3::new(1.7, -0.85, 2.55)).length() < 1e-5, "{scaled:?}");
+
+        let clamped = scale_reload_cam_rot_deg(Vec3::new(10.0, -8.0, 4.8));
+        assert_eq!(clamped, Vec3::new(4.0, -4.0, 4.0));
+
+        assert_eq!(scale_reload_cam_rot_deg(Vec3::new(f32::NAN, 1.0, 1.0)), Vec3::ZERO);
+    }
+
+    #[test]
+    fn eff_lean_packs_into_tac_flags_without_corrupting_lower_bits() {
+        use sector0_protocol::messages::unpack_tactical_lean;
+
+        let modes = [
+            TacticalMode::Off,
+            TacticalMode::LaserVis,
+            TacticalMode::LaserIr,
+            TacticalMode::Flashlight,
+            TacticalMode::FlashlightLaser,
+            TacticalMode::IrFlood,
+        ];
+        for mode in modes {
+            for nvg in [false, true] {
+                let expected_low = (tactical_mode_to_u8(mode) & 0x07) | if nvg { 0x08 } else { 0 };
+                for lean in [-1.0_f32, -0.5, 0.0, 0.5, 1.0] {
+                    let flags = pack_weapon_tactical_flags(mode, nvg, lean);
+                    assert_eq!(
+                        flags & 0x0F,
+                        expected_low,
+                        "lean={lean} corrupted low bits for mode={mode:?} nvg={nvg}: {flags:#04x}"
+                    );
+                    let unpacked = unpack_tactical_lean(flags);
+                    assert!(
+                        (unpacked - lean).abs() <= 0.08,
+                        "lean roundtrip mismatch: in={lean} out={unpacked} flags={flags:#04x}"
+                    );
+                }
+            }
+        }
+        assert_eq!(weapon_sync_interval_s(0x00, 0x00, 128, 128), 0.10);
+        assert_eq!(weapon_sync_interval_s(0x70, 0x00, 128, 128), 0.025);
+        assert_eq!(weapon_sync_interval_s(0x00, 0x00, 140, 128), 0.025);
+    }
+
+    #[test]
+    fn step_up_and_coyote_hysteresis_suppress_false_vertical_lag_and_landing_jolts() {
+        // 1. Stepping up a 0.50 m stair/slab while grounded suppresses vertical_lag & jump impulse.
+        let mut inf = InfantryControlState::default();
+        for _ in 0..3 {
+            let (grounded, sfx) = step_ground_and_vertical_motion(&mut inf, true, 0.50, 10.0, 1.0 / 60.0);
+            assert!(grounded);
+            assert!(sfx.is_none());
+        }
+        assert_eq!(inf.vertical_lag_m, 0.0);
+        assert_eq!(inf.landing_dip_vel, 0.0);
+        assert_eq!(inf.cam_pitch_kick_vel, 0.0);
+
+        // 2. Micro-airborne gap (< 100 ms coyote) on stairs/slabs fires zero jump/landing jolts.
+        for _ in 0..4 {
+            let (grounded, sfx) = step_ground_and_vertical_motion(&mut inf, false, 0.50, 10.0, 0.02);
+            assert!(grounded, "must stay grounded within 100 ms coyote window");
+            assert!(sfx.is_none());
+        }
+        let (grounded, sfx) = step_ground_and_vertical_motion(&mut inf, true, 0.0, 0.0, 0.02);
+        assert!(grounded && sfx.is_none());
+        assert_eq!(inf.air_coyote_s, 0.0);
+        assert_eq!(inf.vertical_lag_m, 0.0);
+        assert_eq!(inf.landing_dip_m, 0.0);
+        assert_eq!(inf.landing_dip_vel, 0.0);
+        assert_eq!(inf.cam_pitch_kick_deg, 0.0);
+        assert_eq!(inf.cam_pitch_kick_vel, 0.0);
+
+        // 3. Genuine jump (> 100 ms airborne) + fall + touchdown still fires jump & landing feel.
+        let mut jump_inf = InfantryControlState::default();
+        let mut airborne = false;
+        for _ in 0..6 {
+            let (g, _) = step_ground_and_vertical_motion(&mut jump_inf, false, 0.30, 6.0, 0.02);
+            airborne = !g;
+        }
+        assert!(airborne, "real jump past 100 ms must become airborne");
+        assert!(jump_inf.landing_dip_vel < 0.0 && jump_inf.cam_pitch_kick_vel < 0.0);
+        assert!(jump_inf.vertical_lag_m < -0.005);
+        for _ in 0..12 {
+            step_ground_and_vertical_motion(&mut jump_inf, false, -0.35, -7.0, 0.02);
+        }
+        let (landed, land_sfx) =
+            step_ground_and_vertical_motion(&mut jump_inf, true, -0.20, -4.0, 0.02);
+        assert!(landed && land_sfx.is_some());
+        assert!(jump_inf.landing_dip_m < 0.0 && jump_inf.cam_pitch_kick_deg > 0.0);
     }
 }

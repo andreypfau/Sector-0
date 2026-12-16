@@ -71,8 +71,9 @@ pub(super) fn advance_gait_scaled(
     let run = if can_sprint { moving } else { 0. };
     s.walk_bob_strength += (moving - s.walk_bob_strength) * (1. - (-11. * dt).exp());
     s.sprint_blend_01 += (run - s.sprint_blend_01) * (1. - (-10. * scale * dt).exp());
-    s.walk_bob_phase =
-        (s.walk_bob_phase + dt * stride_rate(speed, prone)).rem_euclid(std::f32::consts::TAU);
+    // Wrap at 50*TAU (50 * 0.58 = 29 exact cycles) so 1P 0.58x weapon/item bob never snaps at wrap.
+    s.walk_bob_phase = (s.walk_bob_phase + dt * stride_rate(speed, prone))
+        .rem_euclid(50.0 * std::f32::consts::TAU);
 }
 
 /// Vertical displacement (m), pitch and roll (degrees), sampled in the same
@@ -267,11 +268,14 @@ mod tests {
         let a = step(&s);
         s.walk_bob_phase = std::f32::consts::FRAC_PI_2;
         let b = step(&s);
-        assert!((a.0 - b.0).abs() > 0.025 && b.2.abs() > 0.4);
+        assert!(
+            (a.0 - b.0).abs() > 0.014 && b.2.abs() > 0.22,
+            "stride camera step height/roll out of range: a={a:?} b={b:?}"
+        );
         s.ads_progress_01 = 1.;
         let ads_step = step(&s);
         assert!(
-            ads_step.0.abs() > 0.003 && ads_step.0.abs() < 0.012,
+            ads_step.0.abs() > 0.002 && ads_step.0.abs() < 0.012,
             "ADS camera bob should stay subtle yet alive: {ads_step:?}"
         );
         s.ads_progress_01 = 0.;

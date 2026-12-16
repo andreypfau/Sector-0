@@ -333,6 +333,8 @@ fn body_pose(p: BaseMotion) -> Frames {
         moving,
         ..
     } = p;
+    let ads = unit(ads);
+    let ads_upright = ads * (1. - prone);
     let run = p.sprint * (1. - ads) * (1. - prone);
     let stride = phase.sin() * moving;
     let bounce = phase.cos().powi(2) * moving;
@@ -371,7 +373,8 @@ fn body_pose(p: BaseMotion) -> Frames {
         0.
     };
     let lean = mix(
-        -0.09 - 0.18 * crouch - 0.19 * run - (0.28 + 0.18 * rise) * brace - 0.14 * jump_w
+        -0.09 - 0.18 * crouch - 0.19 * run - 0.07 * ads - (0.28 + 0.18 * rise) * brace
+            - 0.14 * jump_w
             + 0.08 * fall_w,
         -1.47 + 0.024 * crawl * (phase * 2.).sin(),
         prone,
@@ -380,7 +383,10 @@ fn body_pose(p: BaseMotion) -> Frames {
     // then counter-roll the shoulders on every footfall.
     let upright = (1. - prone) * (1. - crouch) * (1. - brace) * (1. - ads) * (1. - air);
     let travel = moving * upright;
-    let yaw = -0.23 * (1. - prone) + 0.055 * stride + 0.075 * transfer * prone + 0.34 * vault_lat;
+    let yaw = (-0.23 - 0.17 * ads) * (1. - prone)
+        + 0.055 * stride
+        + 0.075 * transfer * prone
+        + 0.34 * vault_lat;
     let twist = (0.049 + 0.019 * run) * phase.sin();
     let roll = 0.046 * transfer + 0.055 * stride * prone + 0.42 * vault_lat;
     let peek = peek_lean(p, brace);
@@ -575,15 +581,26 @@ fn body_pose(p: BaseMotion) -> Frames {
         -0.011 * lag.cos() * travel,
     );
     let head_yaw = p.head_yaw_rel.clamp(-1.15, 1.15);
-    let head_pitch =
-        pitch * mix(0.74, 0.36, prone) + 0.22 * prone - 0.12 * fall_w - 0.14 * brace * (1. - rise)
-            + 0.09 * pull;
-    let head_roll = if peek != 0.0 { -0.24 * peek } else { 0.0 };
+    let head_pitch = pitch * mix(0.74, 0.36, prone) + 0.22 * prone - 0.05 * ads_upright
+        - 0.12 * fall_w
+        - 0.14 * brace * (1. - rise)
+        + 0.09 * pull;
+    let head_roll = if ads_upright != 0.0 || peek != 0.0 {
+        (-0.17 * ads_upright - 0.24 * peek).clamp(-0.42, 0.42)
+    } else {
+        0.0
+    };
     let head_rot = follow * Quat::from_euler(EulerRot::YXZ, head_yaw, head_pitch, head_roll);
     // Keep the neck-to-head base solidly seated on the collar in standing, crouch, and prone
-    // (no sideways -0.115 or forward -0.245 detachment when crawling).
-    let collar = neck + Vec3::new(-0.035 * ads * (1. - prone), 0.035 * prone, -0.025 * prone);
-    let head_up = if peek != 0.0 {
+    // (no sideways -0.115 or forward -0.245 detachment when crawling); in upright ADS, tuck
+    // right/down/forward into cheek-weld toward the right-shoulder buttstock.
+    let collar = neck
+        + Vec3::new(
+            0.030 * ads_upright,
+            -0.025 * ads_upright + 0.035 * prone,
+            -0.025 * ads_upright - 0.025 * prone,
+        );
+    let head_up = if head_roll != 0.0 {
         follow * Quat::from_rotation_z(head_roll) * Vec3::Y
     } else {
         follow * Vec3::Y
@@ -681,7 +698,8 @@ fn unarmed(p: BaseMotion, slim: bool) -> Frames {
             * (offset + Vec3::new(side * 0.008, -0.037, 0.));
         offset = offset.lerp(relaxed, swing_arm);
         if side > 0. && run > 0. && raise > 0. {
-            let turn = (0.395 + 0.065 * p.moving * p.phase.sin()) * run * raise;
+            // Keep the 1P raised sprint shoulder steady without stride-phase oscillation.
+            let turn = 0.395 * run * raise;
             offset = Quat::from_rotation_y(turn) * offset;
         }
         if peek != 0.0 {
@@ -2070,6 +2088,129 @@ mod tests {
                 );
             }
             prev = Some(body);
+        }
+    }
+
+    #[test]
+    fn ads_cheek_weld_shifts_right_deepens_stance_and_composes_with_peek_lean() {
+        let rest = BaseMotion::default().solve(None);
+        let ads = BaseMotion {
+            ads: 1.0,
+            ..Default::default()
+        }
+        .solve(None);
+
+        // Head shifts right (+X), down (-Y), and forward (-Z) relative to neck into cheek-weld.
+        let head_center = |f: &Frames| (f[0].w_axis.truncate() + f[1].w_axis.truncate()) * 0.5;
+        let rest_rel = head_center(&rest) - rest[2].w_axis.truncate();
+        let ads_rel = head_center(&ads) - ads[2].w_axis.truncate();
+        let d_head = ads_rel - rest_rel;
+        assert!(d_head.x > 0.05, "ADS head must shift right (+X) toward stock: {d_head}");
+        assert!(d_head.y < -0.02, "ADS head must tuck down (-Y) toward stock: {d_head}");
+        assert!(d_head.z < -0.02, "ADS head must lean forward (-Z) into sight: {d_head}");
+
+        // Head tilts -0.17 rad right onto the right buttstock and nods -0.05 rad down.
+        let (_, ads_head_pitch, ads_head_roll) = Quat::from_mat4(&ads[0]).to_euler(EulerRot::YXZ);
+        assert!(
+            (ads_head_roll + 0.17).abs() < 1e-4,
+            "ADS cheek-weld roll={ads_head_roll}"
+        );
+        assert!(
+            (ads_head_pitch + 0.05).abs() < 1e-4,
+            "ADS head nod={ads_head_pitch}"
+        );
+
+        // Torso deepens forward lean (-0.07) and right-bladed combat yaw (-0.17).
+        let (rest_yaw, rest_pitch, _) = Quat::from_mat4(&rest[2]).to_euler(EulerRot::YXZ);
+        let (ads_yaw, ads_pitch, _) = Quat::from_mat4(&ads[2]).to_euler(EulerRot::YXZ);
+        assert!(
+            ((ads_pitch - rest_pitch) + 0.07).abs() < 1e-4,
+            "ADS torso lean delta={}",
+            ads_pitch - rest_pitch
+        );
+        assert!(
+            ((ads_yaw - rest_yaw) + 0.17).abs() < 1e-4,
+            "ADS torso yaw delta={}",
+            ads_yaw - rest_yaw
+        );
+
+        // Prone ADS cancels upright cheek-weld offsets cleanly.
+        let prone_hip = BaseMotion {
+            prone: 1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        let prone_ads = BaseMotion {
+            prone: 1.0,
+            ads: 1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        assert_eq!(prone_ads[0], prone_hip[0], "prone ADS must not drag head into ground");
+        assert_eq!(prone_ads[2], prone_hip[2], "prone ADS must keep prone torso alignment");
+
+        // Additive head_roll composition with Q/E lean_lat stays cleanly within [-0.42, 0.42].
+        let ads_right = BaseMotion {
+            ads: 1.0,
+            lean_lat: 1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        let ads_left = BaseMotion {
+            ads: 1.0,
+            lean_lat: -1.0,
+            ..Default::default()
+        }
+        .solve(None);
+        let (_, _, roll_r) = Quat::from_mat4(&ads_right[0]).to_euler(EulerRot::YXZ);
+        let (_, _, roll_l) = Quat::from_mat4(&ads_left[0]).to_euler(EulerRot::YXZ);
+        assert!((roll_r + 0.41).abs() < 1e-4 && roll_r >= -0.42, "roll_r={roll_r}");
+        assert!((roll_l - 0.07).abs() < 1e-4 && roll_l <= 0.42, "roll_l={roll_l}");
+
+        // Continuous ADS blend from 0 -> 1 produces finite orthonormal frames with zero snaps.
+        let mut prev: Option<Frames> = None;
+        for step in 0..=20 {
+            let body = BaseMotion {
+                ads: step as f32 / 20.0,
+                ..Default::default()
+            }
+            .solve(None);
+            check_segments(&body, step as f32 / 20.0);
+            for (idx, m) in body.iter().enumerate() {
+                assert!(m.is_finite() && (m.determinant() - 1.0).abs() < 1e-4);
+                if let Some(last) = prev {
+                    assert!(
+                        m.w_axis.truncate().distance(last[idx].w_axis.truncate()) < 0.015,
+                        "ADS blend step={step} frame={idx} snapped"
+                    );
+                }
+            }
+            prev = Some(body);
+        }
+    }
+
+    #[test]
+    fn first_person_unarmed_sprint_shoulder_does_not_oscillate_with_stride_phase() {
+        let mut first_offset: Option<Vec3> = None;
+        for i in 0..=16 {
+            let phase = i as f32 * std::f32::consts::TAU / 16.0;
+            let body = BaseMotion {
+                moving: 1.0,
+                sprint: 1.0,
+                phase,
+                free_hand: Some(Vec3::new(0.30, 1.40, -0.85)),
+                ..Default::default()
+            }
+            .solve(None);
+            let rel = body[5].w_axis.truncate() - body[2].w_axis.truncate();
+            if let Some(expected) = first_offset {
+                assert!(
+                    rel.distance(expected) < 1e-5,
+                    "1P right shoulder oscillated at phase={phase}: {rel:?} vs {expected:?}"
+                );
+            } else {
+                first_offset = Some(rel);
+            }
         }
     }
 }

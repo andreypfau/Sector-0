@@ -99,17 +99,24 @@ impl BodyYawState {
         }
         let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
         let delta = wrap(look_yaw - self.body_yaw);
+        let ads_w = if ads.is_finite() {
+            ads.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let prone_w = if prone.is_finite() {
+            prone.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let idle_deg = 38.0 * (1.0 - prone_w) + 25.0 * prone_w;
         let deadzone_deg: f32 = if moving > 0.20 {
             8.0
-        } else if prone > 0.45 {
-            25.0
-        } else if ads > 0.35 {
-            18.0
         } else {
-            38.0
+            idle_deg + (4.0 - idle_deg) * ads_w
         };
         let deadzone = deadzone_deg.to_radians();
-        let max_rate = (340.0_f32 * (1.0 - prone) + 150.0 * prone).to_radians();
+        let max_rate = (340.0_f32 * (1.0 - prone_w) + 150.0 * prone_w).to_radians();
         let mut turning = 0.0_f32;
         if moving > 0.20 {
             // While moving, smoothly align torso to look/travel heading without snapping.
@@ -278,5 +285,52 @@ mod yaw_and_turn_tests {
         // Sudden 180 deg flick in prone cannot teleport torso in 1 frame.
         let (b2, _, _) = st.update(std::f32::consts::PI, 0.0, 0.0, 1.0, 0.05);
         assert!(b2.abs() < 20.0_f32.to_radians(), "prone spun too fast: {b2}");
+    }
+
+    #[test]
+    fn ads_tightens_yaw_deadzone_smoothly_to_four_degrees() {
+        let mut st = BodyYawState::default();
+        st.update(0.0, 0.0, 1.0, 0.0, 0.016);
+        // 3 deg glance stays inside the 4 deg ADS deadzone (head-only, torso still).
+        let (b_small, h_small, s_small) = st.update(3.0_f32.to_radians(), 0.0, 1.0, 0.0, 0.016);
+        assert!(b_small.abs() < 1e-4, "body slid on 3 deg ADS glance: {b_small}");
+        assert!((h_small - 3.0_f32.to_radians()).abs() < 1e-3);
+        assert!(s_small < 0.01);
+
+        // 10 deg glance exceeds the 4 deg ADS deadzone and smoothly turns body into alignment.
+        let target = 10.0_f32.to_radians();
+        let (b_step, _, _) = st.update(target, 0.0, 1.0, 0.0, 0.016);
+        assert!(b_step > 0.001, "body failed to track 10 deg ADS aim: {b_step}");
+        assert!(b_step < target, "body snapped past target in 1 frame: {b_step}");
+        for _ in 0..40 {
+            st.update(target, 0.0, 1.0, 0.0, 0.016);
+        }
+        let residual = (target - st.body_yaw).abs().to_degrees();
+        assert!(
+            (residual - 4.0).abs() < 0.25,
+            "ADS body yaw should settle at 4 deg deadzone edge, got {residual:.3} deg"
+        );
+
+        // Entering ADS from a 20 deg hipfire glance tightens smoothly with zero 1-frame snap.
+        let mut blend = BodyYawState::default();
+        blend.update(0.0, 0.0, 0.0, 0.0, 0.016);
+        let glance = 20.0_f32.to_radians();
+        let (b_hip, _, _) = blend.update(glance, 0.0, 0.0, 0.0, 0.016);
+        assert!(b_hip.abs() < 1e-4);
+        let mut prev = b_hip;
+        for step in 1..=20 {
+            let ads = (step as f32 / 12.0).min(1.0);
+            let (cur, _, _) = blend.update(glance, 0.0, ads, 0.0, 0.016);
+            assert!(
+                (cur - prev).abs() <= (340.0_f32 * 0.016).to_radians() + 1e-4,
+                "ADS entry snapped at step={step}: {prev} -> {cur}"
+            );
+            prev = cur;
+        }
+        assert!(
+            (glance - blend.body_yaw).abs().to_degrees() < 6.0,
+            "body failed to tighten during ADS entry: remaining={:.2} deg",
+            (glance - blend.body_yaw).abs().to_degrees()
+        );
     }
 }
