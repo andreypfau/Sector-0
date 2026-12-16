@@ -264,6 +264,7 @@ struct TrackSideGeom {
     rear_y: f32,
     r_rear: f32,
     r_wheel: f32,
+    rest_bot_u: f32,
     travel_up: f32,
     travel_down: f32,
     upper_sag: f32,
@@ -286,6 +287,13 @@ impl TrackSideGeom {
         let r_idler = sanitize_radius(side.idler_radius) + half_t;
         let r_sprocket = sanitize_radius(side.sprocket_radius) + half_t;
         let r_wheel = sanitize_radius(side.roadwheel_radius) + half_t;
+        let rest_bot_u = side.roadwheel_centers.first().map_or(0.0, |c0| {
+            if c0[1].is_finite() {
+                c0[1] - (r_wheel + half_t)
+            } else {
+                0.0
+            }
+        });
 
         let iz = sanitize_coord(side.idler_center[2], -50.0);
         let iy = sanitize_coord(side.idler_center[1], 14.0);
@@ -309,6 +317,7 @@ impl TrackSideGeom {
             rear_y,
             r_rear,
             r_wheel,
+            rest_bot_u,
             travel_up: if side.suspension_travel_up.is_finite() {
                 side.suspension_travel_up.max(0.0)
             } else {
@@ -341,6 +350,21 @@ fn lower_external_tangent_angle(z1: f32, y1: f32, r1: f32, z2: f32, y2: f32, r2:
     let phi = dy.atan2(dz);
     let cos_rel = ((r1 - r2) / d).clamp(-0.98, 0.98);
     phi - cos_rel.acos()
+}
+
+/// Outward normal angle (radians, 0 = +Z rear, +PI/2 = +Y top) for the upper external tangent
+/// from circle `(z1, y1, r1)` to `(z2, y2, r2)` where `z1 < z2`.
+#[inline]
+fn upper_external_tangent_angle(z1: f32, y1: f32, r1: f32, z2: f32, y2: f32, r2: f32) -> f32 {
+    let dz = z2 - z1;
+    let dy = y2 - y1;
+    let d = dz.hypot(dy);
+    if d <= 1e-4 {
+        return std::f32::consts::FRAC_PI_2;
+    }
+    let phi = dy.atan2(dz);
+    let cos_rel = ((r1 - r2) / d).clamp(-0.98, 0.98);
+    phi + cos_rel.acos()
 }
 
 fn build_track_loop(
@@ -406,9 +430,10 @@ fn build_track_loop(
             }
         }
 
-        // Threshold-free circle-to-circle external lower tangent on the lower wheel plus
-        // smoothstepped catenary sag taper so adjacent wheel height changes are C0/C1 smooth.
-        let droop_norm_denom = g.travel_down.max(1.0);
+        // Symmetric exact point-to-circle lower tangent wrapping + smart tension/contact-aware
+        // catenary sag (zero sag on flat ground and bridged curbs; smooth droop sag over trenches).
+        let droop_deadzone = 0.45_f32;
+        let droop_norm_denom = (g.travel_down - g.rest_bot_u.max(0.0) - droop_deadzone).max(1.0);
         for k in 0..wheel_pts.len() {
             let (za, cya, off_a) = wheel_pts[k];
             let pt_a = (za, cya - g.r_wheel);
@@ -419,18 +444,33 @@ fn build_track_loop(
                 let dz = zb - za;
                 let dy = cyb - cya;
                 let abs_dy = dy.abs();
-                let droop_a = (-off_a).max(0.0) / droop_norm_denom;
-                let droop_b = (-off_b).max(0.0) / droop_norm_denom;
+                let rel_a = off_a + g.rest_bot_u;
+                let rel_b = off_b + g.rest_bot_u;
+                let droop_a = (((-rel_a) - droop_deadzone).max(0.0) / droop_norm_denom).clamp(0.0, 1.0);
+                let droop_b = (((-rel_b) - droop_deadzone).max(0.0) / droop_norm_denom).clamp(0.0, 1.0);
                 let span_sag = droop_a.min(droop_b).max(0.35 * droop_a.max(droop_b)) * 1.35;
                 let sag_taper = smoothstep(3.0, 0.5, abs_dy);
-                let effective_sag = span_sag * sag_taper;
+                let tension_taper = smoothstep(1.2, 0.0, rel_a.max(rel_b));
+                let effective_sag = span_sag * sag_taper * tension_taper;
 
                 if dz > 1e-4 {
-                    let span_len = dz.hypot(dy);
-                    let tan_dz = (g.r_wheel * abs_dy / span_len).min(dz * 0.45);
-                    let tan_dy = (g.r_wheel * g.r_wheel - tan_dz * tan_dz).max(0.0).sqrt();
+                    let max_cos = (dz * 0.90 / g.r_wheel).min(0.92);
+                    let ang_guard = max_cos.acos().max(0.15);
                     if dy < 0.0 {
-                        let tan_b = (zb - tan_dz, cyb - tan_dy);
+                        let min_theta_b = (-std::f32::consts::PI + ang_guard)
+                            .min(-std::f32::consts::FRAC_PI_2);
+                        let theta_b =
+                            lower_external_tangent_angle(pt_a.0, pt_a.1, 0.0, zb, cyb, g.r_wheel)
+                                .clamp(min_theta_b, -std::f32::consts::FRAC_PI_2);
+                        let tan_b = (
+                            zb + g.r_wheel * theta_b.cos(),
+                            cyb + g.r_wheel * theta_b.sin(),
+                        );
+                        let mid_theta_b = 0.5 * (theta_b - std::f32::consts::FRAC_PI_2);
+                        let wrap_b = (
+                            zb + g.r_wheel * mid_theta_b.cos(),
+                            cyb + g.r_wheel * mid_theta_b.sin(),
+                        );
                         push_unique_pt(
                             loop_pts,
                             (
@@ -439,8 +479,22 @@ fn build_track_loop(
                             ),
                         );
                         push_unique_pt(loop_pts, tan_b);
+                        push_unique_pt(loop_pts, wrap_b);
                     } else {
-                        let tan_a = (za + tan_dz, cya - tan_dy);
+                        let max_theta_a = (-ang_guard).max(-std::f32::consts::FRAC_PI_2);
+                        let theta_a =
+                            lower_external_tangent_angle(za, cya, g.r_wheel, pt_b.0, pt_b.1, 0.0)
+                                .clamp(-std::f32::consts::FRAC_PI_2, max_theta_a);
+                        let tan_a = (
+                            za + g.r_wheel * theta_a.cos(),
+                            cya + g.r_wheel * theta_a.sin(),
+                        );
+                        let mid_theta_a = 0.5 * (-std::f32::consts::FRAC_PI_2 + theta_a);
+                        let wrap_a = (
+                            za + g.r_wheel * mid_theta_a.cos(),
+                            cya + g.r_wheel * mid_theta_a.sin(),
+                        );
+                        push_unique_pt(loop_pts, wrap_a);
                         push_unique_pt(loop_pts, tan_a);
                         push_unique_pt(
                             loop_pts,
@@ -483,36 +537,47 @@ fn build_track_loop(
         }
     }
 
-    // Rear end-drum arc: rear_drum_start_angle -> 0 (+Z rear) -> +PI/2 (+Y top).
-    const SPROCKET_STEPS: usize = 6;
-    let rear_span = std::f32::consts::FRAC_PI_2 - rear_drum_start_angle;
-    for step in 0..=SPROCKET_STEPS {
-        let t = step as f32 / SPROCKET_STEPS as f32;
+    // Symmetric upper external tangent & equal-step end-drum wraps so return-roller geometry
+    // stays tangent to both sprocket and idler drums regardless of radius/height differences.
+    const END_DRUM_STEPS: usize = 7;
+    let upper_angle = upper_external_tangent_angle(
+        g.front_z, g.front_y, g.r_front, g.rear_z, g.rear_y, g.r_rear,
+    )
+    .clamp(0.35 * std::f32::consts::PI, 0.65 * std::f32::consts::PI);
+
+    // Rear end-drum arc: rear_drum_start_angle -> 0 (+Z rear) -> upper_angle (upper tangent).
+    let rear_span = upper_angle - rear_drum_start_angle;
+    for step in 0..=END_DRUM_STEPS {
+        let t = step as f32 / END_DRUM_STEPS as f32;
         let angle = rear_drum_start_angle + t * rear_span;
         push_unique_pt(
             loop_pts,
-            (g.rear_z + g.r_rear * angle.cos(), g.rear_y + g.r_rear * angle.sin()),
+            (
+                g.rear_z + g.r_rear * angle.cos(),
+                g.rear_y + g.r_rear * angle.sin(),
+            ),
         );
     }
 
-    // Upper return run from rear drum top to front drum top with catenary-like sag.
+    // Upper return run from rear drum upper tangent to front drum upper tangent with catenary sag.
     const UPPER_STEPS: usize = 8;
-    let start_y = g.rear_y + g.r_rear;
-    let end_y = g.front_y + g.r_front;
+    let start_z = g.rear_z + g.r_rear * upper_angle.cos();
+    let start_y = g.rear_y + g.r_rear * upper_angle.sin();
+    let end_z = g.front_z + g.r_front * upper_angle.cos();
+    let end_y = g.front_y + g.r_front * upper_angle.sin();
     for step in 1..UPPER_STEPS {
         let t = step as f32 / UPPER_STEPS as f32;
-        let z = g.rear_z + (g.front_z - g.rear_z) * t;
+        let z = start_z + (end_z - start_z) * t;
         let sag = 4.0 * t * (1.0 - t) * g.upper_sag;
         let y = start_y + (end_y - start_y) * t - sag;
         push_unique_pt(loop_pts, (z, y));
     }
 
-    // Front end-drum arc: +PI/2 (top) -> PI (-Z front) -> front_drum_end_angle (lower-front tangent).
-    const IDLER_STEPS: usize = 7;
-    let front_span = front_drum_end_angle - std::f32::consts::FRAC_PI_2;
-    for step in 0..=IDLER_STEPS {
-        let t = step as f32 / IDLER_STEPS as f32;
-        let angle = std::f32::consts::FRAC_PI_2 + t * front_span;
+    // Front end-drum arc: upper_angle (top) -> PI (-Z front) -> front_drum_end_angle (lower tangent).
+    let front_span = front_drum_end_angle - upper_angle;
+    for step in 0..=END_DRUM_STEPS {
+        let t = step as f32 / END_DRUM_STEPS as f32;
+        let angle = upper_angle + t * front_span;
         push_unique_pt(
             loop_pts,
             (

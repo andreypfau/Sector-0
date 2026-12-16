@@ -1526,6 +1526,8 @@ fn circular_wheel_envelope_rises_monotonically_without_sinking_across_step_edge(
     let left_track = spec.tracks_left.as_ref().expect("abrams has left track");
     let wheel0_local_z = left_track.roadwheel_centers[0][2] / u_per_m;
     let r_eff = (left_track.roadwheel_radius + left_track.link.size[1] * 0.5) / u_per_m;
+    let rest_bot_u =
+        left_track.roadwheel_centers[0][1] - (left_track.roadwheel_radius + left_track.link.size[1]);
 
     let mut prev_off = f32::NEG_INFINITY;
     let mut saw_partial_arc = false;
@@ -1554,9 +1556,9 @@ fn circular_wheel_envelope_rises_monotonically_without_sinking_across_step_edge(
         if wheel_z > 0.02 && wheel_z < f64::from(r_eff) - 0.02 && off_u > 0.3 && off_u < 5.2 {
             saw_partial_arc = true;
         }
-        // Once the wheel center reaches the step top (z <= 0), wheel bottom must NOT sink into the block!
+        // Once the wheel center reaches the step top (z <= 0), outer track pad bottom must NOT sink into the block!
         if wheel_z <= -0.01 {
-            let wheel_bot_y = s.pos.y + f64::from(off_u / u_per_m);
+            let wheel_bot_y = s.pos.y + f64::from((off_u + rest_bot_u) / u_per_m);
             assert!(
                 wheel_bot_y >= 64.0 + step_h - 0.04,
                 "wheel sank into step top: wheel_z={wheel_z:.3}, wheel_bot_y={wheel_bot_y:.3}, target={:.3}",
@@ -2543,19 +2545,22 @@ fn deployed_msta_s_suspension_is_roll_stable_and_pzh_2000_end_chords_are_symmetr
         );
     }
 
+    let pzh_rest_off_u = -(pzh_track.roadwheel_centers[3][1]
+        - (pzh_track.roadwheel_radius + pzh_track.link.size[1]));
     let front_w0 = pzh_front.left_wheel_offsets[0];
     let rear_w6 = pzh_rear.left_wheel_offsets[6];
     assert!(
-        front_w0 > 0.3 && rear_w6 > 0.3,
-        "PzH 2000 front/rear end-chord bumps must lift outer wheels #0 and #6: front_w0={front_w0:.2}, rear_w6={rear_w6:.2}"
+        front_w0 > pzh_rest_off_u + 0.3 && rear_w6 > pzh_rest_off_u + 0.3,
+        "PzH 2000 front/rear end-chord bumps must lift outer wheels #0 and #6 above rest ({pzh_rest_off_u:.2}): front_w0={front_w0:.2}, rear_w6={rear_w6:.2}"
     );
     assert!(
         (front_w0 - rear_w6).abs() < 0.35,
         "PzH 2000 front/rear end-chord response must be symmetric: front_w0={front_w0:.2}, rear_w6={rear_w6:.2}"
     );
     assert!(
-        pzh_front.left_wheel_offsets[3].abs() < 0.2 && pzh_rear.left_wheel_offsets[3].abs() < 0.2,
-        "PzH 2000 end-chord probes must not falsely trigger middle wheel: front={:?}, rear={:?}",
+        (pzh_front.left_wheel_offsets[3] - pzh_rest_off_u).abs() < 0.2
+            && (pzh_rear.left_wheel_offsets[3] - pzh_rest_off_u).abs() < 0.2,
+        "PzH 2000 end-chord probes must not falsely trigger middle wheel (rest={pzh_rest_off_u:.2}): front={:?}, rear={:?}",
         pzh_front.left_wheel_offsets,
         pzh_rear.left_wheel_offsets
     );
@@ -2773,5 +2778,308 @@ fn ice_surface_and_water_drag_affect_tracked_vehicles() {
         "deep water must add hydrodynamic drag: water={:.2} vs dirt={:.2}",
         s_water.vel.length(),
         s_dirt.vel.length()
+    );
+}
+
+#[test]
+fn abrams_full_throttle_inside_two_block_pit_never_bounces_or_catapults() {
+    let spec = load_abrams();
+    let left_track = spec.tracks_left.as_ref().expect("abrams has left track");
+    let travel_up = left_track.suspension_travel_up + 1e-3;
+    let travel_down = left_track.suspension_travel_down + 1e-3;
+
+    for (label, x_half_width) in [
+        ("standard_two_block_pit", 3.2_f64),
+        ("narrow_wedged_two_block_pit", 1.95_f64),
+    ] {
+        let pit = TwoBlockPitTerrain {
+            x_half_width: Some(x_half_width),
+            stepped_entry: false,
+        };
+        let mut state = VehicleChassisState::new(&spec, DVec3::new(0.0, 62.0, 12.0), 0.0);
+
+        // Settle cleanly onto pit floor (y = 62.0).
+        for _ in 0..20 {
+            step_chassis(
+                &mut state,
+                &DriveInput::default(),
+                &spec,
+                &pit,
+                0.05,
+                4,
+                MobilityModifiers::default(),
+            );
+        }
+        assert!(
+            (state.pos.y - 62.0).abs() < 0.05,
+            "{label}: failed to settle on pit floor: y={:.3}",
+            state.pos.y
+        );
+
+        let phases = [
+            // 1) Full throttle straight into sheer 2-block front wall.
+            (
+                120,
+                DriveInput {
+                    throttle: 1.0,
+                    steer: 0.0,
+                    brake: false,
+                },
+            ),
+            // 2) Full throttle + steer to wedge corners/opposite flanks into pit walls.
+            (
+                80,
+                DriveInput {
+                    throttle: 1.0,
+                    steer: 1.0,
+                    brake: false,
+                },
+            ),
+            // 3) Full reverse into sheer 2-block rear wall.
+            (
+                80,
+                DriveInput {
+                    throttle: -1.0,
+                    steer: -0.5,
+                    brake: false,
+                },
+            ),
+        ];
+
+        let mut max_vel_y = 0.0_f64;
+        let mut max_y = state.pos.y;
+        let mut min_y = state.pos.y;
+        let mut max_abs_pitch_deg = 0.0_f32;
+        let mut max_abs_roll_deg = 0.0_f32;
+
+        for (ticks, input) in phases {
+            for tick in 0..ticks {
+                step_chassis(
+                    &mut state,
+                    &input,
+                    &spec,
+                    &pit,
+                    0.05,
+                    4,
+                    MobilityModifiers::default(),
+                );
+                assert!(
+                    state.pos.is_finite()
+                        && state.vel.is_finite()
+                        && state.angular_vel.is_finite()
+                        && state.yaw_rad.is_finite()
+                        && state.pitch_rad.is_finite()
+                        && state.roll_rad.is_finite(),
+                    "{label} tick={tick}: non-finite state: {state:?}"
+                );
+                assert!(
+                    state
+                        .left_wheel_offsets
+                        .iter()
+                        .chain(state.right_wheel_offsets.iter())
+                        .all(|&o| o.is_finite() && o >= -travel_down && o <= travel_up),
+                    "{label} tick={tick}: wheel offsets out of bounds: L={:?}, R={:?}",
+                    state.left_wheel_offsets,
+                    state.right_wheel_offsets
+                );
+                max_vel_y = max_vel_y.max(state.vel.y);
+                max_y = max_y.max(state.pos.y);
+                min_y = min_y.min(state.pos.y);
+                max_abs_pitch_deg = max_abs_pitch_deg.max(state.pitch_rad.abs().to_degrees());
+                max_abs_roll_deg = max_abs_roll_deg.max(state.roll_rad.abs().to_degrees());
+            }
+        }
+
+        assert!(
+            max_vel_y < 0.8,
+            "{label}: tank hopped/bounced inside 2-block pit (max_vel_y={max_vel_y:.3} m/s >= 0.8)"
+        );
+        assert!(
+            max_y < 62.75 && min_y > 61.4,
+            "{label}: hull escaped or sank in 2-block pit: y in [{min_y:.3}, {max_y:.3}]"
+        );
+        assert!(
+            state.pos.z > 6.0 && state.pos.z < 20.0 && state.pos.x.abs() < x_half_width + 0.5,
+            "{label}: hull left 2-block pit bounds: pos={:?}",
+            state.pos
+        );
+        assert!(
+            max_abs_pitch_deg < 25.0 && max_abs_roll_deg < 20.0,
+            "{label}: excessive pitch/roll rocking in pit: pitch={max_abs_pitch_deg:.1} deg, roll={max_abs_roll_deg:.1} deg"
+        );
+    }
+}
+
+#[test]
+fn roadwheel_span_and_curb_conformity_keeps_track_pads_flush_on_blocks() {
+    let abrams = load_abrams();
+    let pzh = parse_vehicle_spec(include_str!(
+        "../../../assets/vehicles/pzh_2000/pzh_2000.sector0.json"
+    ))
+    .expect("parse pzh_2000");
+    let flat = TestTerrain::flat(64.0);
+
+    // 1) Rest bottom compensation (±3.75 cm) places outer track pads flush on flat y = 64.0
+    //    for both positive-rest (Abrams) and negative-rest (PzH 2000) hulls while preserving pos.y == 64.0.
+    for (name, spec) in [("abrams", &abrams), ("pzh_2000", &pzh)] {
+        let mut st = VehicleChassisState::new(spec, DVec3::new(0.0, 64.0, 0.0), 0.0);
+        for _ in 0..40 {
+            step_chassis(
+                &mut st,
+                &DriveInput::default(),
+                spec,
+                &flat,
+                0.05,
+                4,
+                MobilityModifiers::default(),
+            );
+        }
+        assert!(
+            (st.pos.y - 64.0).abs() < 0.02,
+            "{name}: flat settled pos.y drifted from 64.0: y={:.4}",
+            st.pos.y
+        );
+        let side = spec.tracks_left.as_ref().expect("tracks_left");
+        let half_t = side.link.size[1] * 0.5;
+        let links = solve_track_links(side, &st.left_wheel_offsets, 0.0);
+        let min_pad_y = links
+            .iter()
+            .filter(|l| l.local_pos.y < 10.0)
+            .map(|l| st.pos.y + f64::from((l.local_pos.y - half_t) / spec.units_per_meter))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (min_pad_y - 64.0).abs() < 0.02,
+            "{name}: rendered outer track pad not flush on flat block (got {min_pad_y:.4} vs 64.0, offsets={:?})",
+            st.left_wheel_offsets
+        );
+    }
+
+    // 2) 2-point span bridging (0.33 / 0.67) catches a sharp curb corner at t = 0.33 between
+    //    roadwheels #2 and #3 (missed by a midpoint-only probe) and lifts wheel #3 cleanly.
+    let u_per_m = abrams.units_per_meter;
+    let left_track = abrams.tracks_left.as_ref().expect("abrams tracks_left");
+    let z2 = left_track.roadwheel_centers[2][2] / u_per_m;
+    let z3 = left_track.roadwheel_centers[3][2] / u_per_m;
+    let z_33 = z2 + 0.33 * (z3 - z2);
+    let span_33_curb = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((f64::from(z_33) - 0.04, f64::from(z_33) + 0.04, 0.30)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut span_st = VehicleChassisState::new(&abrams, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    for _ in 0..4 {
+        step_chassis(
+            &mut span_st,
+            &DriveInput::default(),
+            &abrams,
+            &span_33_curb,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+    }
+    assert!(
+        span_st.left_wheel_offsets[3] > 0.8,
+        "0.33 span bridge probe must lift wheel #3 over sharp off-center curb corner: offsets={:?}",
+        span_st.left_wheel_offsets
+    );
+
+    // 3) Extended lateral probe (0.85 * half_w) detects an overhanging side curb strictly under
+    //    the outer left track edge (x <= -1.55 m, beyond old 0.40 * half_w reach).
+    let edge_curb = TestTerrain {
+        base_y: 64.0,
+        step_z_range: None,
+        ramp_z_range: None,
+        left_box_bump: Some((-1.55, -4.0, 4.0, 0.30)),
+    };
+    let mut edge_st = VehicleChassisState::new(&abrams, DVec3::new(0.0, 64.0, 0.0), 0.0);
+    let mut peak_left_minus_right = f32::NEG_INFINITY;
+    for _ in 0..6 {
+        step_chassis(
+            &mut edge_st,
+            &DriveInput::default(),
+            &abrams,
+            &edge_curb,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        peak_left_minus_right = peak_left_minus_right
+            .max(edge_st.left_wheel_offsets[3] - edge_st.right_wheel_offsets[3]);
+    }
+    assert!(
+        peak_left_minus_right > 1.5 && edge_st.roll_rad < -0.01,
+        "extended 0.85*half_w lateral probe must support overhanging left curb and roll right: peak_diff={peak_left_minus_right:.2}, roll={:.4}, L={:?}, R={:?}",
+        edge_st.roll_rad,
+        edge_st.left_wheel_offsets,
+        edge_st.right_wheel_offsets
+    );
+
+    // 4) Climbing a 1-block curb with slope projection (/ up_y) + post-constraint visual resync
+    //    keeps non-saturated grounded roadwheel track pads flush on the 65.0 block top.
+    let curb_1m = TestTerrain {
+        base_y: 64.0,
+        step_z_range: Some((-15.0, -3.0, 1.0)),
+        ramp_z_range: None,
+        left_box_bump: None,
+    };
+    let mut climb_st = VehicleChassisState::new(&abrams, DVec3::new(0.0, 64.0, 3.0), 0.0);
+    let slow_fwd = DriveInput {
+        throttle: 0.65,
+        steer: 0.0,
+        brake: false,
+    };
+    let rest_bot_u =
+        left_track.roadwheel_centers[0][1] - (left_track.roadwheel_radius + left_track.link.size[1]);
+    let travel_up_u = left_track.suspension_travel_up;
+    let travel_down_u = left_track.suspension_travel_down;
+    let mut checked_pitched_pad = false;
+    let mut max_pad_err = 0.0_f64;
+
+    for _ in 0..160 {
+        step_chassis(
+            &mut climb_st,
+            &slow_fwd,
+            &abrams,
+            &curb_1m,
+            0.05,
+            4,
+            MobilityModifiers::default(),
+        );
+        if climb_st.pitch_rad > 0.05 {
+            let rot = climb_st.rotation();
+            for (i, c) in left_track.roadwheel_centers.iter().enumerate() {
+                let off_u = climb_st.left_wheel_offsets[i];
+                if off_u >= travel_up_u - 0.15 || off_u <= -travel_down_u + 0.15 {
+                    continue;
+                }
+                let lx = -c[0] / u_per_m;
+                let lz = c[2] / u_per_m;
+                let pad_world = climb_st.pos
+                    + (rot * Vec3::new(lx, (rest_bot_u + off_u) / u_per_m, lz)).as_dvec3();
+                // Check wheels well onto the flat 65.0 curb plateau (away from the edge at -3.0).
+                if pad_world.z < -3.6 && pad_world.z > -14.4 {
+                    checked_pitched_pad = true;
+                    max_pad_err = max_pad_err.max((pad_world.y - 65.0).abs());
+                }
+            }
+        }
+        if climb_st.pos.z < -7.5 {
+            break;
+        }
+    }
+    assert!(
+        climb_st.pos.z < -7.0 && (climb_st.pos.y - 65.0).abs() < 0.25,
+        "Abrams failed to climb cleanly onto 1-block curb: pos={:?}",
+        climb_st.pos
+    );
+    assert!(
+        checked_pitched_pad,
+        "expected to inspect pitched roadwheels conforming atop 1-block curb"
+    );
+    assert!(
+        max_pad_err < 0.04,
+        "pitched roadwheel pad drifted from 65.0 curb surface: max_err={max_pad_err:.4} m"
     );
 }

@@ -19,7 +19,8 @@ use mcrs_minecraft_engine_player::{
     InboundDispatch, PoseSystems, TeleportState, player_network_id, process_movement,
 };
 use mcrs_minecraft_engine_shared::{
-    DimInboxDrain, InboundPlayerPacket, OutboundPlayerPacket, PlayerView, ViewerPosition,
+    DimInboxDrain, InboundPlayerPacket, OutboundPlayerPacket, PacketPayload, PlayerView,
+    ViewerPosition, to,
 };
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
@@ -35,6 +36,7 @@ use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_protocol::packets::table::row_of;
+use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_protocol_game::table::game_serverbound;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId, SectionPos};
@@ -77,9 +79,9 @@ use sector0_vehicle_physics::{
 use crate::add_dimension_scoped_plugin;
 use crate::ballistics_plugin::{PendingBackblast, PendingBackblasts, PendingProjectileSpawn};
 use crate::destruct_plugin::{
-    BlastWaveNotification, SectorRestoreJournalRes, TickBrokenBlocks, apply_vehicle_ram,
-    classify_block_strength, is_block_chunk_loaded, is_block_solid, is_pos_chunk_loaded,
-    raycast_voxels,
+    BlastWaveNotification, SectorRestoreJournalRes, TickBrokenBlocks, VehicleRamOutcome,
+    apply_vehicle_ram, classify_block_strength, is_block_chunk_loaded, is_block_solid,
+    is_pos_chunk_loaded, raycast_voxels,
 };
 use crate::equipment_items::{ITEM_ID_EW_JAMMER_DOME, player_held_equipment_by_data};
 use crate::ew_jammer_plugin::EwJammerRegistry;
@@ -123,6 +125,10 @@ const BARREL_BLOCK_PROBE_RADIUS_M: f32 = 0.14;
 const BARREL_THUD_MIN_RATE_RAD_S: f32 = 0.15;
 const BARREL_THUD_COOLDOWN_S: f32 = 0.35;
 const BARREL_CLEAR_RESET_S: f32 = 0.25;
+const BARREL_LOW_PARAPET_MAX_REL_HEIGHT_M: f64 = 2.25;
+const LEVEL_EVENT_BLOCK_BREAK: i32 = 2001;
+const MAX_RAM_LEVEL_EVENTS_PER_TICK: usize = 8;
+const RAM_LEVEL_EVENT_RANGE_M: f64 = 64.0;
 const RCWS_BARREL_CLEARANCE_GEO: f32 = 0.45;
 const RCWS_FIRE_CHECK_DIST_M: f32 = 3.8;
 const ESS_EMIT_INTERVAL_S: f32 = 0.45;
@@ -1859,6 +1865,85 @@ fn point_inside_barrel_obstacles(obstacles: &[BarrelObstacleObb], point: glam::D
     false
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BarrelHitInfo {
+    hits: u32,
+    max_obstacle_top_y: f64,
+    hit_obb: bool,
+}
+
+impl Default for BarrelHitInfo {
+    fn default() -> Self {
+        Self {
+            hits: 0,
+            max_obstacle_top_y: f64::NEG_INFINITY,
+            hit_obb: false,
+        }
+    }
+}
+
+fn inspect_barrel_block_hits(
+    world_query: &impl VoxelSolidQuery,
+    nearby_obstacles: &[BarrelObstacleObb],
+    start: glam::DVec3,
+    end: glam::DVec3,
+) -> BarrelHitInfo {
+    let seg = end - start;
+    let len = seg.length();
+    if !len.is_finite() || len < 0.1 {
+        return BarrelHitInfo::default();
+    }
+    let dir = (seg / len).as_vec3();
+    let ref_up = if dir.y.abs() < 0.95 {
+        glam::Vec3::Y
+    } else {
+        glam::Vec3::X
+    };
+    let side = dir.cross(ref_up).normalize_or_zero();
+    let perp_up = side.cross(dir).normalize_or_zero();
+    let r = f64::from(BARREL_BLOCK_PROBE_RADIUS_M);
+    let offsets = [
+        glam::DVec3::ZERO,
+        side.as_dvec3() * r,
+        -side.as_dvec3() * r,
+        perp_up.as_dvec3() * r,
+        -perp_up.as_dvec3() * r,
+    ];
+
+    let steps = ((len / 0.22).ceil() as usize).clamp(8, 28);
+    let mut info = BarrelHitInfo::default();
+    for i in 1..=steps {
+        // Skip t=0 (mantlet face) so the turret cheek never snags against overhead foliage/roof edges.
+        let t = 0.08 + 0.92 * (i as f64 / steps as f64);
+        let c = start.lerp(end, t);
+        for off in &offsets {
+            let p = c + *off;
+            let bx = p.x.floor() as i32;
+            let by = p.y.floor() as i32;
+            let bz = p.z.floor() as i32;
+            let solid_voxel = world_query.is_solid(bx, by, bz);
+            let hit_obb = point_inside_barrel_obstacles(nearby_obstacles, p);
+            if solid_voxel || hit_obb {
+                info.hits += 1;
+                if hit_obb {
+                    info.hit_obb = true;
+                }
+                if solid_voxel {
+                    // Walk contiguous solid blocks upward so 1-2 block parapets/berms under an
+                    // overhead gap stay distinct from >= 3-block tall building walls.
+                    let mut top_by = by.saturating_add(1);
+                    let top_limit = by.saturating_add(5);
+                    while top_by < top_limit && world_query.is_solid(bx, top_by, bz) {
+                        top_by = top_by.saturating_add(1);
+                    }
+                    info.max_obstacle_top_y = info.max_obstacle_top_y.max(f64::from(top_by));
+                }
+            }
+        }
+    }
+    info
+}
+
 fn count_barrel_block_hits(
     world_query: &impl VoxelSolidQuery,
     nearby_obstacles: &[BarrelObstacleObb],
@@ -1967,6 +2052,21 @@ fn resolve_barrel_block_collision(
         };
         count_barrel_block_hits(world_query, &nearby_obstacles, s, e)
     };
+    let inspect_at = |yaw: f32, pitch: f32| -> BarrelHitInfo {
+        let Some((s, e, _)) = main_barrel_world_segment_at(
+            geo,
+            spec,
+            chassis_pos,
+            chassis_rot,
+            yaw,
+            pitch,
+            rcws_yaw,
+            rcws_pitch,
+        ) else {
+            return BarrelHitInfo::default();
+        };
+        inspect_barrel_block_hits(world_query, &nearby_obstacles, s, e)
+    };
 
     // Binary-searches the lowest clear pitch in `[lo, max_hi]` (caller guarantees `hits_at(yaw, max_hi) == 0`)
     // and adds `LIFT_CLEARANCE_MARGIN_RAD` only if that padded angle is still collision-free.
@@ -1996,13 +2096,43 @@ fn resolve_barrel_block_collision(
 
     let min_p_lim = spec.turret.min_pitch_deg.to_radians();
     let max_p_lim = spec.turret.max_pitch_deg.to_radians();
-    let old_hits = hits_at(old_yaw, old_pitch);
+    let max_lift_step = (spec.turret.max_elevation_deg_per_sec.to_radians() * FIXED_TICK_DT_S * 2.2)
+        .clamp(0.025, 0.045);
+    let is_low_parapet = |info: BarrelHitInfo| -> bool {
+        info.hits > 0
+            && !info.hit_obb
+            && info.max_obstacle_top_y <= chassis_pos.y + BARREL_LOW_PARAPET_MAX_REL_HEIGHT_M
+    };
+    let find_low_parapet_clear_bounds = |yaw: f32, start_pitch: f32| -> Option<(f32, f32)> {
+        // Probe progressively upward so an overhead ceiling (e.g. +3 blocks above a 1-block bump)
+        // never masks a clear gap above a low parapet.
+        let mut prev = start_pitch;
+        for step in [0.06_f32, 0.12, 0.20, 0.28] {
+            let probe = (start_pitch + step).min(max_p_lim);
+            if probe > prev + 1e-4 {
+                if hits_at(yaw, probe) == 0 {
+                    return Some((prev, probe));
+                }
+                prev = probe;
+            }
+        }
+        if max_p_lim > prev + 1e-4 && hits_at(yaw, max_p_lim) == 0 {
+            return Some((prev, max_p_lim));
+        }
+        None
+    };
 
-    // 0) Pre-lift before yaw resolution when chassis dip/terrain grazed the depressed barrel so
-    //    Phase 1 never freezes yaw stabilization on a ground graze.
-    let (base_pitch, base_hits) = if old_hits > 0 && can_deflect && hits_at(cand_yaw, old_pitch) > 0
+    let old_info = inspect_at(old_yaw, old_pitch);
+    let old_hits = old_info.hits;
+
+    // 0) Pre-lift before yaw resolution ONLY for low parapets/berms (<= 2.25 m above chassis)
+    //    when chassis dip/terrain grazed the depressed barrel, capped to gun elevation drive speed.
+    //    Tall building walls (>= 3 blocks, > 2.25 m) never trigger upward pre-lift.
+    let (base_pitch, base_hits) = if is_low_parapet(old_info)
+        && can_deflect
+        && hits_at(cand_yaw, old_pitch) > 0
     {
-        let lift_cap = (old_pitch + 0.24).min(max_p_lim);
+        let lift_cap = (old_pitch + max_lift_step).min(max_p_lim);
         if lift_cap > old_pitch + 1e-4 && hits_at(old_yaw, lift_cap) == 0 {
             (find_clear_pitch(old_yaw, old_pitch, lift_cap, 10), 0)
         } else {
@@ -2099,57 +2229,74 @@ fn resolve_barrel_block_collision(
         base_pitch
     };
 
-    // 3) Smooth minimal passive clearance ONLY when the barrel is currently intersecting geometry:
-    //   a) Try minimal binary-search pitch-up FIRST, probing `lift_cap` (+0.24 rad) before
-    //      `max_p_lim` so an overhead ceiling above `lift_cap` never blocks lifting into a clear
-    //      gap over a ground bump, while a taller berm still elevates over multiple ticks.
-    //   b) Only if pitch-up cannot reach a clear angle AND the hull actually translated/yawed
-    //      horizontally (ignoring suspension pitch/roll wobble), slide yaw smoothly toward clear side.
-    if can_deflect && hits_at(resolved_yaw, resolved_pitch) > 0 {
-        let lift_cap = (resolved_pitch + 0.24).min(max_p_lim);
-        let clear_bounds =
-            if lift_cap > resolved_pitch + 1e-4 && hits_at(resolved_yaw, lift_cap) == 0 {
-                Some((resolved_pitch, lift_cap))
-            } else if max_p_lim > lift_cap + 1e-4 && hits_at(resolved_yaw, max_p_lim) == 0 {
-                Some((lift_cap, max_p_lim))
+    // 3) Smooth passive clearance ONLY when the barrel is currently intersecting geometry:
+    //   a) On low parapets/berms (col_top <= chassis_pos.y + 2.25 m), elevate smoothly at
+    //      gun-elevation drive speed (`max_lift_step` = 0.025..0.045 rad/tick) into the lowest clear gap.
+    //   b) On tall building walls (>= 3 blocks, col_top > chassis_pos.y + 2.25 m) or vehicle OBBs,
+    //      apply ZERO upward pitch lift — stop/brace or slide horizontally along the facade azimuth.
+    if can_deflect {
+        let cur_info = inspect_at(resolved_yaw, resolved_pitch);
+        if cur_info.hits > 0 {
+            let lifted_over_parapet = if is_low_parapet(cur_info) {
+                if let Some((lo, hi)) =
+                    find_low_parapet_clear_bounds(resolved_yaw, resolved_pitch)
+                {
+                    let target = find_clear_pitch(resolved_yaw, lo, hi, 10);
+                    resolved_pitch = target.min(resolved_pitch + max_lift_step);
+                    true
+                } else {
+                    false
+                }
             } else {
-                None
+                false
             };
-        if let Some((lo, hi)) = clear_bounds {
-            let target = find_clear_pitch(resolved_yaw, lo, hi, 10);
-            resolved_pitch = target.min(resolved_pitch + 0.24);
-        } else {
-            let hull_horiz_moving = v.chassis.vel.x.hypot(v.chassis.vel.z) > 0.35
-                || v.chassis.angular_vel.y.abs() > 0.15;
-            if hull_horiz_moving {
-                let mut best_clear_dy: Option<f32> = None;
-                for dir in [-1.0_f32, 1.0_f32] {
-                    let probe_max = 0.18_f32;
-                    if hits_at(
-                        wrap_angle_pi(resolved_yaw + dir * probe_max),
-                        resolved_pitch,
-                    ) == 0
-                    {
-                        let mut lo = 0.0_f32;
-                        let mut hi = probe_max;
-                        for _ in 0..6 {
-                            let mid = 0.5 * (lo + hi);
-                            if hits_at(wrap_angle_pi(resolved_yaw + dir * mid), resolved_pitch) == 0
-                            {
-                                hi = mid;
-                            } else {
-                                lo = mid;
+            if !lifted_over_parapet {
+                let hull_horiz_moving = v.chassis.vel.x.hypot(v.chassis.vel.z) > 0.35
+                    || v.chassis.angular_vel.y.abs() > 0.15;
+                if hull_horiz_moving {
+                    let mut best_clear_dy: Option<f32> = None;
+                    let probe_max = 0.35_f32;
+                    for dir in [-1.0_f32, 1.0_f32] {
+                        if hits_at(
+                            wrap_angle_pi(resolved_yaw + dir * probe_max),
+                            resolved_pitch,
+                        ) == 0
+                        {
+                            let mut lo = 0.0_f32;
+                            let mut hi = probe_max;
+                            for _ in 0..7 {
+                                let mid = 0.5 * (lo + hi);
+                                if hits_at(
+                                    wrap_angle_pi(resolved_yaw + dir * mid),
+                                    resolved_pitch,
+                                ) == 0
+                                {
+                                    hi = mid;
+                                } else {
+                                    lo = mid;
+                                }
+                            }
+                            if best_clear_dy.is_none_or(|prev| hi < prev.abs()) {
+                                best_clear_dy = Some(dir * hi);
                             }
                         }
-                        if best_clear_dy.is_none_or(|prev| hi < prev.abs()) {
-                            best_clear_dy = Some(dir * hi);
+                    }
+                    if let Some(dy) = best_clear_dy {
+                        // Cap passive yaw slide to normal traverse step so the turret never snaps/oscillates.
+                        let step = dy.clamp(-0.035, 0.035);
+                        resolved_yaw = wrap_angle_pi(resolved_yaw + step);
+                    } else {
+                        // Wide tall facade: slide along whichever horizontal direction strictly reduces hits.
+                        let neg_hits =
+                            hits_at(wrap_angle_pi(resolved_yaw - 0.06), resolved_pitch);
+                        let pos_hits =
+                            hits_at(wrap_angle_pi(resolved_yaw + 0.06), resolved_pitch);
+                        if neg_hits < cur_info.hits && neg_hits < pos_hits {
+                            resolved_yaw = wrap_angle_pi(resolved_yaw - 0.035);
+                        } else if pos_hits < cur_info.hits && pos_hits < neg_hits {
+                            resolved_yaw = wrap_angle_pi(resolved_yaw + 0.035);
                         }
                     }
-                }
-                if let Some(dy) = best_clear_dy {
-                    // Cap passive yaw slide to normal traverse step so the turret never snaps/oscillates.
-                    let step = dy.clamp(-0.035, 0.035);
-                    resolved_yaw = wrap_angle_pi(resolved_yaw + step);
                 }
             }
         }
@@ -2162,8 +2309,9 @@ fn resolve_barrel_block_collision(
     let arrested_pitch = (cand_pitch - resolved_pitch).abs();
     let desired_rate = (wrap_angle_pi(cand_yaw - old_yaw).abs() + (cand_pitch - old_pitch).abs())
         / FIXED_TICK_DT_S;
+    let thud_rate = desired_rate.max((arrested_yaw + arrested_pitch) / FIXED_TICK_DT_S);
     let thud = if (arrested_yaw > 0.002 || arrested_pitch > 0.002)
-        && desired_rate >= BARREL_THUD_MIN_RATE_RAD_S
+        && thud_rate >= BARREL_THUD_MIN_RATE_RAD_S
     {
         let muzzle = main_barrel_world_segment_at(
             geo,
@@ -2177,7 +2325,7 @@ fn resolve_barrel_block_collision(
         )
         .map(|(_, e, _)| e)
         .unwrap_or(chassis_pos);
-        let intensity = (desired_rate / 0.8).clamp(0.35, 1.0);
+        let intensity = (thud_rate / 0.8).clamp(0.35, 1.0);
         Some((muzzle, intensity))
     } else {
         None
@@ -4383,41 +4531,43 @@ fn collect_ram_swept_blocks(
         return Vec::new();
     }
     let dir_local = inv_rot * dir;
-    let lookahead = (horiz_speed * dt).clamp(0.25, 1.5);
-
-    // Pad ONLY along the horizontal movement direction so pit-rim walls behind or alongside the hull are never collected.
+    let lookahead = (horiz_speed * dt * 0.45).clamp(0.10, 0.45);
+    // Include the 0.5 m voxel half-extent ONLY along the forward travel direction so blocks break
+    // right at glacis nose contact (within `lookahead` of the block face, never 1.5 m ahead in air)
+    // while pit-rim walls behind or alongside the hull remain strictly untouched.
+    let forward_reach = lookahead + 0.5;
     let x_min = -half.x
         + if dir_local.x < -1e-3 {
-            dir_local.x * lookahead - 0.15
+            dir_local.x * forward_reach
         } else {
             0.0
         };
     let x_max = half.x
         + if dir_local.x > 1e-3 {
-            dir_local.x * lookahead + 0.15
+            dir_local.x * forward_reach
         } else {
             0.0
         };
     let z_min = -half.z
         + if dir_local.z < -1e-3 {
-            dir_local.z * lookahead - 0.15
+            dir_local.z * forward_reach
         } else {
             0.0
         };
     let z_max = half.z
         + if dir_local.z > 1e-3 {
-            dir_local.z * lookahead + 0.15
+            dir_local.z * forward_reach
         } else {
             0.0
         };
 
-    let max_reach = f64::from(half.x.hypot(half.z)) + f64::from(lookahead) + 0.5;
+    let max_reach = f64::from(half.x.hypot(half.z)) + f64::from(lookahead) + 0.75;
     let min_bx = (chassis.pos.x - max_reach).floor() as i32;
     let max_bx = (chassis.pos.x + max_reach).floor() as i32;
     let min_bz = (chassis.pos.z - max_reach).floor() as i32;
     let max_bz = (chassis.pos.z + max_reach).floor() as i32;
 
-    let mut candidates: Vec<(f32, i32, [i32; 3])> = Vec::new();
+    let mut candidates: Vec<(f32, f32, i32, [i32; 3])> = Vec::new();
     for x in min_bx..=max_bx {
         for z in min_bz..=max_bz {
             let rel_horiz = glam::Vec3::new(
@@ -4496,12 +4646,16 @@ fn collect_ram_swept_blocks(
                         continue;
                     }
                 }
-                candidates.push((progress, by, [x, by, z]));
+                candidates.push((progress, local.x.abs(), by, [x, by, z]));
             }
         }
     }
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.into_iter().map(|(_, _, pos)| pos).collect()
+    candidates.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    candidates.into_iter().map(|(_, _, _, pos)| pos).collect()
 }
 
 fn is_descendant_bone(geo: &GeoModel, bone_name: &str, ancestor: &str) -> bool {
@@ -4945,6 +5099,197 @@ pub struct VehicleStepAux<'w> {
     pending_backblasts: Option<ResMut<'w, PendingBackblasts>>,
     supply_zones: Option<Res<'w, SupplyZones>>,
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
+    door_integrity: Option<ResMut<'w, crate::interact_plugin::DoorIntegrityMap>>,
+    map_atlas: Option<ResMut<'w, MapSurfaceAtlas>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_vehicle_ram_effects(
+    v: &mut Vehicle,
+    spec: &VehicleSpec,
+    half: glam::Vec3,
+    rot: glam::Quat,
+    ram_horiz_speed: f32,
+    ram_dir: glam::Vec3,
+    swept: &[[i32; 3]],
+    outcome: &VehicleRamOutcome,
+    voxel_caches: &mut StepVoxelCaches,
+    step_aux: &mut VehicleStepAux<'_>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+    crew_sessions: &[PlayerSession],
+    peer_positions: &[(PlayerSession, DVec3)],
+) {
+    if !outcome.broken_blocks.is_empty() {
+        voxel_caches.invalidate();
+        let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
+        let max_sq = RAM_LEVEL_EVENT_RANGE_M * RAM_LEVEL_EVENT_RANGE_M;
+        for (idx, &(pos, old_state, _)) in outcome.broken_blocks.iter().enumerate() {
+            let bpos = BlockPos::new(pos[0], pos[1], pos[2]);
+            if let Some(integrity) = step_aux.door_integrity.as_deref_mut() {
+                integrity.0.remove(&bpos);
+                integrity
+                    .0
+                    .remove(&BlockPos::new(pos[0], pos[1].saturating_sub(1), pos[2]));
+            }
+            dirty_bounds = Some(match dirty_bounds {
+                Some((lo_x, lo_z, hi_x, hi_z)) => (
+                    lo_x.min(pos[0]),
+                    lo_z.min(pos[2]),
+                    hi_x.max(pos[0]),
+                    hi_z.max(pos[2]),
+                ),
+                None => (pos[0], pos[2], pos[0], pos[2]),
+            });
+            if idx < MAX_RAM_LEVEL_EVENTS_PER_TICK && old_state != BlockStateId::AIR {
+                let cx = f64::from(bpos.x) + 0.5;
+                let cy = f64::from(bpos.y) + 0.5;
+                let cz = f64::from(bpos.z) + 0.5;
+                for &(session, p) in peer_positions {
+                    let dx = p.x - cx;
+                    let dy = p.y - cy;
+                    let dz = p.z - cz;
+                    if p.is_finite() && dx * dx + dy * dy + dz * dz <= max_sq {
+                        packets.write(to(
+                            session,
+                            PacketPayload::LevelEvent(ClientboundLevelEvent {
+                                effect: LEVEL_EVENT_BLOCK_BREAK,
+                                pos: bpos,
+                                effect_data: i32::from(old_state.number()),
+                                global: false,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        if let (Some(atlas), Some((lo_x, lo_z, hi_x, hi_z))) =
+            (step_aux.map_atlas.as_deref_mut(), dirty_bounds)
+        {
+            atlas.mark_dirty_rect(lo_x, lo_z, hi_x, hi_z);
+        }
+    }
+
+    let loss = outcome.speed_loss_mps;
+    let mut applied_glancing = false;
+    if loss > 0.0 {
+        // Glancing side-skirt graze on an unbreakable wall slides along the wall instead of dead-stopping.
+        if outcome.broken_blocks.is_empty()
+            && loss >= ram_horiz_speed - 0.05
+            && let Some(&blk) = swept.first()
+        {
+            let to_blk = glam::Vec3::new(
+                blk[0] as f32 + 0.5 - v.chassis.pos.x as f32,
+                0.0,
+                blk[2] as f32 + 0.5 - v.chassis.pos.z as f32,
+            );
+            let loc = rot.inverse() * to_blk;
+            if (loc.x.abs() / half.x.max(0.5)) > (loc.z.abs() / half.z.max(1.0)) {
+                let side_n = (rot * glam::Vec3::new(loc.x.signum(), 0.0, 0.0))
+                    .with_y(0.0)
+                    .normalize_or_zero();
+                let into = ram_dir.dot(side_n);
+                if side_n.length_squared() > 0.5 && into > 0.0 && into < 0.55 {
+                    let vn = v.chassis.vel.x * f64::from(side_n.x)
+                        + v.chassis.vel.z * f64::from(side_n.z);
+                    if vn > 0.0 {
+                        v.chassis.vel.x -= f64::from(side_n.x) * vn;
+                        v.chassis.vel.z -= f64::from(side_n.z) * vn;
+                    }
+                    v.chassis.vel.x *= 0.85;
+                    v.chassis.vel.z *= 0.85;
+                    applied_glancing = true;
+                }
+            }
+        }
+        if !applied_glancing {
+            let keep = ((ram_horiz_speed - loss).max(0.0) / ram_horiz_speed) as f64;
+            v.chassis.vel.x *= keep;
+            v.chassis.vel.z *= keep;
+        }
+    }
+
+    let trigger_heavy_feedback = outcome.structural_broken > 0
+        || (outcome.hit_hard_obstacle && !applied_glancing && ram_horiz_speed >= 2.2);
+    if trigger_heavy_feedback && v.ram_impact_cooldown_s <= 0.0 {
+        let contact_world = if !outcome.broken_blocks.is_empty() {
+            let mut sum = glam::DVec3::ZERO;
+            for &(pos, _, _) in &outcome.broken_blocks {
+                sum += glam::DVec3::new(
+                    f64::from(pos[0]) + 0.5,
+                    f64::from(pos[1]) + 0.5,
+                    f64::from(pos[2]) + 0.5,
+                );
+            }
+            sum / (outcome.broken_blocks.len() as f64)
+        } else if let Some(&blk) = swept.first() {
+            glam::DVec3::new(
+                f64::from(blk[0]) + 0.5,
+                f64::from(blk[1]) + 0.5,
+                f64::from(blk[2]) + 0.5,
+            )
+        } else {
+            v.chassis.pos + (rot * glam::Vec3::new(0.0, 0.75, -half.z)).as_dvec3()
+        };
+
+        let heaviest_broken = outcome
+            .broken_blocks
+            .iter()
+            .map(|&(_, _, s)| s)
+            .max()
+            .unwrap_or(BlockStrengthClass::Air);
+        let ram_intensity = if outcome.hit_hard_obstacle && outcome.broken_blocks.is_empty() {
+            (ram_horiz_speed / 8.0).clamp(0.45, 1.0)
+        } else {
+            match heaviest_broken {
+                BlockStrengthClass::ReinforcedConcrete => {
+                    (0.65 + ram_horiz_speed * 0.03).clamp(0.65, 1.0)
+                }
+                BlockStrengthClass::BrickWall => (0.45 + ram_horiz_speed * 0.03).clamp(0.45, 0.90),
+                _ => (0.30 + ram_horiz_speed * 0.025).clamp(0.30, 0.65),
+            }
+        };
+
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::VehicleCue(VehicleCueMsg {
+                vehicle_id: v.id,
+                kind: VehicleCueKind::BarrelBlockThud,
+                pos: contact_world.to_array(),
+                intensity: ram_intensity,
+            }),
+        );
+        let shake_intensity = (ram_intensity * 0.85).clamp(0.25, 0.95);
+        for &cs in crew_sessions {
+            send_sector0_to_player(
+                packets,
+                cs,
+                &ServerMessage::VehicleCue(VehicleCueMsg {
+                    vehicle_id: v.id,
+                    kind: VehicleCueKind::ConcussionNonPen,
+                    pos: contact_world.to_array(),
+                    intensity: shake_intensity,
+                }),
+            );
+        }
+        if ram_dir.length_squared() > 0.5 {
+            // Apply subtle below-CG nose-dip impulse via `apply_recoil_impulse` while preserving
+            // horizontal post-ram speed on hard wall stops so the tank never rebounds backward.
+            let dir_local = rot.inverse() * ram_dir;
+            let z_sign = if dir_local.z > 0.05 { 1.0 } else { -1.0 };
+            let dip_point =
+                v.chassis.pos + (rot * glam::Vec3::new(0.0, 0.30, z_sign * half.z * 0.85)).as_dvec3();
+            let dip_impulse = (spec.mobility.mass_tons * 0.30 * ram_intensity).clamp(5.0, 26.0);
+            let saved_vel = v.chassis.vel;
+            apply_recoil_impulse(&mut v.chassis, spec, dip_point, ram_dir, dip_impulse);
+            if outcome.hit_hard_obstacle && outcome.broken_blocks.is_empty() {
+                v.chassis.vel.x = saved_vel.x;
+                v.chassis.vel.z = saved_vel.z;
+            }
+        }
+        v.ram_impact_cooldown_s = 0.25;
+    }
 }
 
 /// Advances rocket-pod resupply: manual `O` reload (`PodSwap` or `PerTube`) AND
@@ -5342,11 +5687,13 @@ pub fn step_vehicles(
     };
 
     let mut sessions = Vec::new();
+    let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
     let mut owner_sessions: HashMap<Entity, PlayerSession> = HashMap::new();
     let mut net_ids: HashMap<Entity, u32> = HashMap::new();
     let mut seated_entities: HashMap<Entity, Entity> = HashMap::new();
-    for (pe, owner, _, _, occ, _, _, _) in &players {
+    for (pe, owner, tf, _, occ, _, _, _) in &players {
         sessions.push(owner.0);
+        peer_positions.push((owner.0, tf.translation));
         owner_sessions.insert(pe, owner.0);
         net_ids.insert(pe, player_network_id(owner.0) as u32);
         if let Some(o) = occ {
@@ -5492,7 +5839,27 @@ pub fn step_vehicles(
             }
         }
 
+        let crew_sessions: Vec<PlayerSession> = v
+            .seats
+            .values()
+            .filter_map(|pe| owner_sessions.get(pe).copied())
+            .collect();
+
+        let pre_ram_vel = v.chassis.vel;
         let ram_horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
+        let pre_ram_dir = if ram_horiz_speed > 1e-4 {
+            glam::Vec3::new(
+                v.chassis.vel.x as f32 / ram_horiz_speed,
+                0.0,
+                v.chassis.vel.z as f32 / ram_horiz_speed,
+            )
+            .normalize_or_zero()
+        } else {
+            glam::Vec3::ZERO
+        };
+        let mut pre_ram_had_swept = false;
+        let mut pre_ram_hit_cap = false;
+        let mut pre_ram_post_speed = 0.0_f32;
         if !unloaded_freeze
             && !v.damage.knocked_out
             && ram_horiz_speed.is_finite()
@@ -5506,62 +5873,37 @@ pub fn step_vehicles(
                 &step_aux.tick_broken.0,
                 dt,
             );
-            let prev_broken_len = step_aux.tick_broken.0.len();
-            let loss = apply_vehicle_ram(
-                *dimension,
-                &view,
-                blocks,
-                &mut step_aux.journal.0,
-                &mut step_aux.tick_broken,
-                &mut sets,
-                spec.mobility.mass_tons,
-                ram_horiz_speed,
-                &swept,
-            );
-            if step_aux.tick_broken.0.len() != prev_broken_len {
-                voxel_caches.invalidate();
-            }
-            if loss > 0.0 {
-                // Glancing side-skirt graze on an unbreakable wall slides along the wall instead of dead-stopping.
-                let mut applied_glancing = false;
-                if step_aux.tick_broken.0.len() == prev_broken_len
-                    && loss >= ram_horiz_speed - 0.05
-                    && let Some(&blk) = swept.first()
-                {
-                    let to_blk = glam::Vec3::new(
-                        blk[0] as f32 + 0.5 - v.chassis.pos.x as f32,
-                        0.0,
-                        blk[2] as f32 + 0.5 - v.chassis.pos.z as f32,
-                    );
-                    let loc = rot.inverse() * to_blk;
-                    if (loc.x.abs() / half.x.max(0.5)) > (loc.z.abs() / half.z.max(1.0)) {
-                        let side_n = (rot * glam::Vec3::new(loc.x.signum(), 0.0, 0.0))
-                            .with_y(0.0)
-                            .normalize_or_zero();
-                        let v_dir = glam::Vec3::new(
-                            v.chassis.vel.x as f32 / ram_horiz_speed,
-                            0.0,
-                            v.chassis.vel.z as f32 / ram_horiz_speed,
-                        );
-                        let into = v_dir.dot(side_n);
-                        if side_n.length_squared() > 0.5 && into > 0.0 && into < 0.55 {
-                            let vn = v.chassis.vel.x * f64::from(side_n.x)
-                                + v.chassis.vel.z * f64::from(side_n.z);
-                            if vn > 0.0 {
-                                v.chassis.vel.x -= f64::from(side_n.x) * vn;
-                                v.chassis.vel.z -= f64::from(side_n.z) * vn;
-                            }
-                            v.chassis.vel.x *= 0.85;
-                            v.chassis.vel.z *= 0.85;
-                            applied_glancing = true;
-                        }
-                    }
-                }
-                if !applied_glancing {
-                    let keep = ((ram_horiz_speed - loss).max(0.0) / ram_horiz_speed) as f64;
-                    v.chassis.vel.x *= keep;
-                    v.chassis.vel.z *= keep;
-                }
+            pre_ram_had_swept = !swept.is_empty();
+            if pre_ram_had_swept {
+                let outcome = apply_vehicle_ram(
+                    *dimension,
+                    &view,
+                    blocks,
+                    &mut step_aux.journal.0,
+                    &mut step_aux.tick_broken,
+                    &mut sets,
+                    spec.mobility.mass_tons,
+                    ram_horiz_speed,
+                    &swept,
+                );
+                pre_ram_hit_cap = outcome.hit_structural_cap;
+                apply_vehicle_ram_effects(
+                    &mut v,
+                    spec,
+                    half,
+                    rot,
+                    ram_horiz_speed,
+                    pre_ram_dir,
+                    &swept,
+                    &outcome,
+                    &mut voxel_caches,
+                    &mut step_aux,
+                    &mut packets,
+                    &sessions,
+                    &crew_sessions,
+                    &peer_positions,
+                );
+                pre_ram_post_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
             }
         }
 
@@ -5592,11 +5934,6 @@ pub fn step_vehicles(
         } else {
             None
         };
-        let crew_sessions: Vec<PlayerSession> = v
-            .seats
-            .values()
-            .filter_map(|pe| owner_sessions.get(pe).copied())
-            .collect();
 
         let horiz_speed = v.chassis.vel.x.hypot(v.chassis.vel.z) as f32;
         let jack_disabled = v.damage.is_stabilizer_jack_disabled(spec);
@@ -5798,32 +6135,100 @@ pub fn step_vehicles(
         }
 
         if !unloaded_freeze && !chassis_sleeping {
-            let query = CachedMcrsVoxelQuery::new(
-                McrsWorldVoxelQuery {
-                    view: &view,
-                    blocks,
-                    tick_broken: Some(&step_aux.tick_broken.0),
-                },
-                &mut voxel_caches,
-            );
-            let runtime_mods = WheeledRuntimeModifiers {
-                intact_wheel_mask: wheeled_dmg.intact_wheel_mask,
-                steer_pull_rad: wheeled_dmg.steer_pull_rad,
-                deploy_damping_mult: deploy_outcome.pitch_roll_damping_mult,
-                movement_locked: deploy_outcome.movement_locked
-                    || v.pod_reload_active
-                    || v.repair_active,
-            };
-            step_chassis_with_modifiers(
-                &mut v.chassis,
-                &drive_input,
-                spec,
-                &query,
-                dt,
-                4,
-                mobility,
-                runtime_mods,
-            );
+            {
+                let query = CachedMcrsVoxelQuery::new(
+                    McrsWorldVoxelQuery {
+                        view: &view,
+                        blocks,
+                        tick_broken: Some(&step_aux.tick_broken.0),
+                    },
+                    &mut voxel_caches,
+                );
+                let runtime_mods = WheeledRuntimeModifiers {
+                    intact_wheel_mask: wheeled_dmg.intact_wheel_mask,
+                    steer_pull_rad: wheeled_dmg.steer_pull_rad,
+                    deploy_damping_mult: deploy_outcome.pitch_roll_damping_mult,
+                    movement_locked: deploy_outcome.movement_locked
+                        || v.pod_reload_active
+                        || v.repair_active,
+                };
+                step_chassis_with_modifiers(
+                    &mut v.chassis,
+                    &drive_input,
+                    spec,
+                    &query,
+                    dt,
+                    4,
+                    mobility,
+                    runtime_mods,
+                );
+            }
+
+            // Narrow contact lookahead keeps blocks intact until nose touch; if `step_chassis` just
+            // closed a mid-tick gap into a wall or stopped against deferred blocks from the 6-block
+            // progressive cap, resolve the contact ram at the touching pose cleanly.
+            if !v.damage.knocked_out && pre_ram_dir.length_squared() > 0.5 {
+                let post_fwd = (v.chassis.vel.x as f32) * pre_ram_dir.x
+                    + (v.chassis.vel.z as f32) * pre_ram_dir.z;
+                if pre_ram_hit_cap
+                    && pre_ram_post_speed > 1.2
+                    && post_fwd < pre_ram_post_speed * 0.75
+                {
+                    let carry = f64::from(pre_ram_post_speed * 0.85);
+                    v.chassis.vel.x = f64::from(pre_ram_dir.x) * carry;
+                    v.chassis.vel.z = f64::from(pre_ram_dir.z) * carry;
+                } else if !pre_ram_had_swept
+                    && !drive_input.brake
+                    && ram_horiz_speed > 1.2
+                    && post_fwd < ram_horiz_speed * 0.45
+                    && ram_horiz_speed - post_fwd > 0.8
+                {
+                    let mut probe_chassis = v.chassis.clone();
+                    probe_chassis.vel = pre_ram_vel;
+                    let contact_swept = collect_ram_swept_blocks(
+                        spec,
+                        &probe_chassis,
+                        &view,
+                        blocks,
+                        &step_aux.tick_broken.0,
+                        dt,
+                    );
+                    if !contact_swept.is_empty() {
+                        let outcome = apply_vehicle_ram(
+                            *dimension,
+                            &view,
+                            blocks,
+                            &mut step_aux.journal.0,
+                            &mut step_aux.tick_broken,
+                            &mut sets,
+                            spec.mobility.mass_tons,
+                            ram_horiz_speed,
+                            &contact_swept,
+                        );
+                        if !outcome.broken_blocks.is_empty() {
+                            v.chassis.vel.x = pre_ram_vel.x;
+                            v.chassis.vel.z = pre_ram_vel.z;
+                        }
+                        let post_rot = v.chassis.rotation();
+                        apply_vehicle_ram_effects(
+                            &mut v,
+                            spec,
+                            half,
+                            post_rot,
+                            ram_horiz_speed,
+                            pre_ram_dir,
+                            &contact_swept,
+                            &outcome,
+                            &mut voxel_caches,
+                            &mut step_aux,
+                            &mut packets,
+                            &sessions,
+                            &crew_sessions,
+                            &peer_positions,
+                        );
+                    }
+                }
+            }
         }
         let chassis_changed = !unloaded_freeze
             && !chassis_sleeping

@@ -122,6 +122,303 @@ pub struct QaVehicleDriveOverride {
     pub aim_world: Option<[f32; 3]>,
 }
 
+/// Dynamic 1P tank/SPG FCS sight physics: 2nd-order cannon recoil spring, high-frequency MG
+/// micro-tremor, elastic aperture squeeze, lagging outer HUD parallax, fire-cycle status lamps,
+/// and suspension-rocked horizon angles.
+#[derive(Clone, Copy, Debug)]
+pub struct TankSightDynamics {
+    /// 2nd-order recoil spring displacement (logical 720p pixels) for main cannon.
+    pub reticle_off_px: [f32; 2],
+    /// 2nd-order recoil spring velocity (px/s).
+    pub reticle_vel: [f32; 2],
+    /// High-frequency micro-tremor displacement (logical 720p pixels) for coaxial/roof MG.
+    pub mg_jitter_px: [f32; 2],
+    /// High-frequency MG tremor velocity (px/s).
+    pub mg_vel: [f32; 2],
+    /// Brief radial aperture compression (`0.0..1.0`) on main cannon shot with elastic recovery.
+    pub aperture_squeeze_01: f32,
+    pub aperture_squeeze_vel: f32,
+    /// Lagging outer HUD parallax offset (logical 720p pixels).
+    pub hud_parallax_px: [f32; 2],
+    /// Red `ВЫСТРЕЛ` fire-cycle flash timer (`0.0..0.38 s`).
+    pub shot_flash_s: f32,
+    /// Elapsed seconds since last main cannon shot (drives post-shader flash + AGC recovery).
+    pub shot_age_s: f32,
+    /// Brief amber stabilizer recovery blink timer (`СТАБ`) after recoil kick.
+    pub stab_blink_s: f32,
+    /// Emerald-green `ГОТОВ` pulse timer (`0.65 s`) when reload completes (`< 0.995 -> >= 0.995`).
+    pub ready_pulse_s: f32,
+    /// Previous frame's reload progress for clean breech-lock edge detection.
+    pub prev_reload_progress: f32,
+    /// Suspension-rocked horizon roll & pitch (radians).
+    pub horizon_roll_rad: f32,
+    pub horizon_pitch_rad: f32,
+    recoil_pitch_kick_rad: f32,
+    mg_shot_cooldown_s: f32,
+    prev_main_recoil_s: f32,
+    prev_mg_mag_sum: Option<u32>,
+    tracked_vehicle_id: Option<u32>,
+    shot_seq: u32,
+}
+
+impl Default for TankSightDynamics {
+    fn default() -> Self {
+        Self {
+            reticle_off_px: [0.0; 2],
+            reticle_vel: [0.0; 2],
+            mg_jitter_px: [0.0; 2],
+            mg_vel: [0.0; 2],
+            aperture_squeeze_01: 0.0,
+            aperture_squeeze_vel: 0.0,
+            hud_parallax_px: [0.0; 2],
+            shot_flash_s: 0.0,
+            shot_age_s: 10.0,
+            stab_blink_s: 0.0,
+            ready_pulse_s: 0.0,
+            prev_reload_progress: 1.0,
+            horizon_roll_rad: 0.0,
+            horizon_pitch_rad: 0.0,
+            recoil_pitch_kick_rad: 0.0,
+            mg_shot_cooldown_s: 0.0,
+            prev_main_recoil_s: 10.0,
+            prev_mg_mag_sum: None,
+            tracked_vehicle_id: None,
+            shot_seq: 0,
+        }
+    }
+}
+
+impl TankSightDynamics {
+    pub const CANNON_OMEGA: f32 = 18.0;
+    pub const CANNON_ZETA: f32 = 0.52;
+    pub const MG_OMEGA: f32 = 42.0;
+    pub const MG_ZETA: f32 = 0.65;
+    pub const SHOT_FLASH_DURATION_S: f32 = 0.38;
+    pub const READY_PULSE_DURATION_S: f32 = 0.65;
+    pub const RELOAD_READY_THRESHOLD: f32 = 0.995;
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    #[must_use]
+    pub fn can_trigger_mg_shot(&self) -> bool {
+        self.mg_shot_cooldown_s <= 0.0
+    }
+
+    /// Triggers main cannon recoil kick, horizontal twitch, aperture squeeze, fire flash, and stabilizer blink.
+    pub fn trigger_main_shot(&mut self) {
+        self.shot_seq = self.shot_seq.wrapping_add(1);
+        let side = if self.shot_seq & 1 == 0 { 1.0_f32 } else { -1.0_f32 };
+        let jitter_scale = 0.65 + 0.35 * ((self.shot_seq.wrapping_mul(37) % 11) as f32 / 10.0);
+        self.reticle_vel[1] = (self.reticle_vel[1] - 310.0).clamp(-460.0, 460.0);
+        self.reticle_vel[0] = (self.reticle_vel[0] + side * 68.0 * jitter_scale).clamp(-220.0, 220.0);
+        self.aperture_squeeze_01 = (self.aperture_squeeze_01 + 0.42).min(1.0);
+        self.aperture_squeeze_vel = 5.5;
+        self.shot_flash_s = Self::SHOT_FLASH_DURATION_S;
+        self.shot_age_s = 0.0;
+        self.stab_blink_s = 0.72;
+        self.recoil_pitch_kick_rad = (self.recoil_pitch_kick_rad + 0.055).min(0.11);
+    }
+
+    /// Triggers high-frequency coaxial/roof MG micro-tremor impulse.
+    pub fn trigger_mg_shot(&mut self) {
+        self.shot_seq = self.shot_seq.wrapping_add(1);
+        let angle = (self.shot_seq as f32) * 2.399_963_2;
+        self.mg_vel[0] = (self.mg_vel[0] + angle.cos() * 95.0).clamp(-240.0, 240.0);
+        self.mg_vel[1] = (self.mg_vel[1] + angle.sin() * 82.0 - 28.0).clamp(-240.0, 240.0);
+        self.mg_shot_cooldown_s = 0.03;
+    }
+
+    /// Combined inner reticle displacement (`reticle_off_px + mg_jitter_px`) in logical 720p pixels.
+    #[must_use]
+    pub fn combined_reticle_offset_px(&self) -> [f32; 2] {
+        [
+            self.reticle_off_px[0] + self.mg_jitter_px[0],
+            self.reticle_off_px[1] + self.mg_jitter_px[1],
+        ]
+    }
+
+    /// Advances all springs, fire-cycle timers, and suspension horizon tracking by `dt` seconds.
+    /// Returns `true` when `reload_progress` transitions `< 0.995 -> >= 0.995` (breech-lock ready).
+    pub fn step(
+        &mut self,
+        dt: f32,
+        reload_progress: f32,
+        hull_roll_rad: f32,
+        hull_pitch_rad: f32,
+    ) -> bool {
+        let dt = if dt.is_finite() && dt > 0.0 {
+            dt.clamp(0.0, 0.25)
+        } else {
+            0.0
+        };
+        let reload = if reload_progress.is_finite() {
+            reload_progress.clamp(0.0, 1.0)
+        } else {
+            self.prev_reload_progress
+        };
+        self.ready_pulse_s = (self.ready_pulse_s - dt).max(0.0);
+        let just_loaded =
+            self.prev_reload_progress < Self::RELOAD_READY_THRESHOLD
+                && reload >= Self::RELOAD_READY_THRESHOLD;
+        if just_loaded {
+            self.ready_pulse_s = Self::READY_PULSE_DURATION_S;
+        }
+        self.prev_reload_progress = reload;
+
+        if dt <= 0.0 {
+            return just_loaded;
+        }
+
+        self.shot_flash_s = (self.shot_flash_s - dt).max(0.0);
+        self.shot_age_s = (self.shot_age_s + dt).min(10.0);
+        self.stab_blink_s = (self.stab_blink_s - dt).max(0.0);
+        self.mg_shot_cooldown_s = (self.mg_shot_cooldown_s - dt).max(0.0);
+
+        // Fixed small substeps keep both 18 rad/s and 42 rad/s 2nd-order springs crisp & stable.
+        const MAX_SUBSTEP_S: f32 = 1.0 / 180.0;
+        let substeps = ((dt / MAX_SUBSTEP_S).ceil() as u32).max(1);
+        let h = dt / substeps as f32;
+        let c_k = Self::CANNON_OMEGA * Self::CANNON_OMEGA;
+        let c_d = 2.0 * Self::CANNON_ZETA * Self::CANNON_OMEGA;
+        let m_k = Self::MG_OMEGA * Self::MG_OMEGA;
+        let m_d = 2.0 * Self::MG_ZETA * Self::MG_OMEGA;
+        let ap_k = 20.0_f32 * 20.0_f32;
+        let ap_d = 2.0 * 0.72 * 20.0;
+
+        for _ in 0..substeps {
+            for axis in 0..2 {
+                let acc = -c_k * self.reticle_off_px[axis] - c_d * self.reticle_vel[axis];
+                self.reticle_vel[axis] += acc * h;
+                self.reticle_off_px[axis] =
+                    (self.reticle_off_px[axis] + self.reticle_vel[axis] * h).clamp(-28.0, 28.0);
+
+                let m_acc = -m_k * self.mg_jitter_px[axis] - m_d * self.mg_vel[axis];
+                self.mg_vel[axis] += m_acc * h;
+                self.mg_jitter_px[axis] =
+                    (self.mg_jitter_px[axis] + self.mg_vel[axis] * h).clamp(-8.0, 8.0);
+            }
+            let ap_acc = -ap_k * self.aperture_squeeze_01 - ap_d * self.aperture_squeeze_vel;
+            self.aperture_squeeze_vel += ap_acc * h;
+            self.aperture_squeeze_01 =
+                (self.aperture_squeeze_01 + self.aperture_squeeze_vel * h).clamp(0.0, 1.0);
+            if self.aperture_squeeze_01 <= 0.0 && self.aperture_squeeze_vel < 0.0 {
+                self.aperture_squeeze_vel = 0.0;
+            }
+        }
+
+        // Outer HUD parallax lags slightly behind and shifts deeper than inner reticle.
+        let parallax_k = 1.0 - (-11.0 * dt).exp();
+        for axis in 0..2 {
+            let target = (self.reticle_off_px[axis] * 1.38 + self.mg_jitter_px[axis] * 0.45)
+                .clamp(-24.0, 24.0);
+            self.hud_parallax_px[axis] += (target - self.hud_parallax_px[axis]) * parallax_k;
+        }
+
+        // Suspension-rocked horizon angles smoothly follow hull roll/pitch + recoil pitch kick.
+        self.recoil_pitch_kick_rad *= (-6.5 * dt).exp();
+        let target_roll = if hull_roll_rad.is_finite() {
+            hull_roll_rad.clamp(-0.65, 0.65)
+        } else {
+            0.0
+        };
+        let target_pitch = if hull_pitch_rad.is_finite() {
+            (hull_pitch_rad + self.recoil_pitch_kick_rad).clamp(-0.65, 0.65)
+        } else {
+            self.recoil_pitch_kick_rad.clamp(-0.65, 0.65)
+        };
+        let hor_k = 1.0 - (-12.0 * dt).exp();
+        self.horizon_roll_rad += (target_roll - self.horizon_roll_rad) * hor_k;
+        self.horizon_pitch_rad += (target_pitch - self.horizon_pitch_rad) * hor_k;
+
+        just_loaded
+    }
+
+    /// Reconciles shot detectors (`main_recoil_elapsed_s`, `mg_mag_ammo` sum) for `vehicle_id` and steps dynamics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_and_step(
+        &mut self,
+        vehicle_id: u32,
+        dt: f32,
+        main_recoil_elapsed_s: f32,
+        mg_mag_sum: u32,
+        reload_progress: f32,
+        hull_roll_rad: f32,
+        hull_pitch_rad: f32,
+    ) -> bool {
+        let recoil_s = if main_recoil_elapsed_s.is_finite() {
+            main_recoil_elapsed_s
+        } else {
+            10.0
+        };
+        if self.tracked_vehicle_id != Some(vehicle_id) {
+            self.reset();
+            self.tracked_vehicle_id = Some(vehicle_id);
+            self.prev_reload_progress = if reload_progress.is_finite() {
+                reload_progress.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.prev_main_recoil_s = recoil_s;
+            self.prev_mg_mag_sum = Some(mg_mag_sum);
+            self.horizon_roll_rad = if hull_roll_rad.is_finite() {
+                hull_roll_rad.clamp(-0.65, 0.65)
+            } else {
+                0.0
+            };
+            self.horizon_pitch_rad = if hull_pitch_rad.is_finite() {
+                hull_pitch_rad.clamp(-0.65, 0.65)
+            } else {
+                0.0
+            };
+            return false;
+        }
+
+        if recoil_s + 0.02 < self.prev_main_recoil_s && self.shot_age_s > 0.04 {
+            self.trigger_main_shot();
+        }
+        self.prev_main_recoil_s = recoil_s;
+
+        if let Some(prev_mg) = self.prev_mg_mag_sum
+            && mg_mag_sum < prev_mg
+            && self.mg_shot_cooldown_s <= 0.0
+        {
+            self.trigger_mg_shot();
+        }
+        self.prev_mg_mag_sum = Some(mg_mag_sum);
+
+        self.step(dt, reload_progress, hull_roll_rad, hull_pitch_rad)
+    }
+
+    /// Packs `[flash_01, agc_01, sensor_mode_f, bloom_kick]` for `PostFinalUniforms::tank_fire_fx`.
+    #[must_use]
+    pub fn post_fire_fx(&self, sensor_mode: OpticsMode) -> [f32; 4] {
+        let sensor_mode_f = match sensor_mode {
+            OpticsMode::None => 0.0_f32,
+            OpticsMode::FlirWhiteHot | OpticsMode::FlirBlackHot => 1.0_f32,
+            OpticsMode::Nvg => 2.0_f32,
+        };
+        let t = self.shot_age_s;
+        if t.is_finite() && t >= 0.0 && t < 1.25 {
+            let flash_t = 1.0 - (t / 0.22).clamp(0.0, 1.0);
+            let flash_01 = flash_t * flash_t;
+            let bloom_t = 1.0 - (t / 0.32).clamp(0.0, 1.0);
+            let bloom_kick = bloom_t.powf(1.8);
+            let agc_rise = ((t - 0.03) / 0.11).clamp(0.0, 1.0);
+            let agc_rise_s = agc_rise * agc_rise * (3.0 - 2.0 * agc_rise);
+            let agc_fall = (1.0 - ((t - 0.14) / 0.86).clamp(0.0, 1.0)).powf(1.5);
+            let agc_01 = (agc_rise_s * agc_fall).clamp(0.0, 1.0);
+            [flash_01, agc_01, sensor_mode_f, bloom_kick]
+        } else if self.shot_flash_s.is_finite() && self.shot_flash_s > 0.001 {
+            let f = (self.shot_flash_s / Self::SHOT_FLASH_DURATION_S).clamp(0.0, 1.0);
+            [f * f, ((1.0 - f) * 0.5).clamp(0.0, 1.0), sensor_mode_f, f]
+        } else {
+            [0.0, 0.0, sensor_mode_f, 0.0]
+        }
+    }
+}
+
 #[derive(Resource, Debug)]
 pub struct VehicleControlState {
     pub seated_vehicle_id: Option<u32>,
@@ -158,6 +455,7 @@ pub struct VehicleControlState {
     pub latched_fire_secondary: bool,
     pub optic_recoil_kick_rad: f32,
     pub optic_smoke_veil_s: f32,
+    pub sight_dynamics: TankSightDynamics,
     pub camera_shake_trauma: f32,
     pub shake_time_s: f32,
     /// Active damped 3P orbit pivot in world coordinates.
@@ -208,6 +506,7 @@ impl Default for VehicleControlState {
             latched_fire_secondary: false,
             optic_recoil_kick_rad: 0.0,
             optic_smoke_veil_s: 0.0,
+            sight_dynamics: TankSightDynamics::default(),
             camera_shake_trauma: 0.0,
             shake_time_s: 0.0,
             damped_orbit_pivot: None,
@@ -300,6 +599,7 @@ impl VehicleControlState {
         self.latched_fire_primary = false;
         self.latched_fire_secondary = false;
         self.damped_orbit_pivot = None;
+        self.sight_dynamics.reset();
         self.qa_drive = QaVehicleDriveOverride::default();
     }
 
@@ -1495,8 +1795,28 @@ pub fn reconcile_seat_state(
         match world_state.vehicles.get(&vid) {
             None => ctrl.unseat_and_reset(),
             Some(rec) if rec.is_knocked_out() => ctrl.unseat_and_reset(),
-            _ => {}
+            Some(rec) => {
+                let mg_sum: u32 = rec.mg_mag_ammo.iter().map(|&m| u32::from(m)).sum();
+                let roll = rec.smooth_roll_rad();
+                let pitch = rec.smooth_pitch_rad();
+                let reload_locked = ctrl.sight_dynamics.sync_and_step(
+                    vid,
+                    dt,
+                    rec.main_recoil_elapsed_s,
+                    mg_sum,
+                    rec.reload_progress,
+                    roll,
+                    pitch,
+                );
+                if reload_locked {
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "abrams/reload_lock.ogg".to_owned(),
+                    });
+                }
+            }
         }
+    } else {
+        ctrl.sight_dynamics.reset();
     }
 }
 
@@ -1519,10 +1839,16 @@ pub fn handle_vehicle_feedback_events(
                         ctrl.optic_recoil_kick_rad = 0.032;
                         ctrl.optic_smoke_veil_s = 0.75;
                         ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.55).min(1.0);
+                        if ctrl.sight_dynamics.shot_age_s > 0.04 {
+                            ctrl.sight_dynamics.trigger_main_shot();
+                        }
                     } else {
                         // Subtle coax / RCWS MG vibration & optic micro-kick.
                         ctrl.optic_recoil_kick_rad = ctrl.optic_recoil_kick_rad.max(0.0022);
                         ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.075).min(0.45);
+                        if ctrl.sight_dynamics.can_trigger_mg_shot() {
+                            ctrl.sight_dynamics.trigger_mg_shot();
+                        }
                     }
                 }
             }
@@ -2624,5 +2950,76 @@ mod tests {
         assert!((ctrl.mouse_look_sensitivity(1.0, true) - 0.15).abs() < 1e-6);
         assert!(ctrl.mouse_look_sensitivity(4.0, true) < ctrl.mouse_look_sensitivity(1.0, true));
         assert!(ctrl.mouse_look_sensitivity(1.0, false) < 0.10);
+    }
+
+    #[test]
+    fn tank_sight_dynamics_recoil_spring_mg_tremor_and_reload_ready_pulse() {
+        let mut dyn_s = TankSightDynamics::default();
+        assert_eq!(dyn_s.reticle_off_px, [0.0, 0.0]);
+        assert_eq!(dyn_s.post_fire_fx(OpticsMode::None), [0.0, 0.0, 0.0, 0.0]);
+
+        // 1. Main cannon shot: sharp upward kick, horizontal twitch, aperture squeeze,
+        // lagging outer HUD parallax, underdamped recovery overshoot, and post flash -> AGC curve.
+        dyn_s.trigger_main_shot();
+        assert!((dyn_s.shot_flash_s - TankSightDynamics::SHOT_FLASH_DURATION_S).abs() < 1e-5);
+        assert!(dyn_s.stab_blink_s > 0.5);
+        assert!(dyn_s.aperture_squeeze_01 > 0.35);
+
+        let fx_start = dyn_s.post_fire_fx(OpticsMode::FlirWhiteHot);
+        assert!(fx_start[0] > 0.95 && (fx_start[2] - 1.0).abs() < 1e-5 && fx_start[3] > 0.95);
+
+        let mut min_y = 0.0_f32;
+        let mut max_y = 0.0_f32;
+        let mut saw_parallax_lag = false;
+        let mut peak_agc = 0.0_f32;
+        for step in 0..90 {
+            let reload = if step < 30 { 0.35 } else { 0.85 };
+            let locked = dyn_s.step(1.0 / 60.0, reload, 0.18, -0.09);
+            assert!(!locked);
+            min_y = min_y.min(dyn_s.reticle_off_px[1]);
+            max_y = max_y.max(dyn_s.reticle_off_px[1]);
+            if step == 2 && dyn_s.hud_parallax_px[1].abs() < dyn_s.reticle_off_px[1].abs() {
+                saw_parallax_lag = true;
+            }
+            let fx = dyn_s.post_fire_fx(OpticsMode::FlirWhiteHot);
+            peak_agc = peak_agc.max(fx[1]);
+        }
+        assert!(min_y < -6.0, "expected strong upward recoil kick, got min_y={min_y}");
+        assert!(max_y > 0.5, "expected underdamped recovery overshoot, got max_y={max_y}");
+        assert!(saw_parallax_lag, "outer HUD parallax must lag behind inner reticle on kick");
+        assert!(peak_agc > 0.65, "expected FLIR AGC dip after muzzle flash, got {peak_agc}");
+        assert!(dyn_s.reticle_off_px[1].abs() < 0.25, "spring must settle cleanly");
+        assert!(dyn_s.aperture_squeeze_01 < 0.02);
+        assert!((dyn_s.horizon_roll_rad - 0.18).abs() < 0.02);
+        assert!((dyn_s.horizon_pitch_rad - (-0.09)).abs() < 0.02);
+
+        // 2. Reload completion (< 0.995 -> >= 0.995) triggers 0.65s ready pulse & breech-lock true once.
+        assert!(dyn_s.step(1.0 / 60.0, 0.998, 0.0, 0.0));
+        assert!((dyn_s.ready_pulse_s - TankSightDynamics::READY_PULSE_DURATION_S).abs() < 1e-4);
+        assert!(!dyn_s.step(1.0 / 60.0, 1.0, 0.0, 0.0));
+
+        // 3. Coaxial / roof MG micro-tremor kicks high-frequency jitter and damps rapidly.
+        dyn_s.trigger_mg_shot();
+        dyn_s.step(1.0 / 120.0, 1.0, 0.0, 0.0);
+        let mag_peak = dyn_s.mg_jitter_px[0].hypot(dyn_s.mg_jitter_px[1]);
+        assert!(mag_peak > 0.25, "expected MG micro-tremor impulse, got {mag_peak}");
+        for _ in 0..30 {
+            dyn_s.step(1.0 / 60.0, 1.0, 0.0, 0.0);
+        }
+        let mag_rest = dyn_s.mg_jitter_px[0].hypot(dyn_s.mg_jitter_px[1]);
+        assert!(mag_rest < 0.05, "MG micro-tremor must damp rapidly, got {mag_rest}");
+
+        // 4. NVG sensor mode maps to 2.0 and Day maps to 0.0.
+        assert_eq!(dyn_s.post_fire_fx(OpticsMode::Nvg)[2], 2.0);
+        assert_eq!(dyn_s.post_fire_fx(OpticsMode::None)[2], 0.0);
+
+        // 5. sync_and_step detects main recoil reset & MG mag decrement without double-triggering on vehicle seed.
+        let mut sync_dyn = TankSightDynamics::default();
+        assert!(!sync_dyn.sync_and_step(7, 1.0 / 60.0, 10.0, 200, 1.0, 0.0, 0.0));
+        assert_eq!(sync_dyn.shot_flash_s, 0.0);
+        assert!(!sync_dyn.sync_and_step(7, 1.0 / 60.0, 0.01, 200, 0.0, 0.0, 0.0));
+        assert!(sync_dyn.shot_flash_s > 0.30);
+        assert!(!sync_dyn.sync_and_step(7, 1.0 / 60.0, 0.03, 199, 0.1, 0.0, 0.0));
+        assert!(sync_dyn.mg_jitter_px[0].hypot(sync_dyn.mg_jitter_px[1]) > 0.1);
     }
 }

@@ -163,8 +163,8 @@ mod tests {
         assert_eq!(hdr_lighting::HDR_LIGHTING_UNIFORMS_SIZE % 16, 0);
         assert_eq!(
             post_chain::POST_FINAL_UNIFORMS_SIZE,
-            448,
-            "PostFinalUniforms must match frozen 448-byte layout"
+            720,
+            "PostFinalUniforms must match frozen 720-byte layout"
         );
         assert_eq!(post_chain::POST_FINAL_UNIFORMS_SIZE % 16, 0);
 

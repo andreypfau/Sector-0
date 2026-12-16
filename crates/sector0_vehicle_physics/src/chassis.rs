@@ -4,7 +4,8 @@ use sector0_data::vehicle::{
 };
 
 use crate::suspension::{
-    SideSuspensionOutput, VoxelSolidQuery, smoothstep_f32, solve_side_suspension,
+    SideSuspensionOutput, VoxelSolidQuery, resync_side_wheel_offsets, smoothstep_f32,
+    solve_side_suspension,
 };
 use crate::wheeled::{WheeledRuntimeModifiers, step_wheeled_chassis};
 
@@ -301,6 +302,7 @@ pub fn step_chassis_with_modifiers(
     let min_substeps = ((dt / 0.02).ceil() as u32).clamp(1, 32) as u8;
     let n_sub = substeps.max(min_substeps);
     let dt_sub = dt / f32::from(n_sub);
+    let mut prev_constraint = HullConstraintOutcome::default();
 
     for _ in 0..n_sub {
         // Update engine spool & active gear-shift torque dip timer.
@@ -509,8 +511,8 @@ pub fn step_chassis_with_modifiers(
             }
         }
 
-        // Keep traction parallel to chassis when climbing, but smoothly flatten vertical component
-        // when driving nose-down forward or tail-down in reverse over drop-off lips.
+        // Keep traction parallel to chassis when climbing, smoothly flatten vertical component
+        // when driving downhill over drop-off lips or pushing directly into an unclimbable wall.
         let drive_flatten = if throttle.abs() > 0.01 && f_long_kn * throttle >= 0.0 {
             let drive_dir_y = throttle.signum() * fwd.y;
             let throttle_w = ((throttle.abs() - 0.01) / 0.04).clamp(0.0, 1.0);
@@ -518,7 +520,15 @@ pub fn step_chassis_with_modifiers(
         } else {
             0.0
         };
-        let traction_fwd = if drive_flatten > 0.0 {
+        let pushing_into_wall = prev_constraint.wall_contact
+            && (prev_constraint.wedged
+                || (fwd.x * prev_constraint.wall_normal_xz.x
+                    + fwd.z * prev_constraint.wall_normal_xz.z)
+                    * f_long_kn
+                    < 0.0);
+        let traction_fwd = if pushing_into_wall {
+            Vec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero()
+        } else if drive_flatten > 0.0 {
             Vec3::new(fwd.x, fwd.y * (1.0 - 0.75 * drive_flatten), fwd.z).normalize_or_zero()
         } else {
             fwd
@@ -527,16 +537,23 @@ pub fn step_chassis_with_modifiers(
         force_world += f_traction_world;
 
         // Differential steering & neutral steer yaw torque + CG lever-arm pitch/roll weight transfer.
+        // Attenuate CG-offset torque while pressed/wedged against walls so full throttle never
+        // winds up nose-rocking or catapulting inside pits.
         let mut torque_world = susp_l.torque_world_kn_m + susp_r.torque_world_kn_m;
+        let mut cg_torque_world = Vec3::ZERO;
         if grounded_frac > 0.0 {
-            let lever_scale = if modifiers.movement_locked {
+            let mut lever_scale = if modifiers.movement_locked {
                 1.0 / deploy_damping_mult.max(1.0)
             } else {
                 1.0
             };
+            if prev_constraint.wall_contact {
+                lever_scale *= if prev_constraint.wedged { 0.08 } else { 0.15 };
+            }
             let f_lat_for_torque = f_lat_kn.clamp(-mass * 4.0, mass * 4.0);
             let f_traction_for_torque = traction_fwd * f_long_kn + right_horiz * f_lat_for_torque;
-            torque_world += (-up * (CG_HEIGHT_M * lever_scale)).cross(f_traction_for_torque);
+            cg_torque_world = (-up * (CG_HEIGHT_M * lever_scale)).cross(f_traction_for_torque);
+            torque_world += cg_torque_world;
         }
 
         let current_yaw_rate = state.angular_vel.dot(up);
@@ -634,6 +651,13 @@ pub fn step_chassis_with_modifiers(
         delta_ang_local.x = delta_ang_local.x.clamp(-max_pr_dv, max_pr_dv);
         delta_ang_local.z = delta_ang_local.z.clamp(-max_pr_dv, max_pr_dv);
         state.angular_vel += rot * delta_ang_local;
+        let cg_delta_local = ((rot.inverse() * cg_torque_world) * hull.inv_inertia_local) * dt_sub;
+        let cg_delta_world = rot
+            * Vec3::new(
+                cg_delta_local.x.clamp(-max_pr_dv, max_pr_dv),
+                0.0,
+                cg_delta_local.z.clamp(-max_pr_dv, max_pr_dv),
+            );
 
         let delta_q = Quat::from_scaled_axis(state.angular_vel * dt_sub);
         let q_next = (delta_q * rot).normalize();
@@ -656,7 +680,7 @@ pub fn step_chassis_with_modifiers(
         state.roll_rad = clamped_roll;
 
         // Full perimeter + underside + upper-hull OBB-vs-voxel separation.
-        resolve_hull_terrain_constraints(
+        let constraint = resolve_hull_terrain_constraints_inner(
             state,
             &hull,
             half_gauge_m,
@@ -665,8 +689,14 @@ pub fn step_chassis_with_modifiers(
             travel_up_m,
             dt_sub,
             false,
+            prev_constraint.wall_contact,
             world,
         );
+        if constraint.wall_contact && !prev_constraint.wall_contact {
+            // Cancel 85% of the surviving (post-0.72 damping) first-substep CG-offset torque on wall hit.
+            state.angular_vel -= cg_delta_world * (0.85 * 0.72);
+        }
+        prev_constraint = constraint;
 
         // Track belt advancement in model units `u` and slip telemetry.
         let post_rot = state.rotation();
@@ -764,6 +794,30 @@ pub fn step_chassis_with_modifiers(
         state.right_track_distance = wrap_track_distance(state.right_track_distance + v_right * u_per_m * dt_sub);
     }
 
+    // Post-constraint visual wheel offset resync against the final constrained chassis pose so
+    // roadwheels and conforming track links never sink into or float above blocks.
+    let final_rot = state.rotation();
+    if let Some(side) = left_track {
+        resync_side_wheel_offsets(
+            side,
+            u_per_m,
+            state.pos,
+            final_rot,
+            world,
+            &mut state.left_wheel_offsets,
+        );
+    }
+    if let Some(side) = right_track {
+        resync_side_wheel_offsets(
+            side,
+            u_per_m,
+            state.pos,
+            final_rot,
+            world,
+            &mut state.right_wheel_offsets,
+        );
+    }
+
     update_gear_and_rpm(state, throttle, steer, power_mult, max_fwd, max_rev);
 }
 
@@ -781,6 +835,13 @@ fn underside_bevel_y(lz: f32, front_wheel_z: f32, rear_wheel_z: f32, half_l: f32
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct HullConstraintOutcome {
+    wall_contact: bool,
+    wedged: bool,
+    wall_normal_xz: Vec3,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_hull_terrain_constraints(
     state: &mut VehicleChassisState,
@@ -793,10 +854,38 @@ pub(crate) fn resolve_hull_terrain_constraints(
     allow_rollover: bool,
     world: &impl VoxelSolidQuery,
 ) {
+    let _ = resolve_hull_terrain_constraints_inner(
+        state,
+        hull,
+        half_gauge_m,
+        front_wheel_z,
+        rear_wheel_z,
+        travel_up_m,
+        dt_sub,
+        allow_rollover,
+        false,
+        world,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_hull_terrain_constraints_inner(
+    state: &mut VehicleChassisState,
+    hull: &HullInertia,
+    half_gauge_m: f32,
+    front_wheel_z: f32,
+    rear_wheel_z: f32,
+    travel_up_m: f32,
+    dt_sub: f32,
+    allow_rollover: bool,
+    prev_wall_contact: bool,
+    world: &impl VoxelSolidQuery,
+) -> HullConstraintOutcome {
     let half_w = hull.half_w;
     let half_h = hull.half_h;
     let half_l = hull.half_l;
     let max_roll_rad = if allow_rollover { 1.62_f32 } else { 0.68_f32 };
+    let prev_vel_y = state.vel.y;
 
     // 1) Underside track + belly grid prevents either track or lower hull from sinking into steps,
     // using penetration-weighted average support lever so symmetric steps produce zero spurious roll
@@ -824,16 +913,21 @@ pub(crate) fn resolve_hull_terrain_constraints(
             let bevel_y = underside_bevel_y(lz, front_wheel_z, rear_wheel_z, half_l);
             let r_world = rot * Vec3::new(lx, bevel_y, lz);
             let p_world = state.pos + r_world.as_dvec3();
+            let tread_world_y = state.pos.y + f64::from((rot * Vec3::new(lx, 0.0, lz)).y);
+            let probe_y = (p_world.y + 1.25).min(tread_world_y + 1.25);
             let Some(ground_y) =
-                world.surface_height_below(p_world.x, p_world.y + 1.25, p_world.z, 2.0)
+                world.surface_height_below(p_world.x, probe_y, p_world.z, 2.0)
             else {
                 continue;
             };
             let min_y = ground_y - f64::from(allowed_comp);
             let raw_pen = min_y - p_world.y;
             if raw_pen > 0.0 {
-                let ceiling_taper =
-                    f64::from(smoothstep_f32(1.25, 1.00, (ground_y - p_world.y) as f32));
+                let ceiling_taper = f64::from(smoothstep_f32(
+                    1.25,
+                    1.00,
+                    (ground_y - tread_world_y) as f32,
+                ));
                 let pen = raw_pen * ceiling_taper;
                 if pen > 0.0 {
                     max_pen_y = max_pen_y.max(pen);
@@ -877,11 +971,11 @@ pub(crate) fn resolve_hull_terrain_constraints(
     }
 
     if max_pen_y > 0.0 && sum_pen > 1e-9 {
-        // Bound per-substep positional lift for gentle step climbs while escalating cleanly on
-        // deep high-speed drop landings so vehicles never tunnel through solid ground.
+        // Bound per-substep positional lift for gentle step climbs while escalating ONLY on real
+        // falling velocities so static compression when wedged in a pit never triggers hard lift.
         let avg_r = (sum_pen_r / sum_pen).as_vec3();
         let v_c = state.vel.as_vec3() + state.angular_vel.cross(avg_r);
-        let hard_impact = max_pen_y > 0.25 || v_c.y < -3.5;
+        let hard_impact = state.vel.y < -3.5 || (max_pen_y > 0.65 && state.vel.y < -1.5);
         let max_lift = if hard_impact { 0.28 } else { 0.035 };
         let lift_gain = if hard_impact { 0.65 } else { 0.35 };
         let clamped_pen = (max_pen_y * lift_gain).min(max_lift) as f32;
@@ -892,19 +986,25 @@ pub(crate) fn resolve_hull_terrain_constraints(
         if inv_m_eff > 1e-6 {
             let pos_share = inv_m / inv_m_eff;
             state.pos.y += f64::from(clamped_pen * pos_share);
-            let delta_angle = inv_i_r_up * (clamped_pen / inv_m_eff);
+            let mut delta_angle = inv_i_r_up * (clamped_pen / inv_m_eff);
+            // Clamp angular correction to <= 0.04 rad per 0.05 s tick to eliminate pit snap-rock.
+            let max_ang = (0.04_f32 * (dt_sub / 0.05).min(1.0)).max(0.01);
+            let ang_len = delta_angle.length();
+            if ang_len > max_ang {
+                delta_angle *= max_ang / ang_len;
+            }
             let q_corr = (Quat::from_scaled_axis(delta_angle) * rot).normalize();
             let (yaw_c, pitch_c, roll_c) = q_corr.to_euler(EulerRot::YXZ);
             state.yaw_rad = yaw_c;
             state.pitch_rad = pitch_c.clamp(-1.15, 1.15);
             state.roll_rad = roll_c.clamp(-max_roll_rad, max_roll_rad);
 
-            // Damp downward velocity smoothly; escalate arrest authority on hard landings.
+            // Damp downward velocity smoothly without letting offset pitch/roll rock pump vel.y upward.
             if v_c.y < 0.0 {
                 let arrest_g = if hard_impact { 60.0 } else { 10.5 };
                 let max_j = hull.mass * arrest_g * dt_sub;
                 let j = (-v_c.y / inv_m_eff).min(max_j);
-                state.vel.y += f64::from(j * inv_m);
+                state.vel.y = (state.vel.y + f64::from(j * inv_m)).min(prev_vel_y.max(0.0));
                 let mut delta_w_local = rot.inverse() * (inv_i_r_up * j);
                 let max_pr_dv = 2.5 * dt_sub;
                 delta_w_local.x = delta_w_local.x.clamp(-max_pr_dv, max_pr_dv);
@@ -914,14 +1014,14 @@ pub(crate) fn resolve_hull_terrain_constraints(
         }
     }
 
-    // Fail-safe center belly floor recovery + anti-tunnel solid-ground recovery for high drops.
+    // Fail-safe center belly floor recovery + anti-tunnel solid-ground recovery for high falls.
     if let Some(center_ground_y) =
         world.surface_height_below(state.pos.x, state.pos.y + 1.25, state.pos.z, 2.2)
     {
         let min_y = center_ground_y - f64::from(travel_up_m);
         let raw_pen = min_y - state.pos.y;
         if raw_pen > 0.0 {
-            let hard_impact = raw_pen > 0.25 || state.vel.y < -3.5;
+            let hard_impact = state.vel.y < -3.5 || (raw_pen > 0.65 && state.vel.y < -1.5);
             let ceiling_taper = if hard_impact {
                 1.0
             } else {
@@ -942,9 +1042,9 @@ pub(crate) fn resolve_hull_terrain_constraints(
                 }
             }
         }
-    } else if state.vel.y <= 0.0 {
-        // High-speed drops (>= ~4-8 blocks) can push `pos.y` past the 1.25 m probe ceiling into
-        // solid terrain; recover upward onto the open terrain surface rather than falling into void.
+    } else if state.vel.y < -3.0 {
+        // Strictly gated to real downward falls (`vel.y < -3.0`) so resting/wedged pit hulls
+        // never get pushed upward onto pit walls while high-speed drops still recover cleanly.
         let cbx = state.pos.x.floor() as i32;
         let cby = state.pos.y.floor() as i32;
         let cbz = state.pos.z.floor() as i32;
@@ -971,6 +1071,8 @@ pub(crate) fn resolve_hull_terrain_constraints(
 
     let side_count = ((2.0 * half_l / 0.85).ceil() as usize).clamp(4, 14);
     let end_count = ((2.0 * half_w / 0.85).ceil() as usize).clamp(3, 8);
+    // Hysteresis prevents 1-tick flip-flopping between "climbable step" and "solid wall" on 2-block ledges.
+    let climb_margin = if prev_wall_contact { 1.20_f64 } else { 1.28_f64 };
 
     let mut push_pos_x = 0.0_f64;
     let mut push_neg_x = 0.0_f64;
@@ -989,25 +1091,33 @@ pub(crate) fn resolve_hull_terrain_constraints(
             return;
         }
         // Allow flat ground beneath a nose-down drop AND 1-block climbable terrain steps
-        // (checking the full solid column top up to +3 blocks so submerged floor/step blocks
-        // never trigger a horizontal wall slam-stop) plus smooth analytical ramps.
+        // anchored to actual approach terrain support so pitching nose-up in empty air inside a
+        // 2-block pit never flips a 2-block wall into a climbable column.
         let tread_y = state.pos.y + f64::from((rot * Vec3::new(local.x, 0.0, local.z)).y);
-        let step_ref_y = state.pos.y.max(tread_y);
+        let to_hull = Vec3::new((state.pos.x - wx) as f32, 0.0, (state.pos.z - wz) as f32)
+            .normalize_or_zero();
+        let approach_x = wx + f64::from(to_hull.x) * 0.75;
+        let approach_z = wz + f64::from(to_hull.z) * 0.75;
+        let approach_ground = world.surface_height_below(
+            approach_x,
+            tread_y.max(state.pos.y) + 0.6,
+            approach_z,
+            2.5,
+        );
+        let tread_clamped = match approach_ground {
+            Some(ag) => tread_y.min(ag + 0.30),
+            None => state.pos.y,
+        };
+        let step_ref_y = state.pos.y.max(tread_clamped);
         let mut col_top_by = by + 1;
         while col_top_by < by + 4 && world.is_solid(bx, col_top_by, bz) {
             col_top_by += 1;
         }
-        let climbable_column =
-            !world.is_solid(bx, col_top_by, bz) && f64::from(col_top_by) <= step_ref_y + 1.25;
+        let climbable_column = !world.is_solid(bx, col_top_by, bz)
+            && f64::from(col_top_by) <= step_ref_y + climb_margin;
         let smooth_ramp = world
             .surface_height_below(wx, wy + 0.25, wz, 1.25)
-            .is_some_and(|surf_y| {
-                surf_y <= wy + 0.25
-                    && (surf_y <= step_ref_y + 1.25
-                        || world
-                            .surface_height_below(wx, surf_y - 0.1, wz, 1.25)
-                            .is_some_and(|_| (surf_y - wy).abs() <= 0.25))
-            });
+            .is_some_and(|surf_y| surf_y <= wy + 0.25 && surf_y <= step_ref_y + climb_margin);
         if climbable_column || smooth_ramp {
             return;
         }
@@ -1029,11 +1139,25 @@ pub(crate) fn resolve_hull_terrain_constraints(
     };
 
     for &ly in &y_levels {
-        // Left & right full sides.
+        // Left & right sides (use diagonal corner normals at ends so yawed rear/front corners
+        // never emit spurious opposing longitudinal pushes).
         for i in 0..=side_count {
             let lz = -half_l + (i as f32 / side_count as f32) * (2.0 * half_l);
-            sample_perimeter(Vec3::new(-half_w, ly, lz), Vec3::NEG_X);
-            sample_perimeter(Vec3::new(half_w, ly, lz), Vec3::X);
+            let corner_z = if i == 0 {
+                -1.0
+            } else if i == side_count {
+                1.0
+            } else {
+                0.0
+            };
+            sample_perimeter(
+                Vec3::new(-half_w, ly, lz),
+                Vec3::new(-1.0, 0.0, corner_z).normalize(),
+            );
+            sample_perimeter(
+                Vec3::new(half_w, ly, lz),
+                Vec3::new(1.0, 0.0, corner_z).normalize(),
+            );
         }
         // Front & rear full faces.
         for i in 0..=end_count {
@@ -1045,8 +1169,18 @@ pub(crate) fn resolve_hull_terrain_constraints(
 
     let wedged_x = push_pos_x > 1e-4 && push_neg_x > 1e-4;
     let wedged_z = push_pos_z > 1e-4 && push_neg_z > 1e-4;
-    let mut push_x = push_pos_x - push_neg_x;
-    let mut push_z = push_pos_z - push_neg_z;
+    let raw_net_x = push_pos_x - push_neg_x;
+    let raw_net_z = push_pos_z - push_neg_z;
+    let mut push_x = raw_net_x;
+    let mut push_z = raw_net_z;
+    // Attenuate opposing-wall push when tightly balanced between two walls to prevent ping-pong,
+    // without stalling genuine asymmetric separation out of a ramp/ledge overlap.
+    if wedged_x && raw_net_x.abs() < 0.08 {
+        push_x *= 0.25;
+    }
+    if wedged_z && raw_net_z.abs() < 0.08 {
+        push_z *= 0.25;
+    }
     let raw_len = push_x.hypot(push_z);
     if raw_len > 0.18 {
         let scale = 0.18 / raw_len;
@@ -1054,26 +1188,41 @@ pub(crate) fn resolve_hull_terrain_constraints(
         push_z *= scale;
     }
     let push_len = raw_len.min(0.18);
+    let wall_contact = push_len > 1e-6 || wedged_x || wedged_z;
+    let mut wall_normal_xz = Vec3::ZERO;
     if push_len > 1e-6 {
         state.pos.x += push_x;
         state.pos.z += push_z;
         let nx = push_x / push_len;
         let nz = push_z / push_len;
+        wall_normal_xz = Vec3::new(nx as f32, 0.0, nz as f32);
         let into = -(state.vel.x * nx + state.vel.z * nz);
         if into > 0.0 {
             state.vel.x += nx * into;
             state.vel.z += nz * into;
         }
-        // Damp angular yaw scraping into solid walls along the chassis up axis.
-        let up_axis = rot * Vec3::Y;
-        let yaw_comp = state.angular_vel.dot(up_axis);
-        state.angular_vel -= up_axis * (yaw_comp * 0.35);
     }
-    if wedged_x {
-        state.vel.x = 0.0;
+    let wedge_damp = (-14.0 * f64::from(dt_sub)).exp();
+    if wedged_x && (raw_net_x.abs() < 0.015 || state.vel.x * raw_net_x <= 0.0) {
+        state.vel.x *= wedge_damp;
     }
-    if wedged_z {
-        state.vel.z = 0.0;
+    if wedged_z && (raw_net_z.abs() < 0.015 || state.vel.z * raw_net_z <= 0.0) {
+        state.vel.z *= wedge_damp;
+    }
+    if wall_contact {
+        // 3-axis angular damping kills pitch/roll/yaw rocking against walls and inside tight pits.
+        state.angular_vel *= 0.72;
+    }
+    // Guarantee constraint pass never pumps upward vertical CG velocity above pre-constraint max(0).
+    let max_allowed_vy = prev_vel_y.max(0.0);
+    if state.vel.y > max_allowed_vy {
+        state.vel.y = max_allowed_vy;
+    }
+
+    HullConstraintOutcome {
+        wall_contact,
+        wedged: wedged_x || wedged_z,
+        wall_normal_xz,
     }
 }
 

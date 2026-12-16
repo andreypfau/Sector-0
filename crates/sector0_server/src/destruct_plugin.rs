@@ -442,7 +442,12 @@ fn classify_block_name_strength(name: &str, explosion_resistance: f32) -> BlockS
         | "cobblestone"
         | "stone_bricks"
         | "cracked_stone_bricks" => BlockStrengthClass::BrickWall,
-        "iron_block" | "stone" | "deepslate" | "concrete" => BlockStrengthClass::ReinforcedConcrete,
+        "iron_block" | "stone" | "deepslate" | "concrete" | "terracotta" => {
+            BlockStrengthClass::ReinforcedConcrete
+        }
+        _ if name.ends_with("_concrete") || name.ends_with("_terracotta") => {
+            BlockStrengthClass::ReinforcedConcrete
+        }
         _ => {
             if explosion_resistance >= 1000.0 {
                 BlockStrengthClass::Indestructible
@@ -568,6 +573,63 @@ impl DestructWorldQuery for McrsDestructWorldQuery<'_> {
     }
 }
 
+pub const MAX_RAM_STRUCTURAL_BLOCKS_PER_TICK: usize = 6;
+
+#[derive(Debug, Clone, Default)]
+pub struct VehicleRamOutcome {
+    pub speed_loss_mps: f32,
+    pub broken_blocks: Vec<([i32; 3], BlockStateId, BlockStrengthClass)>,
+    pub structural_broken: usize,
+    pub hit_structural_cap: bool,
+    pub hit_hard_obstacle: bool,
+}
+
+fn is_structural_ram_strength(strength: BlockStrengthClass) -> bool {
+    matches!(
+        strength,
+        BlockStrengthClass::WoodFence
+            | BlockStrengthClass::BrickWall
+            | BlockStrengthClass::ReinforcedConcrete
+    )
+}
+
+fn cap_ram_swept_blocks(
+    swept_blocks: &[[i32; 3]],
+    strength_of: impl Fn([i32; 3]) -> BlockStrengthClass,
+) -> (Vec<[i32; 3]>, bool) {
+    let mut capped = Vec::with_capacity(swept_blocks.len().min(MAX_RAM_STRUCTURAL_BLOCKS_PER_TICK + 8));
+    let mut seen = HashSet::with_capacity(swept_blocks.len());
+    let mut structural_queued = 0_usize;
+    let mut hit_structural_cap = false;
+
+    for &pos in swept_blocks {
+        if !seen.insert(pos) {
+            continue;
+        }
+        let strength = strength_of(pos);
+        match strength {
+            BlockStrengthClass::Air => continue,
+            BlockStrengthClass::Fragile => capped.push(pos),
+            BlockStrengthClass::WoodFence
+            | BlockStrengthClass::BrickWall
+            | BlockStrengthClass::ReinforcedConcrete => {
+                if structural_queued < MAX_RAM_STRUCTURAL_BLOCKS_PER_TICK {
+                    structural_queued += 1;
+                    capped.push(pos);
+                } else {
+                    hit_structural_cap = true;
+                }
+            }
+            BlockStrengthClass::Indestructible => {
+                capped.push(pos);
+                break;
+            }
+        }
+    }
+
+    (capped, hit_structural_cap)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply_vehicle_ram(
     dimension: Entity,
@@ -579,27 +641,51 @@ pub fn apply_vehicle_ram(
     mass_tons: f32,
     speed_mps: f32,
     swept_blocks: &[[i32; 3]],
-) -> f32 {
-    if swept_blocks.is_empty() || speed_mps <= 0.1 {
-        return 0.0;
+) -> VehicleRamOutcome {
+    if swept_blocks.is_empty() || !speed_mps.is_finite() || speed_mps <= 0.1 {
+        return VehicleRamOutcome::default();
     }
     let query = McrsDestructWorldQuery {
         view,
         blocks,
         tick_broken: &tick_broken.0,
     };
-    let result = resolve_ramming(&query, journal, mass_tons, speed_mps, swept_blocks);
+    let (capped_swept, mut hit_structural_cap) =
+        cap_ram_swept_blocks(swept_blocks, |pos| query.strength(pos));
+    if capped_swept.is_empty() {
+        return VehicleRamOutcome::default();
+    }
+    let result = resolve_ramming(&query, journal, mass_tons, speed_mps, &capped_swept);
+    let hit_hard_obstacle = result.broken_blocks.len() < capped_swept.len();
+    if hit_hard_obstacle {
+        hit_structural_cap = false;
+    }
+    let mut broken_blocks = Vec::with_capacity(result.broken_blocks.len());
+    let mut structural_broken = 0_usize;
     for pos in result.broken_blocks {
+        let bpos = BlockPos::new(pos[0], pos[1], pos[2]);
+        let old_state = view.block(bpos).unwrap_or(BlockStateId::AIR);
+        let strength = classify_block_strength(blocks, old_state);
+        if is_structural_ram_strength(strength) {
+            structural_broken += 1;
+        }
         tick_broken.0.insert(pos);
         sets.write(BlockSetRequest {
             dimension,
-            pos: BlockPos::new(pos[0], pos[1], pos[2]),
+            pos: bpos,
             new_state: BlockStateId::AIR,
             flags: BlockUpdateFlags::CLIENTS,
             recursion_left: 0,
         });
+        broken_blocks.push((pos, old_state, strength));
     }
-    result.speed_loss_mps
+    VehicleRamOutcome {
+        speed_loss_mps: result.speed_loss_mps,
+        broken_blocks,
+        structural_broken,
+        hit_structural_cap,
+        hit_hard_obstacle,
+    }
 }
 
 type SplashPlayerQuery<'w, 's> = Query<
@@ -2030,6 +2116,45 @@ mod tests {
                 "{wood} must remain WoodFence"
             );
         }
+    }
+
+    #[test]
+    fn colored_concrete_and_terracotta_classify_as_reinforced_concrete_and_ram_cap_limits_structural_blocks() {
+        for block in [
+            "concrete",
+            "white_concrete",
+            "gray_concrete",
+            "light_gray_concrete",
+            "terracotta",
+            "red_terracotta",
+            "white_glazed_terracotta",
+        ] {
+            assert_eq!(
+                classify_block_name_strength(block, 1.8),
+                BlockStrengthClass::ReinforcedConcrete,
+                "{block} must classify as ReinforcedConcrete"
+            );
+        }
+        assert_eq!(
+            classify_block_name_strength("white_concrete_powder", 0.5),
+            BlockStrengthClass::Fragile,
+            "concrete powder must not be promoted to ReinforcedConcrete"
+        );
+
+        let swept: Vec<[i32; 3]> = (0..12).map(|i| [i, 64, 0]).collect();
+        let (capped, hit_cap) = cap_ram_swept_blocks(&swept, |pos| {
+            if pos[0] < 2 {
+                BlockStrengthClass::Fragile
+            } else {
+                BlockStrengthClass::BrickWall
+            }
+        });
+        assert!(hit_cap, "10 brick blocks must trigger structural ram cap");
+        assert_eq!(
+            capped.len(),
+            2 + MAX_RAM_STRUCTURAL_BLOCKS_PER_TICK,
+            "fragile blocks pass freely while structural blocks cap at 6 per tick"
+        );
     }
 
     #[test]

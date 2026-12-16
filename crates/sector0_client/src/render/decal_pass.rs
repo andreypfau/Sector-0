@@ -30,6 +30,8 @@ pub const MAX_DECALS: usize = 2048;
 pub const MAX_FOOTPRINTS: usize = sector0_protocol::limits::MAX_FOOTPRINTS;
 pub const FOOTPRINT_LIFETIME_S: f32 = 45.0;
 const FOOTPRINT_BASE_ALPHA: f32 = 0.78;
+pub const MAX_TRACK_MARKS: usize = 480;
+pub const TRACK_MARK_LIFETIME_S: f32 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecalKind {
@@ -73,6 +75,8 @@ pub struct Sector0DecalStore {
     next_slot: usize,
     footprint_ages: HashMap<u32, f32>,
     next_footprint_id: u32,
+    track_mark_ages: HashMap<u32, (f32, f32)>,
+    next_track_mark_id: u32,
     revision: u64,
 }
 
@@ -81,17 +85,33 @@ impl Sector0DecalStore {
         entry.seed.abs().round() as u32
     }
 
-    pub fn push(&mut self, entry: DecalEntry) {
-        if !entry.pos_world.iter().all(|v| v.is_finite())
-            || !entry
+    fn track_mark_key(entry: &DecalEntry) -> u32 {
+        entry.seed.abs().round() as u32
+    }
+
+    fn track_mark_alpha(base_alpha: f32, age: f32) -> f32 {
+        let frac = (age / TRACK_MARK_LIFETIME_S).clamp(0.0, 1.0);
+        (base_alpha * (1.0 - frac * frac)).clamp(0.0, 1.0)
+    }
+
+    fn validate_entry(entry: &DecalEntry) -> bool {
+        entry.pos_world.iter().all(|v| v.is_finite())
+            && entry
                 .half_extents
                 .iter()
                 .all(|v| v.is_finite() && *v > 0.01)
-            || !entry.alpha.is_finite()
-            || !entry.yaw_rad.is_finite()
-            || !entry.seed.is_finite()
-            || !entry.color.iter().all(|v| v.is_finite())
-        {
+            && entry.alpha.is_finite()
+            && entry.yaw_rad.is_finite()
+            && entry.seed.is_finite()
+            && entry.color.iter().all(|v| v.is_finite())
+    }
+
+    pub fn push(&mut self, entry: DecalEntry) {
+        if !Self::validate_entry(&entry) {
+            return;
+        }
+        if entry.kind == DecalKind::TrackMark {
+            self.push_track_mark(entry);
             return;
         }
         if self.decals.len() < MAX_DECALS {
@@ -101,11 +121,104 @@ impl Sector0DecalStore {
             if self.decals[idx].kind == DecalKind::SnowFootprint {
                 let key = Self::footprint_key(&self.decals[idx]);
                 self.footprint_ages.remove(&key);
+            } else if self.decals[idx].kind == DecalKind::TrackMark {
+                let key = Self::track_mark_key(&self.decals[idx]);
+                self.track_mark_ages.remove(&key);
             }
             self.decals[idx] = entry;
             self.next_slot = self.next_slot.wrapping_add(1);
         }
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Pushes a normal tank `DecalKind::TrackMark` under a dedicated 480-entry FIFO cap
+    /// with 30-second smooth fade-out, never evicting combat scorches, bullet holes, or blood.
+    pub fn push_track_mark(&mut self, mut entry: DecalEntry) {
+        if !Self::validate_entry(&entry) {
+            return;
+        }
+        entry.kind = DecalKind::TrackMark;
+        let track_count = self
+            .decals
+            .iter()
+            .filter(|d| d.kind == DecalKind::TrackMark)
+            .count();
+        if track_count == 0 && self.decals.len() >= MAX_DECALS {
+            return;
+        }
+        if track_count >= MAX_TRACK_MARKS
+            && let Some(oldest_idx) = self
+                .decals
+                .iter()
+                .position(|d| d.kind == DecalKind::TrackMark)
+        {
+            let removed = self.decals.remove(oldest_idx);
+            self.track_mark_ages.remove(&Self::track_mark_key(&removed));
+        }
+        let id = self.next_track_mark_id.max(1);
+        self.next_track_mark_id = if id >= 8_000_000 { 1 } else { id + 1 };
+        let base_alpha = entry.alpha.clamp(0.0, 1.0);
+        entry.seed = id as f32;
+        entry.alpha = base_alpha;
+        self.track_mark_ages.insert(id, (0.0, base_alpha));
+        if self.decals.len() < MAX_DECALS {
+            self.decals.push(entry);
+        } else if let Some(oldest_idx) = self
+            .decals
+            .iter()
+            .position(|d| d.kind == DecalKind::TrackMark)
+        {
+            let removed = self.decals.remove(oldest_idx);
+            self.track_mark_ages.remove(&Self::track_mark_key(&removed));
+            self.decals.push(entry);
+        } else {
+            self.track_mark_ages.remove(&id);
+            return;
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Advances normal `DecalKind::TrackMark` ages and smoothly fades them out over `30.0 s`.
+    pub fn tick_track_marks(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 || self.track_mark_ages.is_empty() {
+            return;
+        }
+        let ages = &mut self.track_mark_ages;
+        self.decals.retain_mut(|d| {
+            if d.kind != DecalKind::TrackMark {
+                return true;
+            }
+            let key = Self::track_mark_key(d);
+            let Some((age, base_alpha)) = ages.get_mut(&key) else {
+                return true;
+            };
+            *age += dt;
+            if *age >= TRACK_MARK_LIFETIME_S {
+                ages.remove(&key);
+                return false;
+            }
+            d.alpha = Self::track_mark_alpha(*base_alpha, *age);
+            true
+        });
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Returns true if an active `DecalKind::BloodyTrackMark` sits within `radius_m` of `pos_world`.
+    #[must_use]
+    pub fn has_bloody_track_near(&self, pos_world: [f64; 3], radius_m: f64) -> bool {
+        if !pos_world.iter().all(|v| v.is_finite()) || !radius_m.is_finite() || radius_m <= 0.0 {
+            return false;
+        }
+        let r2 = radius_m * radius_m;
+        self.decals.iter().any(|d| {
+            if d.kind != DecalKind::BloodyTrackMark {
+                return false;
+            }
+            let dx = d.pos_world[0] - pos_world[0];
+            let dy = d.pos_world[1] - pos_world[1];
+            let dz = d.pos_world[2] - pos_world[2];
+            dx * dx + dy * dy + dz * dz <= r2
+        })
     }
 
     fn footprint(
@@ -287,13 +400,18 @@ impl Sector0DecalStore {
 
     fn prune_with_support(&mut self, is_supported: impl Fn(IVec3, Option<u16>) -> bool) {
         let ages = &mut self.footprint_ages;
+        let track_ages = &mut self.track_mark_ages;
         let before = self.decals.len();
         self.decals.retain(|d| {
             let keep = d
                 .support_block
                 .is_none_or(|b| is_supported(b, d.support_state));
-            if !keep && d.kind == DecalKind::SnowFootprint {
-                ages.remove(&Self::footprint_key(d));
+            if !keep {
+                if d.kind == DecalKind::SnowFootprint {
+                    ages.remove(&Self::footprint_key(d));
+                } else if d.kind == DecalKind::TrackMark {
+                    track_ages.remove(&Self::track_mark_key(d));
+                }
             }
             keep
         });
@@ -504,6 +622,7 @@ fn prune_decals_on_chunk_change(
     if ended.read().next().is_some() {
         store.decals.clear();
         store.footprint_ages.clear();
+        store.track_mark_ages.clear();
         store.next_slot = 0;
     }
     if changes.read().count() == 0 || store.decals.is_empty() {
@@ -555,6 +674,7 @@ fn emit_and_tick_snow_footprints(
         .as_deref()
         .map_or(0.0, |a| a.rain_level * a.snow_cover);
     store.tick_footprints(dt, snowfall_intensity);
+    store.tick_track_marks(dt);
     if let Some(state) = state {
         let stamp = (state.environment.stamp().0, state.trails.sequence);
         if *last != stamp {
@@ -1263,6 +1383,87 @@ mod tests {
                 .iter()
                 .any(|d| d.kind == DecalKind::ScorchCrater),
             "scorch crater must not be evicted by footprint cap"
+        );
+    }
+
+    #[test]
+    fn track_marks_enforce_480_fifo_cap_fade_over_30s_and_never_evict_combat_decals() {
+        let mut store = Sector0DecalStore::default();
+        store.push_scorch([100.5, 64.0, 100.5], 2.5);
+        store.push(DecalEntry {
+            pos_world: [102.5, 64.5, 100.0],
+            yaw_rad: 0.0,
+            normal: [0.0, 0.0, 1.0],
+            half_extents: [0.10, 0.10, 0.10],
+            kind: DecalKind::BulletHole,
+            color: [0.05, 0.05, 0.05],
+            alpha: 0.90,
+            seed: 0.25,
+            support_block: Some(IVec3::new(102, 64, 99)),
+            support_state: None,
+        });
+        store.push(DecalEntry {
+            pos_world: [5.0, 64.02, 5.0],
+            yaw_rad: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.34, 0.22, 0.30],
+            kind: DecalKind::BloodyTrackMark,
+            color: [0.24, 0.008, 0.011],
+            alpha: 0.92,
+            seed: 1.5,
+            support_block: Some(IVec3::new(5, 63, 5)),
+            support_state: None,
+        });
+
+        assert!(store.has_bloody_track_near([5.2, 64.02, 5.2], 0.45));
+        assert!(!store.has_bloody_track_near([6.0, 64.02, 5.0], 0.45));
+
+        // Push 540 TrackMarks (exceeding 480 FIFO cap by 60).
+        for i in 0..(MAX_TRACK_MARKS + 60) {
+            store.push(DecalEntry {
+                pos_world: [i as f64, 64.02, 0.0],
+                yaw_rad: 0.0,
+                normal: [0.0, 1.0, 0.0],
+                half_extents: [0.34, 0.22, 0.32],
+                kind: DecalKind::TrackMark,
+                color: [0.06, 0.05, 0.035],
+                alpha: 0.64,
+                seed: 0.0,
+                support_block: Some(IVec3::new(i as i32, 63, 0)),
+                support_state: None,
+            });
+        }
+        let tracks: Vec<&DecalEntry> = store
+            .decals
+            .iter()
+            .filter(|d| d.kind == DecalKind::TrackMark)
+            .collect();
+        assert_eq!(tracks.len(), MAX_TRACK_MARKS);
+        assert_eq!(tracks[0].pos_world[0], 60.0, "oldest 60 track marks must evict FIFO");
+        assert_eq!(tracks[MAX_TRACK_MARKS - 1].pos_world[0], (MAX_TRACK_MARKS + 59) as f64);
+        assert!(store.decals.iter().any(|d| d.kind == DecalKind::ScorchCrater));
+        assert!(store.decals.iter().any(|d| d.kind == DecalKind::BulletHole));
+        assert!(store.decals.iter().any(|d| d.kind == DecalKind::BloodyTrackMark));
+
+        // Smooth fade-out at midpoint (15 s) and full expiry at >= 30 s.
+        store.tick_track_marks(15.0);
+        let mid_alpha = store
+            .decals
+            .iter()
+            .find(|d| d.kind == DecalKind::TrackMark)
+            .map(|d| d.alpha)
+            .unwrap();
+        assert!(mid_alpha > 0.05 && mid_alpha < 0.63, "mid_alpha={mid_alpha}");
+
+        store.tick_track_marks(15.1);
+        assert!(
+            store.decals.iter().all(|d| d.kind != DecalKind::TrackMark),
+            "all track marks must expire after 30 s"
+        );
+        assert_eq!(
+            store.decals.len(),
+            3,
+            "scorch, bullet hole, and bloody track must survive track expiry"
         );
     }
 

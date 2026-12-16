@@ -20,6 +20,20 @@ use serde::Deserialize;
 use crate::protocol_bridge::Sector0ServerEvent;
 
 pub const MAX_SHOCK_RINGS: usize = 4;
+pub const MAX_WORLD_HEAT_PLUMES: usize = 8;
+const MAX_ACTIVE_HEAT_PLUMES: usize = 16;
+const HEAT_PLUME_MERGE_DIST_M: f64 = 0.85;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorldHeatPlume {
+    pub pos_world: [f64; 3],
+    pub radius_m: f32,
+    pub height_m: f32,
+    pub strength: f32,
+    pub rise_speed: f32,
+    pub age_s: f32,
+    pub lifetime_s: f32,
+}
 
 /// Shared daylight weight for world, foreground and post. The shadow pass
 /// switches to the moon at night, so use the solar angle, not its light vector.
@@ -323,6 +337,7 @@ pub struct Sector0AtmosphereState {
     snow_cover_target: f32,
     rain_cover_target: f32,
     pub shock_rings: Vec<ShockRing>,
+    pub heat_plumes: Vec<WorldHeatPlume>,
     pub visor_dirt_01: f32,
     pub visor_dirt_surface_kind: f32,
     pub visor_dirt_seed: f32,
@@ -348,6 +363,7 @@ impl Default for Sector0AtmosphereState {
             snow_cover_target: 0.0,
             rain_cover_target: 1.0,
             shock_rings: Vec::new(),
+            heat_plumes: Vec::new(),
             visor_dirt_01: 0.0,
             visor_dirt_surface_kind: 0.0,
             visor_dirt_seed: 0.0,
@@ -408,6 +424,97 @@ impl Sector0AtmosphereState {
         });
         self.combat_haze = (self.combat_haze + 0.18).min(0.85);
         self.blast_dust_veil = (self.blast_dust_veil + 0.25).min(0.75);
+    }
+
+    fn heat_plume_effective_strength(p: &WorldHeatPlume) -> f32 {
+        let rem = ((p.lifetime_s - p.age_s) / p.lifetime_s.max(1e-4)).clamp(0.0, 1.0);
+        p.strength * rem
+    }
+
+    pub fn push_heat_plume(&mut self, mut plume: WorldHeatPlume) {
+        if !plume.pos_world.iter().all(|v| v.is_finite())
+            || !plume.radius_m.is_finite()
+            || !plume.height_m.is_finite()
+            || !plume.strength.is_finite()
+            || !plume.rise_speed.is_finite()
+            || !plume.age_s.is_finite()
+            || !plume.lifetime_s.is_finite()
+            || plume.radius_m <= 0.01
+            || plume.height_m <= 0.01
+            || plume.strength <= 0.0
+            || plume.age_s < 0.0
+            || plume.lifetime_s <= 0.0
+            || plume.age_s >= plume.lifetime_s
+        {
+            return;
+        }
+        plume.radius_m = plume.radius_m.clamp(0.10, 20.0);
+        plume.height_m = plume.height_m.clamp(0.20, 25.0);
+        plume.strength = plume.strength.clamp(0.01, 2.5);
+        plume.rise_speed = plume.rise_speed.clamp(0.0, 15.0);
+        plume.lifetime_s = plume.lifetime_s.clamp(0.05, 30.0);
+        plume.age_s = plume.age_s.clamp(0.0, plume.lifetime_s);
+        if plume.age_s >= plume.lifetime_s {
+            return;
+        }
+
+        let new_eff = Self::heat_plume_effective_strength(&plume);
+        let merge_r2 = HEAT_PLUME_MERGE_DIST_M * HEAT_PLUME_MERGE_DIST_M;
+        let nearest_merge = self
+            .heat_plumes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, existing)| {
+                let dx = existing.pos_world[0] - plume.pos_world[0];
+                let dy = existing.pos_world[1] - plume.pos_world[1];
+                let dz = existing.pos_world[2] - plume.pos_world[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                (d2.is_finite() && d2 <= merge_r2).then_some((d2, idx))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, idx)| idx);
+
+        if let Some(idx) = nearest_merge {
+            let existing_eff = Self::heat_plume_effective_strength(&self.heat_plumes[idx]);
+            if new_eff >= existing_eff {
+                self.heat_plumes[idx] = plume;
+            }
+            return;
+        }
+
+        if self.heat_plumes.len() < MAX_ACTIVE_HEAT_PLUMES {
+            self.heat_plumes.push(plume);
+            return;
+        }
+
+        let weakest = self
+            .heat_plumes
+            .iter()
+            .enumerate()
+            .min_by(|(ia, a), (ib, b)| {
+                let ea = Self::heat_plume_effective_strength(a);
+                let eb = Self::heat_plume_effective_strength(b);
+                ea.total_cmp(&eb)
+                    .then_with(|| b.age_s.total_cmp(&a.age_s))
+                    .then_with(|| ia.cmp(ib))
+            })
+            .map(|(idx, p)| (idx, Self::heat_plume_effective_strength(p)));
+
+        if let Some((idx, weakest_eff)) = weakest
+            && new_eff >= weakest_eff
+        {
+            self.heat_plumes[idx] = plume;
+        }
+    }
+
+    pub fn step_heat_plumes(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.heat_plumes.retain_mut(|p| {
+            p.age_s += dt;
+            p.age_s.is_finite() && p.lifetime_s.is_finite() && p.age_s < p.lifetime_s
+        });
     }
 
     pub fn push_visor_dirt(&mut self, strength: f32, surface_kind: f32, seed: f32) {
@@ -558,6 +665,7 @@ impl Sector0AtmosphereState {
             r.age_sec += dt;
             r.age_sec < r.max_age_sec
         });
+        self.step_heat_plumes(dt);
     }
 }
 
@@ -1110,5 +1218,63 @@ mod tests {
             }),
         );
         assert_eq!(atm.shock_rings.len(), 2);
+    }
+
+    #[test]
+    fn world_heat_plumes_validate_merge_cap_and_expire_cleanly() {
+        let mut atm = Sector0AtmosphereState::default();
+        let mk = |pos: [f64; 3], strength: f32, lifetime_s: f32| WorldHeatPlume {
+            pos_world: pos,
+            radius_m: 1.25,
+            height_m: 2.6,
+            strength,
+            rise_speed: 3.0,
+            age_s: 0.0,
+            lifetime_s,
+        };
+
+        // Invalid / non-finite plumes are rejected cleanly.
+        atm.push_heat_plume(mk([f64::NAN, 64.0, 0.0], 1.0, 2.0));
+        atm.push_heat_plume(mk([0.0, 64.0, 0.0], f32::INFINITY, 2.0));
+        atm.push_heat_plume(mk([0.0, 64.0, 0.0], 0.0, 2.0));
+        atm.push_heat_plume(mk([0.0, 64.0, 0.0], 1.0, 0.0));
+        assert!(atm.heat_plumes.is_empty());
+
+        // Proximity merge within 0.85 m keeps the stronger / fresher plume.
+        atm.push_heat_plume(mk([10.0, 64.0, 10.0], 0.55, 3.0));
+        assert_eq!(atm.heat_plumes.len(), 1);
+        atm.push_heat_plume(mk([10.5, 64.0, 10.2], 1.0, 3.0));
+        assert_eq!(atm.heat_plumes.len(), 1);
+        assert!((atm.heat_plumes[0].strength - 1.0).abs() < 1e-4);
+        // Weaker nearby plume does not overwrite stronger fresh plume.
+        atm.push_heat_plume(mk([10.4, 64.0, 10.1], 0.40, 3.0));
+        assert_eq!(atm.heat_plumes.len(), 1);
+        assert!((atm.heat_plumes[0].strength - 1.0).abs() < 1e-4);
+        // Distant plume (> 0.85 m) gets its own slot.
+        atm.push_heat_plume(mk([12.0, 64.0, 10.0], 0.65, 2.0));
+        assert_eq!(atm.heat_plumes.len(), 2);
+
+        // Once the first plume decays heavily, a fresher nearby plume replaces it.
+        atm.step_heat_plumes(2.4);
+        assert_eq!(atm.heat_plumes.len(), 1); // 2.0s plume expired
+        atm.push_heat_plume(mk([10.5, 64.0, 10.2], 0.60, 3.0));
+        assert_eq!(atm.heat_plumes.len(), 1);
+        assert_eq!(atm.heat_plumes[0].age_s, 0.0);
+        assert!((atm.heat_plumes[0].strength - 0.60).abs() < 1e-4);
+
+        // Cap at 16 active plumes, keeping stronger plumes over weaker ones.
+        atm.heat_plumes.clear();
+        for i in 0..24 {
+            let s = if i < 4 { 0.25 } else { 0.90 };
+            atm.push_heat_plume(mk([(i as f64) * 3.0, 64.0, 0.0], s, 4.0));
+        }
+        assert_eq!(atm.heat_plumes.len(), 16);
+        assert!(atm.heat_plumes.iter().all(|p| p.strength >= 0.89));
+
+        // Stepping via `atm.step` advances and expires all plumes cleanly.
+        for _ in 0..45 {
+            atm.step(0.1, 0.0, 0.0, Some(64.0));
+        }
+        assert!(atm.heat_plumes.is_empty());
     }
 }

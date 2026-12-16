@@ -6278,6 +6278,231 @@ fn driving_with_depressed_barrel_over_bump_has_zero_pitch_sawtooth_and_zero_yaw_
 }
 
 #[test]
+fn barrel_blocked_by_tall_building_wall_does_not_teleport_upward() {
+    let mut server = TestServer::start();
+    let ground_y = f64::from(GROUND_SURFACE_Y);
+    let (_anchor, driver_session) = server.join_player_facing(
+        DRIVER_UUID,
+        "TallWallDriver",
+        DVec3::new(0.0, ground_y, 12.0),
+        180.0,
+        0.0,
+    );
+    let player_vid = server
+        .dim_world()
+        .resource::<ProvingGroundState>()
+        .player_vehicle_id
+        .unwrap();
+
+    server.send_sector0(
+        driver_session,
+        &ClientMessage::SeatAction(SeatActionMsg {
+            kind: SeatActionKind::Enter,
+            vehicle_id: player_vid,
+            seat_id: "driver_main".into(),
+        }),
+    );
+    server.ticks_all(2);
+
+    // Build a solid 4-block-tall building wall at x = 4 (x in [4, 5], y in [GROUND_SURFACE_Y..=+3], z in [-18..=12]).
+    let stone_id = server
+        .blocks_resource()
+        .default_state("minecraft:stone")
+        .unwrap();
+    {
+        let world = server.dim_world();
+        let dim = world
+            .query_filtered::<Entity, With<WorldDim>>()
+            .single(world)
+            .unwrap();
+        for z in -18..=12 {
+            for dy in 0..=3 {
+                world.write_message(mcrs_minecraft_engine_world::block_update::BlockSetRequest {
+                    dimension: dim,
+                    pos: BlockPos::new(4, GROUND_SURFACE_Y + dy, z),
+                    new_state: stone_id,
+                    flags: mcrs_minecraft_simulation::BlockUpdateFlags::CLIENTS,
+                    recursion_left: 0,
+                });
+            }
+        }
+    }
+    server.ticks_all(2);
+
+    // Part 1: Stationary tank parallel to the 4-block building wall sweeps turret right (+X)
+    // straight into the facade — must arrest horizontally, emit BarrelBlockThud, and stay level
+    // with ZERO upward pitch teleport.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.0, ground_y, 4.0);
+                v.chassis.vel = glam::DVec3::ZERO;
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = 0.0;
+                v.turret.pitch_rad = 0.0;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+                v.barrel_thud_cooldown_s = 0.0;
+            }
+        }
+    }
+
+    let aim_into_wall = [25.0_f32, (ground_y + 2.05) as f32, 4.0_f32];
+    let mut blocked_ticks = 0usize;
+    let mut thud_count = 0usize;
+    let mut max_pitch = f32::NEG_INFINITY;
+    let mut min_pitch = f32::INFINITY;
+    let mut final_yaw = 0.0_f32;
+
+    for seq in 1..=45_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.0,
+                steer: 0.0,
+                brake: true,
+                aim_world: aim_into_wall,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_into_wall,
+            }),
+        );
+        let pkts = server.ticks_all(1);
+        for msg in decode_sector0_packets(&pkts) {
+            if let ServerMessage::VehicleCue(c) = msg
+                && c.vehicle_id == player_vid
+                && c.kind == sector0_protocol::messages::VehicleCueKind::BarrelBlockThud
+            {
+                thud_count += 1;
+            }
+        }
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        if va.barrel_wall_blocked {
+            blocked_ticks += 1;
+        }
+        max_pitch = max_pitch.max(va.turret.pitch_rad);
+        min_pitch = min_pitch.min(va.turret.pitch_rad);
+        final_yaw = va.turret.yaw_rad;
+    }
+
+    assert!(
+        blocked_ticks >= 10,
+        "barrel turning into 4-block building wall must engage collision, blocked_ticks={blocked_ticks}"
+    );
+    assert!(
+        thud_count >= 1,
+        "barrel contacting 4-block building wall must emit BarrelBlockThud, got {thud_count}"
+    );
+    assert!(
+        final_yaw < -0.25 && final_yaw > -1.05,
+        "barrel must arrest horizontally against 4-block wall before clipping, final_yaw={final_yaw:.4}"
+    );
+    assert!(
+        max_pitch < 0.02 && min_pitch > -0.02,
+        "barrel blocked by 4-block building wall must stay level with ZERO upward teleport, pitch range=[{min_pitch:.4}, {max_pitch:.4}]"
+    );
+
+    // Part 2: Moving tank driving along the 4-block building wall with barrel angled into the
+    // facade — must slide horizontally along the wall azimuth with ZERO upward pitch teleport.
+    {
+        let world = server.dim_world();
+        for mut v in world.query::<&mut Vehicle>().iter_mut(world) {
+            if v.id == player_vid {
+                v.chassis.pos = glam::DVec3::new(0.5, ground_y, 6.0);
+                v.chassis.vel = glam::DVec3::new(0.0, 0.0, -4.0);
+                v.chassis.angular_vel = glam::Vec3::ZERO;
+                v.chassis.yaw_rad = 0.0;
+                v.chassis.pitch_rad = 0.0;
+                v.chassis.roll_rad = 0.0;
+                v.turret.yaw_rad = -0.80;
+                v.turret.pitch_rad = 0.0;
+                v.turret.prev_chassis_rot = None;
+                v.barrel_wall_blocked = false;
+                v.barrel_clear_time_s = 0.0;
+                v.barrel_thud_cooldown_s = 0.0;
+            }
+        }
+    }
+
+    let aim_through_facade = [25.0_f32, (ground_y + 2.05) as f32, 0.0_f32];
+    let mut move_max_pitch = f32::NEG_INFINITY;
+    let mut move_min_pitch = f32::INFINITY;
+    let mut move_end_yaw = -0.80_f32;
+    let mut move_pitches = Vec::new();
+    let mut move_yaws = Vec::new();
+
+    for seq in 50..=69_u32 {
+        server.send_sector0(
+            driver_session,
+            &ClientMessage::VehicleInput(VehicleInputMsg {
+                vehicle_id: player_vid,
+                seq,
+                throttle: 0.5,
+                steer: 0.0,
+                brake: false,
+                aim_world: aim_through_facade,
+                fire_primary: false,
+                fire_secondary: false,
+                selected_ammo_slot: 0,
+                headlights_on: false,
+                stabilizer_on: true,
+                optic_mode: OpticMode::Normal,
+                optic_zoom_index: 0,
+                repair_requested: false,
+                ess_on: false,
+                ir_spotlight_on: false,
+                hunter_killer_active: false,
+                commander_slew_requested: false,
+                commander_aim_world: aim_through_facade,
+            }),
+        );
+        server.ticks_all(1);
+        let world = server.dim_world();
+        let va = world
+            .query::<&Vehicle>()
+            .iter(world)
+            .find(|v| v.id == player_vid)
+            .unwrap();
+        move_max_pitch = move_max_pitch.max(va.turret.pitch_rad);
+        move_min_pitch = move_min_pitch.min(va.turret.pitch_rad);
+        move_end_yaw = va.turret.yaw_rad;
+        move_pitches.push(va.turret.pitch_rad);
+        move_yaws.push(va.turret.yaw_rad);
+    }
+
+    assert!(
+        move_max_pitch < 0.05 && move_min_pitch > -0.05,
+        "moving tank barrel pressed against 4-block building wall must have ZERO upward pitch teleport, range=[{move_min_pitch:.4}, {move_max_pitch:.4}], pitches={move_pitches:?}"
+    );
+    assert!(
+        move_end_yaw > -0.72,
+        "moving tank barrel pressed into 4-block building wall must slide horizontally along facade, move_end_yaw={move_end_yaw:.4}, yaws={move_yaws:?}"
+    );
+}
+
+#[test]
 fn multi_tank_roster_catalog_spawn_neutral_steer_ess_hunter_killer_and_t55am_controls() {
     use sector0_data::vehicle::WeaponRole;
     use sector0_protocol::messages::{FLAG_ESS_ACTIVE, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT};

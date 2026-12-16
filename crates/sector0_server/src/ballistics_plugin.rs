@@ -9,7 +9,7 @@ use bevy_ecs::prelude::{
 use bevy_ecs::system::SystemParam;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_player::player_network_id;
-use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
@@ -17,6 +17,7 @@ use mcrs_minecraft_engine_world::session::{Owner, PlayerSession};
 use mcrs_minecraft_engine_world::tick::TickSet;
 use mcrs_minecraft_engine_world::world::dimension::Dimension;
 use mcrs_minecraft_engine_world::world::storage::view::{DimensionView, WorldView};
+use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::{BlockPos, BlockStateId};
@@ -87,6 +88,26 @@ pub const GUIDED_UPDATE_INTERVAL_S: f32 = 0.20;
 const GUIDED_TIMER_EPS_S: f32 = 1e-5;
 const BACKBLAST_MAX_KNOCKBACK_MPS: f32 = 9.0;
 const BACKBLAST_MAX_BLOCK_RANGE_M: f32 = 24.0;
+const MAX_GLASS_SHATTERS_PER_PROJ_TICK: usize = 4;
+const GLASS_PENETRATION_VEL_MULT: f64 = 0.94;
+const LEVEL_EVENT_BLOCK_BREAK: i32 = 2001;
+
+/// Returns `true` when a Minecraft block identifier represents shatterable glass
+/// (`glass`, `glass_pane`, `tinted_glass`, `*_stained_glass*`).
+pub fn is_shatterable_glass_block(name: &str) -> bool {
+    let bare = name.rsplit_once(':').map_or(name, |(_, path)| path);
+    bare.contains("glass")
+}
+
+fn is_shatterable_glass_state(blocks: &Blocks, state_id: BlockStateId) -> bool {
+    if state_id == BlockStateId::AIR {
+        return false;
+    }
+    blocks
+        .0
+        .owner(state_id)
+        .is_some_and(|entry| is_shatterable_glass_block(entry.identifier.path()))
+}
 
 #[derive(Message, Clone, Debug)]
 pub struct SpawnProjectileRequest {
@@ -335,13 +356,18 @@ pub fn shell_decal_style(shell: &ShellDef) -> u8 {
     }
 }
 
-/// Chooses a persistent surface `DecalKind` for non-explosive kinetic terrain impacts
-/// (bullets, autocannon AP, tank APFSDS/APHE) so direct kinetic hits leave visible marks on blocks.
+/// Chooses a persistent surface `DecalKind` for heavy (`>= 40 mm`) non-explosive kinetic terrain
+/// impacts (tank APFSDS/APHE); small-caliber `< 40 mm` MGs/autocannons return `None` so clients
+/// stamp crisp caliber-sized bullet holes directly instead of oversized block-decal squares.
 pub fn kinetic_terrain_decal_kind(shell: &ShellDef, face: u8) -> Option<DecalKind> {
-    if shell.kind == ShellKind::SmokeShell || shell_explosion_params(shell).is_some() {
+    if shell.kind == ShellKind::SmokeShell
+        || shell_explosion_params(shell).is_some()
+        || !shell.caliber_mm.is_finite()
+        || shell.caliber_mm < 40.0
+    {
         return None;
     }
-    if shell.caliber_mm >= 40.0 && face == 1 {
+    if face == 1 {
         Some(DecalKind::BlastScorch)
     } else {
         Some(DecalKind::ShrapnelChips)
@@ -1717,6 +1743,88 @@ pub struct BallisticsAuxParams<'w> {
     uavs: Option<ResMut<'w, UavRegistry>>,
     uav_catalog: Option<Res<'w, UavCatalog>>,
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
+    journal: Option<ResMut<'w, SectorRestoreJournalRes>>,
+    sets: MessageWriter<'w, BlockSetRequest>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_pending_glass(
+    pending_glass: &mut Vec<(VoxelRayHit, BlockStateId)>,
+    max_dist: f64,
+    dimension: Entity,
+    seg_dir: glam::DVec3,
+    proj: &mut ActiveProjectile,
+    tick_broken: &mut TickBrokenBlocks,
+    mut journal: Option<&mut SectorRestoreJournalRes>,
+    map_atlas: Option<&mut MapSurfaceAtlas>,
+    sets: &mut MessageWriter<BlockSetRequest>,
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    sessions: &[PlayerSession],
+) {
+    if pending_glass.is_empty() {
+        return;
+    }
+    let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
+    let mut shattered = 0_u32;
+    for (vhit, old_state) in pending_glass.drain(..) {
+        if vhit.dist > max_dist + 1e-4 {
+            tick_broken.0.remove(&vhit.voxel);
+            continue;
+        }
+        shattered += 1;
+        let bpos = BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]);
+        if let Some(j) = journal.as_deref_mut() {
+            j.0.record_block(vhit.voxel, u32::from(old_state.number()));
+        }
+        sets.write(BlockSetRequest {
+            dimension,
+            pos: bpos,
+            new_state: BlockStateId::AIR,
+            flags: BlockUpdateFlags::CLIENTS,
+            recursion_left: 0,
+        });
+        dirty_bounds = Some(match dirty_bounds {
+            Some((lo_x, lo_z, hi_x, hi_z)) => (
+                lo_x.min(vhit.voxel[0]),
+                lo_z.min(vhit.voxel[2]),
+                hi_x.max(vhit.voxel[0]),
+                hi_z.max(vhit.voxel[2]),
+            ),
+            None => (vhit.voxel[0], vhit.voxel[2], vhit.voxel[0], vhit.voxel[2]),
+        });
+        for &session in sessions {
+            packets.write(to(
+                session,
+                PacketPayload::LevelEvent(ClientboundLevelEvent {
+                    effect: LEVEL_EVENT_BLOCK_BREAK,
+                    pos: bpos,
+                    effect_data: i32::from(old_state.number()),
+                    global: false,
+                }),
+            ));
+        }
+        broadcast_sector0(
+            packets,
+            sessions.iter().copied(),
+            &ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                pos: vhit.pos.to_array(),
+                normal: vhit.normal.to_array(),
+                material_class: VoxelMaterialClass::Glass.wire_tag(),
+                ammo_id: 0,
+                penetrated: true,
+                exit_pos: Some((vhit.pos + seg_dir * 0.25).to_array()),
+                break_block: true,
+            }),
+        );
+    }
+    if shattered > 0 {
+        if proj.state.alive {
+            proj.state.vel *= GLASS_PENETRATION_VEL_MULT.powi(shattered as i32);
+        }
+        if let (Some(atlas), Some((lo_x, lo_z, hi_x, hi_z))) = (map_atlas, dirty_bounds) {
+            atlas.mark_dirty_rect(lo_x, lo_z, hi_x, hi_z);
+        }
+    }
 }
 
 fn jammer_projectile_damage(caliber_mm: f32) -> f32 {
@@ -1834,7 +1942,7 @@ pub fn step_projectiles(
     catalog: Res<VehicleCatalog>,
     world: WorldView,
     blocks: Option<Res<Blocks>>,
-    tick_broken: Res<TickBrokenBlocks>,
+    mut tick_broken: ResMut<TickBrokenBlocks>,
     mut next_ids: ResMut<NextIds>,
     mut active: ResMut<ActiveProjectiles>,
     mut vehicles: Query<(Entity, &mut Vehicle)>,
@@ -1920,31 +2028,78 @@ pub fn step_projectiles(
             ripples.push_streak(proj.state.prev_pos, proj.state.pos);
         }
         let seg = proj.state.pos - proj.state.prev_pos;
-        let seg_len = seg.length();
-        if seg_len <= 1e-9 || !seg_len.is_finite() {
+        let orig_seg_len = seg.length();
+        if orig_seg_len <= 1e-9 || !orig_seg_len.is_finite() {
             if proj.state.age_s > proj.max_age_s {
                 proj.state.alive = false;
             }
             continue;
         }
-        let seg_dir = seg / seg_len;
+        let seg_dir = seg / orig_seg_len;
+        let mut seg_len = orig_seg_len;
         let post_step_speed = proj.state.vel.length() as f32;
         let impact_speed = post_step_speed;
         let speed_at_t = |t_hit: f64| -> f32 {
-            let frac = (t_hit / seg_len).clamp(0.0, 1.0) as f32;
+            let frac = (t_hit / orig_seg_len).clamp(0.0, 1.0) as f32;
             (pre_step_speed + (post_step_speed - pre_step_speed) * frac).max(1.0)
         };
 
-        // Earliest voxel terrain hit up to seg_len, with superflat y = -60 fallback for unloaded chunks.
+        // March up to 4 shatterable glass blocks along the swept segment before finding the first
+        // stopping solid voxel (unreached glass behind a closer vehicle/entity is rolled back).
+        let mut pending_glass: Vec<(VoxelRayHit, BlockStateId)> = Vec::new();
         let loaded_voxel = match (view.as_ref(), blocks.as_deref()) {
-            (Some(dim_view), Some(blocks_ref)) => raycast_voxels_ballistic(
-                dim_view,
-                blocks_ref,
-                Some(&tick_broken.0),
-                proj.state.prev_pos,
-                seg_dir,
-                seg_len,
-            ),
+            (Some(dim_view), Some(blocks_ref)) => {
+                let can_shatter_glass = proj.shell.kind != ShellKind::SmokeShell;
+                let mut march_origin = proj.state.prev_pos;
+                let mut march_dist = 0.0_f64;
+                let mut solid_hit: Option<VoxelRayHit> = None;
+                for _ in 0..=MAX_GLASS_SHATTERS_PER_PROJ_TICK {
+                    let rem = seg_len - march_dist;
+                    if rem <= 1e-6 {
+                        break;
+                    }
+                    let Some(mut step_hit) = raycast_voxels_ballistic(
+                        dim_view,
+                        blocks_ref,
+                        Some(&tick_broken.0),
+                        march_origin,
+                        seg_dir,
+                        rem,
+                    ) else {
+                        break;
+                    };
+                    let local_dist = step_hit.dist;
+                    let total_dist = march_dist + local_dist;
+                    step_hit.dist = total_dist;
+                    let bpos = BlockPos::new(step_hit.voxel[0], step_hit.voxel[1], step_hit.voxel[2]);
+                    let glass_state = if can_shatter_glass {
+                        dim_view
+                            .block(bpos)
+                            .ok()
+                            .filter(|&st| is_shatterable_glass_state(blocks_ref, st))
+                    } else {
+                        None
+                    };
+                    if let Some(old_state) = glass_state {
+                        if pending_glass.len() < MAX_GLASS_SHATTERS_PER_PROJ_TICK {
+                            tick_broken.0.insert(step_hit.voxel);
+                            pending_glass.push((step_hit, old_state));
+                            march_dist = (march_dist + local_dist.max(1e-4)).min(seg_len);
+                            march_origin = proj.state.prev_pos + seg_dir * march_dist;
+                            continue;
+                        }
+                        // Cap at 4 shattered glass blocks per tick per projectile; pause just before
+                        // the 5th glass block so flight continues cleanly through it on the next tick.
+                        let clamp_dist = (total_dist - 0.02).max(0.0);
+                        proj.state.pos = proj.state.prev_pos + seg_dir * clamp_dist;
+                        seg_len = clamp_dist;
+                        break;
+                    }
+                    solid_hit = Some(step_hit);
+                    break;
+                }
+                solid_hit
+            }
             _ => None,
         };
         let fallback_ground =
@@ -1957,6 +2112,7 @@ pub fn step_projectiles(
             (None, Some(g)) => Some(g),
             (None, None) => None,
         };
+        let mut glass_commit_dist = seg_len;
 
         // Earliest unseated player hit.
         let frag_radius = if proj.is_fragment {
@@ -2170,6 +2326,9 @@ pub fn step_projectiles(
                             }),
                         );
                     }
+                    glass_commit_dist = (fhit.entry_world - proj.state.prev_pos)
+                        .dot(seg_dir)
+                        .clamp(0.0, seg_len);
                     proj.state.alive = false;
                     hit_vehicle = true;
                     break;
@@ -2203,6 +2362,7 @@ pub fn step_projectiles(
                     dmg,
                     emit,
                 );
+                glass_commit_dist = t_jam;
                 proj.state.alive = false;
                 hit_vehicle = true;
             }
@@ -2251,6 +2411,7 @@ pub fn step_projectiles(
                                 }),
                             );
                         }
+                        glass_commit_dist = t_hit;
                         proj.state.alive = false;
                     }
                 } else if tp <= tc && tp <= tw && tp.is_finite() {
@@ -2395,6 +2556,7 @@ pub fn step_projectiles(
                                 }),
                             );
                         }
+                        glass_commit_dist = t_hit;
                         proj.state.alive = false;
                     }
                 } else if tc <= tw && tc.is_finite() {
@@ -2426,6 +2588,7 @@ pub fn step_projectiles(
                                 }),
                             );
                         }
+                        glass_commit_dist = t_hit;
                         proj.state.alive = false;
                     }
                 } else if let Some(vhit) = best_voxel {
@@ -2444,9 +2607,24 @@ pub fn step_projectiles(
                             kind: DecalKind::ShrapnelChips,
                         });
                     }
+                    glass_commit_dist = vhit.dist;
                     proj.state.alive = false;
                 }
             }
+
+            commit_pending_glass(
+                &mut pending_glass,
+                glass_commit_dist,
+                *dimension,
+                seg_dir,
+                proj,
+                &mut tick_broken,
+                aux.journal.as_deref_mut(),
+                aux.map_atlas.as_deref_mut(),
+                &mut aux.sets,
+                &mut packets,
+                &sessions,
+            );
 
             if proj.state.age_s > proj.max_age_s
                 || proj.state.vel.length() < f64::from(FRAGMENT_MIN_SPEED_MPS)
@@ -2539,6 +2717,19 @@ pub fn step_projectiles(
             );
             if stop_here {
                 proj.state.alive = false;
+                commit_pending_glass(
+                    &mut pending_glass,
+                    t_jam,
+                    *dimension,
+                    seg_dir,
+                    proj,
+                    &mut tick_broken,
+                    aux.journal.as_deref_mut(),
+                    aux.map_atlas.as_deref_mut(),
+                    &mut aux.sets,
+                    &mut packets,
+                    &sessions,
+                );
                 continue;
             }
         }
@@ -2579,6 +2770,19 @@ pub fn step_projectiles(
                             }),
                         );
                         proj.state.alive = false;
+                        commit_pending_glass(
+                            &mut pending_glass,
+                            f64::from(hit.t_enter),
+                            *dimension,
+                            seg_dir,
+                            proj,
+                            &mut tick_broken,
+                            aux.journal.as_deref_mut(),
+                            aux.map_atlas.as_deref_mut(),
+                            &mut aux.sets,
+                            &mut packets,
+                            &sessions,
+                        );
                         continue;
                     }
                 } else {
@@ -2648,11 +2852,25 @@ pub fn step_projectiles(
             )
         {
             proj.state.alive = false;
+            commit_pending_glass(
+                &mut pending_glass,
+                uav_stop,
+                *dimension,
+                seg_dir,
+                proj,
+                &mut tick_broken,
+                aux.journal.as_deref_mut(),
+                aux.map_atlas.as_deref_mut(),
+                &mut aux.sets,
+                &mut packets,
+                &sessions,
+            );
             continue;
         }
 
         if tv <= tw && tv <= tp && tv <= tn && tv.is_finite() {
             if let Some((veh_idx, t_hit, norm)) = best_vehicle {
+                glass_commit_dist = t_hit;
                 let veh_entity = cached_vehicles[veh_idx].entity;
                 let veh_spec_id = cached_vehicles[veh_idx].spec_id.clone();
                 if let Ok((_, mut target)) = vehicles.get_mut(veh_entity)
@@ -2981,6 +3199,7 @@ pub fn step_projectiles(
             if let Some((n_entity, t_hit)) = best_npc
                 && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
             {
+                glass_commit_dist = t_hit;
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                 if npc.is_dead() && !shell_can_hit_dead_corpse(&proj.shell) {
                     // Vehicle-mounted MG / autocannon (>= 7.62 mm) hitting an ALREADY-DEAD NPC:
@@ -3095,6 +3314,7 @@ pub fn step_projectiles(
             }
         } else if tp <= tw && tp.is_finite() {
             if let Some((p_entity, t_hit, p_foot, p_yaw_deg, p_downed)) = best_player {
+                glass_commit_dist = t_hit;
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
                 let s0_yaw = s0_yaw_from_mc_yaw_deg(p_yaw_deg);
                 let anat_hit = posed_surface.unwrap_or_else(|| {
@@ -3388,6 +3608,7 @@ pub fn step_projectiles(
                             }),
                         );
                         if safe_cal < 20.0 {
+                            glass_commit_dist = t_hit;
                             proj.state.alive = false;
                             stopped_in_player_corpse = true;
                         }
@@ -3474,9 +3695,24 @@ pub fn step_projectiles(
                         tnt_eq_kg: voxel_tnt,
                     }),
                 );
+                glass_commit_dist = vhit.dist;
                 proj.state.alive = false;
             }
         }
+
+        commit_pending_glass(
+            &mut pending_glass,
+            glass_commit_dist,
+            *dimension,
+            seg_dir,
+            proj,
+            &mut tick_broken,
+            aux.journal.as_deref_mut(),
+            aux.map_atlas.as_deref_mut(),
+            &mut aux.sets,
+            &mut packets,
+            &sessions,
+        );
 
         if proj.state.age_s > proj.max_age_s {
             proj.state.alive = false;
@@ -4044,6 +4280,7 @@ mod tests {
         let pzh = load_spec(PZH_JSON);
         let grad = load_spec(GRAD_JSON);
 
+        let coax = abrams.find_shell("762x51_m80").unwrap();
         let mg = abrams.find_shell("127x99_m33").unwrap();
         let apfsds = abrams.find_shell("m829a4").unwrap();
         let aphe = t55.find_shell("br412d_aphe").unwrap();
@@ -4051,14 +4288,11 @@ mod tests {
         let smoke155 = pzh.find_shell("dm105_155_smoke").unwrap();
         let grad_rocket = grad.find_shell("9m22u_122_rocket").unwrap();
 
-        assert_eq!(
-            kinetic_terrain_decal_kind(mg, 1),
-            Some(DecalKind::ShrapnelChips)
-        );
-        assert_eq!(
-            kinetic_terrain_decal_kind(mg, 2),
-            Some(DecalKind::ShrapnelChips)
-        );
+        // Small-caliber (< 40 mm) MGs skip coarse server block decals (clients render caliber holes).
+        assert_eq!(kinetic_terrain_decal_kind(coax, 1), None);
+        assert_eq!(kinetic_terrain_decal_kind(coax, 2), None);
+        assert_eq!(kinetic_terrain_decal_kind(mg, 1), None);
+        assert_eq!(kinetic_terrain_decal_kind(mg, 2), None);
         assert_eq!(
             kinetic_terrain_decal_kind(apfsds, 1),
             Some(DecalKind::BlastScorch)
@@ -4078,6 +4312,53 @@ mod tests {
         assert_eq!(kinetic_terrain_decal_kind(he155, 1), None);
         assert_eq!(kinetic_terrain_decal_kind(grad_rocket, 1), None);
         assert_eq!(kinetic_terrain_decal_kind(smoke155, 1), None);
+    }
+
+    #[test]
+    fn shatterable_glass_classifier_and_small_caliber_decal_gating() {
+        for glass in [
+            "glass",
+            "minecraft:glass",
+            "glass_pane",
+            "tinted_glass",
+            "white_stained_glass",
+            "minecraft:light_blue_stained_glass_pane",
+        ] {
+            assert!(
+                is_shatterable_glass_block(glass),
+                "{glass} must be classified as shatterable glass"
+            );
+        }
+        for solid in [
+            "air",
+            "grass",
+            "grass_block",
+            "stone",
+            "bricks",
+            "oak_planks",
+            "iron_bars",
+            "white_concrete",
+        ] {
+            assert!(
+                !is_shatterable_glass_block(solid),
+                "{solid} must NOT be classified as shatterable glass"
+            );
+        }
+
+        let abrams = load_spec(ABRAMS_JSON);
+        let mut border = abrams.find_shell("m829a4").unwrap().clone();
+        border.caliber_mm = 39.9;
+        assert_eq!(kinetic_terrain_decal_kind(&border, 1), None);
+        assert_eq!(kinetic_terrain_decal_kind(&border, 2), None);
+        border.caliber_mm = 40.0;
+        assert_eq!(
+            kinetic_terrain_decal_kind(&border, 1),
+            Some(DecalKind::BlastScorch)
+        );
+        assert_eq!(
+            kinetic_terrain_decal_kind(&border, 2),
+            Some(DecalKind::ShrapnelChips)
+        );
     }
 
     #[test]

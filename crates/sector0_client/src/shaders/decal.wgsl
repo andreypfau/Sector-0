@@ -85,9 +85,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var color = d.color_alpha.rgb;
 
     if (kind == 0u) {
-        // TrackMark: pixel chevron bars.
-        let bar = step(0.35, fract(q.y * 8.0));
-        mask = bar * step(abs(c.x), 0.44);
+        // TrackMark: crisp 16x16 chevron / tank-grouser double-bar tread links with subtle edge wear.
+        let cx = q.x + 0.03125 - 0.5;
+        let cy = q.y + 0.03125 - 0.5;
+        let ax = abs(cx);
+        let in_track = step(ax, 0.44);
+        let center_gap = 1.0 - step(ax, 0.065) * 0.72;
+        let chev_y = q.y + ax * 0.36;
+        let phase = fract(chev_y * 4.0);
+        let primary_lug = step(0.18, phase) * step(phase, 0.52);
+        let secondary_rib = step(0.66, phase) * step(phase, 0.86) * 0.72;
+        let tread = max(primary_lug, secondary_rib);
+        let n = hash2(q * 16.0 + vec2<f32>(d.info.y * 0.73, 4.1));
+        let edge_wear = (1.0 - smoothstep(0.30, 0.45, ax) * (0.20 + 0.32 * n))
+            * (1.0 - smoothstep(0.36, 0.50, abs(cy)) * 0.38);
+        let valley_press = in_track * (1.0 - tread) * 0.22 * (0.75 + 0.25 * n);
+        mask = clamp((tread * in_track * center_gap * (0.86 + 0.14 * n) + valley_press) * edge_wear, 0.0, 1.0);
+        color = color * mix(1.18, 0.82, primary_lug * (0.75 + 0.25 * n));
     } else if (kind == 1u) {
         // ScorchCrater: irregular seeded soot patch with radial blast-ray streaks & charred core.
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 1.0));
@@ -98,18 +112,75 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let core = smoothstep(0.55, 0.08, r);
         color = mix(color * (1.25 - 0.35 * n), vec3<f32>(0.010, 0.008, 0.007), core * 0.78);
     } else if (kind == 2u) {
-        // BulletHole: jagged seeded 16x16 pixel chip/spall crater with dark bore & cracked rim.
-        let n = hash2(q * 16.0 + vec2<f32>(d.info.y * 1.7, 2.3));
-        let ang = atan2(c.y, c.x);
-        let crack = abs(sin(ang * 3.0 + d.info.y * 2.1)) * abs(cos(ang * 2.0 - d.info.y * 1.3));
-        let outer = 0.68 + (n - 0.5) * 0.28 + step(0.62, crack) * 0.18;
-        let bore = 0.34 + (n - 0.5) * 0.10;
-        mask = step(r, outer);
-        if (r > bore) {
-            color = color * 2.15 + vec3<f32>(0.045, 0.042, 0.038);
-            mask = mask * select(0.68, 0.92, r < bore + 0.16);
+        // BulletHole: 4 distinct seeded 16x16 bullet-hole / spall silhouettes with dark recessed core & bright spall rim.
+        let cc = q + vec2<f32>(0.03125, 0.03125) - vec2<f32>(0.5, 0.5);
+        let rr = length(cc) * 2.0;
+        let s01 = fract(abs(d.info.y));
+        let variant = u32(floor(s01 * 4.0)) & 3u;
+        let n = hash2(q * 16.0 + vec2<f32>(s01 * 17.3, 2.3));
+        let ang = atan2(cc.y, cc.x);
+        if (variant == 0u) {
+            // 0: Round crater with 5-ray star cracks.
+            let sc = abs(cos(ang * 2.5 + s01 * 6.283));
+            let star = sc * sc * sc;
+            let bore = 0.28 + (n - 0.5) * 0.08;
+            let rim = 0.52 + (n - 0.5) * 0.14;
+            let crack_reach = rim + star * 0.34;
+            if (rr <= bore) {
+                color = color * 0.30;
+                mask = 0.96;
+            } else if (rr <= rim) {
+                color = color * 2.25 + vec3<f32>(0.055, 0.052, 0.048);
+                mask = 0.88;
+            } else if (rr <= crack_reach && star > 0.42) {
+                color = color * 0.55;
+                mask = 0.72;
+            }
+        } else if (variant == 1u) {
+            // 1: Oblique gouge / ricochet graze.
+            let er = length(vec2<f32>(cc.x * 1.15, cc.y * 2.55)) * 2.0;
+            let bore_r = length(vec2<f32>((cc.x + 0.08) * 1.5, cc.y * 3.0)) * 2.0;
+            let outer = 0.86 + (n - 0.5) * 0.22;
+            if (bore_r <= 0.42 + (n - 0.5) * 0.10) {
+                color = color * 0.32;
+                mask = 0.94;
+            } else if (er <= outer) {
+                color = color * 2.35 + vec3<f32>(0.060, 0.056, 0.050);
+                mask = select(0.58, 0.86, er < outer - 0.18);
+            }
+        } else if (variant == 2u) {
+            // 2: Jagged asymmetric spall chip.
+            let chip_lobe = 0.5 + 0.5 * sin(ang * 3.0 + s01 * 9.1) * cos(ang * 2.0 - s01 * 4.7);
+            let outer = 0.56 + chip_lobe * 0.28 + (n - 0.5) * 0.24;
+            let bore = 0.24 + chip_lobe * 0.12 + (n - 0.5) * 0.08;
+            if (rr <= bore) {
+                color = color * 0.28;
+                mask = 0.96;
+            } else if (rr <= outer) {
+                color = color * 2.15 + vec3<f32>(0.050, 0.047, 0.043);
+                mask = select(0.64, 0.90, rr < bore + 0.18);
+            }
         } else {
-            color = color * 0.42;
+            // 3: Multi-crack concrete pit with pulverized spall speckles.
+            let cr1 = smoothstep(0.90, 0.98, abs(cos(ang * 2.0 + s01 * 5.3)));
+            let cr2 = smoothstep(0.92, 0.99, abs(sin(ang * 3.0 - s01 * 7.1)));
+            let cracks = max(cr1, cr2);
+            let bore = 0.26 + (n - 0.5) * 0.08;
+            let rim = 0.48 + (n - 0.5) * 0.16;
+            let halo = 0.82 + (n - 0.5) * 0.18;
+            if (rr <= bore) {
+                color = color * 0.26;
+                mask = 0.98;
+            } else if (rr <= rim) {
+                color = color * 2.30 + vec3<f32>(0.058, 0.055, 0.050);
+                mask = 0.86;
+            } else if (rr <= halo && cracks > 0.35) {
+                color = color * 0.46;
+                mask = 0.76 * cracks;
+            } else if (rr <= halo && n > 0.62) {
+                color = color * 1.85 + vec3<f32>(0.040, 0.038, 0.035);
+                mask = 0.42;
+            }
         }
     } else if (kind == 4u) {
         // ArmorHitDecal: dark punched core + raised bright metallic burr & scorched pixel halo.

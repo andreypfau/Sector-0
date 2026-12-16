@@ -60,7 +60,7 @@ use crate::vehicle::catalog::{
     VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon,
 };
 use crate::vehicle::control::{
-    VehicleCameraMode, VehicleControlState, find_boardable_vehicle, mc_look_dir,
+    TankSightDynamics, VehicleCameraMode, VehicleControlState, find_boardable_vehicle, mc_look_dir,
 };
 use crate::vehicle::reticle::{
     RANGE_LADDER_METERS, compute_optics_circle_radius, drop_pixels, project_gunner_lead_pixels,
@@ -269,6 +269,7 @@ struct ExtractedHudState {
     ess_on: bool,
     hunter_killer_active: bool,
     optic_smoke_veil_s: f32,
+    sight_dynamics: TankSightDynamics,
     #[allow(dead_code)]
     boarding_prompt: Option<String>,
     nearest_vehicle_callout: Option<WorldCallout>,
@@ -334,6 +335,7 @@ impl Default for ExtractedHudState {
             ess_on: false,
             hunter_killer_active: false,
             optic_smoke_veil_s: 0.0,
+            sight_dynamics: TankSightDynamics::default(),
             boarding_prompt: None,
             nearest_vehicle_callout: None,
             cab_aim: None,
@@ -541,6 +543,9 @@ fn extract_hud_state(
         .is_some_and(|cfg| cfg.preset == Sector0ShaderPreset::Off);
     state.latest_xray_hit = world_state.latest_xray_hit.clone();
     state.infantry_med_motion = None;
+    if let Some(inf) = main.get_resource::<InfantryControlState>() {
+        state.infantry_toasts = inf.toasts.clone();
+    }
 
     // Resolve local player network id once (lives on the Connection entity, not the Player entity).
     let local_pid = joined.iter().next().and_then(|j| u32::try_from(j.player_id).ok());
@@ -572,6 +577,7 @@ fn extract_hud_state(
         state.ess_on = ctrl.ess_on;
         state.hunter_killer_active = ctrl.hunter_killer_active;
         state.optic_smoke_veil_s = ctrl.optic_smoke_veil_s;
+        state.sight_dynamics = ctrl.sight_dynamics;
 
         // Live Green/Yellow/Red armor penetration indicator + 3P muzzle occlusion check along gun boresight.
         if let Some(cat) = catalog {
@@ -755,7 +761,6 @@ fn extract_hud_state(
             }
         }
         if let Some(inf) = main.get_resource::<InfantryControlState>() {
-            state.infantry_toasts = inf.toasts.clone();
             state.infantry_med_hovered_zone = inf.med_hovered_zone;
             state.infantry_med_open_t = inf.med_panel_open_t;
             state.infantry_mounted_ads = inf.mounted && inf.ads_progress_01 > 0.5;
@@ -3528,6 +3533,11 @@ fn build_vehicle_hud_vertices_with_scope(
         let style = optic
             .map(|o| o.reticle_style)
             .unwrap_or(ReticleStyle::NatoAbrams);
+        let dyn_s = st.sight_dynamics;
+        if style != ReticleStyle::MlrsQuadrant && dyn_s.aperture_squeeze_01.is_finite() {
+            let squeeze = dyn_s.aperture_squeeze_01.clamp(0.0, 1.0);
+            aperture_u[2] *= 1.0 - 0.048 * squeeze;
+        }
         let ret_col = match (st.sensor_mode, style) {
             (OpticsMode::FlirWhiteHot, _) => [0.22, 0.96, 0.44, 0.96],
             (OpticsMode::FlirBlackHot, _) => [0.96, 0.34, 0.18, 0.96],
@@ -3575,75 +3585,139 @@ fn build_vehicle_hud_vertices_with_scope(
                 pod_reload_prog,
             );
         } else {
-        // Crisp optical framing brackets inside aperture for tank/SPG sights.
+        // Dynamic 1P tank/SPG sight offsets: inner reticle recoil + MG tremor, outer HUD parallax.
+        let ret_off = dyn_s.combined_reticle_offset_px();
+        let rx = cx + if ret_off[0].is_finite() {
+            ret_off[0].clamp(-28.0, 28.0)
+        } else {
+            0.0
+        };
+        let ry = cy + if ret_off[1].is_finite() {
+            ret_off[1].clamp(-28.0, 28.0)
+        } else {
+            0.0
+        };
+        let px_off = if dyn_s.hud_parallax_px[0].is_finite() {
+            dyn_s.hud_parallax_px[0].clamp(-32.0, 32.0)
+        } else {
+            0.0
+        };
+        let py_off = if dyn_s.hud_parallax_px[1].is_finite() {
+            dyn_s.hud_parallax_px[1].clamp(-32.0, 32.0)
+        } else {
+            0.0
+        };
+        let ox = cx + px_off;
+        let oy = cy + py_off;
+
+        // Crisp optical framing brackets inside aperture (outer parallax layer).
         let br_x = ap_r * 0.62;
         let br_y = ap_r * 0.44;
         let br_l = 20.0;
         for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let bx = cx + sx * br_x;
-            let by = cy + sy * br_y;
+            let bx = ox + sx * br_x;
+            let by = oy + sy * br_y;
             b.shadow_line(bx, by, bx - sx * br_l, by, 1.5, br_col);
             b.shadow_line(bx, by, bx, by - sy * br_l, 1.5, br_col);
+        }
+
+        // Suspension-rocked peripheral horizon ticks (tilt with hull roll, shift vertically with pitch).
+        let roll_rad = if dyn_s.horizon_roll_rad.is_finite() {
+            dyn_s.horizon_roll_rad.clamp(-0.65, 0.65)
+        } else {
+            0.0
+        };
+        let pitch_px = if dyn_s.horizon_pitch_rad.is_finite() {
+            (dyn_s.horizon_pitch_rad.clamp(-0.45, 0.45) * ap_r * 0.42)
+                .clamp(-ap_r * 0.24, ap_r * 0.24)
+        } else {
+            0.0
+        };
+        let (sin_r, cos_r) = roll_rad.sin_cos();
+        let (ux, uy) = (cos_r, sin_r);
+        let (vx, vy) = (-sin_r, cos_r);
+        let hcx = rx;
+        let hcy = ry + pitch_px;
+        let hor_col = [ret_col[0], ret_col[1], ret_col[2], 0.72];
+        let hor_dim = [ret_col[0], ret_col[1], ret_col[2], 0.44];
+        let r_in = ap_r * 0.56;
+        let r_out = ap_r * 0.72;
+        let r_tick_in = ap_r * 0.61;
+        let r_tick_out = ap_r * 0.69;
+        for side in [-1.0_f32, 1.0] {
+            let p0x = hcx + side * ux * r_in;
+            let p0y = hcy + side * uy * r_in;
+            let p1x = hcx + side * ux * r_out;
+            let p1y = hcy + side * uy * r_out;
+            b.shadow_line(p0x, p0y, p1x, p1y, 1.7, hor_col);
+            b.shadow_line(p0x, p0y, p0x + vx * 6.0, p0y + vy * 6.0, 1.5, hor_col);
+            for d_pitch in [-15.0_f32, 15.0] {
+                let q0x = hcx + side * ux * r_tick_in + vx * d_pitch;
+                let q0y = hcy + side * uy * r_tick_in + vy * d_pitch;
+                let q1x = hcx + side * ux * r_tick_out + vx * d_pitch;
+                let q1y = hcy + side * uy * r_tick_out + vy * d_pitch;
+                b.shadow_line(q0x, q0y, q1x, q1y, 1.25, hor_dim);
+            }
         }
 
         let center_col = pen_col.unwrap_or(ret_col);
         match style {
             ReticleStyle::NatoAbrams => {
                 // M1A2 GPS: thick outer beams, thin inner stadia, crisp open box center + mil ticks.
-                b.shadow_line(cx - ap_r * 0.78, cy, cx - ap_r * 0.34, cy, 3.0, ret_col);
-                b.shadow_line(cx + ap_r * 0.34, cy, cx + ap_r * 0.78, cy, 3.0, ret_col);
-                b.shadow_line(cx - ap_r * 0.34, cy, cx - 14.0, cy, 1.5, ret_col);
-                b.shadow_line(cx + 14.0, cy, cx + ap_r * 0.34, cy, 1.5, ret_col);
-                b.shadow_line(cx, cy - ap_r * 0.44, cx, cy - 14.0, 1.6, ret_col);
+                b.shadow_line(rx - ap_r * 0.78, ry, rx - ap_r * 0.34, ry, 3.0, ret_col);
+                b.shadow_line(rx + ap_r * 0.34, ry, rx + ap_r * 0.78, ry, 3.0, ret_col);
+                b.shadow_line(rx - ap_r * 0.34, ry, rx - 14.0, ry, 1.5, ret_col);
+                b.shadow_line(rx + 14.0, ry, rx + ap_r * 0.34, ry, 1.5, ret_col);
+                b.shadow_line(rx, ry - ap_r * 0.44, rx, ry - 14.0, 1.6, ret_col);
                 // Open center precision cross & flanking GPS brackets.
-                b.shadow_line(cx - 11.0, cy, cx - 4.0, cy, 1.9, center_col);
-                b.shadow_line(cx + 4.0, cy, cx + 11.0, cy, 1.9, center_col);
-                b.shadow_line(cx, cy - 11.0, cx, cy - 4.0, 1.9, center_col);
-                b.shadow_line(cx, cy + 4.0, cx, cy + 11.0, 1.9, center_col);
+                b.shadow_line(rx - 11.0, ry, rx - 4.0, ry, 1.9, center_col);
+                b.shadow_line(rx + 4.0, ry, rx + 11.0, ry, 1.9, center_col);
+                b.shadow_line(rx, ry - 11.0, rx, ry - 4.0, 1.9, center_col);
+                b.shadow_line(rx, ry + 4.0, rx, ry + 11.0, 1.9, center_col);
                 for m in 1..=5 {
                     let off = m as f32 * 30.0;
                     let th = if m % 2 == 0 { 8.5 } else { 4.5 };
-                    b.shadow_line(cx - off, cy - th, cx - off, cy + th, 1.4, ret_col);
-                    b.shadow_line(cx + off, cy - th, cx + off, cy + th, 1.4, ret_col);
+                    b.shadow_line(rx - off, ry - th, rx - off, ry + th, 1.4, ret_col);
+                    b.shadow_line(rx + off, ry - th, rx + off, ry + th, 1.4, ret_col);
                 }
             }
             ReticleStyle::NatoLeopard => {
                 // EMES-15: iconic thick double horizontal bars + crisp central triangle chevron.
                 for dy in [-3.5_f32, 3.5] {
-                    b.shadow_line(cx - ap_r * 0.76, cy + dy, cx - ap_r * 0.26, cy + dy, 2.2, ret_col);
-                    b.shadow_line(cx + ap_r * 0.26, cy + dy, cx + ap_r * 0.76, cy + dy, 2.2, ret_col);
+                    b.shadow_line(rx - ap_r * 0.76, ry + dy, rx - ap_r * 0.26, ry + dy, 2.2, ret_col);
+                    b.shadow_line(rx + ap_r * 0.26, ry + dy, rx + ap_r * 0.76, ry + dy, 2.2, ret_col);
                 }
-                b.shadow_line(cx - ap_r * 0.26, cy, cx - 15.0, cy, 1.4, ret_col);
-                b.shadow_line(cx + 15.0, cy, cx + ap_r * 0.26, cy, 1.4, ret_col);
-                b.shadow_line(cx, cy - ap_r * 0.40, cx, cy - 12.0, 1.5, ret_col);
+                b.shadow_line(rx - ap_r * 0.26, ry, rx - 15.0, ry, 1.4, ret_col);
+                b.shadow_line(rx + 15.0, ry, rx + ap_r * 0.26, ry, 1.4, ret_col);
+                b.shadow_line(rx, ry - ap_r * 0.40, rx, ry - 12.0, 1.5, ret_col);
                 // Central EMES-15 aiming chevron.
-                b.shadow_line(cx - 9.0, cy + 8.0, cx, cy, 2.1, center_col);
-                b.shadow_line(cx + 9.0, cy + 8.0, cx, cy, 2.1, center_col);
+                b.shadow_line(rx - 9.0, ry + 8.0, rx, ry, 2.1, center_col);
+                b.shadow_line(rx + 9.0, ry + 8.0, rx, ry, 2.1, center_col);
                 for m in 1..=4 {
                     let off = m as f32 * 34.0;
-                    b.shadow_line(cx - off, cy - 5.5, cx - off, cy + 5.5, 1.4, ret_col);
-                    b.shadow_line(cx + off, cy - 5.5, cx + off, cy + 5.5, 1.4, ret_col);
+                    b.shadow_line(rx - off, ry - 5.5, rx - off, ry + 5.5, 1.4, ret_col);
+                    b.shadow_line(rx + off, ry - 5.5, rx + off, ry + 5.5, 1.4, ret_col);
                 }
             }
             ReticleStyle::RuSosna => {
                 // Sosna-U (T-90M / T-72B3): wide horizontal lead chevrons + 2.7 m tank stadiametric curve.
-                b.shadow_line(cx - ap_r * 0.72, cy, cx - 18.0, cy, 1.6, ret_col);
-                b.shadow_line(cx + 18.0, cy, cx + ap_r * 0.72, cy, 1.6, ret_col);
-                b.shadow_line(cx, cy - ap_r * 0.36, cx, cy - 12.0, 1.6, ret_col);
+                b.shadow_line(rx - ap_r * 0.72, ry, rx - 18.0, ry, 1.6, ret_col);
+                b.shadow_line(rx + 18.0, ry, rx + ap_r * 0.72, ry, 1.6, ret_col);
+                b.shadow_line(rx, ry - ap_r * 0.36, rx, ry - 12.0, 1.6, ret_col);
                 // Main & flanking lead chevrons (`^`).
-                b.shadow_line(cx - 9.0, cy + 7.5, cx, cy, 2.2, center_col);
-                b.shadow_line(cx + 9.0, cy + 7.5, cx, cy, 2.2, center_col);
+                b.shadow_line(rx - 9.0, ry + 7.5, rx, ry, 2.2, center_col);
+                b.shadow_line(rx + 9.0, ry + 7.5, rx, ry, 2.2, center_col);
                 for m in 1..=4 {
                     let off = m as f32 * 38.0;
                     for sx in [-1.0_f32, 1.0] {
-                        let px = cx + sx * off;
-                        b.shadow_line(px - 4.5, cy + 5.0, px, cy, 1.4, ret_col);
-                        b.shadow_line(px + 4.5, cy + 5.0, px, cy, 1.4, ret_col);
+                        let px = rx + sx * off;
+                        b.shadow_line(px - 4.5, ry + 5.0, px, ry, 1.4, ret_col);
+                        b.shadow_line(px + 4.5, ry + 5.0, px, ry, 1.4, ret_col);
                     }
                 }
                 // Smooth 12-segment 2.7 m stadiametric rangefinder curve in bottom-left quadrant.
-                let sx0 = cx - ap_r * 0.56;
-                let sy0 = cy + ap_r * 0.36;
+                let sx0 = rx - ap_r * 0.56;
+                let sy0 = ry + ap_r * 0.36;
                 let sw = 88.0;
                 b.shadow_line(sx0, sy0, sx0 + sw, sy0, 1.5, br_col);
                 let mut prev = (sx0, sy0 - 34.0);
@@ -3659,19 +3733,19 @@ fn build_vehicle_hud_vertices_with_scope(
             }
             ReticleStyle::RuTshsm => {
                 // Classic Soviet/Russian TShSM heavy double-post T-reticle + stadiametric curve.
-                b.shadow_line(cx - ap_r * 0.78, cy, cx - 22.0, cy, 3.2, ret_col);
-                b.shadow_line(cx + 22.0, cy, cx + ap_r * 0.78, cy, 3.2, ret_col);
-                b.shadow_line(cx, cy - ap_r * 0.42, cx, cy - 14.0, 2.2, ret_col);
-                b.shadow_line(cx - 8.5, cy + 7.5, cx, cy, 2.2, center_col);
-                b.shadow_line(cx + 8.5, cy + 7.5, cx, cy, 2.2, center_col);
+                b.shadow_line(rx - ap_r * 0.78, ry, rx - 22.0, ry, 3.2, ret_col);
+                b.shadow_line(rx + 22.0, ry, rx + ap_r * 0.78, ry, 3.2, ret_col);
+                b.shadow_line(rx, ry - ap_r * 0.42, rx, ry - 14.0, 2.2, ret_col);
+                b.shadow_line(rx - 8.5, ry + 7.5, rx, ry, 2.2, center_col);
+                b.shadow_line(rx + 8.5, ry + 7.5, rx, ry, 2.2, center_col);
                 for m in 1..=4 {
                     let off = m as f32 * 36.0;
                     let th = if m % 2 == 0 { 9.0 } else { 5.0 };
-                    b.shadow_line(cx - off, cy - th, cx - off, cy + th, 1.6, ret_col);
-                    b.shadow_line(cx + off, cy - th, cx + off, cy + th, 1.6, ret_col);
+                    b.shadow_line(rx - off, ry - th, rx - off, ry + th, 1.6, ret_col);
+                    b.shadow_line(rx + off, ry - th, rx + off, ry + th, 1.6, ret_col);
                 }
-                let sx0 = cx - ap_r * 0.54;
-                let sy0 = cy + ap_r * 0.34;
+                let sx0 = rx - ap_r * 0.54;
+                let sy0 = ry + ap_r * 0.34;
                 let sw = 80.0;
                 b.shadow_line(sx0, sy0, sx0 + sw, sy0, 1.4, br_col);
                 let mut prev = (sx0, sy0 - 30.0);
@@ -3685,86 +3759,86 @@ fn build_vehicle_hud_vertices_with_scope(
             }
             _ => {
                 // Artillery / MLRS / generic high-contrast quadrant crosshair.
-                b.shadow_line(cx - ap_r * 0.68, cy, cx - 14.0, cy, 1.8, ret_col);
-                b.shadow_line(cx + 14.0, cy, cx + ap_r * 0.68, cy, 1.8, ret_col);
-                b.shadow_line(cx, cy - ap_r * 0.48, cx, cy - 12.0, 1.8, ret_col);
-                b.shadow_line(cx - 8.0, cy + 7.0, cx, cy, 2.0, center_col);
-                b.shadow_line(cx + 8.0, cy + 7.0, cx, cy, 2.0, center_col);
+                b.shadow_line(rx - ap_r * 0.68, ry, rx - 14.0, ry, 1.8, ret_col);
+                b.shadow_line(rx + 14.0, ry, rx + ap_r * 0.68, ry, 1.8, ret_col);
+                b.shadow_line(rx, ry - ap_r * 0.48, rx, ry - 12.0, 1.8, ret_col);
+                b.shadow_line(rx - 8.0, ry + 7.0, rx, ry, 2.0, center_col);
+                b.shadow_line(rx + 8.0, ry + 7.0, rx, ry, 2.0, center_col);
                 for m in 1..=4 {
                     let off = m as f32 * 36.0;
                     let th = if m % 2 == 0 { 8.0 } else { 4.5 };
-                    b.shadow_line(cx - off, cy - th, cx - off, cy + th, 1.5, ret_col);
-                    b.shadow_line(cx + off, cy - th, cx + off, cy + th, 1.5, ret_col);
+                    b.shadow_line(rx - off, ry - th, rx - off, ry + th, 1.5, ret_col);
+                    b.shadow_line(rx + off, ry - th, rx + off, ry + th, 1.5, ret_col);
                 }
             }
         }
 
         // Crisp shadowed penetration cross-pip + armor/penetration readout.
         if let Some(prev) = st.pen_preview {
-            b.shadow_line(cx - 4.0, cy, cx + 4.0, cy, 2.0, center_col);
-            b.shadow_line(cx, cy - 4.0, cx, cy + 4.0, 2.0, center_col);
+            b.shadow_line(rx - 4.0, ry, rx + 4.0, ry, 2.0, center_col);
+            b.shadow_line(rx, ry - 4.0, rx, ry + 4.0, 2.0, center_col);
             let p_txt = format!(
                 "{:.0}/{:.0} MM",
                 prev.effective_armor_mm, prev.shell_pen_mm
             );
-            b.text(cx + 21.0, cy + 13.0, 1.35, &p_txt, sh_col);
-            b.text(cx + 20.0, cy + 12.0, 1.35, &p_txt, center_col);
+            b.text(rx + 21.0, ry + 13.0, 1.35, &p_txt, sh_col);
+            b.text(rx + 20.0, ry + 12.0, 1.35, &p_txt, center_col);
         }
 
         // Shadowed ballistic drop ladder (400..2000m).
-        let ladder_bottom = cy + ap_r * 0.80;
-        let mut last_y = cy + 14.0;
+        let ladder_bottom = (ry + ap_r * 0.80).min(h - 96.0);
+        let mut last_y = ry + 14.0;
         for &range_m in &RANGE_LADDER_METERS {
             let dp = drop_pixels(range_m, muzzle_vel, drag_coeff, st.active_fov_deg, h);
-            let y = cy + dp;
-            if y > cy + 11.0 && y < ladder_bottom {
+            let y = ry + dp;
+            if y > ry + 11.0 && y < ladder_bottom {
                 let half_tick = if (range_m as i32) % 800 == 0 {
                     18.0
                 } else {
                     11.0
                 };
                 if matches!(style, ReticleStyle::RuTshsm) {
-                    b.shadow_line(cx - 6.0, y + 5.0, cx, y, 1.6, ret_col);
-                    b.shadow_line(cx + 6.0, y + 5.0, cx, y, 1.6, ret_col);
+                    b.shadow_line(rx - 6.0, y + 5.0, rx, y, 1.6, ret_col);
+                    b.shadow_line(rx + 6.0, y + 5.0, rx, y, 1.6, ret_col);
                 } else {
-                    b.shadow_line(cx - half_tick, y, cx + half_tick, y, 1.6, ret_col);
+                    b.shadow_line(rx - half_tick, y, rx + half_tick, y, 1.6, ret_col);
                 }
                 let label = format!("{}", (range_m / 100.0) as i32);
                 let lx = if matches!(style, ReticleStyle::NatoLeopard) {
-                    cx - half_tick - 22.0
+                    rx - half_tick - 22.0
                 } else {
-                    cx + half_tick + 7.0
+                    rx + half_tick + 7.0
                 };
                 b.text(lx + 1.0, y - 4.0, 1.45, &label, sh_col);
                 b.text(lx, y - 5.0, 1.45, &label, ret_col);
                 last_y = y;
             }
         }
-        b.shadow_line(cx, cy + 9.0, cx, last_y.max(cy + 44.0), 1.4, ret_col);
+        b.shadow_line(rx, ry + 9.0, rx, last_y.max(ry + 44.0), 1.4, ret_col);
 
         // LRF distance marker with drop-shadowed FCS readout.
         if let Some(lrf_m) = rec.lrf_distance_m {
             let zeroed = rec.lrf_zero_m.is_some();
             if zeroed {
                 let c = [0.25, 0.94, 1.0, 0.96];
-                b.shadow_line(cx - 26.0, cy, cx - 13.0, cy, 2.2, c);
-                b.shadow_line(cx + 13.0, cy, cx + 26.0, cy, 2.2, c);
+                b.shadow_line(rx - 26.0, ry, rx - 13.0, ry, 2.2, c);
+                b.shadow_line(rx + 13.0, ry, rx + 26.0, ry, 2.2, c);
                 let lbl = format!("{:.0}M [СУО]", lrf_m);
-                b.text(cx + 29.0, cy - 17.0, 1.65, &lbl, sh_col);
-                b.text(cx + 28.0, cy - 18.0, 1.65, &lbl, c);
+                b.text(rx + 29.0, ry - 17.0, 1.65, &lbl, sh_col);
+                b.text(rx + 28.0, ry - 18.0, 1.65, &lbl, c);
             } else {
-                let ly = (cy + drop_pixels(lrf_m, muzzle_vel, drag_coeff, st.active_fov_deg, h))
-                    .clamp(cy, ladder_bottom);
+                let ly = (ry + drop_pixels(lrf_m, muzzle_vel, drag_coeff, st.active_fov_deg, h))
+                    .clamp(ry, ladder_bottom);
                 let c = [1.0, 0.80, 0.22, 0.96];
-                b.shadow_line(cx - 24.0, ly, cx + 24.0, ly, 2.0, c);
+                b.shadow_line(rx - 24.0, ly, rx + 24.0, ly, 2.0, c);
                 let lbl = format!("{:.0}M", lrf_m);
-                b.text(cx + 27.0, ly - 5.0, 1.65, &lbl, sh_col);
-                b.text(cx + 26.0, ly - 6.0, 1.65, &lbl, c);
+                b.text(rx + 27.0, ly - 5.0, 1.65, &lbl, sh_col);
+                b.text(rx + 26.0, ly - 6.0, 1.65, &lbl, c);
             }
         }
 
         // Reload progress arc around center.
-        draw_reload_arc(&mut b, cx, cy, 15.0, rec.reload_progress);
+        draw_reload_arc(&mut b, rx, ry, 15.0, rec.reload_progress);
 
         // Gunner mouse lead indicator ring.
         let (ldx, ldy) = project_gunner_lead_pixels(
@@ -3777,11 +3851,11 @@ fn build_vehicle_hud_vertices_with_scope(
         if ldx.hypot(ldy) > 2.0 {
             let lc = [1.0, 1.0, 1.0, 0.84];
             for (a0, a1) in [(20.0, 70.0), (110.0, 160.0), (200.0, 250.0), (290.0, 340.0)] {
-                b.arc(cx + ldx, cy + ldy, 8.5, a0, a1, 5, 1.7, lc);
+                b.arc(rx + ldx, ry + ldy, 8.5, a0, a1, 5, 1.7, lc);
             }
         }
 
-        // Clean tactical top station pill with bottom accent bar & localized sensor/station tags.
+        // Clean tactical top station pill with bottom accent bar & localized sensor/station tags (outer parallax).
         let station_tag = if st.hunter_killer_active {
             "КОМ. ПАНОРАМА"
         } else {
@@ -3801,13 +3875,16 @@ fn build_vehicle_hud_vertices_with_scope(
             OpticsMode::FlirBlackHot => "ТПВ-Ч",
         };
         let header = format!("{station_tag}  |  {:.1}X  |  {sensor_tag}", st.zoom_factor);
-        let hw = (header.chars().count() as f32 * 9.5 + 32.0).max(220.0);
-        let hy = (cy - ap_r + 42.0).clamp(46.0, 96.0);
-        b.rect(cx - hw * 0.5, hy, hw, 24.0, [0.02, 0.03, 0.03, 0.82]);
-        b.rect(cx - hw * 0.5, hy + 22.0, hw, 2.0, ret_col);
-        b.text_centered(cx, hy + 5.5, 1.45, &header, ret_col);
+        let hw = (header.chars().count() as f32 * 9.5 + 32.0)
+            .max(220.0)
+            .min((w - 16.0).max(120.0));
+        let hx = (ox - hw * 0.5).clamp(8.0, (w - hw - 8.0).max(8.0));
+        let hy = (oy - ap_r + 42.0).clamp(42.0, 110.0);
+        b.rect(hx, hy, hw, 24.0, [0.02, 0.03, 0.03, 0.82]);
+        b.rect(hx, hy + 22.0, hw, 2.0, ret_col);
+        b.text_centered(hx + hw * 0.5, hy + 5.5, 1.45, &header, ret_col);
 
-        // Lower tactical aperture telemetry strip (LRF + loaded shell + ready state).
+        // Lower tactical aperture telemetry strip (LRF + loaded shell + fire-cycle state, outer parallax).
         let lrf_txt = match (rec.lrf_distance_m, rec.lrf_zero_m) {
             (Some(d), Some(_)) => format!("Д/М {:.0}М [СУО]", d),
             (Some(d), None) => format!("Д/М {:.0}М", d),
@@ -3816,22 +3893,113 @@ fn build_vehicle_hud_vertices_with_scope(
         let shell_txt = shell
             .map(|s| s.id.to_ascii_uppercase())
             .unwrap_or_else(|| "ОРУДИЕ".to_owned());
-        let rdy_txt = if rec.reload_progress >= 0.99 {
+        let rdy_txt = if dyn_s.shot_flash_s > 0.001 {
+            "ВЫСТРЕЛ"
+        } else if rec.reload_progress >= 0.995 {
             "ГОТОВ"
         } else {
             "ЗАРЯЖ."
         };
         let footer = format!("{lrf_txt}  |  {shell_txt}  |  {rdy_txt}");
-        let fw = (footer.chars().count() as f32 * 8.6 + 28.0).max(220.0);
-        let fy = (cy + ap_r - 86.0).min(h - 92.0);
-        b.rect(cx - fw * 0.5, fy, fw, 22.0, [0.02, 0.03, 0.03, 0.80]);
-        b.rect(cx - fw * 0.5, fy, fw, 1.5, br_col);
-        b.text_centered(cx, fy + 5.0, 1.35, &footer, ret_col);
+        let fw = (footer.chars().count() as f32 * 8.6 + 28.0)
+            .max(220.0)
+            .min((w - 16.0).max(120.0));
+        let fx = (ox - fw * 0.5).clamp(8.0, (w - fw - 8.0).max(8.0));
+        let fy = (oy + ap_r - 86.0).clamp(cy + 58.0, (h - 92.0).max(cy + 58.0));
+        b.rect(fx, fy, fw, 22.0, [0.02, 0.03, 0.03, 0.80]);
+        b.rect(fx, fy, fw, 1.5, br_col);
+        b.text_centered(fx + fw * 0.5, fy + 5.0, 1.35, &footer, ret_col);
+
+        // Live FCS fire-cycle status lamps (ВЫСТРЕЛ / ЗАРЯЖ. / ГОТОВ + blinking СТАБ, outer parallax).
+        let lamp_h = 20.0_f32;
+        let lamp_gap = 8.0_f32;
+        let primary_w = 98.0_f32;
+        let stab_w = 68.0_f32;
+        let lamps_total_w = primary_w + lamp_gap + stab_w;
+        let lamp_x0 = (ox - lamps_total_w * 0.5).clamp(8.0, (w - lamps_total_w - 8.0).max(8.0));
+        let lamp_y = (fy - lamp_h - 6.0).clamp(cy + 30.0, (fy - lamp_h - 4.0).max(8.0));
+
+        // 1) Primary fire-cycle lamp: red ВЫСТРЕЛ -> amber ЗАРЯЖ. -> pulsing emerald ГОТОВ.
+        if dyn_s.shot_flash_s > 0.001 {
+            let pulse = (dyn_s.shot_flash_s / TankSightDynamics::SHOT_FLASH_DURATION_S).clamp(0.0, 1.0);
+            let bg = [0.36 + 0.14 * pulse, 0.05, 0.04, 0.90];
+            let bd = [1.0, 0.24 + 0.16 * pulse, 0.18, 1.0];
+            let fg = [1.0, 0.42 + 0.28 * pulse, 0.34, 1.0];
+            b.sdf_rect_grad(lamp_x0, lamp_y, primary_w, lamp_h, -3.0, lift_srgb(bg, 0.04), bg);
+            b.sdf_border(lamp_x0, lamp_y, primary_w, lamp_h, -3.0, 1.5, bd);
+            b.text_shadow_centered(lamp_x0 + primary_w * 0.5, lamp_y + 5.0, 1.28, "ВЫСТРЕЛ", fg);
+        } else if rec.reload_progress < TankSightDynamics::RELOAD_READY_THRESHOLD {
+            let bg = [0.24, 0.16, 0.03, 0.88];
+            let bd = [1.0, 0.72, 0.20, 0.98];
+            let fg = [1.0, 0.84, 0.34, 1.0];
+            b.sdf_rect_grad(lamp_x0, lamp_y, primary_w, lamp_h, -3.0, lift_srgb(bg, 0.03), bg);
+            b.sdf_border(lamp_x0, lamp_y, primary_w, lamp_h, -3.0, 1.3, bd);
+            let fill_w = (primary_w - 6.0) * rec.reload_progress.clamp(0.0, 1.0);
+            if fill_w > 0.5 {
+                b.rect(lamp_x0 + 3.0, lamp_y + lamp_h - 3.5, fill_w, 2.0, bd);
+            }
+            b.text_shadow_centered(lamp_x0 + primary_w * 0.5, lamp_y + 4.5, 1.25, "ЗАРЯЖ.", fg);
+        } else {
+            let p = (dyn_s.ready_pulse_s / TankSightDynamics::READY_PULSE_DURATION_S).clamp(0.0, 1.0);
+            let glow = p * (0.55 + 0.45 * (st.elapsed_s * 18.0).sin().abs());
+            let bg = [0.05 + 0.14 * glow, 0.24 + 0.24 * glow, 0.12 + 0.14 * glow, 0.88 + 0.10 * glow];
+            let bd = [0.22 + 0.30 * glow, 0.96, 0.50 + 0.26 * glow, 0.98];
+            let fg = [0.34 + 0.36 * glow, 1.0, 0.60 + 0.26 * glow, 1.0];
+            if glow > 0.04 {
+                b.rect_outline(
+                    (lamp_x0 - 2.0).max(0.0),
+                    (lamp_y - 2.0).max(0.0),
+                    (primary_w + 4.0).min(w),
+                    (lamp_h + 4.0).min(h),
+                    1.4,
+                    [0.26, 1.0, 0.58, 0.58 * glow],
+                );
+            }
+            b.sdf_rect_grad(lamp_x0, lamp_y, primary_w, lamp_h, -3.0, lift_srgb(bg, 0.04), bg);
+            b.sdf_border(lamp_x0, lamp_y, primary_w, lamp_h, -3.0, 1.35 + 0.5 * glow, bd);
+            b.text_shadow_centered(lamp_x0 + primary_w * 0.5, lamp_y + 5.0, 1.28, "ГОТОВ", fg);
+        }
+
+        // 2) Stabilizer status lamp (`СТАБ`): blinks amber during post-recoil recovery.
+        let stab_x = lamp_x0 + primary_w + lamp_gap;
+        let (stab_bg, stab_bd, stab_fg) = if dyn_s.stab_blink_s > 0.001 {
+            let blink_on =
+                ((dyn_s.stab_blink_s * 14.0).floor() as i32 % 2) == 0 || dyn_s.stab_blink_s > 0.56;
+            if blink_on {
+                (
+                    [0.34, 0.22, 0.03, 0.92],
+                    [1.0, 0.78, 0.22, 1.0],
+                    [1.0, 0.90, 0.42, 1.0],
+                )
+            } else {
+                (
+                    [0.14, 0.10, 0.02, 0.80],
+                    [0.78, 0.56, 0.16, 0.78],
+                    [0.88, 0.68, 0.26, 0.85],
+                )
+            }
+        } else if st.stabilizer_on {
+            (
+                [0.04, 0.12, 0.06, 0.80],
+                [ret_col[0], ret_col[1], ret_col[2], 0.68],
+                [ret_col[0], ret_col[1], ret_col[2], 0.94],
+            )
+        } else {
+            (
+                [0.05, 0.06, 0.05, 0.70],
+                [0.45, 0.48, 0.44, 0.52],
+                [0.62, 0.64, 0.60, 0.76],
+            )
+        };
+        b.sdf_rect_grad(stab_x, lamp_y, stab_w, lamp_h, -3.0, lift_srgb(stab_bg, 0.03), stab_bg);
+        b.sdf_border(stab_x, lamp_y, stab_w, lamp_h, -3.0, 1.2, stab_bd);
+        b.text_shadow_centered(stab_x + stab_w * 0.5, lamp_y + 5.0, 1.25, "СТАБ", stab_fg);
+
         if pod_reloading {
             draw_pod_reload_progress_bar(
                 &mut b,
-                cx,
-                fy - 36.0,
+                ox,
+                lamp_y - 36.0,
                 w,
                 h,
                 pod_reload_prog,
@@ -4472,6 +4640,12 @@ fn build_vehicle_hud_vertices_with_scope(
         }
     } else if let Some(anim) = callout_anim {
         anim.update(None, st.frame_dt);
+    }
+
+    // Seated vehicle toasts (e.g., blocked cab exit "[F] Сначала откройте дверь") outside 1P optics.
+    if !st.first_person_optics && !st.infantry_toasts.is_empty() {
+        let veh_toast_y = (phys_h - 104.0 * ui_scale).clamp(24.0, (phys_h - 44.0).max(24.0));
+        draw_diegetic_toasts(&mut b, &st.infantry_toasts, veh_toast_y, phys_w, phys_h);
     }
 
     if st.tactical.has_any_overlay() {
@@ -6416,6 +6590,31 @@ fn draw_infantry_hud_2d(
     }
 
     // 4. Stacked frosted Russian toast cards (up to 3, slide-in 140ms, fade-out 260ms, repeat pill + pulse).
+    draw_diegetic_toasts(b, &st.infantry_toasts, toast_y, w, h);
+}
+
+fn draw_diegetic_toasts(
+    b: &mut HudBatch,
+    toasts: &[crate::infantry::state::DiegeticToast],
+    toast_y: f32,
+    w: f32,
+    h: f32,
+) {
+    let cx = w * 0.5;
+    let visible_toasts: Vec<&crate::infantry::state::DiegeticToast> = toasts
+        .iter()
+        .rev()
+        .filter(|t| t.remaining_s > 0.01)
+        .take(3)
+        .collect();
+    if visible_toasts.is_empty() {
+        return;
+    }
+    let toast_s = (h / 720.0).clamp(0.78, 1.75);
+    let toast_h = (28.0 * toast_s).clamp(20.0, 44.0);
+    let toast_gap = (5.0 * toast_s).round().max(3.0);
+    let toast_step = toast_h + toast_gap;
+
     for (idx, toast) in visible_toasts.iter().enumerate() {
         let exit_alpha = (toast.remaining_s / 0.26).clamp(0.0, 1.0);
         if exit_alpha <= 0.01 {
@@ -7679,5 +7878,117 @@ mod tests {
         let txt_grad_3p = decode_rendered_text(&v_grad_3p);
         assert!(txt_grad_3p.contains("ПОПОЛН. 60%"), "{txt_grad_3p}");
         assert!(txt_grad_3p.contains("18/40"), "{txt_grad_3p}");
+    }
+
+    #[test]
+    fn tank_dynamic_fcs_sight_renders_fire_cycle_lamps_horizon_ticks_and_seated_toasts() {
+        let mut st = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 55,
+                spec_id: "m1a2_sepv3_abrams".to_owned(),
+                reload_progress: 1.0,
+                ..ClientVehicleRecord::default()
+            }),
+            seated_seat_id: "driver_main".to_owned(),
+            first_person_optics: true,
+            zoom_factor: 4.0,
+            active_fov_deg: 17.5,
+            stabilizer_on: true,
+            ..ExtractedHudState::default()
+        };
+
+        let assert_in_bounds = |verts: &[HudVertex], label: &str| {
+            assert!(verts.len() > 300, "{label} emitted too few vertices");
+            assert!(
+                verts.iter().all(|v| {
+                    v.pos_px[0].is_finite()
+                        && v.pos_px[1].is_finite()
+                        && (0.0..=1280.0).contains(&v.pos_px[0])
+                        && (0.0..=720.0).contains(&v.pos_px[1])
+                }),
+                "{label} emitted out-of-bounds or non-finite vertices"
+            );
+        };
+
+        // 1. Loaded state with ready pulse -> emerald pulsing ГОТОВ + СТАБ.
+        st.sight_dynamics.ready_pulse_s = 0.55;
+        let (v_ready, ap_ready) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_ready, "tank_fcs_ready");
+        let txt_ready = decode_rendered_text(&v_ready);
+        assert!(txt_ready.contains("ГОТОВ"), "{txt_ready}");
+        assert!(txt_ready.contains("СТАБ"), "{txt_ready}");
+
+        // 2. Active shot flash -> red ВЫСТРЕЛ + blinking СТАБ + squeezed aperture + horizon tilt.
+        st.sight_dynamics.ready_pulse_s = 0.0;
+        st.sight_dynamics.shot_flash_s = 0.30;
+        st.sight_dynamics.stab_blink_s = 0.50;
+        st.sight_dynamics.aperture_squeeze_01 = 0.85;
+        st.sight_dynamics.reticle_off_px = [2.5, -10.0];
+        st.sight_dynamics.hud_parallax_px = [3.5, -13.0];
+        st.sight_dynamics.horizon_roll_rad = 0.22;
+        st.sight_dynamics.horizon_pitch_rad = -0.10;
+        let (v_fire, ap_fire) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_fire, "tank_fcs_shot_flash");
+        assert!(
+            ap_fire[2] < ap_ready[2] - 4.0,
+            "aperture_squeeze_01 must contract optics aperture radius: ready={} fire={}",
+            ap_ready[2],
+            ap_fire[2]
+        );
+        let txt_fire = decode_rendered_text(&v_fire);
+        assert!(txt_fire.contains("ВЫСТРЕЛ"), "{txt_fire}");
+        assert!(txt_fire.contains("СТАБ"), "{txt_fire}");
+
+        // 3. Reloading state -> amber ЗАРЯЖ. lamp.
+        st.sight_dynamics.shot_flash_s = 0.0;
+        st.sight_dynamics.aperture_squeeze_01 = 0.0;
+        if let Some(rec) = st.seated_vehicle.as_mut() {
+            rec.reload_progress = 0.45;
+        }
+        let (v_reload, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_reload, "tank_fcs_reloading");
+        let txt_reload = decode_rendered_text(&v_reload);
+        assert!(txt_reload.contains("ЗАРЯЖ."), "{txt_reload}");
+
+        // 4. Horizon ticks visibly shift geometry when hull roll/pitch changes.
+        let mut st_flat = st.clone();
+        st_flat.sight_dynamics.horizon_roll_rad = 0.0;
+        st_flat.sight_dynamics.horizon_pitch_rad = 0.0;
+        let (v_flat, _) =
+            build_vehicle_hud_vertices(&st_flat, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_ne!(
+            bytemuck::cast_slice::<HudVertex, u8>(&v_reload),
+            bytemuck::cast_slice::<HudVertex, u8>(&v_flat),
+            "suspension horizon roll/pitch must visibly tilt/shift horizon ticks"
+        );
+
+        // 5. Seated cab/3P toasts render outside 1P optics and stay suppressed in 1P optics.
+        let mut inf = InfantryControlState::default();
+        inf.push_toast(
+            "[F] Сначала откройте дверь",
+            [0.98, 0.78, 0.30, 1.0],
+            ToastKind::Warning,
+            ToastIcon::Warning,
+        );
+        st.infantry_toasts = inf.toasts;
+        let (v_opt_toast, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert!(
+            !decode_rendered_text(&v_opt_toast).contains("СНАЧАЛА ОТКРОЙТЕ ДВЕРЬ"),
+            "seated toasts must stay hidden inside 1P tank optics"
+        );
+        st.first_person_optics = false;
+        st.camera_mode = VehicleCameraMode::FirstPersonCab;
+        let (v_cab_toast, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_cab_toast, "seated_cab_toast");
+        let txt_cab = decode_rendered_text(&v_cab_toast);
+        assert!(
+            txt_cab.contains("СНАЧАЛА ОТКРОЙТЕ ДВЕРЬ"),
+            "expected blocked cab door toast on seated HUD, got:\n{txt_cab}"
+        );
     }
 }

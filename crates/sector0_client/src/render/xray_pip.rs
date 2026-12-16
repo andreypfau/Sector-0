@@ -9,8 +9,8 @@ use glam::{Mat4, Quat, Vec3};
 use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_protocol::messages::{
-    BodyZone, DetailedZoneEntry, LifeStateKind, MedicalDetailedStateMsg, ModuleDamageDelta,
-    ModuleStatusEntry, XRayHitMsg,
+    BodyZone, DetailedZoneEntry, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
+    ModuleDamageDelta, ModuleStatusEntry, XRayHitMsg,
 };
 
 use crate::geo_mesh::{BakedGeoMesh, MAX_VEHICLE_BONES, evaluate_bone_matrices};
@@ -27,6 +27,8 @@ pub const HIT_PIP_H: u32 = 248;
 pub const MED_PIP_W: u32 = 128;
 pub const MED_PIP_H: u32 = 184;
 pub const XRAY_REPLAY_DURATION_S: f32 = 5.5;
+pub const HITCAM_APPROACH_LEN_M: f32 = 1.75;
+pub const HITCAM_APPROACH_DURATION_S: f32 = 0.32;
 
 const MAX_SOLID_VERTS: usize = 24_576;
 
@@ -55,6 +57,7 @@ struct ExtractedXRayPip {
     own_vehicle: Option<ClientVehicleRecord>,
     own_spec: Option<VehicleSpec>,
     xray_hit: Option<(XRayHitMsg, f32)>,
+    hit_in_dir_local: Option<[f32; 3]>,
     hit_spec: Option<VehicleSpec>,
     hit_target_modules: Vec<ModuleStatusEntry>,
     hit_target_crew_mask: Option<u8>,
@@ -139,6 +142,7 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
     let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() else {
         out.0.own_vehicle = None;
         out.0.xray_hit = None;
+        out.0.hit_in_dir_local = None;
         return;
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
@@ -165,9 +169,14 @@ fn extract_xray_pip(main: Res<MainWorld>, mut out: ResMut<ExtractedXRayPipRes>) 
             out.0.hit_target_modules.clear();
             out.0.hit_target_crew_mask = None;
         }
+        out.0.hit_in_dir_local = world_state
+            .latest_impact_in_dir_local
+            .get(&hit.target_vehicle_id)
+            .copied();
         out.0.xray_hit = Some((hit.clone(), ttl));
     } else {
         out.0.xray_hit = None;
+        out.0.hit_in_dir_local = None;
         out.0.hit_target_modules.clear();
         out.0.hit_target_crew_mask = None;
     }
@@ -1067,43 +1076,127 @@ fn emit_module_boxes(
     }
 }
 
+/// Resolves the incoming hull-local shell direction and exterior tail (`1.75 m` outside `entry`),
+/// enforcing the hard outside-in geometric invariant `tail.distance(hull_center) > entry.distance(hull_center)`
+/// across Penetration, NonPenetration, and Ricochet hits even when input vectors are missing or inverted.
+#[must_use]
+pub(crate) fn resolve_hitcam_incoming_ray(
+    hit: &XRayHitMsg,
+    cached_in_dir_local: Option<[f32; 3]>,
+    hull_center: Vec3,
+) -> (Vec3, Vec3) {
+    let entry = Vec3::from_array(hit.entry_point);
+    let entry = if entry.is_finite() {
+        entry
+    } else {
+        Vec3::new(0.0, 1.4, -2.0)
+    };
+    let center = if hull_center.is_finite() {
+        hull_center
+    } else {
+        Vec3::new(0.0, 1.4, 0.0)
+    };
+
+    let mut dir = cached_in_dir_local
+        .map(Vec3::from_array)
+        .filter(|v| v.is_finite() && v.length_squared() > 1e-6)
+        .map(Vec3::normalize)
+        .unwrap_or_else(|| {
+            let second = hit
+                .path_points
+                .get(1)
+                .copied()
+                .map(Vec3::from_array)
+                .filter(|v| v.is_finite() && v.distance_squared(entry) > 1e-4);
+            match (hit.impact_kind, second) {
+                (ImpactKind::Ricochet, Some(refl_end)) => {
+                    // On ricochet, path_points[1] is the reflected outgoing point outside the hull;
+                    // reconstruct a grazing inward approach rather than flying backwards out of armor.
+                    let inward = (center - entry).normalize_or(Vec3::Z);
+                    let out_dir = (refl_end - entry).normalize_or(-inward);
+                    (inward * 0.72 - out_dir * 0.28).normalize_or(inward)
+                }
+                (_, Some(next_pt)) => (next_pt - entry).normalize_or(Vec3::Z),
+                (_, None) => (center - entry).normalize_or(Vec3::Z),
+            }
+        });
+
+    let outward = entry - center;
+    if outward.length_squared() > 1e-4 {
+        let out_n = outward.normalize();
+        if dir.dot(out_n) > 0.65 {
+            dir = -dir;
+        }
+    }
+    let mut tail = entry - dir * HITCAM_APPROACH_LEN_M;
+    if tail.distance_squared(center) <= entry.distance_squared(center) {
+        dir = -dir;
+        tail = entry - dir * HITCAM_APPROACH_LEN_M;
+    }
+    (dir, tail)
+}
+
 /// Builds animated 3D ballistics geometry (incoming shell, entry starburst, penetration lance,
-/// spall cone rays, APHE burst) for the 4.0-second X-Ray hitcam replay.
+/// spall cone rays, APHE burst) for the X-Ray hitcam replay.
 pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<SolidVert>) {
+    emit_hitcam_ballistics_with_context(hit, elapsed_s, None, Vec3::new(0.0, 1.4, 0.0), verts);
+}
+
+fn emit_hitcam_ballistics_with_context(
+    hit: &XRayHitMsg,
+    elapsed_s: f32,
+    cached_in_dir_local: Option<[f32; 3]>,
+    hull_center: Vec3,
+    verts: &mut Vec<SolidVert>,
+) {
     let entry = Vec3::from_array(hit.entry_point);
     if !entry.is_finite() {
         return;
     }
-    let second = hit
-        .path_points
-        .get(1)
-        .copied()
-        .map(Vec3::from_array)
-        .filter(|v| v.is_finite() && v.distance_squared(entry) > 1e-4)
-        .unwrap_or(Vec3::new(0.0, 1.4, 0.0));
-    let in_dir = (second - entry).normalize_or(Vec3::NEG_Z);
+    let (in_dir, tail) = resolve_hitcam_incoming_ray(hit, cached_in_dir_local, hull_center);
 
-    // 1. Incoming shell trajectory line flying into entry_point and remaining cleanly readable.
-    let approach_t = (elapsed_s / 0.18).clamp(0.0, 1.0);
-    let tail = entry - in_dir * 2.45;
-    let head = entry - in_dir * (2.45 * (1.0 - approach_t));
-    let in_alpha = (0.94 - ((elapsed_s - 0.60) / 4.2).clamp(0.0, 0.26)).max(0.68);
+    // 1. Incoming shell trajectory strictly outside-in (`1.75 m` approach over `0.00..0.32 s`).
+    let approach_t = (elapsed_s / HITCAM_APPROACH_DURATION_S).clamp(0.0, 1.0);
+    let head = entry - in_dir * (HITCAM_APPROACH_LEN_M * (1.0 - approach_t));
+    let in_alpha = (0.94 - ((elapsed_s - 0.65) / 4.2).clamp(0.0, 0.26)).max(0.68);
     push_segment_beam(verts, tail, head, 0.028, [1.0, 0.82, 0.42, in_alpha * 0.70]);
     push_segment_beam(verts, tail, head, 0.014, [1.0, 0.98, 0.86, in_alpha]);
+    if approach_t < 1.0 {
+        let tip_len = (HITCAM_APPROACH_LEN_M * approach_t).min(0.24);
+        if tip_len >= 0.02 {
+            push_segment_beam(
+                verts,
+                head - in_dir * tip_len,
+                head,
+                0.034,
+                [1.0, 0.96, 0.78, 0.96],
+            );
+        }
+    }
 
-    // 2. Entry impact starburst flash (flares on impact, stays clearly readable across replay).
-    if elapsed_s >= 0.08 {
-        let flash_t = ((elapsed_s - 0.08) / 0.75).clamp(0.0, 1.0);
+    // 2. Entry impact starburst flash on armor strike (`>= 0.28 s`).
+    if elapsed_s >= 0.28 {
+        let flash_t = ((elapsed_s - 0.28) / 0.75).clamp(0.0, 1.0);
         let f_alpha = (0.98 - flash_t * 0.28).max(0.68);
         let r = 0.22 + (1.0 - flash_t) * 0.20;
-        push_starburst(verts, entry, r, [1.0, 0.76, 0.24, f_alpha * 0.82]);
+        let outer_col = match hit.impact_kind {
+            ImpactKind::Ricochet => [1.0, 0.88, 0.42, f_alpha * 0.84],
+            ImpactKind::NonPenetration => [1.0, 0.62, 0.22, f_alpha * 0.84],
+            _ => [1.0, 0.76, 0.24, f_alpha * 0.82],
+        };
+        push_starburst(verts, entry, r, outer_col);
         push_starburst(verts, entry, r * 0.54, [1.0, 0.98, 0.86, f_alpha]);
     }
 
-    // 3. Penetration path lance (0.14..5.5s).
-    if elapsed_s >= 0.14 && hit.path_points.len() >= 2 {
-        let path_prog = ((elapsed_s - 0.14) / 0.30).clamp(0.0, 1.0);
+    // 3. Post-impact penetration lance or ricochet bounce trajectory (`>= 0.32 s`).
+    if elapsed_s >= HITCAM_APPROACH_DURATION_S && hit.path_points.len() >= 2 {
+        let path_prog = ((elapsed_s - HITCAM_APPROACH_DURATION_S) / 0.32).clamp(0.0, 1.0);
         let segs = hit.path_points.len() - 1;
+        let (outer_col, inner_col) = if hit.impact_kind == ImpactKind::Ricochet {
+            ([1.0, 0.82, 0.36, 0.84], [1.0, 0.98, 0.86, 0.94])
+        } else {
+            ([1.0, 0.50, 0.12, 0.88], [1.0, 0.96, 0.78, 0.96])
+        };
         for i in 0..segs {
             let a = Vec3::from_array(hit.path_points[i]);
             let b = Vec3::from_array(hit.path_points[i + 1]);
@@ -1117,14 +1210,14 @@ pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<
             }
             let frac = ((path_prog - s0) / (s1 - s0).max(1e-4)).clamp(0.0, 1.0);
             let cur_b = a.lerp(b, frac);
-            push_segment_beam(verts, a, cur_b, 0.034, [1.0, 0.50, 0.12, 0.88]);
-            push_segment_beam(verts, a, cur_b, 0.016, [1.0, 0.96, 0.78, 0.96]);
+            push_segment_beam(verts, a, cur_b, 0.034, outer_col);
+            push_segment_beam(verts, a, cur_b, 0.016, inner_col);
         }
     }
 
-    // 4. Conical spall shrapnel rays (0.20..5.5s).
-    if elapsed_s >= 0.20 {
-        let spall_prog = ((elapsed_s - 0.20) / 0.35).clamp(0.0, 1.0);
+    // 4. Conical spall shrapnel rays (`>= 0.36 s`).
+    if elapsed_s >= 0.36 {
+        let spall_prog = ((elapsed_s - 0.36) / 0.35).clamp(0.0, 1.0);
         for ray in hit.spall_rays.iter().take(48) {
             let o = Vec3::from_array(ray.origin);
             let e = Vec3::from_array(ray.end);
@@ -1136,13 +1229,13 @@ pub fn emit_hitcam_ballistics(hit: &XRayHitMsg, elapsed_s: f32, verts: &mut Vec<
         }
     }
 
-    // 5. Optional APHE internal detonation burst.
+    // 5. Optional APHE internal detonation burst (`>= 0.52 s`).
     if let Some(bp) = hit.aphe_burst_point
-        && elapsed_s >= 0.36
+        && elapsed_s >= 0.52
     {
         let c = Vec3::from_array(bp);
         if c.is_finite() {
-            let bt = ((elapsed_s - 0.36) / 0.75).clamp(0.0, 1.0);
+            let bt = ((elapsed_s - 0.52) / 0.75).clamp(0.0, 1.0);
             let ba = (1.0 - bt * 0.65).clamp(0.15, 1.0);
             push_starburst(verts, c, 0.35 + bt * 0.45, [1.0, 0.35, 0.08, ba]);
         }
@@ -1185,7 +1278,7 @@ fn render_single_pip(
     is_hitcam: bool,
     health_map: &HashMap<&str, (f32, bool)>,
     crew_alive_mask: Option<u8>,
-    ballistic_hit: Option<(&XRayHitMsg, f32)>,
+    ballistic_hit: Option<(&XRayHitMsg, f32, Option<[f32; 3]>, Vec3)>,
     details: &mut super::gpu_timers::Details,
 ) {
     let gpu_asset = geo_reg.and_then(|r| r.assets.get(&spec.id).and_then(|o| o.as_ref()));
@@ -1244,8 +1337,14 @@ fn render_single_pip(
         &mut prominent_verts,
         &mut outline_verts,
     );
-    if let Some((hit, elapsed_s)) = ballistic_hit {
-        emit_hitcam_ballistics(hit, elapsed_s, &mut additive_verts);
+    if let Some((hit, elapsed_s, cached_in_dir, hull_center)) = ballistic_hit {
+        emit_hitcam_ballistics_with_context(
+            hit,
+            elapsed_s,
+            cached_in_dir,
+            hull_center,
+            &mut additive_verts,
+        );
     }
 
     let ghost_n = ghost_verts.len() as u32;
@@ -1518,26 +1617,46 @@ pub(crate) fn run_xray_pip_pass(
         pip.own_active = true;
     }
 
-    // 2. Render 3D X-Ray Hitcam (`368x188`, dark smoked glass, struck-side camera + animated ballistics).
+    // 2. Render 3D X-Ray Hitcam (`480x248`, dark smoked glass, side-quarter ~53 deg camera + outside-in ballistics).
     if let (Some((hit, ttl)), Some(spec)) = (&extracted.0.xray_hit, &extracted.0.hit_spec) {
         let elapsed_s = (XRAY_REPLAY_DURATION_S - *ttl).clamp(0.0, XRAY_REPLAY_DURATION_S);
         let (center, radius) = vehicle_bounds_radius(spec);
-        let entry = Vec3::from_array(hit.entry_point);
-        // Frame camera from the struck side with slight diagonal offset & gentle cinematic sweep.
-        let side_az = if entry.x.abs() + entry.z.abs() > 0.15 {
-            entry.x.atan2(entry.z) + 0.48
+        let entry_raw = Vec3::from_array(hit.entry_point);
+        let entry = if entry_raw.is_finite() {
+            entry_raw
+        } else {
+            center
+        };
+        let (in_dir, tail) =
+            resolve_hitcam_incoming_ray(hit, extracted.0.hit_in_dir_local, center);
+        let from_dir = -in_dir;
+        let ray_horiz = Vec3::new(from_dir.x, 0.0, from_dir.z);
+        let base_az = if ray_horiz.length_squared() > 0.04 {
+            ray_horiz.x.atan2(ray_horiz.z)
+        } else if entry.x.abs() + entry.z.abs() > 0.15 {
+            entry.x.atan2(entry.z)
         } else {
             0.65
-        } + (elapsed_s / XRAY_REPLAY_DURATION_S - 0.5) * 0.24;
-        let pitch = 17.0_f32.to_radians();
-        let dist = radius * 1.72;
-        let eye = center
+        };
+        // Side-quarter ~53 deg off the incoming impact ray so the full outside-in streak & armor strike stay crisp.
+        let side_sign = if entry.x * from_dir.z - entry.z * from_dir.x >= 0.0 {
+            1.0_f32
+        } else {
+            -1.0_f32
+        };
+        let side_az = base_az
+            + side_sign * 53.0_f32.to_radians()
+            + (elapsed_s / XRAY_REPLAY_DURATION_S - 0.5) * 0.16;
+        let pitch = 18.0_f32.to_radians();
+        let dist = radius * 1.82;
+        let target = center.lerp(entry.lerp(tail, 0.18), 0.22);
+        let eye = target
             + Vec3::new(
                 side_az.sin() * pitch.cos() * dist,
                 pitch.sin() * dist,
                 side_az.cos() * pitch.cos() * dist,
             );
-        let view = Mat4::look_at_rh(eye, center, Vec3::Y);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
         let proj = Mat4::perspective_rh(
             35.0_f32.to_radians(),
             HIT_PIP_W as f32 / HIT_PIP_H as f32,
@@ -1600,7 +1719,7 @@ pub(crate) fn run_xray_pip_pass(
             true,
             &health_map,
             extracted.0.hit_target_crew_mask,
-            Some((hit, elapsed_s)),
+            Some((hit, elapsed_s, extracted.0.hit_in_dir_local, center)),
             &mut details,
         );
         pip.hit_active = true;
@@ -1726,7 +1845,7 @@ pub(crate) fn run_xray_pip_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sector0_protocol::messages::{ImpactKind, SpallRay};
+    use sector0_protocol::messages::SpallRay;
 
     #[test]
     fn hitcam_ballistics_builds_finite_geometry_across_replay_timeline() {
@@ -1766,6 +1885,103 @@ mod tests {
             emit_hitcam_ballistics(&hit, t, &mut verts);
             assert!(!verts.is_empty());
             assert!(verts.iter().all(|v| v.pos.iter().all(|x| x.is_finite())));
+        }
+    }
+
+    #[test]
+    fn hitcam_incoming_ray_enforces_outside_in_invariant_across_all_impact_kinds() {
+        let center = Vec3::new(0.0, 1.35, 0.0);
+        let mk_hit = |kind: ImpactKind, entry: [f32; 3], path: Vec<[f32; 3]>| XRayHitMsg {
+            target_vehicle_id: 7,
+            target_spec_id: "m1a2_sepv3_abrams".to_owned(),
+            shell_id: "m829a4".to_owned(),
+            impact_kind: kind,
+            target_turret_yaw_rad: 0.0,
+            target_turret_pitch_rad: 0.0,
+            entry_point: entry,
+            path_points: path,
+            spall_rays: Vec::new(),
+            module_deltas: Vec::new(),
+            effective_armor_mm: 520.0,
+            penetration_mm: 680.0,
+            target_knocked_out: false,
+            aphe_burst_point: None,
+            overpressure_kill: false,
+        };
+
+        let cases: Vec<(XRayHitMsg, Option<[f32; 3]>)> = vec![
+            // Penetration: normal cached dir, inverted cached dir, and path-only fallback.
+            (
+                mk_hit(ImpactKind::Penetration, [0.0, 1.4, -2.5], vec![[0.0, 1.4, -2.5], [0.0, 1.3, 0.4]]),
+                Some([0.0, 0.0, 1.0]),
+            ),
+            (
+                mk_hit(ImpactKind::Penetration, [0.0, 1.4, -2.5], vec![[0.0, 1.4, -2.5], [0.0, 1.3, 0.4]]),
+                Some([0.0, 0.0, -1.0]), // inverted!
+            ),
+            (
+                mk_hit(ImpactKind::Penetration, [1.6, 1.3, 0.2], vec![[1.6, 1.3, 0.2], [2.4, 1.3, 0.2]]), // bad outward path!
+                None,
+            ),
+            // NonPenetration: single-point path, normal cached dir, inverted close-roof dir, and NaN dir.
+            (
+                mk_hit(ImpactKind::NonPenetration, [-1.5, 1.2, -1.2], vec![[-1.5, 1.2, -1.2]]),
+                None,
+            ),
+            (
+                mk_hit(ImpactKind::NonPenetration, [0.0, 1.85, 0.0], vec![[0.0, 1.85, 0.0]]),
+                Some([0.0, 1.0, 0.0]), // inverted upward out of roof!
+            ),
+            (
+                mk_hit(ImpactKind::NonPenetration, [0.0, 1.4, 2.8], vec![[0.0, 1.4, 2.8]]),
+                Some([f32::NAN, 0.0, 1.0]), // corrupt cached dir!
+            ),
+            // Ricochet: reflected outgoing path_points[1], valid cached dir, and inverted cached dir.
+            (
+                mk_hit(
+                    ImpactKind::Ricochet,
+                    [0.2, 1.45, -2.4],
+                    vec![[0.2, 1.45, -2.4], [0.7, 2.35, -3.7]],
+                ),
+                None,
+            ),
+            (
+                mk_hit(
+                    ImpactKind::Ricochet,
+                    [0.2, 1.45, -2.4],
+                    vec![[0.2, 1.45, -2.4], [0.7, 2.35, -3.7]],
+                ),
+                Some([-0.2, -0.1, 0.97]),
+            ),
+            (
+                mk_hit(
+                    ImpactKind::Ricochet,
+                    [0.2, 1.45, -2.4],
+                    vec![[0.2, 1.45, -2.4], [0.7, 2.35, -3.7]],
+                ),
+                Some([0.2, 0.4, -0.9]), // inverted outward!
+            ),
+        ];
+
+        for (i, (hit, cached_dir)) in cases.iter().enumerate() {
+            let entry = Vec3::from_array(hit.entry_point);
+            let (dir, tail) = resolve_hitcam_incoming_ray(hit, *cached_dir, center);
+            assert!(dir.is_finite() && (dir.length() - 1.0).abs() < 1e-3, "case {i}: unit dir");
+            assert!(tail.is_finite(), "case {i}: finite tail");
+            assert!(
+                ((entry - tail).length() - HITCAM_APPROACH_LEN_M).abs() < 1e-3,
+                "case {i}: expected 1.75m approach length, got {}",
+                (entry - tail).length()
+            );
+            assert!(
+                tail.distance(center) > entry.distance(center),
+                "case {i} ({:?}): tail {:?} (dist={}) must lie strictly outside entry {:?} (dist={})",
+                hit.impact_kind,
+                tail,
+                tail.distance(center),
+                entry,
+                entry.distance(center)
+            );
         }
     }
 

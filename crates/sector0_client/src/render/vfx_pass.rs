@@ -25,7 +25,7 @@ use mcrs_minecraft_render::{
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
 use sector0_data::ModuleKind;
-use sector0_data::vehicle::EngineKind;
+use sector0_data::vehicle::{EngineKind, WeaponRole};
 use sector0_protocol::ServerMessage;
 use sector0_protocol::messages::{
     BLAST_SOURCE_BACKBLAST, BLAST_SOURCE_EXPLOSION, BLAST_SOURCE_GRENADE_BLAST,
@@ -36,7 +36,7 @@ use sector0_protocol::messages::{
 use sector0_weapons::VoxelMaterialClass;
 
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
-use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState};
+use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState, WorldHeatPlume};
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
 use crate::render::depth_copy::Sector0DepthCopy;
@@ -60,6 +60,8 @@ const MAX_LOCAL_1P_MUZZLE_ENTRIES: usize = 32;
 const BLOODY_TRACK_STAMP_STEP_M: f32 = 0.42;
 const BLOODY_TRACK_SOAK_RADIUS_M: f64 = 8.0;
 const BLOODY_TRACK_CENTERLINE_HALF_M: f32 = 0.7;
+const NORMAL_TRACK_STAMP_STEP_M: f32 = 0.50;
+const BLOODY_TRACK_PROTECT_RADIUS_M: f64 = 0.45;
 
 const PRESERVE_DST_ALPHA: wgpu::BlendComponent = wgpu::BlendComponent {
     src_factor: wgpu::BlendFactor::Zero,
@@ -199,6 +201,9 @@ pub struct VehicleVfxTrack {
     pub right_blood_max_m: f32,
     pub last_left_stamp: Option<[f64; 3]>,
     pub last_right_stamp: Option<[f64; 3]>,
+    pub left_last_dist: Option<f32>,
+    pub right_last_dist: Option<f32>,
+    pub cannon_heat_s: f32,
 }
 
 impl VehicleVfxTrack {
@@ -350,6 +355,318 @@ impl VehicleVfxTrack {
             None
         };
     }
+
+    /// Stamps client-side `DecalKind::TrackMark` every `0.50 m` of track travel on soft terrain,
+    /// skipping hard surfaces / water / air and never clobbering active `BloodyTrackMark` decals within `0.45 m`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_normal_track_marks(
+        &mut self,
+        left_world: [f64; 3],
+        right_world: [f64; 3],
+        left_dist_m: f32,
+        right_dist_m: f32,
+        yaw_rad: f32,
+        track_half_width_m: f32,
+        left_soft: Option<(IVec3, f64, [f32; 3], f32)>,
+        right_soft: Option<(IVec3, f64, [f32; 3], f32)>,
+        decals: &mut Sector0DecalStore,
+    ) {
+        if !yaw_rad.is_finite() {
+            return;
+        }
+        Self::step_normal_track_side(
+            &mut self.left_last_dist,
+            self.left_blood_m,
+            left_world,
+            left_dist_m,
+            yaw_rad,
+            track_half_width_m,
+            left_soft,
+            decals,
+        );
+        Self::step_normal_track_side(
+            &mut self.right_last_dist,
+            self.right_blood_m,
+            right_world,
+            right_dist_m,
+            yaw_rad,
+            track_half_width_m,
+            right_soft,
+            decals,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_normal_track_side(
+        last_dist: &mut Option<f32>,
+        blood_m: f32,
+        track_pos: [f64; 3],
+        dist_m: f32,
+        yaw_rad: f32,
+        track_half_width_m: f32,
+        soft_ground: Option<(IVec3, f64, [f32; 3], f32)>,
+        decals: &mut Sector0DecalStore,
+    ) {
+        if !dist_m.is_finite() || !track_pos.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let Some(prev) = *last_dist else {
+            *last_dist = Some(dist_m);
+            return;
+        };
+        let delta = (dist_m - prev).abs();
+        if !delta.is_finite() || delta > 6.0 {
+            *last_dist = Some(dist_m);
+            return;
+        }
+        if delta < NORMAL_TRACK_STAMP_STEP_M {
+            return;
+        }
+        *last_dist = Some(dist_m);
+        if blood_m > 0.0 {
+            return;
+        }
+        let Some((support, surface_y, color, alpha)) = soft_ground else {
+            return;
+        };
+        let stamp_pos = [track_pos[0], surface_y, track_pos[2]];
+        if decals.has_bloody_track_near(stamp_pos, BLOODY_TRACK_PROTECT_RADIUS_M) {
+            return;
+        }
+        decals.push_track_mark(DecalEntry {
+            pos_world: stamp_pos,
+            yaw_rad,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [track_half_width_m.clamp(0.18, 0.42), 0.22, 0.32],
+            kind: DecalKind::TrackMark,
+            color,
+            alpha,
+            seed: 0.0,
+            support_block: Some(support),
+            support_state: None,
+        });
+    }
+}
+
+/// Returns true only for soft deformable terrain blocks that receive tank chevron track marks
+/// (dirt, grass, mud, sand, snow, gravel, clay, podzol, mycelium, soul_sand, farmland).
+#[must_use]
+pub(crate) fn is_soft_track_terrain_block(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains("stone")
+        || name.contains("concrete")
+        || name.contains("cobble")
+        || name.contains("brick")
+        || name.contains("iron")
+        || name.contains("wood")
+        || name.contains("planks")
+        || name.contains("log")
+        || name.contains("water")
+        || name.contains("air")
+        || name.contains("terracotta")
+        || name.contains("asphalt")
+        || name.contains("metal")
+        || name.contains("copper")
+        || name.contains("gold")
+        || name.contains("obsidian")
+        || name.contains("glass")
+        || name.contains("ice")
+    {
+        return false;
+    }
+    name.contains("dirt")
+        || name.contains("grass")
+        || name.contains("mud")
+        || name.contains("sand")
+        || name.contains("snow")
+        || name.contains("gravel")
+        || name.contains("clay")
+        || name.contains("podzol")
+        || name.contains("mycelium")
+        || name.contains("soul_sand")
+        || name.contains("soul_soil")
+        || name.contains("farmland")
+}
+
+/// Probes the voxel column beneath `pos` for a soft terrain block eligible for normal `TrackMark` stamps.
+fn probe_soft_track_ground(
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    pos: [f64; 3],
+    wetness: f32,
+) -> Option<(IVec3, f64, [f32; 3], f32)> {
+    let (columns, blocks) = columns.zip(blocks)?;
+    if !pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let bx = pos[0].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    let start_y = (pos[1] + 0.25).floor() as i32;
+    for dy in 0..=2 {
+        let by = start_y - dy;
+        let Ok(id) = columns.block(BlockPos::new(bx, by, bz)) else {
+            continue;
+        };
+        let state = blocks.state(id);
+        if state.fluid.is_some_and(|f| f.fluid == Fluid::Water.id()) {
+            return None;
+        }
+        let (is_snowy, snow_h) = rain::is_snowy_block(blocks, id);
+        if state.flags.contains(BlockStateFlags::IS_AIR) {
+            continue;
+        }
+        if !is_snowy && !state.flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
+            continue;
+        }
+        let name = blocks.owner(id).map_or("", |o| o.identifier.path());
+        if !is_snowy && !is_soft_track_terrain_block(name) {
+            return None;
+        }
+        let surface_y = if is_snowy && snow_h > 0.0 && snow_h < 0.995 {
+            f64::from(by) + f64::from(snow_h) + 0.02
+        } else {
+            f64::from(by + 1) + 0.02
+        };
+        let (color, alpha) = if is_snowy {
+            ([0.24, 0.30, 0.42], 0.62)
+        } else if name.contains("sand") {
+            ([0.26, 0.21, 0.13], 0.56)
+        } else if name.contains("gravel") || name.contains("clay") {
+            ([0.16, 0.15, 0.14], 0.58)
+        } else if name.contains("mud") || wetness > 0.28 {
+            ([0.045, 0.036, 0.026], 0.72)
+        } else {
+            ([0.065, 0.050, 0.034], 0.64)
+        };
+        return Some((IVec3::new(bx, by, bz), surface_y, color, alpha));
+    }
+    None
+}
+
+#[must_use]
+pub(crate) fn kinetic_bullet_hole_half_extents(
+    caliber_mm: f32,
+    u_size: f32,
+    u_ax: f32,
+    u_az: f32,
+) -> [f32; 3] {
+    let cal = if caliber_mm.is_finite() && caliber_mm > 0.0 {
+        caliber_mm
+    } else {
+        7.62
+    };
+    let s = u_size.clamp(0.0, 1.0);
+    let base = if cal <= 9.0 {
+        0.075 + s * 0.040
+    } else if cal <= 15.0 {
+        0.095 + s * 0.050
+    } else if cal <= 35.0 {
+        0.150 + s * 0.070
+    } else {
+        0.220 + s * 0.080
+    };
+    let rx = (base * (0.88 + u_ax.clamp(0.0, 1.0) * 0.24)).clamp(0.075, 0.30);
+    let rz = (base * (0.88 + u_az.clamp(0.0, 1.0) * 0.24)).clamp(0.075, 0.30);
+    let ry = (base * 0.85).clamp(0.075, 0.24);
+    [rx, ry, rz]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_kinetic_terrain_bullet_hole(
+    pool: &mut Sector0VfxPool,
+    decals: &mut Sector0DecalStore,
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    pos: [f64; 3],
+    normal_raw: [f32; 3],
+    caliber_mm: f32,
+    surface: gunfire::ImpactSurface,
+) {
+    if !pos.iter().all(|v| v.is_finite()) || surface == gunfire::ImpactSurface::Water {
+        return;
+    }
+    let n = if normal_raw.iter().all(|v| v.is_finite()) {
+        Vec3::from_array(normal_raw).normalize_or(Vec3::Y)
+    } else {
+        Vec3::Y
+    };
+    let support_block = if let (Some(cols), Some(blks)) = (columns, blocks) {
+        let probes = [
+            [
+                pos[0] - f64::from(n.x * 0.18),
+                pos[1] - f64::from(n.y * 0.18),
+                pos[2] - f64::from(n.z * 0.18),
+            ],
+            [
+                pos[0] - f64::from(n.x * 0.36),
+                pos[1] - f64::from(n.y * 0.36),
+                pos[2] - f64::from(n.z * 0.36),
+            ],
+            pos,
+        ];
+        let mut found = None;
+        for p in probes {
+            let bp = BlockPos::new(p[0].floor() as i32, p[1].floor() as i32, p[2].floor() as i32);
+            let Ok(id) = cols.block(bp) else {
+                continue;
+            };
+            let state = blks.state(id);
+            if state.flags.contains(BlockStateFlags::IS_AIR) || state.fluid.is_some() {
+                continue;
+            }
+            let name = blks.owner(id).map_or("", |o| o.identifier.path());
+            if name.contains("glass") {
+                return;
+            }
+            if state.flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                || !blks.shape(state.collision_shape).is_empty()
+                || rain::is_snowy_block(blks, id).0
+            {
+                found = Some(IVec3::new(bp.x, bp.y, bp.z));
+                break;
+            }
+        }
+        let Some(sup) = found else {
+            return;
+        };
+        Some(sup)
+    } else {
+        Some(IVec3::new(
+            (pos[0] - f64::from(n.x * 0.18)).floor() as i32,
+            (pos[1] - f64::from(n.y * 0.18)).floor() as i32,
+            (pos[2] - f64::from(n.z * 0.18)).floor() as i32,
+        ))
+    };
+
+    let half_extents = kinetic_bullet_hole_half_extents(
+        caliber_mm,
+        pool.next_rand(),
+        pool.next_rand(),
+        pool.next_rand(),
+    );
+    let color = match surface {
+        gunfire::ImpactSurface::DirtDry | gunfire::ImpactSurface::WetMud => [0.045, 0.032, 0.020],
+        gunfire::ImpactSurface::StoneConcrete => [0.055, 0.054, 0.052],
+        gunfire::ImpactSurface::Wood => [0.075, 0.048, 0.025],
+        gunfire::ImpactSurface::Metal => [0.050, 0.052, 0.058],
+        gunfire::ImpactSurface::Snow => [0.24, 0.28, 0.34],
+        gunfire::ImpactSurface::Foliage => [0.038, 0.045, 0.026],
+        gunfire::ImpactSurface::Water => return,
+    };
+    let yaw_rad = pool.next_rand() * std::f32::consts::TAU;
+    let seed = pool.next_rand();
+    decals.push(DecalEntry {
+        pos_world: pos,
+        yaw_rad,
+        normal: n.to_array(),
+        half_extents,
+        kind: DecalKind::BulletHole,
+        color,
+        alpha: 0.88,
+        seed,
+        support_block,
+        support_state: None,
+    });
 }
 
 /// Probes the voxel column beneath `pos` to return `(dry_support_block, is_water)`.
@@ -2691,7 +3008,6 @@ pub(crate) struct VfxGpuPipeline {
 struct StepVfxWorld<'w> {
     columns: Option<Res<'w, ColumnStore>>,
     blocks: Option<Res<'w, Blocks>>,
-    atm: Option<Res<'w, Sector0AtmosphereState>>,
     world_state: Option<Res<'w, Sector0ClientWorldState>>,
     catalog: Option<Res<'w, VehicleSpecCatalog>>,
     render_cfg: Option<Res<'w, Sector0RenderConfig>>,
@@ -2701,6 +3017,7 @@ struct StepVfxWorld<'w> {
 
 #[derive(SystemParam)]
 struct StepVfxOutputs<'w> {
+    atm: Option<ResMut<'w, Sector0AtmosphereState>>,
     lights: Option<ResMut<'w, Sector0DynamicLights>>,
     decals: Option<ResMut<'w, Sector0DecalStore>>,
     blood_soak: Option<ResMut<'w, super::geo_gbuffer::VehicleBloodSoakQueue>>,
@@ -2751,7 +3068,7 @@ fn consume_server_vfx_events(
     sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
-    atm: Option<Res<Sector0AtmosphereState>>,
+    mut atm: Option<ResMut<Sector0AtmosphereState>>,
     joined: Query<&JoinedGame>,
     camera: Option<Res<CameraMode>>,
     cam_origin: Option<Res<CameraOrigin>>,
@@ -2834,6 +3151,28 @@ fn consume_server_vfx_events(
                         ground,
                         Some(&mut lights),
                     );
+                    if p.caliber_mm >= 35.0 {
+                        if p.owner_vehicle_id != 0 {
+                            pool.vehicle_tracks
+                                .entry(p.owner_vehicle_id)
+                                .or_default()
+                                .cannon_heat_s = 4.5;
+                        }
+                        if let Some(atm) = atm.as_deref_mut()
+                            && p.origin.iter().all(|v| v.is_finite())
+                        {
+                            atm.push_heat_plume(WorldHeatPlume {
+                                pos_world: p.origin,
+                                radius_m: 0.90,
+                                height_m: 1.75,
+                                strength: (0.58 + (p.caliber_mm / 155.0).clamp(0.0, 0.37))
+                                    .clamp(0.55, 0.95),
+                                rise_speed: 2.8,
+                                age_s: 0.0,
+                                lifetime_s: 3.0,
+                            });
+                        }
+                    }
                 }
             }
             ServerMessage::BackblastEvent(bb) => {
@@ -2869,6 +3208,21 @@ fn consume_server_vfx_events(
                         ground,
                         Some(&mut lights),
                     );
+                    if let Some(atm) = atm.as_deref_mut() {
+                        atm.push_heat_plume(WorldHeatPlume {
+                            pos_world: [
+                                bb.origin[0] + f64::from(dir.x * 2.2),
+                                bb.origin[1] + f64::from(dir.y * 2.2),
+                                bb.origin[2] + f64::from(dir.z * 2.2),
+                            ],
+                            radius_m: (bb.length_m * 0.22).clamp(1.6, 3.6),
+                            height_m: 4.2,
+                            strength: (0.95 * bb.intensity.clamp(0.6, 1.5)).clamp(0.85, 1.35),
+                            rise_speed: 4.2,
+                            age_s: 0.0,
+                            lifetime_s: 3.4,
+                        });
+                    }
                     pool.record_backblast_vfx(bb.origin);
                 }
             }
@@ -2936,8 +3290,10 @@ fn consume_server_vfx_events(
                     .rocket_projectile_ids
                     .remove(&imp.projectile_id)
                     .is_some();
-                if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration) {
-                    // Ricochet / non-penetration: bright pixel spark fan + short flash, no scorch crater.
+                if matches!(imp.kind, ImpactKind::Ricochet | ImpactKind::NonPenetration)
+                    && (imp.hit_vehicle_id.is_some() || imp.kind == ImpactKind::Ricochet)
+                {
+                    // Metallic armor spark fan + short flash strictly on vehicle hits or ricochets.
                     let spark_cnt = if imp.caliber_mm >= 40.0 { 14 } else { 6 };
                     for _ in 0..spark_cnt {
                         let part = Particle {
@@ -2994,6 +3350,18 @@ fn consume_server_vfx_events(
                         Some(&mut decals),
                         Some(imp.tnt_eq_kg),
                     );
+                    if let Some(atm) = atm.as_deref_mut() {
+                        let y_scale = imp.tnt_eq_kg.cbrt();
+                        atm.push_heat_plume(WorldHeatPlume {
+                            pos_world: imp.pos,
+                            radius_m: (1.35 + y_scale * 0.85).clamp(1.35, 5.5),
+                            height_m: (3.2 + y_scale * 1.1).clamp(3.2, 7.5),
+                            strength: (0.85 + y_scale * 0.14).clamp(0.85, 1.30),
+                            rise_speed: 3.4,
+                            age_s: 0.0,
+                            lifetime_s: (2.5 + y_scale * 0.85).clamp(2.5, 5.0),
+                        });
+                    }
                     if imp.hit_vehicle_id.is_some() {
                         gunfire::spawn_armor_spark_shower(
                             &mut pool,
@@ -3022,6 +3390,18 @@ fn consume_server_vfx_events(
                         surface,
                         Some(&mut lights),
                     );
+                    if imp.hit_vehicle_id.is_none() {
+                        push_kinetic_terrain_bullet_hole(
+                            &mut pool,
+                            &mut decals,
+                            columns.as_deref(),
+                            blocks.as_deref(),
+                            imp.pos,
+                            imp.normal,
+                            imp.caliber_mm,
+                            surface,
+                        );
+                    }
                     if imp.hit_vehicle_id.is_some() && imp.caliber_mm >= 40.0 {
                         gunfire::spawn_armor_spark_shower(
                             &mut pool,
@@ -3059,6 +3439,17 @@ fn consume_server_vfx_events(
                         ground,
                         Some(&mut lights),
                     );
+                    if let Some(atm) = atm.as_deref_mut() {
+                        atm.push_heat_plume(WorldHeatPlume {
+                            pos_world: probe_pos,
+                            radius_m: 1.9,
+                            height_m: 3.6,
+                            strength: 1.05,
+                            rise_speed: 3.8,
+                            age_s: 0.0,
+                            lifetime_s: 3.0,
+                        });
+                    }
                     pool.record_backblast_vfx(blast.origin);
                 } else if blast.source_kind == BLAST_SOURCE_BACKBLAST
                     && blast.origin.iter().all(|v| v.is_finite())
@@ -3089,6 +3480,17 @@ fn consume_server_vfx_events(
                         ground,
                         Some(&mut lights),
                     );
+                    if let Some(atm) = atm.as_deref_mut() {
+                        atm.push_heat_plume(WorldHeatPlume {
+                            pos_world: probe_pos,
+                            radius_m: 2.6,
+                            height_m: 4.2,
+                            strength: 1.05,
+                            rise_speed: 4.2,
+                            age_s: 0.0,
+                            lifetime_s: 3.4,
+                        });
+                    }
                     pool.record_backblast_vfx(blast.origin);
                 } else if matches!(
                     blast.source_kind,
@@ -3115,6 +3517,18 @@ fn consume_server_vfx_events(
                         cam_world_pos,
                         wind_xz,
                     );
+                    if let Some(atm) = atm.as_deref_mut() {
+                        let y_scale = blast.tnt_eq_kg.cbrt();
+                        atm.push_heat_plume(WorldHeatPlume {
+                            pos_world: blast.origin,
+                            radius_m: (1.35 + y_scale * 0.85).clamp(1.35, 5.5),
+                            height_m: (3.2 + y_scale * 1.1).clamp(3.2, 7.5),
+                            strength: (0.85 + y_scale * 0.14).clamp(0.85, 1.30),
+                            rise_speed: 3.4,
+                            age_s: 0.0,
+                            lifetime_s: (2.5 + y_scale * 0.85).clamp(2.5, 5.0),
+                        });
+                    }
                     pool.record_voxel_blast(blast.origin);
                 }
             }
@@ -3132,6 +3546,17 @@ fn consume_server_vfx_events(
                             Some(&mut lights),
                             Some(&mut decals),
                         );
+                        if let Some(atm) = atm.as_deref_mut() {
+                            atm.push_heat_plume(WorldHeatPlume {
+                                pos_world: cue.pos,
+                                radius_m: 2.0,
+                                height_m: 5.0,
+                                strength: 1.2,
+                                rise_speed: 4.0,
+                                age_s: 0.0,
+                                lifetime_s: 4.2,
+                            });
+                        }
                         pool.record_voxel_blast(cue.pos);
                     }
                     VehicleCueKind::EraDetonate => {
@@ -3146,6 +3571,17 @@ fn consume_server_vfx_events(
                             Some(&mut lights),
                             None,
                         );
+                        if let Some(atm) = atm.as_deref_mut() {
+                            atm.push_heat_plume(WorldHeatPlume {
+                                pos_world: cue.pos,
+                                radius_m: 1.3,
+                                height_m: 3.0,
+                                strength: 0.95,
+                                rise_speed: 3.4,
+                                age_s: 0.0,
+                                lifetime_s: 2.5,
+                            });
+                        }
                         pool.record_voxel_blast(cue.pos);
                     }
                     _ => {}
@@ -3193,7 +3629,7 @@ fn consume_server_vfx_events(
                         sector0_protocol::DecalKind::ShrapnelChips => (
                             crate::render::decal_pass::DecalKind::BulletHole,
                             [0.06, 0.06, 0.06],
-                            [0.34 + u0 * 0.16, 0.40, 0.34 + u1 * 0.16],
+                            [0.14 + u0 * 0.10, 0.22, 0.14 + u1 * 0.10],
                             0.74 + u2 * 0.16,
                         ),
                         sector0_protocol::DecalKind::TrackRut => (
@@ -3229,6 +3665,11 @@ fn consume_server_vfx_events(
                     } else {
                         u2 * std::f32::consts::TAU
                     };
+                    let seed = if matches!(d.kind, sector0_protocol::DecalKind::ShrapnelChips) {
+                        f32::from(((h >> 16) ^ h) as u16) / 65536.0
+                    } else {
+                        (d.pos[0].wrapping_mul(31) ^ d.pos[2]) as f32 * 0.13
+                    };
                     decals.push(DecalEntry {
                         pos_world: pos,
                         yaw_rad,
@@ -3237,7 +3678,7 @@ fn consume_server_vfx_events(
                         kind,
                         color,
                         alpha,
-                        seed: (d.pos[0].wrapping_mul(31) ^ d.pos[2]) as f32 * 0.13,
+                        seed,
                         support_block: support,
                         support_state: None,
                     });
@@ -3261,7 +3702,6 @@ fn step_vfx_pool(
     let StepVfxWorld {
         columns,
         blocks,
-        atm,
         world_state,
         catalog,
         render_cfg,
@@ -3269,6 +3709,7 @@ fn step_vfx_pool(
         live_muzzle,
     } = world;
     let StepVfxOutputs {
+        mut atm,
         mut lights,
         mut decals,
         mut blood_soak,
@@ -3329,6 +3770,7 @@ fn step_vfx_pool(
     });
     for tr in pool.vehicle_tracks.values_mut() {
         tr.mg_heat_01 = (tr.mg_heat_01 - dt * 0.20).max(0.0);
+        tr.cannon_heat_s = (tr.cannon_heat_s - dt).max(0.0);
     }
     if let Some(ws) = world_state.as_deref() {
         let mut accum = pool.projectile_trail_accum_s;
@@ -3421,6 +3863,7 @@ fn step_vfx_pool(
         let mut track_jobs: Vec<([f64; 3], Vec3, f32, bool)> = Vec::new();
         let mut landing_jobs: Vec<([f64; 3], f32)> = Vec::new();
         let mut light_jobs: Vec<[f64; 3]> = Vec::new();
+        let mut heat_plume_jobs: Vec<WorldHeatPlume> = Vec::new();
 
         for (&vid, v) in &ws.vehicles {
             let spec = catalog.as_deref().and_then(|c| c.get(&v.spec_id));
@@ -3450,23 +3893,192 @@ fn step_vfx_pool(
             tr.prev_rpm = v.engine_rpm;
             tr.prev_vy = v.vel[1];
 
-            // Stamp double bloody track trail (8-12 m) after crushing an infantry body.
-            if (tr.left_blood_m > 0.0 || tr.right_blood_m > 0.0)
-                && let Some(decals_store) = decals.as_deref_mut()
-            {
+            // Stamp double bloody track trail (8-12 m) after crushing an infantry body,
+            // and stamp normal chevron `DecalKind::TrackMark` every 0.50 m on soft terrain.
+            if let Some(decals_store) = decals.as_deref_mut() {
                 let (left_pos, right_pos) = vehicle_track_contact_points(pos, q, spec);
-                let left_ground =
-                    probe_dry_ground_block(columns.as_deref(), blocks.as_deref(), left_pos);
-                let right_ground =
-                    probe_dry_ground_block(columns.as_deref(), blocks.as_deref(), right_pos);
-                tr.step_bloody_track_marks(
+                let yaw_rad = v.smooth_yaw_rad();
+                if tr.left_blood_m > 0.0 || tr.right_blood_m > 0.0 {
+                    let left_ground =
+                        probe_dry_ground_block(columns.as_deref(), blocks.as_deref(), left_pos);
+                    let right_ground =
+                        probe_dry_ground_block(columns.as_deref(), blocks.as_deref(), right_pos);
+                    tr.step_bloody_track_marks(
+                        left_pos,
+                        right_pos,
+                        yaw_rad,
+                        left_ground,
+                        right_ground,
+                        decals_store,
+                    );
+                }
+                let u_per_m = spec
+                    .map(|s| s.units_per_meter)
+                    .filter(|u| u.is_finite() && *u > 0.0)
+                    .unwrap_or(16.0);
+                let left_dist_m = v.smooth_left_track_distance() / u_per_m;
+                let right_dist_m = v.smooth_right_track_distance() / u_per_m;
+                let left_due = tr.left_last_dist.is_some_and(|p| {
+                    let d = (left_dist_m - p).abs();
+                    d >= NORMAL_TRACK_STAMP_STEP_M && d <= 6.0
+                });
+                let right_due = tr.right_last_dist.is_some_and(|p| {
+                    let d = (right_dist_m - p).abs();
+                    d >= NORMAL_TRACK_STAMP_STEP_M && d <= 6.0
+                });
+                let left_soft = if left_due {
+                    probe_soft_track_ground(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        left_pos,
+                        atm_wetness,
+                    )
+                } else {
+                    None
+                };
+                let right_soft = if right_due {
+                    probe_soft_track_ground(
+                        columns.as_deref(),
+                        blocks.as_deref(),
+                        right_pos,
+                        atm_wetness,
+                    )
+                } else {
+                    None
+                };
+                let track_half_w = if spec
+                    .is_some_and(|s| s.tracks_left.is_none() && s.tracks_right.is_none())
+                {
+                    0.22
+                } else {
+                    0.34
+                };
+                tr.step_normal_track_marks(
                     left_pos,
                     right_pos,
-                    v.smooth_yaw_rad(),
-                    left_ground,
-                    right_ground,
+                    left_dist_m,
+                    right_dist_m,
+                    yaw_rad,
+                    track_half_w,
+                    left_soft,
+                    right_soft,
                     decals_store,
                 );
+            }
+
+            // World heat-haze plumes: engine exhausts (strongest on Abrams AGT1500 gas turbine)
+            // and heated / recently fired cannon barrels.
+            if !knocked_out {
+                let (ex_strength, ex_radius, ex_height, ex_rise) = if is_turbine {
+                    (
+                        (0.78 + 0.22 * rpm_norm).clamp(0.78, 1.0),
+                        1.25_f32,
+                        2.6_f32,
+                        3.2 + rpm_norm * 1.4,
+                    )
+                } else {
+                    (
+                        (0.55 + 0.20 * rpm_norm).clamp(0.55, 0.75),
+                        0.90_f32,
+                        1.9_f32,
+                        2.2 + rpm_norm * 1.0,
+                    )
+                };
+                let mut pushed_ex_plume = false;
+                if let Some(sp) = spec {
+                    let scale = 1.0 / sp.units_per_meter.max(1.0);
+                    for ex in &sp.exhausts {
+                        let local =
+                            Vec3::new(-ex.pos[0] * scale, ex.pos[1] * scale, ex.pos[2] * scale);
+                        let local_dir =
+                            Vec3::new(-ex.dir[0], ex.dir[1], ex.dir[2]).normalize_or(Vec3::Z);
+                        let w_off = q * local + (q * local_dir).normalize_or(Vec3::Z) * 0.40;
+                        heat_plume_jobs.push(WorldHeatPlume {
+                            pos_world: [
+                                pos[0] + f64::from(w_off.x),
+                                pos[1] + f64::from(w_off.y),
+                                pos[2] + f64::from(w_off.z),
+                            ],
+                            radius_m: ex_radius,
+                            height_m: ex_height,
+                            strength: ex_strength,
+                            rise_speed: ex_rise,
+                            age_s: 0.0,
+                            lifetime_s: 0.28,
+                        });
+                        pushed_ex_plume = true;
+                    }
+                }
+                if !pushed_ex_plume {
+                    let w_off = q * Vec3::new(0.0, 1.16, 4.15);
+                    heat_plume_jobs.push(WorldHeatPlume {
+                        pos_world: [
+                            pos[0] + f64::from(w_off.x),
+                            pos[1] + f64::from(w_off.y),
+                            pos[2] + f64::from(w_off.z),
+                        ],
+                        radius_m: ex_radius,
+                        height_m: ex_height,
+                        strength: ex_strength,
+                        rise_speed: ex_rise,
+                        age_s: 0.0,
+                        lifetime_s: 0.28,
+                    });
+                }
+
+                let max_barrel_heat = v
+                    .barrel_heat
+                    .iter()
+                    .copied()
+                    .filter(|h| h.is_finite())
+                    .fold(0.0_f32, f32::max)
+                    .clamp(0.0, 1.0);
+                let recent_cannon_heat = (tr.cannon_heat_s / 4.5).clamp(0.0, 1.0) * 0.85;
+                let eff_barrel_heat = max_barrel_heat.max(recent_cannon_heat);
+                if eff_barrel_heat > 0.15 {
+                    let primary_cannon = spec.and_then(|sp| {
+                        sp.weapons.iter().find(|w| {
+                            matches!(
+                                w.role,
+                                WeaponRole::MainCannon | WeaponRole::ArtilleryHowitzer
+                            )
+                        })
+                    });
+                    if primary_cannon.is_some() || tr.cannon_heat_s > 0.0 {
+                        let (barrel_y_m, barrel_len_m) = if let (Some(sp), Some(w)) =
+                            (spec, primary_cannon)
+                        {
+                            let sc = 1.0 / sp.units_per_meter.max(1.0);
+                            (
+                                (w.muzzle_pos[1] * sc).clamp(1.2, 3.8),
+                                ((-w.muzzle_pos[2] * sc) - 0.65).clamp(1.2, 6.2),
+                            )
+                        } else {
+                            (2.05, 4.2)
+                        };
+                        let turret_rot = q * glam::Quat::from_rotation_y(v.smooth_turret_yaw_rad());
+                        let barrel_dir = (turret_rot
+                            * glam::Quat::from_rotation_x(v.smooth_turret_pitch_rad())
+                            * Vec3::NEG_Z)
+                            .normalize_or(Vec3::NEG_Z);
+                        let breech_off = turret_rot * Vec3::new(0.0, barrel_y_m, -0.65);
+                        let along = barrel_len_m * 0.72;
+                        heat_plume_jobs.push(WorldHeatPlume {
+                            pos_world: [
+                                pos[0] + f64::from(breech_off.x + barrel_dir.x * along),
+                                pos[1] + f64::from(breech_off.y + barrel_dir.y * along),
+                                pos[2] + f64::from(breech_off.z + barrel_dir.z * along),
+                            ],
+                            radius_m: 0.75 + eff_barrel_heat * 0.45,
+                            height_m: 1.55 + eff_barrel_heat * 0.85,
+                            strength: (0.24 + ((eff_barrel_heat - 0.15) / 0.85) * 0.66)
+                                .clamp(0.24, 0.90),
+                            rise_speed: 2.2 + eff_barrel_heat * 1.2,
+                            age_s: 0.0,
+                            lifetime_s: 0.30,
+                        });
+                    }
+                }
             }
 
             // A. Rear exhaust anchored to `spec.exhausts` (or rear-hull fallback).
@@ -3655,21 +4267,58 @@ fn step_vfx_pool(
 
             // C. Active fire, blowout venting & knocked-out wreck smoke (hull-rotated anchor).
             if on_fire || knocked_out || (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
+                let turret_off = (v.flags & FLAG_TURRET_DETACHED) != 0;
+                let anchor_local = if turret_off {
+                    Vec3::new(0.0, 1.85, -0.18)
+                } else {
+                    Vec3::new(0.0, 1.72, 2.95)
+                };
+                let w_off = q * anchor_local;
+                let w_pos = [
+                    pos[0] + f64::from(w_off.x),
+                    pos[1] + f64::from(w_off.y),
+                    pos[2] + f64::from(w_off.z),
+                ];
+                if on_fire || turret_off {
+                    heat_plume_jobs.push(WorldHeatPlume {
+                        pos_world: w_pos,
+                        radius_m: 1.65,
+                        height_m: 4.5,
+                        strength: 1.1,
+                        rise_speed: 3.8,
+                        age_s: 0.0,
+                        lifetime_s: 0.35,
+                    });
+                } else if knocked_out {
+                    heat_plume_jobs.push(WorldHeatPlume {
+                        pos_world: w_pos,
+                        radius_m: 1.35,
+                        height_m: 3.2,
+                        strength: 0.72,
+                        rise_speed: 2.6,
+                        age_s: 0.0,
+                        lifetime_s: 0.35,
+                    });
+                }
+                if (v.flags & FLAG_BLOWOUT_VENTING) != 0 {
+                    let bust = q * Vec3::new(0.0, 2.55, 1.15);
+                    heat_plume_jobs.push(WorldHeatPlume {
+                        pos_world: [
+                            pos[0] + f64::from(bust.x),
+                            pos[1] + f64::from(bust.y),
+                            pos[2] + f64::from(bust.z),
+                        ],
+                        radius_m: 1.55,
+                        height_m: 4.5,
+                        strength: 1.1,
+                        rise_speed: 4.2,
+                        age_s: 0.0,
+                        lifetime_s: 0.35,
+                    });
+                }
                 tr.fire_accum_s += dt;
                 if tr.fire_accum_s >= 0.10 {
                     tr.fire_accum_s %= 0.10;
-                    let turret_off = (v.flags & FLAG_TURRET_DETACHED) != 0;
-                    let anchor_local = if turret_off {
-                        Vec3::new(0.0, 1.85, -0.18)
-                    } else {
-                        Vec3::new(0.0, 1.72, 2.95)
-                    };
-                    let w_off = q * anchor_local;
-                    let w_pos = [
-                        pos[0] + f64::from(w_off.x),
-                        pos[1] + f64::from(w_off.y),
-                        pos[2] + f64::from(w_off.z),
-                    ];
                     if on_fire || knocked_out {
                         deck_smoke_jobs.push((w_pos, on_fire || turret_off, turret_off));
                         if on_fire {
@@ -3689,6 +4338,12 @@ fn step_vfx_pool(
                         ));
                     }
                 }
+            }
+        }
+
+        if let Some(atm) = atm.as_deref_mut() {
+            for plume in heat_plume_jobs {
+                atm.push_heat_plume(plume);
             }
         }
 
@@ -5611,5 +6266,149 @@ mod tests {
             "under-lit orange smoke must cool toward dark lingering smoke, got {:?}",
             pool.particles[0].color_hdr
         );
+    }
+
+    #[test]
+    fn normal_track_marks_filter_soft_terrain_step_half_meter_and_protect_bloody_tracks() {
+        for soft in [
+            "dirt",
+            "grass_block",
+            "mud",
+            "sand",
+            "red_sand",
+            "snow_block",
+            "gravel",
+            "clay",
+            "podzol",
+            "mycelium",
+            "soul_sand",
+            "farmland",
+        ] {
+            assert!(
+                is_soft_track_terrain_block(soft),
+                "expected soft terrain: {soft}"
+            );
+        }
+        for hard in [
+            "stone",
+            "gray_concrete",
+            "cobblestone",
+            "bricks",
+            "mud_bricks",
+            "sandstone",
+            "iron_block",
+            "oak_planks",
+            "oak_log",
+            "dark_oak_wood",
+            "water",
+            "air",
+        ] {
+            assert!(
+                !is_soft_track_terrain_block(hard),
+                "expected non-soft terrain skipped: {hard}"
+            );
+        }
+
+        let mut tr = VehicleVfxTrack::default();
+        let mut decals = Sector0DecalStore::default();
+        // Active bloody track mark at (-1.3, 64.02, -0.55) to verify 0.45 m protection.
+        decals.push(DecalEntry {
+            pos_world: [-1.3, 64.02, -0.55],
+            yaw_rad: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.34, 0.22, 0.30],
+            kind: DecalKind::BloodyTrackMark,
+            color: [0.24, 0.008, 0.011],
+            alpha: 0.90,
+            seed: 1.0,
+            support_block: Some(IVec3::new(-2, 63, -1)),
+            support_state: None,
+        });
+
+        let soft_l = Some((IVec3::new(-2, 63, 0), 64.02, [0.065, 0.05, 0.034], 0.64));
+        let soft_r = Some((IVec3::new(1, 63, 0), 64.02, [0.065, 0.05, 0.034], 0.64));
+        // Anchor at 0.0 m -> no stamp.
+        tr.step_normal_track_marks(
+            [-1.3, 64.0, 0.0],
+            [1.3, 64.0, 0.0],
+            0.0,
+            0.0,
+            0.0,
+            0.34,
+            soft_l,
+            soft_r,
+            &mut decals,
+        );
+        assert_eq!(decals.decals.len(), 1);
+
+        // Travel 0.30 m (< 0.50 m) -> still no stamp.
+        tr.step_normal_track_marks(
+            [-1.3, 64.0, -0.30],
+            [1.3, 64.0, -0.30],
+            0.30,
+            0.30,
+            0.0,
+            0.34,
+            soft_l,
+            soft_r,
+            &mut decals,
+        );
+        assert_eq!(decals.decals.len(), 1);
+
+        // Travel to 0.52 m (>= 0.50 m): left is within 0.45 m of bloody track (skipped!), right stamps!
+        tr.step_normal_track_marks(
+            [-1.3, 64.0, -0.52],
+            [1.3, 64.0, -0.52],
+            0.52,
+            0.52,
+            0.0,
+            0.34,
+            soft_l,
+            soft_r,
+            &mut decals,
+        );
+        let normal_tracks: Vec<&DecalEntry> = decals
+            .decals
+            .iter()
+            .filter(|d| d.kind == DecalKind::TrackMark)
+            .collect();
+        assert_eq!(normal_tracks.len(), 1);
+        assert!((normal_tracks[0].pos_world[0] - 1.3).abs() < 1e-4);
+
+        // Travel to 1.20 m (far from bloody track): both left and right stamp.
+        tr.step_normal_track_marks(
+            [-1.3, 64.0, -1.20],
+            [1.3, 64.0, -1.20],
+            1.20,
+            1.20,
+            0.0,
+            0.34,
+            soft_l,
+            soft_r,
+            &mut decals,
+        );
+        let normal_count = decals
+            .decals
+            .iter()
+            .filter(|d| d.kind == DecalKind::TrackMark)
+            .count();
+        assert_eq!(normal_count, 3);
+    }
+
+    #[test]
+    fn kinetic_bullet_hole_extents_scale_by_caliber_within_bounds() {
+        let mg762 = kinetic_bullet_hole_half_extents(7.62, 0.5, 0.5, 0.5);
+        let hmg127 = kinetic_bullet_hole_half_extents(12.7, 0.5, 0.5, 0.5);
+        let ac30 = kinetic_bullet_hole_half_extents(30.0, 0.5, 0.5, 0.5);
+        let ap120 = kinetic_bullet_hole_half_extents(120.0, 0.5, 0.5, 0.5);
+        assert!(mg762[0] < hmg127[0] && hmg127[0] < ac30[0] && ac30[0] < ap120[0]);
+        for cal in [5.56_f32, 7.62, 12.7, 25.0, 120.0, f32::NAN] {
+            for u in [0.0_f32, 0.5, 1.0] {
+                let h = kinetic_bullet_hole_half_extents(cal, u, u, 1.0 - u);
+                assert!((0.075..=0.30).contains(&h[0]));
+                assert!((0.075..=0.30).contains(&h[2]));
+                assert!((0.075..=0.24).contains(&h[1]));
+            }
+        }
     }
 }

@@ -12,7 +12,7 @@ use mcrs_minecraft_render::{Brightness, CameraOrigin, DeferredFrame, FrameView, 
 use sector0_protocol::messages::LifeStateKind;
 
 use crate::protocol_bridge::Sector0ClientWorldState;
-use crate::render::atmosphere::Sector0AtmosphereState;
+use crate::render::atmosphere::{Sector0AtmosphereState, WorldHeatPlume};
 use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::flashlight_glare::FlashlightGlareState;
@@ -51,6 +51,7 @@ fn feed_params(world: &Sector0ClientWorldState, uav: &UavControlState) -> [f32; 
 mod shafts;
 
 const BLOOM_MIPS: usize = 4;
+pub const MAX_HEAT_PLUMES: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -82,6 +83,9 @@ struct PostFinalUniforms {
     combat_visor: [f32; 4], // x = visor_dirt_01, y = visor_dirt_surface_kind, z = heat_shimmer_01, w = visor_dirt_seed
     glare_params: [f32; 4], // xy = screen_uv, z = shock_blind_01, w = adapted_glare_01
     glare_fx: [f32; 4],     // x = afterimage_01, y = beam_radius_uv, z = tint_mode, w = on_screen_01
+    tank_fire_fx: [f32; 4], // offset 448: [flash_01, agc_01, sensor_mode_f, bloom_kick]
+    heat_plumes_a: [[f32; 4]; MAX_HEAT_PLUMES], // offset 464: [uv_x, uv_y, radius_uv, height_uv]
+    heat_plumes_b: [[f32; 4]; MAX_HEAT_PLUMES], // offset 592: [strength, rev_depth, phase_or_rise, active]
 }
 
 #[cfg(test)]
@@ -121,6 +125,7 @@ pub(crate) struct ExtractedPostFrame {
     brightness: f32,
     sharpness_01: f32,
     pub glare: FlashlightGlareState,
+    pub tank_fire_fx: [f32; 4],
 }
 
 impl ExtractedPostFrame {
@@ -133,10 +138,14 @@ impl ExtractedPostFrame {
     #[inline]
     #[must_use]
     pub(crate) fn should_run_post_chain(&self) -> bool {
+        let fire_fx_active = self.tank_fire_fx[0] > 0.001
+            || self.tank_fire_fx[1] > 0.001
+            || self.tank_fire_fx[3] > 0.001;
         self.world_shown
             && (self.config.resolve().run_post_chain
                 || self.feed[0] != 0.0
-                || self.glare_active())
+                || self.glare_active()
+                || fire_fx_active)
     }
 }
 
@@ -157,6 +166,7 @@ impl Default for ExtractedPostFrame {
             brightness: 0.5,
             sharpness_01: 0.5,
             glare: FlashlightGlareState::default(),
+            tank_fire_fx: [0.0; 4],
         }
     }
 }
@@ -323,6 +333,126 @@ pub(crate) fn project_glare_source(
     let smooth_edge = edge_t * edge_t * (3.0 - 2.0 * edge_t);
     let on_screen_01 = (1.0 - smooth_edge).clamp(0.0, 1.0);
     ([uv_x, uv_y], on_screen_01)
+}
+
+/// Projects a world-space `WorldHeatPlume` into screen-space uniforms `(plume_a, plume_b, score)`:
+/// - `plume_a = [uv_x, uv_y, radius_uv, height_uv]`
+/// - `plume_b = [strength, rev_depth, rise_speed, active(1.0)]`
+/// - `score = strength / dist_m`
+#[must_use]
+pub(crate) fn project_heat_plume(
+    plume: &WorldHeatPlume,
+    cam_sec: [i32; 3],
+    clip_from_rel: Mat4,
+    aspect: f32,
+) -> Option<([f32; 4], [f32; 4], f32)> {
+    if !plume.pos_world.iter().all(|v| v.is_finite())
+        || !plume.radius_m.is_finite()
+        || plume.radius_m <= 0.01
+        || !plume.height_m.is_finite()
+        || plume.height_m <= 0.01
+        || !plume.strength.is_finite()
+        || plume.strength <= 0.001
+        || !plume.lifetime_s.is_finite()
+        || plume.lifetime_s <= 1e-4
+        || !plume.age_s.is_finite()
+        || plume.age_s < 0.0
+        || plume.age_s >= plume.lifetime_s
+    {
+        return None;
+    }
+    let rel = Vec3::new(
+        (plume.pos_world[0] - f64::from(cam_sec[0]) * 16.0) as f32,
+        (plume.pos_world[1] - f64::from(cam_sec[1]) * 16.0) as f32,
+        (plume.pos_world[2] - f64::from(cam_sec[2]) * 16.0) as f32,
+    );
+    if !rel.is_finite() {
+        return None;
+    }
+    let clip = clip_from_rel * rel.extend(1.0);
+    if !clip.is_finite() || clip.w <= 0.15 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    if !ndc.is_finite() {
+        return None;
+    }
+    let rev_depth = ndc.z;
+    if rev_depth <= 1e-6 || rev_depth > 1.0 {
+        return None;
+    }
+    let uv_x = ndc.x * 0.5 + 0.5;
+    let uv_y = 0.5 - ndc.y * 0.5;
+    let proj_y_raw = clip_from_rel.row(1).truncate().length();
+    let proj_y_scale = if proj_y_raw.is_finite() {
+        proj_y_raw.max(0.5)
+    } else {
+        1.0
+    };
+    let safe_aspect = if aspect.is_finite() {
+        aspect.clamp(0.5, 4.0)
+    } else {
+        16.0 / 9.0
+    };
+    let dist_m = clip.w.max(0.25);
+    let r_m = plume.radius_m.clamp(0.1, 30.0);
+    let h_m = plume.height_m.clamp(0.2, 40.0);
+    let radius_uv = (0.5 * r_m * proj_y_scale / (dist_m * safe_aspect)).clamp(0.008, 0.45);
+    let height_uv = (0.5 * h_m * proj_y_scale / dist_m).clamp(0.012, 0.72);
+
+    // Near-screen / on-screen culling (WGPU UV y=0 is top; plume rises upward to uv_y - height_uv).
+    if uv_x + radius_uv < -0.08
+        || uv_x - radius_uv > 1.08
+        || uv_y + 0.12 < 0.0
+        || uv_y - height_uv > 1.08
+    {
+        return None;
+    }
+
+    let life_frac = (plume.age_s / plume.lifetime_s).clamp(0.0, 1.0);
+    let life_fade = (1.0 - life_frac).clamp(0.0, 1.0).powf(0.75);
+    let max_dist = (r_m.max(1.0) * 55.0).clamp(45.0, 260.0);
+    let dist_atten = 1.0 / (1.0 + (dist_m / (max_dist * 0.55)).powi(2));
+    let eff_strength = (plume.strength.clamp(0.0, 2.5) * life_fade * dist_atten).clamp(0.0, 1.5);
+    if eff_strength < 0.008 {
+        return None;
+    }
+    let rise = if plume.rise_speed.is_finite() {
+        plume.rise_speed.clamp(0.5, 25.0)
+    } else {
+        4.0
+    };
+    let score = eff_strength / dist_m.max(1.0);
+    Some((
+        [uv_x, uv_y, radius_uv, height_uv],
+        [eff_strength, rev_depth, rise, 1.0],
+        score,
+    ))
+}
+
+/// Projects and packs up to 8 visible on-screen/near-screen strongest plumes sorted by `strength / dist`.
+#[must_use]
+pub(crate) fn pack_heat_plumes(
+    plumes: &[WorldHeatPlume],
+    cam_sec: [i32; 3],
+    clip_from_rel: Mat4,
+    aspect: f32,
+) -> ([[f32; 4]; MAX_HEAT_PLUMES], [[f32; 4]; MAX_HEAT_PLUMES]) {
+    let mut heat_a = [[0.0_f32; 4]; MAX_HEAT_PLUMES];
+    let mut heat_b = [[0.0_f32; 4]; MAX_HEAT_PLUMES];
+    if plumes.is_empty() {
+        return (heat_a, heat_b);
+    }
+    let mut projected: Vec<([f32; 4], [f32; 4], f32)> = plumes
+        .iter()
+        .filter_map(|p| project_heat_plume(p, cam_sec, clip_from_rel, aspect))
+        .collect();
+    projected.sort_by(|a, b| b.2.total_cmp(&a.2));
+    for (idx, (pa, pb, _)) in projected.into_iter().take(MAX_HEAT_PLUMES).enumerate() {
+        heat_a[idx] = pa;
+        heat_b[idx] = pb;
+    }
+    (heat_a, heat_b)
 }
 
 /// Computes `optics_flags.y` bitmask (`bit0: enable_atm`, `bit1: strategic_map`).
@@ -689,9 +819,11 @@ fn extract_post_frame(
     let uav_live = main
         .get_resource::<UavControlState>()
         .is_some_and(UavControlState::is_live_feed);
-    let seated = main
-        .get_resource::<crate::vehicle::control::VehicleControlState>()
-        .is_some_and(crate::vehicle::control::VehicleControlState::is_seated);
+    let vehicle_ctrl = main.get_resource::<crate::vehicle::control::VehicleControlState>();
+    let seated = vehicle_ctrl.is_some_and(crate::vehicle::control::VehicleControlState::is_seated);
+    extracted.tank_fire_fx = vehicle_ctrl
+        .filter(|c| c.is_seated() && c.first_person_optics)
+        .map_or([0.0; 4], |c| c.sight_dynamics.post_fire_fx(c.sensor_mode));
     let first_person = main
         .get_resource::<mcrs_minecraft_entity_visual::CameraMode>()
         .is_none_or(|m| *m == mcrs_minecraft_entity_visual::CameraMode::FirstPerson);
@@ -1488,6 +1620,35 @@ pub(super) fn run_post_chain(
         ([0.5, 0.5, 0.0, 0.0], [0.0, 0.08, 0.0, 0.0])
     };
 
+    let tank_fire_fx = if !strategic_map && extracted.feed[0] < 0.5 {
+        [
+            finite_clamp(extracted.tank_fire_fx[0], 0.0, 1.0),
+            finite_clamp(extracted.tank_fire_fx[1], 0.0, 1.0),
+            finite_clamp(extracted.tank_fire_fx[2], 0.0, 2.0),
+            finite_clamp(extracted.tank_fire_fx[3], 0.0, 1.0),
+        ]
+    } else {
+        [0.0; 4]
+    };
+    let vp_aspect = depth_copy.size.x.max(1) as f32 / depth_copy.size.y.max(1) as f32;
+    let (heat_plumes_a, heat_plumes_b) = if !strategic_map
+        && extracted.feed[0] < 0.5
+        && extracted.config.preset != Sector0ShaderPreset::Off
+    {
+        pack_heat_plumes(
+            &extracted.atm.heat_plumes,
+            [
+                frame_view.camera_section.x,
+                frame_view.camera_section.y,
+                frame_view.camera_section.z,
+            ],
+            clip_from_rel,
+            vp_aspect,
+        )
+    } else {
+        ([[0.0; 4]; MAX_HEAT_PLUMES], [[0.0; 4]; MAX_HEAT_PLUMES])
+    };
+
     let use_hdr_src = plan.use_hdr_pipeline && hdr_target.is_some();
     let u = PostFinalUniforms {
         medical: extracted.medical,
@@ -1550,6 +1711,9 @@ pub(super) fn run_post_chain(
         combat_visor,
         glare_params,
         glare_fx,
+        tank_fire_fx,
+        heat_plumes_a,
+        heat_plumes_b,
     };
     queue.write_buffer(&gpu.final_u_buf, 0, bytemuck::bytes_of(&u));
 
@@ -1979,9 +2143,71 @@ mod tests {
 
     #[test]
     fn post_final_uniforms_preserves_shafts_prefix_and_appends_glare_at_416() {
-        assert_eq!(POST_FINAL_UNIFORMS_SIZE, 448);
+        assert_eq!(POST_FINAL_UNIFORMS_SIZE, 720);
         assert_eq!(std::mem::offset_of!(PostFinalUniforms, feed_horizon), 128);
         assert_eq!(std::mem::offset_of!(PostFinalUniforms, glare_params), 416);
         assert_eq!(std::mem::offset_of!(PostFinalUniforms, glare_fx), 432);
+        assert_eq!(std::mem::offset_of!(PostFinalUniforms, tank_fire_fx), 448);
+        assert_eq!(std::mem::offset_of!(PostFinalUniforms, heat_plumes_a), 464);
+        assert_eq!(std::mem::offset_of!(PostFinalUniforms, heat_plumes_b), 592);
+    }
+
+    #[test]
+    fn project_heat_plume_projects_uv_reverse_z_and_packs_top_8_by_strength_over_dist() {
+        let aspect = 16.0_f32 / 9.0;
+        let near = 0.05_f32;
+        let proj = Mat4::perspective_infinite_reverse_rh(70.0_f32.to_radians(), aspect, near);
+        let section = [10, 4, -5];
+        let sec_o = [
+            f64::from(section[0]) * 16.0,
+            f64::from(section[1]) * 16.0,
+            f64::from(section[2]) * 16.0,
+        ];
+
+        let mk_plume = |dx: f64, dy: f64, dz: f64, strength: f32| WorldHeatPlume {
+            pos_world: [sec_o[0] + dx, sec_o[1] + dy, sec_o[2] + dz],
+            radius_m: 1.5,
+            height_m: 3.0,
+            strength,
+            rise_speed: 6.5,
+            age_s: 0.0,
+            lifetime_s: 2.0,
+        };
+
+        // Centered plume 10 m ahead -> UV (0.5, 0.5), reverse-Z depth == near / 10.0, active == 1.0.
+        let (a, b, score_near) =
+            project_heat_plume(&mk_plume(0.0, 0.0, -10.0, 1.0), section, proj, aspect)
+                .expect("visible near plume");
+        assert!((a[0] - 0.5).abs() < 1e-4 && (a[1] - 0.5).abs() < 1e-4);
+        assert!(a[2] > 0.01 && a[3] > a[2], "radius_uv={} height_uv={}", a[2], a[3]);
+        assert!(b[0] > 0.5 && (b[1] - near / 10.0).abs() < 1e-5);
+        assert!((b[2] - 6.5).abs() < 1e-5 && (b[3] - 1.0).abs() < 1e-5);
+
+        // Farther plume has smaller reverse-Z depth (closer > farther in reverse-Z) and lower priority score.
+        let (_, b_far, score_far) =
+            project_heat_plume(&mk_plume(0.0, 0.0, -25.0, 1.0), section, proj, aspect)
+                .expect("visible far plume");
+        assert!(b[1] > b_far[1], "closer plume must have larger reverse-Z depth");
+        assert!(score_near > score_far);
+
+        // Behind camera or expired plumes are culled cleanly.
+        assert!(project_heat_plume(&mk_plume(0.0, 0.0, 8.0, 1.0), section, proj, aspect).is_none());
+        let mut expired = mk_plume(0.0, 0.0, -10.0, 1.0);
+        expired.age_s = 2.5;
+        assert!(project_heat_plume(&expired, section, proj, aspect).is_none());
+
+        // Packing 12 visible plumes keeps the top 8 sorted strongest/nearest first.
+        let plumes: Vec<WorldHeatPlume> = (0..12)
+            .map(|i| mk_plume(0.0, 0.0, -(6.0 + f64::from(i) * 4.0), 1.0))
+            .collect();
+        let (pa, pb) = pack_heat_plumes(&plumes, section, proj, aspect);
+        assert!(pb.iter().all(|slot| slot[3] > 0.5));
+        for i in 0..7 {
+            assert!(
+                pb[i][1] >= pb[i + 1][1],
+                "top 8 plumes must be sorted by descending strength/dist (nearest first): slot {i}"
+            );
+            assert!(pa[i].iter().all(|v| v.is_finite()));
+        }
     }
 }

@@ -21,6 +21,9 @@ struct PostFinalUniforms {
     combat_visor: vec4<f32>, // x = visor_dirt_01, y = visor_dirt_surface_kind, z = heat_shimmer_01, w = visor_dirt_seed
     glare_params: vec4<f32>, // xy = screen_uv, z = shock_blind_01, w = adapted_glare_01
     glare_fx: vec4<f32>,     // x = afterimage_01, y = beam_radius_uv, z = tint_mode, w = on_screen_01
+    tank_fire_fx: vec4<f32>, // x = flash_01, y = agc_01, z = sensor_mode_f (0=Day,1=FLIR,2=NVG), w = bloom_kick
+    heat_plumes_a: array<vec4<f32>, 8>, // x = uv_x, y = uv_y, z = radius_uv, w = height_uv
+    heat_plumes_b: array<vec4<f32>, 8>, // x = strength, y = rev_depth, z = rise_speed, w = active (>0.5)
 };
 
 @group(0) @binding(0) var<uniform> u: PostFinalUniforms;
@@ -603,6 +606,76 @@ fn apply_flashlight_glare(
     return perc * perc;
 }
 
+// Sensor-specific 1P tank cannon shot flash, radial bloom kick, and AGC / auto-gating recovery.
+fn apply_tank_fire_fx(
+    color: vec3<f32>,
+    uv: vec2<f32>,
+    aspect: f32,
+    optics_mode: u32,
+    nvg_mask: f32,
+) -> vec3<f32> {
+    let flash = clamp(u.tank_fire_fx.x, 0.0, 1.0);
+    let agc = clamp(u.tank_fire_fx.y, 0.0, 1.0);
+    let sensor = u32(round(clamp(u.tank_fire_fx.z, 0.0, 2.0)));
+    let kick = clamp(u.tank_fire_fx.w, 0.0, 1.0);
+    if (flash <= 0.001 && agc <= 0.001 && kick <= 0.001) {
+        return color;
+    }
+
+    let safe_aspect = clamp(aspect, 0.5, 4.0);
+    // Muzzle blast originates slightly below optical center (gun barrel sits below gunner sight).
+    let d_muzzle = (uv - vec2<f32>(0.5, 0.56)) * vec2<f32>(safe_aspect, 1.0);
+    let r_muzzle = length(d_muzzle);
+    let radial_core = exp(-min(r_muzzle * r_muzzle * 3.2, 20.0));
+    let radial_halo = exp(-min(r_muzzle * 1.45, 16.0));
+    let orig_perc = sqrt(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var perc = orig_perc;
+
+    if (sensor == 1u || optics_mode == 1u || optics_mode == 2u) {
+        // FLIR (White-Hot / Black-Hot): intense thermal bloom flash + realistic AGC auto-gain darken/recovery dip.
+        let black_hot = optics_mode == 2u;
+        let agc_darken = clamp(agc * 0.46, 0.0, 0.52);
+        let agc_target = select(vec3<f32>(0.04, 0.045, 0.05), vec3<f32>(0.88, 0.89, 0.90), black_hot);
+        perc = mix(perc, agc_target, agc_darken * (0.65 + 0.35 * (1.0 - radial_halo)));
+        let luma_f = dot(perc, vec3<f32>(0.299, 0.587, 0.114));
+        perc = mix(perc, vec3<f32>(luma_f * (1.0 - agc * 0.24)), agc * 0.45);
+        let flir_bloom = clamp(
+            flash * 0.78 + kick * (0.28 + 0.52 * radial_halo) + flash * 0.42 * radial_core,
+            0.0,
+            0.96,
+        );
+        let hot_col = select(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(0.03, 0.035, 0.04), black_hot);
+        perc = mix(perc, hot_col, flir_bloom);
+    } else if (sensor == 2u || optics_mode == 3u) {
+        // NVG: P43 green-phosphor tube bloom + rapid auto-gating clamp/recovery inside circular tube mask.
+        if (nvg_mask <= 0.001) {
+            return color;
+        }
+        let gate_dip = clamp(agc * 0.54, 0.0, 0.58);
+        perc *= (1.0 - gate_dip);
+        let nvg_bloom = clamp(flash * 0.72 + kick * (0.24 + 0.48 * radial_halo), 0.0, 0.95);
+        let p43_flash = mix(
+            vec3<f32>(0.30, 1.0, 0.46),
+            vec3<f32>(0.84, 1.0, 0.88),
+            clamp(radial_core * flash + kick * 0.35, 0.0, 1.0),
+        );
+        perc = mix(perc, max(perc, p43_flash), nvg_bloom * 0.85) + p43_flash * (radial_core * flash * 0.40);
+        perc = mix(orig_perc, clamp(perc, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(nvg_mask, 0.0, 1.0));
+    } else {
+        // Day optical sight: warm muzzle-flash exposure wash + subtle radial golden glare + quick iris recovery.
+        let iris_dip = clamp(agc * 0.16, 0.0, 0.18);
+        perc *= (1.0 - iris_dip);
+        let warm_wash = vec3<f32>(1.0, 0.82, 0.52);
+        let golden_core = vec3<f32>(1.0, 0.92, 0.70);
+        let wash_amt = clamp(flash * 0.34 + kick * 0.18 * radial_halo, 0.0, 0.54);
+        perc = mix(perc, max(perc, warm_wash * 0.95), wash_amt * 0.65);
+        perc += golden_core * ((radial_core * 0.42 + radial_halo * 0.18) * (flash * 0.75 + kick * 0.35));
+    }
+
+    perc = clamp(perc, vec3<f32>(0.0), vec3<f32>(1.0));
+    return perc * perc;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(i32(u.optics_flags.z), i32(u.optics_flags.w));
@@ -669,6 +742,72 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let w2 = cos(in.uv.x * 42.0 + in.uv.y * 31.0 + t_med * 8.3);
             let shimmer_off = vec2<f32>(w1 * 0.72 + w2 * 0.28, (w2 - w1 * 0.35) * 0.55) * (0.0028 * shimmer_mask);
             sample_uv = clamp(sample_uv + shimmer_off, vec2<f32>(0.002), vec2<f32>(0.998));
+        }
+    }
+
+    // 8-slot world-space convective heat haze (turbine exhausts, hot barrels, fires, backblast, blasts).
+    // WGPU UV has y=0 at top, y=1 at bottom => pixels ABOVE plume.y have in.uv.y < plume.y => dy = plume.y - in.uv.y > 0.
+    // Reverse-Z foreground protection BEFORE and AFTER displacement prevents smearing foreground gun/tank/blocks.
+    if (!strategic_map && u.feed.x < 0.5 && raw_scene_a < 2.0) {
+        var haze_offset = vec2<f32>(0.0, 0.0);
+        var min_plume_rev_depth = 1.0;
+        var haze_triggered = false;
+        let haze_optic_scale = select(1.0, 0.35, optics != 0u);
+
+        for (var i = 0u; i < 8u; i = i + 1u) {
+            let a = u.heat_plumes_a[i];
+            let b = u.heat_plumes_b[i];
+            if (b.w <= 0.5 || b.x <= 0.001) {
+                continue;
+            }
+            let plume_rev_depth = b.y;
+            if (rev_depth > plume_rev_depth + 0.0005) {
+                continue;
+            }
+            let dy = a.y - in.uv.y;
+            let height_uv = max(a.w, 0.004);
+            let base_pad = height_uv * 0.14;
+            if (dy < -base_pad || dy > height_uv) {
+                continue;
+            }
+            let v_t = clamp((dy + base_pad) / (height_uv + base_pad), 0.0, 1.0);
+            let spread = 0.72 + 0.68 * v_t;
+            let radius_uv = max(a.z * spread, 0.004);
+            let dx = in.uv.x - a.x;
+            if (abs(dx) > radius_uv) {
+                continue;
+            }
+
+            let h_env = 1.0 - smoothstep(0.18, 1.0, abs(dx) / radius_uv);
+            let v_env = smoothstep(0.0, 0.18, v_t) * (1.0 - smoothstep(0.55, 1.0, v_t));
+            let mask = h_env * v_env * clamp(b.x, 0.0, 1.5) * haze_optic_scale;
+            if (mask <= 0.001) {
+                continue;
+            }
+
+            let rise = clamp(b.z, 0.5, 25.0);
+            let slot_phase = f32(i) * 1.93;
+            let w1 = sin(dy * 92.0 - t_med * (rise * 2.6) + dx * 28.0 + slot_phase);
+            let w2 = cos(dy * 158.0 - t_med * (rise * 4.1) - dx * 54.0 + slot_phase * 1.7);
+            let w3 = sin((dx * 76.0 + dy * 48.0) - t_med * (rise * 1.9) + slot_phase * 0.7);
+            let amp = clamp(0.0022 + 0.0036 * min(b.x, 1.0), 0.0018, 0.0060) * mask;
+            haze_offset += vec2<f32>(
+                (w1 * 0.55 + w2 * 0.30 + w3 * 0.15) * amp,
+                (w2 * 0.50 - w1 * 0.25) * amp * 0.65,
+            );
+            min_plume_rev_depth = min(min_plume_rev_depth, plume_rev_depth);
+            haze_triggered = true;
+        }
+
+        if (haze_triggered) {
+            let clamped_off = clamp(haze_offset, vec2<f32>(-0.0065), vec2<f32>(0.0065));
+            let cand_uv = clamp(sample_uv + clamped_off, vec2<f32>(0.002), vec2<f32>(0.998));
+            let cand_px = clamp(vec2<i32>(cand_uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+            let sample_rev_depth = textureLoad(depth_tex, cand_px, 0);
+            let sample_scene_a = textureLoad(scene_tex, cand_px, 0).a;
+            if (sample_rev_depth <= min_plume_rev_depth + 0.0005 && sample_scene_a < 2.0) {
+                sample_uv = cand_uv;
+            }
         }
     }
 
@@ -772,7 +911,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.weather_combat.w > 0.001 && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let bloom = textureSampleLevel(bloom_tex, linear_sampler, sensor_uv, 0.0).rgb;
         let bloom_vis = mix(0.25, 1.0, smoke_trans);
-        atmos_add += bloom * (u.weather_combat.w * bloom_vis);
+        let fire_bloom_boost = 1.0 + clamp(u.tank_fire_fx.w, 0.0, 1.0) * 1.45;
+        atmos_add += bloom * (u.weather_combat.w * bloom_vis * fire_bloom_boost);
     }
     color += atmos_add;
 
@@ -989,6 +1129,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             in.uv,
             glare_aspect,
             is_viewmodel,
+            optics,
+            nvg_mask,
+        );
+        color = apply_tank_fire_fx(
+            color,
+            in.uv,
+            glare_aspect,
             optics,
             nvg_mask,
         );
