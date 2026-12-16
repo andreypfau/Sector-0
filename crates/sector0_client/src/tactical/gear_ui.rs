@@ -11,6 +11,8 @@ use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_nbt::tag::NbtTag;
 use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_protocol::WritePacket;
+use mcrs_minecraft_protocol_game::serverbound::ServerboundSetCarriedItem;
 use sector0_protocol::ClientMessage;
 use sector0_protocol::messages::{
     BackpackContentsSyncMsg, BackpackSlotEntry, GEAR_ACTION_BACKPACK_MOVE,
@@ -29,7 +31,7 @@ use crate::infantry::catalog::WeaponRenderSpec;
 use crate::infantry::control::active_weapon_state;
 use crate::infantry::state::{InfantryControlState, ViewmodelPose, weapon_1p_scale};
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
-use crate::render::viewmodel_pass::reverse_z_perspective_rh;
+use crate::render::viewmodel_pass::{latest_customize_rail_anchors, reverse_z_perspective_rh};
 use crate::tactical::UiRect;
 use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::radio_ew::RadioEwState;
@@ -37,7 +39,74 @@ use crate::tactical::uav::UavControlState;
 use crate::vehicle::control::VehicleControlState;
 
 pub const CUSTOMIZE_FOOTER_RU: &str =
-    "[F / КОЛЁСИКО] СМЕНИТЬ   [SHIFT+F] НАЗАД   [TAB / КЛИК] СЛОТ   [C] ВЫХОД";
+    "[1-5] ПЛАНКА · [ПКМ] ОСМОТР · [ЛКМ] УСТАНОВИТЬ · [C/ESC] ЗАКРЫТЬ";
+
+#[derive(Clone, Debug, Default)]
+pub struct CustomizeStatBar {
+    pub label: &'static str,
+    pub base_01: f32,
+    pub preview_01: f32,
+    pub delta_good: bool,
+    pub value_text: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CustomizeHoverStats {
+    pub title: String,
+    pub subtitle: String,
+    pub bars: Vec<CustomizeStatBar>,
+}
+
+/// Shared Crysis/Tarkov weapon-modding layout: 5 always-visible non-overlapping rail chips
+/// + compact ~295 px slide-out option tray + live stat delta inspector.
+#[derive(Clone, Debug)]
+pub struct CustomizeRailLayout {
+    pub scale: f32,
+    pub anchor_pts: [[f32; 2]; 5],
+    pub raw_chip_centers: [[f32; 2]; 5],
+    pub chip_rects: [UiRect; 5],
+    pub tray_rect: UiRect,
+    pub option_rects: Vec<UiRect>,
+    pub visible_start: usize,
+    pub stats_rect: UiRect,
+    pub footer_rect: UiRect,
+}
+
+/// Shared DPI-scaled Backpack (`B`) layout used identically for input hit-testing and HUD rendering.
+#[derive(Clone, Debug)]
+pub struct BackpackLayout {
+    pub scale: f32,
+    pub panel: UiRect,
+    pub cell_rects: Vec<UiRect>,
+    pub inspector_rect: UiRect,
+    pub open_gear_btn: UiRect,
+    pub close_btn: UiRect,
+    pub has_backpack: bool,
+    pub cols: usize,
+}
+
+/// Shared DPI-scaled Plate Carrier / Gear (`G`) layout.
+#[derive(Clone, Debug)]
+pub struct PlateCarrierLayout {
+    pub scale: f32,
+    pub panel: UiRect,
+    pub row_rects: [UiRect; 6],
+    pub equip_btns: [UiRect; 6],
+    pub unequip_btns: [UiRect; 6],
+    pub open_bp_btn: UiRect,
+    pub close_btn: UiRect,
+}
+
+/// Shared DPI-scaled Magazine Packing (`Shift+R`) layout.
+#[derive(Clone, Debug)]
+pub struct MagPackLayout {
+    pub scale: f32,
+    pub panel: UiRect,
+    pub btn_load: UiRect,
+    pub btn_unload: UiRect,
+    pub btn_box: UiRect,
+    pub btn_close: UiRect,
+}
 
 /// One selectable entry in the diegetic 3D weapon customization strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,6 +144,12 @@ pub(crate) struct CustomizeHudSnapshot {
     pub options: Vec<CustomizeSlotOption>,
     pub active_idx: usize,
     pub slot_anchors: [Option<[f32; 2]>; 5],
+    pub chip_centers: [Option<[f32; 2]>; 5],
+    pub equipped_ids: [String; 5],
+    pub hovered_slot: Option<u8>,
+    pub hovered_opt: Option<usize>,
+    pub hover_stats: Option<CustomizeHoverStats>,
+    pub panel_open_t: f32,
     pub viewport_px: [f32; 2],
     pub cursor_px: Option<Vec2>,
     pub mag_rounds: u8,
@@ -108,6 +183,722 @@ pub(crate) fn live_customize_hud_snapshot() -> CustomizeHudSnapshot {
         .read()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+/// Short Crysis-style rail chip label (`[1] ПРИЦЕЛ`, `[2] ДУЛО`, `[3] РУКОЯТЬ`, `[4] ТАКТ.`, `[5] МАГАЗИН`).
+#[must_use]
+pub fn customize_rail_chip_label_ru(slot_kind: u8) -> &'static str {
+    match slot_kind {
+        0 => "ПРИЦЕЛ",
+        1 => "ДУЛО",
+        2 => "РУКОЯТЬ",
+        3 => "ТАКТ.",
+        4 => "МАГАЗИН",
+        _ => "СЛОТ",
+    }
+}
+
+/// Localized Russian display name for gear, armor, plates, backpacks, medical, ammo, and attachments.
+#[must_use]
+pub fn gear_display_name_ru(item_id: &str) -> String {
+    if item_id.is_empty() {
+        return "ПУСТО".to_owned();
+    }
+    if let Some(spec) = sector0_medical::armor_hook::lookup_gear_spec(item_id) {
+        return spec.display_name.to_owned();
+    }
+    match item_id {
+        "ifak_medkit" | "med_ifak" => "АПТЕЧКА ИФАК".to_owned(),
+        "cms_kit" => "НАБОР ХИРУРГА КМС".to_owned(),
+        "tourniquet_cat" => "ЖГУТ CAT".to_owned(),
+        "aseptic_bandage" => "БИНТ АСЕПТИЧЕСКИЙ".to_owned(),
+        "alu_splint" => "ШИНА АЛЮМИНИЕВАЯ".to_owned(),
+        "morphine_syringe" => "ШПРИЦ МОРФИН".to_owned(),
+        "adrenaline_syringe" => "ШПРИЦ АДРЕНАЛИН".to_owned(),
+        "analgin_blister" => "АНАЛЬГИН".to_owned(),
+        "charcoal_blister" => "УГОЛЬ АКТИВИР.".to_owned(),
+        "field_plaster" => "ПЛАСТЫРЬ".to_owned(),
+        "water_bottle" => "ВОДА 0.5Л".to_owned(),
+        "canteen_water" => "ФЛЯГА ВОДЫ".to_owned(),
+        "energy_drink" => "ЭНЕРГЕТИК".to_owned(),
+        "mre_ration" => "СУХПАЁК ИРП".to_owned(),
+        "ration_bar" => "БАТОНЧИК".to_owned(),
+        "tushonka_can" => "ТУШЁНКА".to_owned(),
+        "m67_frag_grenade" | "grenade_m67" => "ГРАНАТА M67".to_owned(),
+        "f1_frag_grenade" => "ГРАНАТА Ф-1".to_owned(),
+        "ammo_box_545" => "ПАЧКА 5.45×39".to_owned(),
+        "ammo_box_556" => "ПАЧКА 5.56×45".to_owned(),
+        "ammo_box_762x54" => "ПАЧКА 7.62×54R".to_owned(),
+        "ammo_box_338" => "ПАЧКА .338 LM".to_owned(),
+        "ammo_box_9x19" => "ПАЧКА 9×19".to_owned(),
+        "ammo_box_50ae" => "ПАЧКА .50 AE".to_owned(),
+        "ammo_box_12g" => "ПАЧКА 12/70".to_owned(),
+        "tactical_radio" => "РАЦИЯ ТАКТИЧЕСКАЯ".to_owned(),
+        "uav_battery" => "АКБ БПЛА".to_owned(),
+        "uav_tablet" => "ПЛАНШЕТ БПЛА".to_owned(),
+        "mavic_3t" => "MAVIC 3T".to_owned(),
+        "fpv_quad_10" => "FPV-ДРОН 10".to_owned(),
+        "rq20_puma" => "RQ-20 PUMA".to_owned(),
+        "lancet_3" => "ЛАНЦЕТ-3".to_owned(),
+        "shahed_136" => "ШАХЕД-136".to_owned(),
+        other => attachment_name_ru(other),
+    }
+}
+
+/// Armor protection class badge (`БР2..БР5`) from `lookup_gear_spec`.
+#[must_use]
+pub fn gear_armor_class_badge(item_id: &str) -> Option<&'static str> {
+    let spec = sector0_medical::armor_hook::lookup_gear_spec(item_id)?;
+    match spec.armor_class {
+        2 => Some("БР2"),
+        3 => Some("БР3"),
+        4 => Some("БР4"),
+        5 => Some("БР5"),
+        _ => None,
+    }
+}
+
+/// Normalizes legacy QA item aliases to canonical `item_pack::ICONS` sprite keys.
+#[must_use]
+pub fn icon_id_for_item(item_id: &str) -> &str {
+    match item_id {
+        "med_ifak" => "ifak_medkit",
+        "grenade_m67" => "m67_frag_grenade",
+        other => other,
+    }
+}
+
+/// Top Y boundary above the bottom 9-slot `ModalHotbarDock` so `B`/`G` modals never overlap it.
+#[must_use]
+pub fn modal_hotbar_clearance_top_y(w: f32, h: f32) -> f32 {
+    let safe_w = if w.is_finite() { w.max(200.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(160.0) } else { 720.0 };
+    let rects = crate::render::hud_2d::modal_hotbar_slot_rects(safe_w, safe_h, 2);
+    let unit = (safe_h / 720.0).min(safe_w / 960.0).clamp(0.65, 2.5);
+    let pad = (6.0 * unit).round().max(3.0);
+    (rects[0].y - pad - (10.0 * unit).round()).clamp(80.0, safe_h - 16.0)
+}
+
+/// Computes the Crysis/Tarkov weapon modding layout:
+/// 5 always-visible non-overlapping clickable rail chips + compact ~295 px frosted slide-out tray.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_customize_rail_layout(
+    w: f32,
+    h: f32,
+    active_slot: u8,
+    options: &[CustomizeSlotOption],
+    active_idx: usize,
+    anchors: [Option<[f32; 2]>; 5],
+    smoothed_centers: Option<[Option<[f32; 2]>; 5]>,
+) -> CustomizeRailLayout {
+    let safe_w = if w.is_finite() { w.max(240.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(180.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(0.82, 1.45);
+    let margin = (14.0 * scale).round();
+    let foot_h = (28.0 * scale).round();
+    let foot_y = safe_h - foot_h - margin * 0.7;
+
+    let fallbacks = [
+        [safe_w * 0.44, safe_h * 0.36],
+        [safe_w * 0.24, safe_h * 0.46],
+        [safe_w * 0.35, safe_h * 0.56],
+        [safe_w * 0.31, safe_h * 0.42],
+        [safe_w * 0.49, safe_h * 0.62],
+    ];
+    let mut anchor_pts = [[0.0_f32; 2]; 5];
+    for i in 0..5 {
+        anchor_pts[i] = match anchors[i] {
+            Some([ax, ay])
+                if ax.is_finite()
+                    && ay.is_finite()
+                    && ax >= 12.0
+                    && ax <= safe_w - 12.0
+                    && ay >= 12.0
+                    && ay <= safe_h - 12.0 =>
+            {
+                [ax, ay]
+            }
+            _ => fallbacks[i],
+        };
+    }
+
+    let act_slot = usize::from(active_slot.min(4));
+    let tray_w = (295.0 * scale).round().min((safe_w - margin * 2.0).max(160.0));
+    let tray_on_right = anchor_pts[act_slot][0] <= safe_w * 0.58;
+    let tray_x = if tray_on_right {
+        (safe_w - tray_w - margin).max(margin)
+    } else {
+        margin
+    };
+
+    let max_vis = 6usize;
+    let count = options.len();
+    let vis_count = count.min(max_vis).max(1);
+    let visible_start = if count <= max_vis {
+        0
+    } else {
+        active_idx
+            .saturating_sub(max_vis / 2)
+            .min(count.saturating_sub(max_vis))
+    };
+
+    let hdr_h = (34.0 * scale).round();
+    let row_h = (34.0 * scale).round();
+    let row_gap = (4.0 * scale).round();
+    let pad = (10.0 * scale).round();
+    let stats_h = (114.0 * scale).round();
+    let rows_total_h = vis_count as f32 * row_h + (vis_count.saturating_sub(1)) as f32 * row_gap;
+    let max_tray_h = (foot_y - margin * 2.0).max(150.0);
+    let tray_h = (pad + hdr_h + rows_total_h + pad + stats_h + pad).min(max_tray_h);
+    let tray_y = (anchor_pts[act_slot][1] - tray_h * 0.45)
+        .clamp(margin, (foot_y - tray_h - margin * 0.5).max(margin));
+    let tray_rect = UiRect::new(tray_x, tray_y, tray_w, tray_h);
+
+    let list_y = tray_y + pad + hdr_h;
+    let avail_list_h = (tray_h - pad * 3.0 - hdr_h - stats_h).max(row_h);
+    let eff_row_h = if rows_total_h > avail_list_h {
+        ((avail_list_h - (vis_count.saturating_sub(1)) as f32 * row_gap) / vis_count as f32)
+            .clamp(22.0, row_h)
+    } else {
+        row_h
+    };
+    let mut option_rects = Vec::with_capacity(count.min(max_vis));
+    for i in 0..count.min(max_vis) {
+        option_rects.push(UiRect::new(
+            tray_x + pad,
+            list_y + i as f32 * (eff_row_h + row_gap),
+            (tray_w - pad * 2.0).max(40.0),
+            eff_row_h,
+        ));
+    }
+    let stats_y = (tray_y + tray_h - pad - stats_h).max(list_y + eff_row_h + 4.0);
+    let stats_rect = UiRect::new(
+        tray_x + pad,
+        stats_y,
+        (tray_w - pad * 2.0).max(40.0),
+        (tray_y + tray_h - pad - stats_y).max(40.0),
+    );
+
+    // Free viewport zone for the 5 clickable rail chips (never overlapping the option tray!).
+    let (free_x0, free_x1) = if tray_on_right {
+        (margin, (tray_x - 14.0 * scale).max(margin + 120.0))
+    } else {
+        ((tray_x + tray_w + 14.0 * scale).min(safe_w - margin - 120.0), safe_w - margin)
+    };
+    let free_y0 = margin + 4.0 * scale;
+    let free_y1 = (foot_y - 10.0 * scale).max(free_y0 + 120.0);
+    let chip_w = (134.0 * scale)
+        .round()
+        .min(((free_x1 - free_x0) * 0.44).max(88.0));
+    let chip_h = (34.0 * scale).round();
+
+    let mut gx = 0.0_f32;
+    let mut gy = 0.0_f32;
+    for [ax, ay] in &anchor_pts {
+        gx += *ax;
+        gy += *ay;
+    }
+    gx = (gx / 5.0).clamp(free_x0 + 40.0, (free_x1 - 40.0).max(free_x0 + 40.0));
+    gy = (gy / 5.0).clamp(free_y0 + 40.0, (free_y1 - 40.0).max(free_y0 + 40.0));
+
+    // Deterministic per-slot outward directions so chips fan around the 3D gun cleanly.
+    let slot_bias: [[f32; 2]; 5] = [
+        [0.25, -1.05],  // Optic: top
+        [-1.15, -0.35], // Muzzle: far left / barrel end
+        [-0.45, 1.00],  // Underbarrel: bottom-left
+        [-0.95, -0.85], // Tactical side: top-left
+        [0.60, 1.05],   // Mag: bottom-right
+    ];
+    let mut raw_centers = [[0.0_f32; 2]; 5];
+    for i in 0..5 {
+        let [ax, ay] = anchor_pts[i];
+        let mut dx = (ax - gx) / (safe_w * 0.14).max(1.0) + slot_bias[i][0];
+        let mut dy = (ay - gy) / (safe_h * 0.14).max(1.0) + slot_bias[i][1];
+        let len = dx.hypot(dy);
+        if len > 1e-4 {
+            dx /= len;
+            dy /= len;
+        } else {
+            dx = slot_bias[i][0];
+            dy = slot_bias[i][1];
+        }
+        raw_centers[i] = [ax + dx * 96.0 * scale, ay + dy * 72.0 * scale];
+    }
+
+    let clamp_centers = |pts: &mut [[f32; 2]; 5]| {
+        let min_x = free_x0 + chip_w * 0.5;
+        let max_x = (free_x1 - chip_w * 0.5).max(min_x);
+        let min_y = free_y0 + chip_h * 0.5;
+        let max_y = (free_y1 - chip_h * 0.5).max(min_y);
+        for p in pts.iter_mut() {
+            p[0] = p[0].clamp(min_x, max_x);
+            p[1] = p[1].clamp(min_y, max_y);
+        }
+    };
+    let repel_centers = |pts: &mut [[f32; 2]; 5], iters: usize| {
+        let min_dx = chip_w + 10.0 * scale;
+        let min_dy = chip_h + 10.0 * scale;
+        for _ in 0..iters {
+            for i in 0..5 {
+                for j in (i + 1)..5 {
+                    let dx = pts[j][0] - pts[i][0];
+                    let dy = pts[j][1] - pts[i][1];
+                    let ox = min_dx - dx.abs();
+                    let oy = min_dy - dy.abs();
+                    if ox > 0.0 && oy > 0.0 {
+                        if oy <= ox {
+                            let push = (oy * 0.5 + 0.5) * if dy >= 0.0 { 1.0 } else { -1.0 };
+                            pts[i][1] -= push;
+                            pts[j][1] += push;
+                        } else {
+                            let push = (ox * 0.5 + 0.5) * if dx >= 0.0 { 1.0 } else { -1.0 };
+                            pts[i][0] -= push;
+                            pts[j][0] += push;
+                        }
+                    }
+                }
+            }
+            clamp_centers(pts);
+        }
+    };
+
+    clamp_centers(&mut raw_centers);
+    repel_centers(&mut raw_centers, 18);
+
+    let mut final_centers = raw_centers;
+    if let Some(sm) = smoothed_centers {
+        for i in 0..5 {
+            if let Some([sx, sy]) = sm[i]
+                && sx.is_finite()
+                && sy.is_finite()
+            {
+                final_centers[i] = [sx, sy];
+            }
+        }
+        clamp_centers(&mut final_centers);
+        repel_centers(&mut final_centers, 6);
+    }
+
+    let chip_rects = std::array::from_fn(|i| {
+        UiRect::new(
+            (final_centers[i][0] - chip_w * 0.5).round(),
+            (final_centers[i][1] - chip_h * 0.5).round(),
+            chip_w,
+            chip_h,
+        )
+    });
+
+    let foot_w = (safe_w - margin * 2.0).min((640.0 * scale).round()).max(160.0);
+    let footer_rect = UiRect::new(((safe_w - foot_w) * 0.5).round(), foot_y.round(), foot_w, foot_h);
+
+    CustomizeRailLayout {
+        scale,
+        anchor_pts,
+        raw_chip_centers: raw_centers,
+        chip_rects,
+        tray_rect,
+        option_rects,
+        visible_start,
+        stats_rect,
+        footer_rect,
+    }
+}
+
+/// Computes 3–4 Tarkov-style stat delta bars (`ОТДАЧА`, `ЭРГОНОМИКА`, `ПРИЦЕЛ.`/`КРАТНОСТЬ`,
+/// `СТАБИЛЬН.`/`ЁМКОСТЬ`) comparing current equipped attachments against hovering/selecting `opt`.
+#[must_use]
+pub fn compute_customize_hover_stats(
+    catalog: Option<&sector0_weapons::WeaponCatalog>,
+    weapon_id: &str,
+    equipped_ids: &[String; 5],
+    slot_kind: u8,
+    opt: &CustomizeSlotOption,
+    is_preview: bool,
+) -> CustomizeHoverStats {
+    let title = if opt.item_id.is_empty() {
+        customize_empty_label_ru(slot_kind).to_owned()
+    } else {
+        opt.label_ru.clone()
+    };
+    let subtitle = if opt.equipped {
+        "УСТАНОВЛЕНО".to_owned()
+    } else if is_preview {
+        "3D-ПРЕДПРОСМОТР".to_owned()
+    } else {
+        "ДОСТУПНО".to_owned()
+    };
+
+    let Some(cat) = catalog else {
+        return CustomizeHoverStats {
+            title,
+            subtitle,
+            bars: Vec::new(),
+        };
+    };
+    let Some(mut base_inst) =
+        sector0_weapons::WeaponInstanceState::from_catalog_default(cat, weapon_id, None)
+    else {
+        return CustomizeHoverStats {
+            title,
+            subtitle,
+            bars: Vec::new(),
+        };
+    };
+    for (i, id) in equipped_ids.iter().enumerate() {
+        base_inst.attachments[i] = (!id.is_empty()).then(|| id.clone());
+    }
+    if slot_kind == 3 {
+        base_inst.tactical_mode = sector0_weapons::TacticalMode::LaserVis;
+    }
+    let mut prev_inst = base_inst.clone();
+    let sidx = usize::from(slot_kind.min(4));
+    prev_inst.attachments[sidx] = (!opt.item_id.is_empty()).then(|| opt.item_id.clone());
+
+    let base_stats = base_inst.effective_stats(cat);
+    let prev_stats = prev_inst.effective_stats(cat);
+
+    let mut bars = Vec::with_capacity(4);
+
+    // 1. Recoil control (lower recoil_mult = higher bar & green delta).
+    let base_rec = 0.5 * (base_stats.recoil_v_mult + base_stats.recoil_h_mult);
+    let prev_rec = 0.5 * (prev_stats.recoil_v_mult + prev_stats.recoil_h_mult);
+    let rec_ctrl = |m: f32| ((1.60 - m) / 1.30).clamp(0.06, 1.0);
+    let rec_diff = (prev_rec - base_rec) * 100.0;
+    bars.push(CustomizeStatBar {
+        label: "ОТДАЧА",
+        base_01: rec_ctrl(base_rec),
+        preview_01: rec_ctrl(prev_rec),
+        delta_good: prev_rec <= base_rec + 1e-4,
+        value_text: if rec_diff.abs() >= 0.5 {
+            format!("{:.0}% ({:+.0}%)", prev_rec * 100.0, rec_diff)
+        } else {
+            format!("{:.0}%", prev_rec * 100.0)
+        },
+    });
+
+    // 2. Ergonomics (higher = better).
+    let ergo_diff = prev_stats.ergo - base_stats.ergo;
+    bars.push(CustomizeStatBar {
+        label: "ЭРГОНОМИКА",
+        base_01: (base_stats.ergo / 100.0).clamp(0.0, 1.0),
+        preview_01: (prev_stats.ergo / 100.0).clamp(0.0, 1.0),
+        delta_good: ergo_diff >= -0.05,
+        value_text: if ergo_diff.abs() >= 0.5 {
+            format!("{:.0} ({:+.0})", prev_stats.ergo, ergo_diff)
+        } else {
+            format!("{:.0}", prev_stats.ergo)
+        },
+    });
+
+    // 3. Optic magnification OR ADS speed.
+    if slot_kind == 0 {
+        let base_mag = base_inst.attachments[0]
+            .as_deref()
+            .and_then(|id| cat.attachment(id))
+            .map_or(1.0, |a| a.magnification.max(1.0));
+        let prev_mag = prev_inst.attachments[0]
+            .as_deref()
+            .and_then(|id| cat.attachment(id))
+            .map_or(1.0, |a| a.magnification.max(1.0));
+        bars.push(CustomizeStatBar {
+            label: "КРАТНОСТЬ",
+            base_01: (base_mag / 8.0).clamp(0.125, 1.0),
+            preview_01: (prev_mag / 8.0).clamp(0.125, 1.0),
+            delta_good: prev_mag >= base_mag - 0.01,
+            value_text: format!("{prev_mag:.1}X"),
+        });
+    } else {
+        let ads_speed = |m: f32| (1.0 / m.max(0.45) / 1.65).clamp(0.06, 1.0);
+        let ads_diff = (prev_stats.ads_time_mult - base_stats.ads_time_mult) * 100.0;
+        bars.push(CustomizeStatBar {
+            label: "ПРИЦЕЛ.",
+            base_01: ads_speed(base_stats.ads_time_mult),
+            preview_01: ads_speed(prev_stats.ads_time_mult),
+            delta_good: prev_stats.ads_time_mult <= base_stats.ads_time_mult + 1e-4,
+            value_text: if ads_diff.abs() >= 0.5 {
+                format!("{:+.0}%", ads_diff)
+            } else {
+                format!("{:.0}%", prev_stats.ads_time_mult * 100.0)
+            },
+        });
+    }
+
+    // 4. Mag capacity OR hipfire/stability.
+    if slot_kind == 4 {
+        let base_cap = base_inst.attachments[4]
+            .as_deref()
+            .and_then(|id| cat.attachment(id))
+            .map_or(0, |a| a.capacity);
+        let prev_cap = prev_inst.attachments[4]
+            .as_deref()
+            .and_then(|id| cat.attachment(id))
+            .map_or(0, |a| a.capacity);
+        bars.push(CustomizeStatBar {
+            label: "ЁМКОСТЬ",
+            base_01: (f32::from(base_cap) / 60.0).clamp(0.0, 1.0),
+            preview_01: (f32::from(prev_cap) / 60.0).clamp(0.0, 1.0),
+            delta_good: prev_cap >= base_cap,
+            value_text: format!("{prev_cap} ПАТР."),
+        });
+    } else if slot_kind == 3 {
+        let hip_ctrl = |m: f32| ((1.50 - m) / 1.20).clamp(0.06, 1.0);
+        let hip_diff = (prev_stats.hipfire_spread_mult - base_stats.hipfire_spread_mult) * 100.0;
+        bars.push(CustomizeStatBar {
+            label: "ОТ БЕДРА",
+            base_01: hip_ctrl(base_stats.hipfire_spread_mult),
+            preview_01: hip_ctrl(prev_stats.hipfire_spread_mult),
+            delta_good: prev_stats.hipfire_spread_mult <= base_stats.hipfire_spread_mult + 1e-4,
+            value_text: if hip_diff.abs() >= 0.5 {
+                format!("{:+.0}%", hip_diff)
+            } else {
+                format!("{:.0}%", prev_stats.hipfire_spread_mult * 100.0)
+            },
+        });
+    } else {
+        let stab = |m: f32| ((1.60 - m) / 1.30).clamp(0.06, 1.0);
+        let sway_diff = (prev_stats.sway_mult - base_stats.sway_mult) * 100.0;
+        bars.push(CustomizeStatBar {
+            label: "СТАБИЛЬН.",
+            base_01: stab(base_stats.sway_mult),
+            preview_01: stab(prev_stats.sway_mult),
+            delta_good: prev_stats.sway_mult <= base_stats.sway_mult + 1e-4,
+            value_text: if sway_diff.abs() >= 0.5 {
+                format!("{:+.0}%", sway_diff)
+            } else {
+                format!("{:.0}%", prev_stats.sway_mult * 100.0)
+            },
+        });
+    }
+
+    CustomizeHoverStats {
+        title,
+        subtitle,
+        bars,
+    }
+}
+
+/// Computes the responsive DPI layout for the Backpack (`B`) panel strictly above the 9-slot hotbar dock.
+#[must_use]
+pub fn compute_backpack_layout(w: f32, h: f32, capacity: usize, has_backpack: bool) -> BackpackLayout {
+    let safe_w = if w.is_finite() { w.max(240.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(180.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(0.75, 1.45);
+    let top_limit = modal_hotbar_clearance_top_y(safe_w, safe_h);
+    let pad = (14.0 * scale).round();
+
+    if !has_backpack {
+        let pw = (390.0 * scale).round().min((safe_w - 20.0).max(200.0));
+        let ph = (138.0 * scale).round().min((top_limit - 20.0).max(100.0));
+        let ox = ((safe_w - pw) * 0.5).round();
+        let oy = ((top_limit - ph) * 0.45).clamp(12.0, (top_limit - ph - 8.0).max(12.0)).round();
+        let close_sz = (22.0 * scale).round();
+        let close_btn = UiRect::new(ox + pw - pad - close_sz, oy + (10.0 * scale).round(), close_sz, close_sz);
+        let btn_w = (230.0 * scale).round().min(pw - pad * 2.0);
+        let btn_h = (32.0 * scale).round();
+        let open_gear_btn = UiRect::new(
+            (ox + (pw - btn_w) * 0.5).round(),
+            (oy + ph - pad - btn_h).round(),
+            btn_w,
+            btn_h,
+        );
+        return BackpackLayout {
+            scale,
+            panel: UiRect::new(ox, oy, pw, ph),
+            cell_rects: Vec::new(),
+            inspector_rect: UiRect::default(),
+            open_gear_btn,
+            close_btn,
+            has_backpack: false,
+            cols: 6,
+        };
+    }
+
+    let cap = capacity.clamp(6, 30);
+    let cols = 6usize;
+    let rows = cap.div_ceil(cols);
+    let gap = (6.0 * scale).round();
+    let hdr_h = (56.0 * scale).round();
+    let insp_h = (56.0 * scale).round();
+    let max_pw = (safe_w - 24.0).max(190.0);
+    let max_ph = (top_limit - 16.0).max(110.0);
+    let avail_grid_w = (max_pw - pad * 2.0 - gap * (cols.saturating_sub(1)) as f32).max(96.0);
+    let avail_grid_h = (max_ph - pad * 2.0 - hdr_h - insp_h - gap * (rows as f32 + 1.0)).max(48.0);
+    let cell = (64.0 * scale)
+        .min(avail_grid_w / cols as f32)
+        .min(avail_grid_h / rows as f32)
+        .floor()
+        .max(24.0);
+    let grid_w = cols as f32 * cell + (cols.saturating_sub(1)) as f32 * gap;
+    let grid_h = rows as f32 * cell + (rows.saturating_sub(1)) as f32 * gap;
+    let pw = (grid_w + pad * 2.0).max((340.0 * scale).min(max_pw));
+    let ph = (pad + hdr_h + grid_h + gap + insp_h + pad).min(max_ph);
+    let ox = ((safe_w - pw) * 0.5).round();
+    let oy = ((top_limit - ph) * 0.5)
+        .clamp(12.0, (top_limit - ph - 6.0).max(12.0))
+        .round();
+
+    let close_sz = (22.0 * scale).round();
+    let close_btn = UiRect::new(ox + pw - pad - close_sz, oy + (10.0 * scale).round(), close_sz, close_sz);
+    let gear_btn_w = (128.0 * scale).round().min((pw * 0.36).max(76.0));
+    let open_gear_btn = UiRect::new(
+        close_btn.x - gear_btn_w - (6.0 * scale).round(),
+        oy + (10.0 * scale).round(),
+        gear_btn_w,
+        close_sz,
+    );
+
+    let grid_x0 = (ox + (pw - grid_w) * 0.5).round();
+    let grid_y0 = (oy + pad + hdr_h).round();
+    let mut cell_rects = Vec::with_capacity(cap);
+    for slot in 0..cap {
+        let r = slot / cols;
+        let c = slot % cols;
+        cell_rects.push(UiRect::new(
+            grid_x0 + c as f32 * (cell + gap),
+            grid_y0 + r as f32 * (cell + gap),
+            cell,
+            cell,
+        ));
+    }
+    let insp_y = (grid_y0 + grid_h + gap).min(oy + ph - pad - 36.0);
+    let inspector_rect = UiRect::new(
+        ox + pad,
+        insp_y,
+        (pw - pad * 2.0).max(80.0),
+        (oy + ph - pad - insp_y).max(32.0),
+    );
+
+    BackpackLayout {
+        scale,
+        panel: UiRect::new(ox, oy, pw, ph),
+        cell_rects,
+        inspector_rect,
+        open_gear_btn,
+        close_btn,
+        has_backpack: true,
+        cols,
+    }
+}
+
+/// Computes the responsive DPI layout for the Plate Carrier / Gear (`G`) panel strictly above the hotbar dock.
+#[must_use]
+pub fn compute_plate_carrier_layout(w: f32, h: f32) -> PlateCarrierLayout {
+    let safe_w = if w.is_finite() { w.max(240.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(180.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(0.78, 1.45);
+    let top_limit = modal_hotbar_clearance_top_y(safe_w, safe_h);
+    let pad = (12.0 * scale).round();
+    let margin = (18.0 * scale).round();
+
+    let pw = (392.0 * scale).round().min((safe_w - 20.0).max(210.0));
+    let hdr_h = (34.0 * scale).round();
+    let foot_h = (60.0 * scale).round();
+    let gap = (6.0 * scale).round();
+    let max_ph = (top_limit - 16.0).max(120.0);
+    let avail_rows_h = (max_ph - pad * 2.0 - hdr_h - foot_h - gap * 5.0).max(84.0);
+    let row_h = (52.0 * scale).min(avail_rows_h / 6.0).floor().max(18.0);
+    let ph = (pad * 2.0 + hdr_h + 6.0 * row_h + 5.0 * gap + foot_h).min(max_ph);
+
+    let ox = if safe_w >= pw + margin * 2.0 + 160.0 {
+        (safe_w - pw - margin).round()
+    } else {
+        ((safe_w - pw) * 0.5).round()
+    };
+    let oy = ((top_limit - ph) * 0.5)
+        .clamp(10.0, (top_limit - ph - 6.0).max(10.0))
+        .round();
+
+    let close_sz = (22.0 * scale).round();
+    let close_btn = UiRect::new(ox + pw - pad - close_sz, oy + (8.0 * scale).round(), close_sz, close_sz);
+
+    let btn_w = (58.0 * scale).round().min(pw * 0.20);
+    let btn_h = (22.0 * scale).round().min((row_h - 8.0).max(16.0));
+    let btn_gap = (4.0 * scale).round();
+
+    let mut row_rects = [UiRect::default(); 6];
+    let mut equip_btns = [UiRect::default(); 6];
+    let mut unequip_btns = [UiRect::default(); 6];
+    for idx in 0..6 {
+        let ry = oy + pad + hdr_h + idx as f32 * (row_h + gap);
+        let rx = ox + pad;
+        let rw = (pw - pad * 2.0).max(80.0);
+        row_rects[idx] = UiRect::new(rx, ry, rw, row_h);
+        let by = ry + ((row_h - btn_h) * 0.5).round();
+        let un_x = rx + rw - btn_w - (6.0 * scale).round();
+        let eq_x = un_x - btn_w - btn_gap;
+        equip_btns[idx] = UiRect::new(eq_x, by, btn_w, btn_h);
+        unequip_btns[idx] = UiRect::new(un_x, by, btn_w, btn_h);
+    }
+
+    let bp_btn_h = (28.0 * scale).round();
+    let open_bp_btn = UiRect::new(
+        ox + pad,
+        (oy + ph - pad - bp_btn_h).round(),
+        (pw - pad * 2.0).max(80.0),
+        bp_btn_h,
+    );
+
+    PlateCarrierLayout {
+        scale,
+        panel: UiRect::new(ox, oy, pw, ph),
+        row_rects,
+        equip_btns,
+        unequip_btns,
+        open_bp_btn,
+        close_btn,
+    }
+}
+
+/// Computes the responsive DPI layout for the Magazine Packing (`Shift+R`) panel.
+#[must_use]
+pub fn compute_mag_pack_layout(w: f32, h: f32) -> MagPackLayout {
+    let safe_w = if w.is_finite() { w.max(240.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(180.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(0.82, 1.45);
+    let pad = (14.0 * scale).round();
+    let pw = (430.0 * scale).round().min((safe_w - 20.0).max(220.0));
+    let ph = (206.0 * scale).round().min((safe_h - 32.0).max(150.0));
+    let ox = ((safe_w - pw) * 0.5).round();
+    let oy = (safe_h - ph - (44.0 * scale).round()).clamp(12.0, (safe_h - ph - 12.0).max(12.0)).round();
+
+    let close_sz = (22.0 * scale).round();
+    let btn_close = UiRect::new(ox + pw - pad - close_sz, oy + (10.0 * scale).round(), close_sz, close_sz);
+
+    let btn_h = (30.0 * scale).round();
+    let btn_y = (oy + ph - pad - btn_h).round();
+    let gap = (6.0 * scale).round();
+    let inner_w = (pw - pad * 2.0).max(120.0);
+    let bw = ((inner_w - gap * 2.0) / 3.0).floor().max(36.0);
+    let btn_load = UiRect::new(ox + pad, btn_y, bw, btn_h);
+    let btn_unload = UiRect::new(ox + pad + bw + gap, btn_y, bw, btn_h);
+    let btn_box = UiRect::new(ox + pad + (bw + gap) * 2.0, btn_y, (inner_w - (bw + gap) * 2.0).max(36.0), btn_h);
+
+    MagPackLayout {
+        scale,
+        panel: UiRect::new(ox, oy, pw, ph),
+        btn_load,
+        btn_unload,
+        btn_box,
+        btn_close,
+    }
+}
+
+/// Slot-appropriate tactile foley sound for equipping/unequipping wearable gear rows (`0..6`).
+fn gear_row_sound(row: usize, equip: bool) -> &'static str {
+    match row {
+        0 => "gear/helmet_buckle_1.ogg",
+        1 => "gear/vest_velcro_1.ogg",
+        2 | 3 => "gear/plate_slide_ceramic_1.ogg",
+        4 => {
+            if equip {
+                "gear/backpack_zip_open_1.ogg"
+            } else {
+                "gear/backpack_zip_close_1.ogg"
+            }
+        }
+        _ => "radio/toggle_clunk.ogg",
+    }
 }
 
 /// Russian header title for each weapon customization slot (`0..=4`).
@@ -541,6 +1332,16 @@ pub struct GearUiState {
     pub customize_slot_anchors: [Option<[f32; 2]>; 5],
     /// Client-side cursor for `MagPackAction(SwitchBoxSlot)` so `Tab` advances through all 36 slots cleanly.
     pub mag_pack_candidate_box_slot: u8,
+    pub cursor_px: Option<Vec2>,
+    pub panel_open_t: f32,
+    pub transfer_flash_01: f32,
+    pub transfer_flash_slot: Option<usize>,
+    pub customize_hovered_slot: Option<u8>,
+    pub customize_hovered_opt: Option<usize>,
+    pub customize_hover_stats: Option<CustomizeHoverStats>,
+    customize_chip_centers: [Option<[f32; 2]>; 5],
+    last_panel_kind: GearPanelKind,
+    last_hovered_opt: Option<(u8, usize)>,
     last_server_mag_pack_active: bool,
     pub qa: QaGearPreview,
 }
@@ -548,6 +1349,7 @@ pub struct GearUiState {
 #[derive(SystemParam)]
 pub struct GearUiGuard<'w> {
     assets: Option<Res<'w, crate::render::geo_gbuffer::Sector0AssetsRoot>>,
+    gui_size: Option<Res<'w, mcrs_minecraft_gui_scene::GuiSize>>,
     screens: Option<Res<'w, ScreenStack>>,
     screen_state: Option<Res<'w, Screen>>,
     vehicle_ctrl: Res<'w, VehicleControlState>,
@@ -916,12 +1718,19 @@ pub fn poll_gear_ui_controls(
     mut guard: GearUiGuard,
     world_state: Res<Sector0ClientWorldState>,
     joined: Query<&JoinedGame>,
-    selected_q: Query<&Selected, With<Player>>,
+    mut selected_q: Query<&mut Selected, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
     mut gear_ui: ResMut<GearUiState>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
     mut cues: MessageWriter<crate::audio::InterfaceCue>,
 ) {
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    if gear_ui.transfer_flash_01 > 0.0 {
+        gear_ui.transfer_flash_01 = (gear_ui.transfer_flash_01 - dt * 2.8).max(0.0);
+        if gear_ui.transfer_flash_01 <= 0.001 {
+            gear_ui.transfer_flash_slot = None;
+        }
+    }
     if joined.is_empty() {
         gear_ui.pending = None;
         gear_ui.prepared = Load::default();
@@ -929,8 +1738,17 @@ pub fn poll_gear_ui_controls(
         gear_ui.subscribe_after = 0.;
         gear_ui.bench = None;
         gear_ui.active_panel = GearPanelKind::None;
+        gear_ui.last_panel_kind = GearPanelKind::None;
+        gear_ui.panel_open_t = 0.0;
+        gear_ui.cursor_px = None;
+        gear_ui.customize_hovered_slot = None;
+        gear_ui.customize_hovered_opt = None;
+        gear_ui.customize_hover_stats = None;
+        gear_ui.customize_chip_centers = [None; 5];
+        gear_ui.last_hovered_opt = None;
         gear_ui.last_server_mag_pack_active = false;
         guard.inf.customize_open = false;
+        guard.inf.customize_preview = None;
         clear_customize_hud_snapshot();
         return;
     }
@@ -1019,14 +1837,43 @@ pub fn poll_gear_ui_controls(
         || guard.inf.med_inspect_open
     {
         gear_ui.bench = None;
+        gear_ui.cursor_px = None;
+        gear_ui.customize_hovered_slot = None;
+        gear_ui.customize_hovered_opt = None;
+        gear_ui.customize_hover_stats = None;
+        gear_ui.last_hovered_opt = None;
         guard.inf.customize_open = false;
+        guard.inf.customize_preview = None;
         clear_customize_hud_snapshot();
         return;
+    }
+    if gear_ui.active_panel != gear_ui.last_panel_kind {
+        gear_ui.last_panel_kind = gear_ui.active_panel;
+        gear_ui.panel_open_t = if gear_ui.active_panel == GearPanelKind::None {
+            0.0
+        } else {
+            0.05
+        };
+        gear_ui.customize_hovered_slot = None;
+        gear_ui.customize_hovered_opt = None;
+        gear_ui.customize_hover_stats = None;
+        gear_ui.customize_chip_centers = [None; 5];
+        gear_ui.last_hovered_opt = None;
+        if gear_ui.active_panel != GearPanelKind::WeaponCustomize {
+            guard.inf.customize_preview = None;
+        }
+    }
+    if gear_ui.active_panel != GearPanelKind::None {
+        gear_ui.panel_open_t = (gear_ui.panel_open_t + dt / 0.13).clamp(0.0, 1.0);
+    } else {
+        gear_ui.panel_open_t = 0.0;
+        gear_ui.cursor_px = None;
     }
     guard.inf.customize_open = gear_ui.active_panel == GearPanelKind::WeaponCustomize;
     if gear_ui.active_panel == GearPanelKind::WeaponCustomize {
         guard.inf.customize_slot = gear_ui.customize_slot;
     } else {
+        guard.inf.customize_preview = None;
         clear_customize_hud_snapshot();
     }
 
@@ -1130,7 +1977,7 @@ pub fn poll_gear_ui_controls(
         .next()
         .and_then(|j| u32::try_from(j.player_id).ok());
 
-    let held_slot = selected_q.iter().next().map(|s| s.0.min(8)).unwrap_or(0);
+    let mut held_slot = selected_q.iter().next().map(|s| s.0.min(8)).unwrap_or(0);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
 
     // `Shift+R` — Close active Magazine Packing, or request opening one when not holding a firearm.
@@ -1247,7 +2094,13 @@ pub fn poll_gear_ui_controls(
         guard.inf.customize_open = opening;
         if opening {
             guard.inf.customize_slot = gear_ui.customize_slot;
+            gear_ui.customize_chip_centers = [None; 5];
+            gear_ui.panel_open_t = 0.05;
         } else {
+            guard.inf.customize_preview = None;
+            gear_ui.customize_hovered_slot = None;
+            gear_ui.customize_hovered_opt = None;
+            gear_ui.customize_hover_stats = None;
             clear_customize_hud_snapshot();
         }
         sound_requests.write(PlaySoundRequest {
@@ -1300,7 +2153,13 @@ pub fn poll_gear_ui_controls(
             send_panel_close_packet(prev, &mut conn);
         }
         gear_ui.active_panel = GearPanelKind::None;
+        gear_ui.cursor_px = None;
+        gear_ui.panel_open_t = 0.0;
+        gear_ui.customize_hovered_slot = None;
+        gear_ui.customize_hovered_opt = None;
+        gear_ui.customize_hover_stats = None;
         guard.inf.customize_open = false;
+        guard.inf.customize_preview = None;
         clear_customize_hud_snapshot();
         return;
     }
@@ -1320,25 +2179,109 @@ pub fn poll_gear_ui_controls(
             )
         })
         .unwrap_or((1280.0, 720.0, None));
+    gear_ui.cursor_px = cursor_px;
     let lmb_just = buttons.just_pressed(MouseButton::Left);
     let rmb_just = buttons.just_pressed(MouseButton::Right);
 
+    // Interactive 9-slot hotbar dock inside Backpack (`B`) and Plate Carrier (`G`):
+    // click any slot rect, press `1..9`, or scroll the wheel to switch target hotbar slot without closing!
+    let mut consumed_dock_click = false;
+    if matches!(
+        gear_ui.active_panel,
+        GearPanelKind::Backpack | GearPanelKind::PlateCarrier
+    ) {
+        let gui_scale = guard.gui_size.as_deref().map_or(1, |g| g.scale.max(1));
+        let hotbar_rects = crate::render::hud_2d::modal_hotbar_slot_rects(win_w, win_h, gui_scale);
+        let mut new_slot: Option<u8> = None;
+        if lmb_just && let Some(cp) = cursor_px {
+            for (idx, rect) in hotbar_rects.iter().enumerate() {
+                if rect.contains(cp) {
+                    new_slot = Some(idx as u8);
+                    consumed_dock_click = true;
+                    break;
+                }
+            }
+        }
+        let digit_keys = [
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ];
+        for (idx, kc) in digit_keys.iter().enumerate() {
+            if keys.clear_just_pressed(*kc) {
+                new_slot = Some(idx as u8);
+            }
+        }
+        if new_slot.is_none() && turns.abs() > 0.01 {
+            let dir: i32 = if turns > 0.0 { -1 } else { 1 };
+            new_slot = Some((i32::from(held_slot) + dir).rem_euclid(9) as u8);
+        }
+        if let Some(target_slot) = new_slot
+            && target_slot != held_slot
+        {
+            held_slot = target_slot;
+            if let Some(mut sel) = selected_q.iter_mut().next() {
+                sel.set_if_neq(Selected(target_slot));
+            }
+            let _ = conn.write_packet_fallible(&ServerboundSetCarriedItem {
+                slot: u16::from(target_slot),
+            });
+            cues.write(crate::audio::InterfaceCue {
+                clip: "radio/knob_tick.ogg",
+                gain: 0.14,
+                rate: 1.2,
+            });
+        }
+    }
+
     match gear_ui.active_panel {
         GearPanelKind::PlateCarrier => {
-            // Mouse row hover/click hitboxes matching `draw_plate_carrier_panel`.
-            let pw = 290.0_f32;
-            let ph = 312.0_f32;
-            let ox = win_w - pw - 20.0;
-            let oy = (win_h - ph) * 0.5;
+            let layout = compute_plate_carrier_layout(win_w, win_h);
             let mut mouse_equip = false;
             let mut mouse_unequip = false;
-            if let Some(cp) = cursor_px
-                && cp.x >= ox + 10.0
-                && cp.x <= ox + pw - 10.0
-            {
+            if !consumed_dock_click && let Some(cp) = cursor_px {
+                if lmb_just && layout.close_btn.contains(cp) {
+                    gear_ui.active_panel = GearPanelKind::None;
+                    gear_ui.cursor_px = None;
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "gear/vest_velcro_1.ogg".to_owned(),
+                    });
+                    return;
+                }
+                if lmb_just && layout.open_bp_btn.contains(cp) {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                            action_kind: GEAR_ACTION_OPEN_BACKPACK,
+                            param_a: 0,
+                            param_b: 0,
+                            flags: 0,
+                        }),
+                    );
+                    gear_ui.active_panel = GearPanelKind::Backpack;
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "gear/backpack_zip_open_1.ogg".to_owned(),
+                    });
+                    return;
+                }
                 for idx in 0..6 {
-                    let ry = oy + 40.0 + idx as f32 * 38.0;
-                    if cp.y >= ry && cp.y <= ry + 32.0 {
+                    if lmb_just && layout.equip_btns[idx].contains(cp) {
+                        gear_ui.selected_row = idx;
+                        mouse_equip = true;
+                        break;
+                    }
+                    if lmb_just && layout.unequip_btns[idx].contains(cp) {
+                        gear_ui.selected_row = idx;
+                        mouse_unequip = true;
+                        break;
+                    }
+                    if layout.row_rects[idx].contains(cp) {
                         if lmb_just {
                             gear_ui.selected_row = idx;
                             mouse_equip = true;
@@ -1354,8 +2297,8 @@ pub fn poll_gear_ui_controls(
             } else if keys.just_pressed(KeyCode::ArrowUp) {
                 gear_ui.selected_row = (gear_ui.selected_row + 5) % 6;
             } else if keys.just_pressed(KeyCode::Enter) || mouse_equip {
-                // Equip / swap from held hotbar slot (or toggle NVG).
-                let action_kind = match gear_ui.selected_row {
+                let row = gear_ui.selected_row.min(5);
+                let action_kind = match row {
                     0 => GEAR_ACTION_EQUIP_HELMET,
                     1 => GEAR_ACTION_EQUIP_VEST,
                     2 => GEAR_ACTION_SWAP_FRONT_PLATE,
@@ -1378,14 +2321,14 @@ pub fn poll_gear_ui_controls(
                     }),
                 );
                 sound_requests.write(PlaySoundRequest {
-                    relative_path: "gear/plate_slide_ceramic_1.ogg".to_owned(),
+                    relative_path: gear_row_sound(row, true).to_owned(),
                 });
             } else if keys.just_pressed(KeyCode::Backspace)
                 || keys.just_pressed(KeyCode::Space)
                 || mouse_unequip
             {
-                // Unequip / remove plate.
-                let action_kind = match gear_ui.selected_row {
+                let row = gear_ui.selected_row.min(5);
+                let action_kind = match row {
                     0 => GEAR_ACTION_UNEQUIP_HELMET,
                     1 => GEAR_ACTION_UNEQUIP_VEST,
                     2 => GEAR_ACTION_REMOVE_FRONT_PLATE,
@@ -1403,72 +2346,104 @@ pub fn poll_gear_ui_controls(
                     }),
                 );
                 sound_requests.write(PlaySoundRequest {
-                    relative_path: "gear/plate_slide_ceramic_1.ogg".to_owned(),
+                    relative_path: gear_row_sound(row, false).to_owned(),
                 });
             }
         }
         GearPanelKind::Backpack => {
-            let cap = active_backpack(&world_state, &gear_ui)
+            let bp = active_backpack(&world_state, &gear_ui);
+            let local_gear = active_local_gear(&world_state, &gear_ui, local_id);
+            let has_backpack = bp.is_some_and(|b| !b.backpack_id.is_empty() && b.capacity > 0)
+                || local_gear.is_some_and(|g| !g.backpack_id.is_empty());
+            let cap = bp
                 .map(|b| usize::from(b.capacity.clamp(6, 30)))
                 .unwrap_or(18);
-            let cols = 6usize;
-            let cell = 76.0_f32;
-            let gap = 6.0_f32;
-            let pw = cols as f32 * (cell + gap) + 24.0;
-            let ox = (win_w - pw) * 0.5;
-            let oy = 20.0;
+            let layout = compute_backpack_layout(win_w, win_h, cap, has_backpack);
             let mut mouse_take = false;
             let mut mouse_deposit = false;
-            if let Some(cp) = cursor_px {
-                for slot in 0..cap {
-                    let r = slot / cols;
-                    let c = slot % cols;
-                    let sx = ox + 12.0 + c as f32 * (cell + gap);
-                    let sy = oy + 36.0 + r as f32 * (38.0 + gap);
-                    if cp.x >= sx && cp.x <= sx + cell && cp.y >= sy && cp.y <= sy + 38.0 {
-                        if lmb_just {
-                            gear_ui.selected_bp_slot = slot;
-                            mouse_take = true;
-                        } else if rmb_just {
-                            gear_ui.selected_bp_slot = slot;
-                            mouse_deposit = true;
+            if !consumed_dock_click && let Some(cp) = cursor_px {
+                if lmb_just && layout.close_btn.contains(cp) {
+                    send_panel_close_packet(GearPanelKind::Backpack, &mut conn);
+                    gear_ui.active_panel = GearPanelKind::None;
+                    gear_ui.cursor_px = None;
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "gear/backpack_zip_close_1.ogg".to_owned(),
+                    });
+                    return;
+                }
+                if lmb_just && layout.open_gear_btn.contains(cp) {
+                    send_panel_close_packet(GearPanelKind::Backpack, &mut conn);
+                    gear_ui.active_panel = GearPanelKind::PlateCarrier;
+                    gear_ui.selected_row = 4;
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "gear/vest_velcro_1.ogg".to_owned(),
+                    });
+                    return;
+                }
+                if has_backpack {
+                    for (slot, rect) in layout.cell_rects.iter().enumerate() {
+                        if rect.contains(cp) {
+                            if lmb_just {
+                                gear_ui.selected_bp_slot = slot;
+                                mouse_take = true;
+                            } else if rmb_just {
+                                gear_ui.selected_bp_slot = slot;
+                                mouse_deposit = true;
+                            }
                         }
                     }
                 }
             }
-            if keys.just_pressed(KeyCode::ArrowRight) {
-                gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + 1) % cap;
-            } else if keys.just_pressed(KeyCode::ArrowLeft) {
-                gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cap - 1) % cap;
-            } else if keys.just_pressed(KeyCode::ArrowDown) {
-                gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cols) % cap;
-            } else if keys.just_pressed(KeyCode::ArrowUp) {
-                gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cap - cols.min(cap)) % cap;
-            } else if (keys.just_pressed(KeyCode::Enter) && shift) || mouse_deposit {
-                // Deposit held hotbar slot -> backpack (`flags = 0`).
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
-                        action_kind: GEAR_ACTION_BACKPACK_MOVE,
-                        param_a: held_slot,
-                        param_b: gear_ui.selected_bp_slot.min(29) as u8,
-                        flags: 0, // inv -> bp
-                    }),
-                );
-            } else if keys.just_pressed(KeyCode::Enter) || mouse_take {
-                // Take backpack slot -> held hotbar slot (`flags = 1`).
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
-                        action_kind: GEAR_ACTION_BACKPACK_MOVE,
-                        param_a: held_slot,
-                        param_b: gear_ui.selected_bp_slot.min(29) as u8,
-                        flags: 1, // bp -> inv
-                    }),
-                );
+            if has_backpack {
+                let cols = layout.cols.max(1);
+                if keys.just_pressed(KeyCode::ArrowRight) {
+                    gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + 1) % cap;
+                } else if keys.just_pressed(KeyCode::ArrowLeft) {
+                    gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cap - 1) % cap;
+                } else if keys.just_pressed(KeyCode::ArrowDown) {
+                    gear_ui.selected_bp_slot = (gear_ui.selected_bp_slot + cols) % cap;
+                } else if keys.just_pressed(KeyCode::ArrowUp) {
+                    gear_ui.selected_bp_slot =
+                        (gear_ui.selected_bp_slot + cap - cols.min(cap)) % cap;
+                } else if (keys.just_pressed(KeyCode::Enter) && shift) || mouse_deposit {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                            action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                            param_a: held_slot,
+                            param_b: gear_ui.selected_bp_slot.min(29) as u8,
+                            flags: 0, // inv -> bp
+                        }),
+                    );
+                    gear_ui.transfer_flash_01 = 1.0;
+                    gear_ui.transfer_flash_slot = Some(gear_ui.selected_bp_slot);
+                    cues.write(crate::audio::InterfaceCue {
+                        clip: "gear/backpack_zip_open_1.ogg",
+                        gain: 0.16,
+                        rate: 0.94,
+                    });
+                } else if keys.just_pressed(KeyCode::Enter) || mouse_take {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                            action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                            param_a: held_slot,
+                            param_b: gear_ui.selected_bp_slot.min(29) as u8,
+                            flags: 1, // bp -> inv
+                        }),
+                    );
+                    gear_ui.transfer_flash_01 = 1.0;
+                    gear_ui.transfer_flash_slot = Some(gear_ui.selected_bp_slot);
+                    cues.write(crate::audio::InterfaceCue {
+                        clip: "gear/backpack_zip_open_1.ogg",
+                        gain: 0.16,
+                        rate: 1.15,
+                    });
+                }
             }
         }
         GearPanelKind::WeaponCustomize => {
+            let prev_slot = gear_ui.customize_slot;
             if keys.just_pressed(KeyCode::Tab) {
                 gear_ui.customize_slot = if shift {
                     (gear_ui.customize_slot + 4) % 5
@@ -1490,10 +2465,17 @@ pub fn poll_gear_ui_controls(
             } else if keys.just_pressed(KeyCode::Digit5) {
                 gear_ui.customize_slot = 4;
             }
+            if gear_ui.customize_slot != prev_slot {
+                cues.write(crate::audio::InterfaceCue {
+                    clip: "weapon/selector_click.ogg",
+                    gain: 0.16,
+                    rate: 1.15,
+                });
+            }
 
             let active_ws = active_weapon_state(&world_state, &guard.inf).cloned();
             let is_creative = bag.is_creative();
-            let slot_anchors = active_ws
+            let projected_anchors = active_ws
                 .as_ref()
                 .zip(guard.catalog.as_deref())
                 .and_then(|(ws, cat)| {
@@ -1508,36 +2490,43 @@ pub fn poll_gear_ui_controls(
                     ))
                 })
                 .unwrap_or([None; 5]);
+            let live_rail_anchors = latest_customize_rail_anchors();
+            let slot_anchors: [Option<[f32; 2]>; 5] =
+                std::array::from_fn(|i| live_rail_anchors[i].or(projected_anchors[i]));
 
-            let build_for_slot = |slot_idx: u8| -> (Vec<CustomizeSlotOption>, usize, String) {
+            let equipped_ids: [String; 5] = active_ws.as_ref().map_or_else(
+                || std::array::from_fn(|_| String::new()),
+                |ws| {
+                    let mut arr = ws.equipped_attachments.clone();
+                    if !ws.mag_id.is_empty() {
+                        arr[4] = ws.mag_id.clone();
+                    }
+                    arr
+                },
+            );
+
+            let build_for_slot = |slot_idx: u8| -> (Vec<CustomizeSlotOption>, usize) {
                 let Some(ref ws) = active_ws else {
                     let empty = customize_empty_label_ru(slot_idx).to_owned();
                     return (
                         vec![CustomizeSlotOption {
-                            label_ru: empty.clone(),
+                            label_ru: empty,
                             item_id: String::new(),
                             target_inv_slot: -1,
                             equipped: true,
                             mag_rounds: None,
                         }],
                         0,
-                        empty,
                     );
                 };
-                let eq_id = if slot_idx == 4 && !ws.mag_id.is_empty() {
-                    ws.mag_id.as_str()
-                } else {
-                    ws.equipped_attachments
-                        .get(usize::from(slot_idx))
-                        .map_or("", String::as_str)
-                };
+                let eq_id = equipped_ids[usize::from(slot_idx.min(4))].as_str();
                 let inv_items = guard
                     .catalog
                     .as_deref()
                     .map(|cat| bag.compatible_inventory_attachments(cat, &ws.weapon_id, slot_idx))
                     .unwrap_or_default();
                 let cat_ref = guard.catalog.as_deref().and_then(|c| c.catalog.as_ref());
-                let (opts, act) = build_customize_slot_options(
+                build_customize_slot_options(
                     cat_ref,
                     &ws.weapon_id,
                     slot_idx,
@@ -1545,58 +2534,96 @@ pub fn poll_gear_ui_controls(
                     ws.mag_count,
                     &inv_items,
                     is_creative,
-                );
-                let mut active_name = if eq_id.is_empty() {
-                    customize_empty_label_ru(slot_idx).to_owned()
-                } else {
-                    attachment_name_ru(eq_id)
-                };
-                if slot_idx == 4 && !eq_id.is_empty() && ws.mag_cap > 0 {
-                    active_name = format!("{active_name} ({}/{})", ws.mag_count, ws.mag_cap);
-                }
-                (opts, act, active_name)
+                )
             };
 
-            let (mut options, mut active_idx, active_name) =
-                build_for_slot(gear_ui.customize_slot);
-            let card = compute_customize_card_layout(
+            let (mut options, mut active_idx) = build_for_slot(gear_ui.customize_slot);
+            let mut layout = compute_customize_rail_layout(
                 win_w,
                 win_h,
                 gear_ui.customize_slot,
-                &active_name,
                 &options,
                 active_idx,
-                slot_anchors
-                    .get(usize::from(gear_ui.customize_slot))
-                    .copied()
-                    .flatten(),
+                slot_anchors,
+                Some(gear_ui.customize_chip_centers),
+            );
+            // Smooth chip screen positions (`1 - exp(-18 * dt)`) so 3D weapon orbit feels buttery.
+            let smooth_k = 1.0 - (-18.0 * dt).exp();
+            for i in 0..5 {
+                let target = layout.raw_chip_centers[i];
+                let next = match gear_ui.customize_chip_centers[i] {
+                    Some([cx, cy])
+                        if cx.is_finite()
+                            && cy.is_finite()
+                            && (cx - target[0]).hypot(cy - target[1]) < 420.0 =>
+                    {
+                        [
+                            cx + (target[0] - cx) * smooth_k,
+                            cy + (target[1] - cy) * smooth_k,
+                        ]
+                    }
+                    _ => target,
+                };
+                gear_ui.customize_chip_centers[i] = Some(next);
+            }
+            layout = compute_customize_rail_layout(
+                win_w,
+                win_h,
+                gear_ui.customize_slot,
+                &options,
+                active_idx,
+                slot_anchors,
+                Some(gear_ui.customize_chip_centers),
             );
 
-            let mut swap_target: Option<i8> = None;
-
-            // LMB: click a tile inside the floating card to immediately equip/detach,
-            // or click any of the 5 projected 3D slot nodes on the held gun to switch slots.
-            if lmb_just && let Some(pos) = cursor_px {
-                let mut hit_tile = false;
-                for (i, rect) in card.tile_rects.iter().enumerate() {
+            // Hover detection on all 5 rail chips AND compact option tray rows.
+            let mut hovered_slot: Option<u8> = None;
+            let mut hovered_opt: Option<usize> = None;
+            if let Some(pos) = cursor_px {
+                for (i, rect) in layout.option_rects.iter().enumerate() {
                     if rect.contains(pos) {
-                        hit_tile = true;
-                        if let Some(opt) = options.get(card.visible_start + i)
-                            && !opt.equipped
-                        {
-                            swap_target = Some(opt.target_inv_slot);
-                        }
+                        hovered_opt = Some(layout.visible_start + i);
                         break;
                     }
                 }
-                if !hit_tile && !card.card_rect.contains(pos) {
-                    let hit_r = 18.0 * card.scale;
-                    let picked_slot = slot_anchors
+                if hovered_opt.is_none() {
+                    for (idx, rect) in layout.chip_rects.iter().enumerate() {
+                        if rect.contains(pos) {
+                            hovered_slot = Some(idx as u8);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let mut swap_target: Option<i8> = None;
+            if lmb_just && let Some(pos) = cursor_px {
+                if let Some(opt_idx) = hovered_opt {
+                    if let Some(opt) = options.get(opt_idx)
+                        && !opt.equipped
+                    {
+                        swap_target = Some(opt.target_inv_slot);
+                    }
+                } else if let Some(new_slot) = hovered_slot {
+                    if new_slot != gear_ui.customize_slot {
+                        gear_ui.customize_slot = new_slot;
+                        let (new_opts, new_act) = build_for_slot(new_slot);
+                        options = new_opts;
+                        active_idx = new_act;
+                    }
+                    cues.write(crate::audio::InterfaceCue {
+                        clip: "weapon/selector_click.ogg",
+                        gain: 0.16,
+                        rate: 1.15,
+                    });
+                } else if !layout.tray_rect.contains(pos) {
+                    let hit_r = 16.0 * layout.scale;
+                    let picked_slot = layout
+                        .anchor_pts
                         .iter()
                         .enumerate()
-                        .filter_map(|(idx, a)| {
-                            let [ax, ay] = (*a)?;
-                            let d = (pos.x - ax).hypot(pos.y - ay);
+                        .filter_map(|(idx, [ax, ay])| {
+                            let d = (pos.x - *ax).hypot(pos.y - *ay);
                             (d.is_finite() && d <= hit_r).then_some((idx as u8, d))
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1605,18 +2632,19 @@ pub fn poll_gear_ui_controls(
                         && new_slot != gear_ui.customize_slot
                     {
                         gear_ui.customize_slot = new_slot;
-                        let (new_opts, new_act, _) = build_for_slot(new_slot);
+                        let (new_opts, new_act) = build_for_slot(new_slot);
                         options = new_opts;
                         active_idx = new_act;
-                        sound_requests.write(PlaySoundRequest {
-                            relative_path: "radio/button_press.ogg".to_owned(),
+                        cues.write(crate::audio::InterfaceCue {
+                            clip: "weapon/selector_click.ogg",
+                            gain: 0.16,
+                            rate: 1.15,
                         });
                     }
                 }
             }
 
-            // Instant cycling matching Java WeaponCalloutRenderer:
-            // F / Wheel Up / Right -> next option; Shift+F / Wheel Down / Left -> previous option.
+            // Keyboard / wheel option cycling (RMB is reserved for 3D inspection orbit!).
             if swap_target.is_none() {
                 let cycle_dir = if (keys.just_pressed(KeyCode::KeyF) && !shift)
                     || turns > 0.01
@@ -1635,7 +2663,7 @@ pub fn poll_gear_ui_controls(
                     && let Some(opt) = next_customize_cycle_option(&options, active_idx, cycle_dir)
                 {
                     swap_target = Some(opt.target_inv_slot);
-                } else if keys.just_pressed(KeyCode::Backspace) || rmb_just {
+                } else if keys.just_pressed(KeyCode::Backspace) {
                     swap_target = Some(-1);
                 }
             }
@@ -1649,6 +2677,7 @@ pub fn poll_gear_ui_controls(
                         target_inv_slot,
                     }),
                 );
+                guard.inf.trigger_customize_kick();
                 sound_requests.write(PlaySoundRequest {
                     relative_path: if target_inv_slot == -1 {
                         "weapon/attach_detach.ogg".to_owned()
@@ -1657,6 +2686,51 @@ pub fn poll_gear_ui_controls(
                     },
                 });
             }
+
+            // Hover audio + live 3D attachment preview + live Tarkov stat delta bars.
+            let next_hover_key = hovered_opt.map(|idx| (gear_ui.customize_slot, idx));
+            if next_hover_key.is_some() && next_hover_key != gear_ui.last_hovered_opt {
+                cues.write(crate::audio::InterfaceCue {
+                    clip: "radio/knob_tick.ogg",
+                    gain: 0.12,
+                    rate: 1.25,
+                });
+            }
+            gear_ui.last_hovered_opt = next_hover_key;
+            gear_ui.customize_hovered_slot = hovered_slot;
+            gear_ui.customize_hovered_opt = hovered_opt;
+
+            if let Some(opt_idx) = hovered_opt
+                && let Some(opt) = options.get(opt_idx)
+            {
+                if !opt.equipped {
+                    guard.inf.customize_preview =
+                        Some((gear_ui.customize_slot, opt.item_id.clone()));
+                } else {
+                    guard.inf.customize_preview = None;
+                }
+            } else {
+                guard.inf.customize_preview = None;
+            }
+
+            let inspect_opt = hovered_opt
+                .and_then(|idx| options.get(idx))
+                .or_else(|| options.get(active_idx));
+            let cat_ref = guard.catalog.as_deref().and_then(|c| c.catalog.as_ref());
+            let hover_stats = inspect_opt.map(|opt| {
+                let wid = active_ws
+                    .as_ref()
+                    .map_or("", |ws| ws.weapon_id.as_str());
+                compute_customize_hover_stats(
+                    cat_ref,
+                    wid,
+                    &equipped_ids,
+                    gear_ui.customize_slot,
+                    opt,
+                    hovered_opt.is_some() && !opt.equipped,
+                )
+            });
+            gear_ui.customize_hover_stats = hover_stats.clone();
 
             // Keep legacy candidate fields populated & publish live snapshot for hud_draw.rs.
             let next_non_eq = options.iter().find(|o| !o.equipped && !o.item_id.is_empty());
@@ -1681,6 +2755,12 @@ pub fn poll_gear_ui_controls(
                 options,
                 active_idx,
                 slot_anchors,
+                chip_centers: gear_ui.customize_chip_centers,
+                equipped_ids,
+                hovered_slot,
+                hovered_opt,
+                hover_stats,
+                panel_open_t: gear_ui.panel_open_t,
                 viewport_px: [win_w, win_h],
                 cursor_px,
                 mag_rounds,
@@ -1689,10 +2769,33 @@ pub fn poll_gear_ui_controls(
             });
         }
         GearPanelKind::MagPacking => {
+            let layout = compute_mag_pack_layout(win_w, win_h);
             if let Some((mag_slot, box_slot)) =
                 active_mag_pack(&world_state, &gear_ui).map(|m| (m.mag_slot, m.box_slot))
             {
-                if keys.just_pressed(KeyCode::Tab) {
+                let mut click_load = false;
+                let mut click_unload = false;
+                let mut click_box = false;
+                if lmb_just && let Some(cp) = cursor_px {
+                    if layout.btn_close.contains(cp) {
+                        send_panel_close_packet(GearPanelKind::MagPacking, &mut conn);
+                        gear_ui.active_panel = GearPanelKind::None;
+                        gear_ui.cursor_px = None;
+                        sound_requests.write(PlaySoundRequest {
+                            relative_path: "weapon/ammo_box_open.ogg".to_owned(),
+                        });
+                        return;
+                    } else if layout.btn_load.contains(cp) {
+                        click_load = true;
+                    } else if layout.btn_unload.contains(cp) {
+                        click_unload = true;
+                    } else if layout.btn_box.contains(cp) {
+                        click_box = true;
+                    } else if layout.panel.contains(cp) {
+                        click_load = true;
+                    }
+                }
+                if keys.just_pressed(KeyCode::Tab) || click_box {
                     let mut next = (gear_ui.mag_pack_candidate_box_slot + 1) % 36;
                     if next == mag_slot {
                         next = (next + 1) % 36;
@@ -1711,7 +2814,7 @@ pub fn poll_gear_ui_controls(
                     });
                 } else if keys.just_pressed(KeyCode::Space)
                     || keys.just_pressed(KeyCode::Enter)
-                    || lmb_just
+                    || click_load
                 {
                     let _ = send_sector0_client_message(
                         &mut conn,
@@ -1724,7 +2827,7 @@ pub fn poll_gear_ui_controls(
                     sound_requests.write(PlaySoundRequest {
                         relative_path: "weapon/mag_load_click.ogg".to_owned(),
                     });
-                } else if keys.just_pressed(KeyCode::Backspace) || rmb_just {
+                } else if keys.just_pressed(KeyCode::Backspace) || rmb_just || click_unload {
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::MagPackAction(MagPackActionMsg {
@@ -1898,5 +3001,94 @@ mod tests {
         assert_eq!(gear_equip_action_for_held_item("ak12_2023"), None);
         assert_eq!(gear_equip_action_for_held_item("aseptic_bandage"), None);
         assert_eq!(gear_equip_action_for_held_item(""), None);
+    }
+
+    #[test]
+    fn customize_rail_layout_keeps_five_chips_disjoint_and_tray_compact() {
+        let opts = vec![
+            CustomizeSlotOption {
+                label_ru: "ШТАТНАЯ МЕХАНИКА".to_owned(),
+                item_id: String::new(),
+                target_inv_slot: -1,
+                equipped: true,
+                mag_rounds: None,
+            },
+            CustomizeSlotOption {
+                label_ru: "1П87 (ВАЛДАЙ)".to_owned(),
+                item_id: "optic_1p87".to_owned(),
+                target_inv_slot: -2,
+                equipped: false,
+                mag_rounds: None,
+            },
+        ];
+        // Even with tightly clustered 3D anchors, repulsion keeps all 5 chips non-overlapping and off the tray.
+        let anchors = [
+            Some([600.0, 350.0]),
+            Some([595.0, 355.0]),
+            Some([605.0, 360.0]),
+            Some([598.0, 352.0]),
+            Some([602.0, 364.0]),
+        ];
+        let layout = compute_customize_rail_layout(1280.0, 720.0, 0, &opts, 0, anchors, None);
+        assert!(
+            layout.tray_rect.w <= 310.0,
+            "tray must stay compact (~295 px), got {}",
+            layout.tray_rect.w
+        );
+        for i in 0..5 {
+            let a = layout.chip_rects[i];
+            assert!(a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= 1280.0 && a.y + a.h <= 720.0);
+            // Disjoint from tray.
+            let t = layout.tray_rect;
+            assert!(a.x + a.w <= t.x || t.x + t.w <= a.x || a.y + a.h <= t.y || t.y + t.h <= a.y);
+            for j in (i + 1)..5 {
+                let b = layout.chip_rects[j];
+                assert!(
+                    a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y,
+                    "rail chips {i} and {j} overlapped: {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn customize_hover_stats_and_gear_armor_badges_match_catalog() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let cat = crate::infantry::catalog::ClientWeaponCatalog::load_from_assets(&root);
+        let wcat = cat.catalog.as_ref().expect("weapon catalog");
+        let equipped: [String; 5] = std::array::from_fn(|_| String::new());
+        let opt = CustomizeSlotOption {
+            label_ru: attachment_name_ru("grip_rk1_vert"),
+            item_id: "grip_rk1_vert".to_owned(),
+            target_inv_slot: -2,
+            equipped: false,
+            mag_rounds: None,
+        };
+        let stats = compute_customize_hover_stats(Some(wcat), "ak12_2023", &equipped, 2, &opt, true);
+        assert_eq!(stats.bars.len(), 4);
+        assert_eq!(stats.bars[0].label, "ОТДАЧА");
+        assert!(stats.bars[0].delta_good);
+        assert_eq!(gear_armor_class_badge("plate_steel_5"), Some("БР5"));
+        assert_eq!(gear_armor_class_badge("vest_6b45"), Some("БР2"));
+        assert_eq!(gear_armor_class_badge("backpack_raid_large"), None);
+    }
+
+    #[test]
+    fn backpack_and_plate_carrier_layouts_clear_modal_hotbar_dock() {
+        for (w, h) in [(320.0, 240.0), (640.0, 360.0), (1280.0, 720.0), (3440.0, 1440.0)] {
+            let dock_y = crate::render::hud_2d::modal_hotbar_slot_rects(w, h, 1)[0].y;
+            let bp = compute_backpack_layout(w, h, 24, true);
+            assert!(
+                bp.panel.y + bp.panel.h <= dock_y + 1.0,
+                "{w}x{h}: backpack bottom {} overlapped dock top {dock_y}",
+                bp.panel.y + bp.panel.h
+            );
+            let pc = compute_plate_carrier_layout(w, h);
+            assert!(
+                pc.panel.y + pc.panel.h <= dock_y + 1.0,
+                "{w}x{h}: plate carrier bottom {} overlapped dock top {dock_y}",
+                pc.panel.y + pc.panel.h
+            );
+        }
     }
 }

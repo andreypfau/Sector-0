@@ -10,20 +10,21 @@ use sector0_protocol::messages::{
 use crate::protocol_bridge::{ClientUavRecord, DecodedSatTile};
 use crate::render::hud_2d::HudBatch;
 use crate::tactical::artillery::{
-    ArtyCapabilities, artillery_disabled_reason, build_artillery_bar_buttons,
-    build_artillery_top_chips, sample_ballistic_arc,
+    ArtyBtnAction, ArtyCapabilities, artillery_disabled_reason, arty_map_metrics,
+    build_artillery_dock_layout, build_himars_target_delete_rects, sample_ballistic_arc,
 };
 use crate::tactical::gear_ui::{
-    CUSTOMIZE_FOOTER_RU, CustomizeSlotOption, GearPanelKind, attachment_name_ru,
-    compute_customize_card_layout, customize_empty_label_ru, customize_slot_name_ru,
-    live_customize_hud_snapshot,
+    CUSTOMIZE_FOOTER_RU, CustomizeHoverStats, CustomizeSlotOption, GearPanelKind,
+    attachment_name_ru, compute_backpack_layout, compute_customize_hover_stats,
+    compute_customize_rail_layout, compute_mag_pack_layout, compute_plate_carrier_layout,
+    customize_empty_label_ru, customize_rail_chip_label_ru, customize_slot_name_ru,
+    gear_armor_class_badge, gear_display_name_ru, icon_id_for_item, live_customize_hud_snapshot,
 };
-use crate::tactical::radio_ew::ew_mode_label;
+use crate::tactical::radio_ew::{ew_mode_label, ew_panel_layout};
 use crate::tactical::uav::{
     AimedLandedUavCallout, AimedLauncherCallout, UavCameraKind, UavProfile, UavSelectorEntry,
     UavTabletSelection, build_uav_tablet_layout, detect_sharp_turn_indices, launcher_can_pack_up,
-    live_launcher_crosshair_hint, uav_launch_disabled_reason, uav_tablet_metrics,
-    uav_tablet_visible_counts,
+    uav_launch_disabled_reason, uav_tablet_metrics, uav_tablet_visible_counts,
 };
 use crate::tactical::{UiBtnStyle, UiRect};
 use crate::vehicle::reticle::project_relative_to_screen;
@@ -49,7 +50,7 @@ const TAC_DISABLED_BORDER: [f32; 4] = [0.34, 0.36, 0.28, 0.55];
 const TAC_DISABLED_TEXT: [f32; 4] = [0.52, 0.54, 0.46, 0.72];
 
 /// Extracted Slice 4 tactical HUD & screen state passed into the single `wgpu` 2D HUD pass.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ExtractedTacticalHud {
     pub(crate) bench: Option<super::bench::Bench>,
     pub(crate) inspect_hint: Option<&'static str>,
@@ -97,6 +98,7 @@ pub struct ExtractedTacticalHud {
     pub arty_trajectory_view: bool,
     pub arty_center_x: f64,
     pub arty_center_z: f64,
+    pub arty_cam_yaw_deg: f32,
     pub arty_target_world: [f64; 3],
     pub arty_target_a: Option<[f64; 3]>,
     pub arty_target_b: Option<[f64; 3]>,
@@ -115,6 +117,7 @@ pub struct ExtractedTacticalHud {
     // Radio & EW.
     pub radio_panel_open: bool,
     pub ew_panel_open: bool,
+    pub ew_cursor_px: Option<Vec2>,
     pub(crate) radio_display: Option<super::radio_ui::Display>,
     pub radio_freq_khz: u32,
     pub radio_rx_freq_khz: u32,
@@ -134,6 +137,10 @@ pub struct ExtractedTacticalHud {
     pub gear_customize_candidate_slot: u8,
     pub gear_customize_candidate_name: String,
     pub gear_customize_candidate_count: usize,
+    pub gear_cursor_px: Option<Vec2>,
+    pub gear_panel_open_t: f32,
+    pub gear_transfer_flash_01: f32,
+    pub gear_transfer_flash_slot: Option<usize>,
     pub gear: Option<PlayerGearSyncMsg>,
     pub backpack: Option<BackpackContentsSyncMsg>,
     pub mag_pack: Option<MagPackSessionSyncMsg>,
@@ -143,6 +150,113 @@ pub struct ExtractedTacticalHud {
     pub weapon_customize_slot_anchors: [Option<[f32; 2]>; 5],
     pub weapon_customize_mag_rounds: u8,
     pub weapon_customize_mag_cap: u8,
+    pub weapon_customize_hovered_slot: Option<u8>,
+    pub weapon_customize_hovered_opt: Option<usize>,
+    pub weapon_customize_hover_stats: Option<CustomizeHoverStats>,
+}
+
+impl Default for ExtractedTacticalHud {
+    fn default() -> Self {
+        Self {
+            bench: None,
+            inspect_hint: None,
+            uav_live: None,
+            uav_telemetry: None,
+            uav_zoom: 0.0,
+            heading: 0.0,
+            uav_flir: false,
+            uav_nadir: false,
+            uav_ground_lock: false,
+            uav_motors_armed: false,
+            uav_acro: false,
+            uav_stick_left: [0.0; 2],
+            uav_stick_right: [0.0; 2],
+            uav_impact_static: false,
+            uav_tablet_open: false,
+            uav_tablet_selection: None,
+            uav_tablet_entries: Vec::new(),
+            uav_tablet_spec: String::new(),
+            uav_tablet_terminal_mode: 0,
+            uav_tablet_cruise_alt_m: 0.0,
+            uav_tablet_orbit_radius_m: 0.0,
+            uav_tablet_cam_alt_m: 0.0,
+            uav_tablet_ground_y: 0.0,
+            uav_tablet_waypoints: Vec::new(),
+            uav_tablet_selected_wp: None,
+            uav_tablet_target_pos: None,
+            uav_tablet_place_target: false,
+            uav_tablet_cursor_px: None,
+            uav_tablet_player_pos: [0.0; 3],
+            uav_tablet_carries_puma: false,
+            uav_all_launchers: Vec::new(),
+            uav_all_strategic: Vec::new(),
+            uav_launcher: None,
+            uav_launcher_out_of_range: false,
+            uav_launcher_crosshair_hint: None,
+            aimed_launcher: None,
+            aimed_landed_uav: None,
+            uav_fiber_nodes: Vec::new(),
+            arty_open: false,
+            arty_caps: ArtyCapabilities::default(),
+            arty_theme_ru: false,
+            arty_trajectory_view: false,
+            arty_center_x: 0.0,
+            arty_center_z: 0.0,
+            arty_cam_yaw_deg: 180.0,
+            arty_target_world: [0.0; 3],
+            arty_target_a: None,
+            arty_target_b: None,
+            arty_extra_targets: Vec::new(),
+            arty_altitude_m: 0.0,
+            arty_charge_index: 0,
+            arty_arc: 0,
+            arty_fire_mode: 0,
+            arty_mrsi_rounds: 0,
+            arty_salvo_count: 0,
+            arty_zone_radius_m: 0.0,
+            arty_cursor_px: None,
+            arty_solution: None,
+            arty_snapshot: None,
+            arty_sat_tiles: Vec::new(),
+            radio_panel_open: false,
+            ew_panel_open: false,
+            ew_cursor_px: None,
+            radio_display: None,
+            radio_freq_khz: 0,
+            radio_rx_freq_khz: 0,
+            radio_ptt: false,
+            radio_rx_active: false,
+            radio_jammer_01: 0.0,
+            ew_active: false,
+            ew_jam_mode: 0,
+            ew_center_freq_khz: 0,
+            ew_bandwidth_khz: 0,
+            radio_spectrum: None,
+            gear_panel: GearPanelKind::None,
+            gear_selected_row: 0,
+            gear_selected_bp_slot: 0,
+            gear_customize_slot: 0,
+            gear_customize_candidate_slot: 0,
+            gear_customize_candidate_name: String::new(),
+            gear_customize_candidate_count: 0,
+            gear_cursor_px: None,
+            gear_panel_open_t: 1.0,
+            gear_transfer_flash_01: 0.0,
+            gear_transfer_flash_slot: None,
+            gear: None,
+            backpack: None,
+            mag_pack: None,
+            active_weapon_attachments: std::array::from_fn(|_| String::new()),
+            weapon_customize_options: Vec::new(),
+            weapon_customize_active_idx: 0,
+            weapon_customize_slot_anchors: [None; 5],
+            weapon_customize_mag_rounds: 0,
+            weapon_customize_mag_cap: 0,
+            weapon_customize_hovered_slot: None,
+            weapon_customize_hovered_opt: None,
+            weapon_customize_hover_stats: None,
+        }
+    }
 }
 
 impl ExtractedTacticalHud {
@@ -151,8 +265,6 @@ impl ExtractedTacticalHud {
         self.uav_live.is_some()
             || self.uav_impact_static
             || self.uav_tablet_open
-            || self.uav_launcher_crosshair_hint.is_some()
-            || (!self.uav_all_launchers.is_empty() && live_launcher_crosshair_hint().is_some())
             || !self.uav_fiber_nodes.is_empty()
             || self.arty_open
             || self.radio_panel_open
@@ -227,20 +339,6 @@ pub(crate) fn draw_tactical_hud_2d(
         GearPanelKind::WeaponCustomize => draw_weapon_customize_callout(b, t, w, h),
         GearPanelKind::MagPacking => draw_mag_packing_panel(b, t, w, h),
         GearPanelKind::None => {}
-    }
-    if !t.radio_panel_open
-        && !t.ew_panel_open
-        && t.gear_panel == GearPanelKind::None
-        && t.bench.is_none()
-    {
-        let launcher_hint = t.uav_launcher_crosshair_hint.or_else(|| {
-            (!t.uav_all_launchers.is_empty())
-                .then(live_launcher_crosshair_hint)
-                .flatten()
-        });
-        if let Some(hint) = launcher_hint {
-            draw_launcher_crosshair_hint(b, w, h, hint);
-        }
     }
     let mut badge_y = 16.0_f32;
     let badge_right_pad = if t.arty_open { 244.0 } else { 16.0 };
@@ -512,34 +610,64 @@ fn fitted_font(label: &str, preferred: f32, width: f32) -> f32 {
     preferred.min(width.max(1.) / (6. * label.chars().count().max(1) as f32))
 }
 
-// Conserve the real hit boxes. Split captions at a word boundary before
-// resorting to a font smaller than the native 5x7 bitmap.
-fn map_caption(b: &mut HudBatch, rect: UiRect, label: &str, preferred: f32, color: [f32; 4]) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    let scale = fitted_font(label, preferred, rect.w);
-    if scale >= 1.0 {
-        b.text_centered(cx, cy - 3.5 * scale, scale, label, color);
-        return;
+fn ease_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - c).powi(3)
+}
+
+fn truncate_to_width(text: &str, scale: f32, max_w: f32) -> String {
+    let s = scale.max(1.0);
+    let max_chars = ((max_w + s) / (6.0 * s)).floor().max(0.0) as usize;
+    if max_chars == 0 {
+        return String::new();
     }
-    let len = label.chars().count();
-    let split = label
-        .char_indices()
-        .enumerate()
-        .filter(|(_, (_, ch))| *ch == ' ')
-        .min_by_key(|(i, _)| i.abs_diff(len / 2))
-        .map(|(_, (i, _))| i)
-        .or_else(|| label.char_indices().nth(len.div_ceil(2)).map(|(i, _)| i));
-    if let Some((a, z)) = split.and_then(|idx| label.split_at_checked(idx)) {
-        let rows = [a.trim_end(), z.trim_start()];
-        let scale = rows.iter().fold(preferred.min(rect.h / 17.), |s, row| {
-            fitted_font(row, s, rect.w)
-        });
-        for (text, offset) in rows.into_iter().zip([-8., 1.]) {
-            b.text_centered(cx, cy + offset * scale, scale, text, color);
-        }
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_owned()
+    } else if max_chars >= 3 {
+        let mut out: String = text.chars().take(max_chars - 1).collect();
+        out.push('.');
+        out
     } else {
-        b.text_centered(cx, cy - 3.5 * scale, scale, label, color);
+        text.chars().take(max_chars).collect()
+    }
+}
+
+fn legible_text_width(text: &str, scale: f32) -> f32 {
+    let n = text.chars().count();
+    if n == 0 {
+        0.0
+    } else {
+        (n as f32 * 6.0 - 1.0) * scale
+    }
+}
+
+fn rects_overlap(a: UiRect, b: UiRect) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+fn armor_badge_colors(badge: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    match badge {
+        "БР5" => (
+            [0.34, 0.14, 0.10, 0.94],
+            [0.98, 0.72, 0.24, 0.98],
+            [1.0, 0.92, 0.72, 1.0],
+        ),
+        "БР4" => (
+            [0.30, 0.22, 0.08, 0.94],
+            [0.94, 0.72, 0.22, 0.96],
+            [0.99, 0.92, 0.74, 1.0],
+        ),
+        "БР3" => (
+            [0.10, 0.24, 0.24, 0.92],
+            [0.36, 0.86, 0.82, 0.95],
+            [0.86, 0.98, 0.96, 1.0],
+        ),
+        _ => (
+            [0.14, 0.18, 0.14, 0.90],
+            [0.62, 0.70, 0.56, 0.90],
+            TAC_CREAM,
+        ),
     }
 }
 
@@ -624,32 +752,6 @@ fn draw_tactical_button(
             TAC_CREAM_MUTED,
         );
     }
-}
-
-fn draw_launcher_crosshair_hint(b: &mut HudBatch, w: f32, h: f32, hint: &str) {
-    let scale = (h / 720.0).clamp(1.0, 1.5);
-    let font_s = fitted_font(hint, 1.35 * scale, (w - 48.0).max(60.0));
-    let pw = (hint.chars().count() as f32 * 6.0 * font_s + 24.0 * scale).min((w - 24.0).max(60.0));
-    let ph = (26.0 * scale).round();
-    let x = ((w - pw) * 0.5).clamp(8.0, (w - pw - 8.0).max(8.0));
-    let y = (h * 0.5 + 34.0 * scale).clamp(8.0, (h - ph - 8.0).max(8.0));
-    b.chamfered_panel(
-        x,
-        y,
-        pw,
-        ph,
-        (4.0 * scale).round(),
-        TAC_OLIVE_DARK,
-        TAC_GREEN_BORDER,
-        1.4,
-    );
-    b.text_centered(
-        x + pw * 0.5,
-        y + (ph - 7.0 * font_s) * 0.5,
-        font_s,
-        hint,
-        TAC_CREAM,
-    );
 }
 
 fn draw_recon_blips_3d(
@@ -1328,8 +1430,183 @@ fn draw_uav_mission_tablet(
     );
 }
 
-/// Variant-2 Artillery Tactical Map (`M`): Free overhead 3D world map, top olive vehicle/mode header,
-/// projected ballistic arc + CEP + recon blips + HIMARS/Grad patterns, compact bottom olive control bar.
+#[derive(Clone, Copy)]
+struct ArtyC2Theme {
+    title: &'static str,
+    panel_bg: [f32; 4],
+    card_inner_bg: [f32; 4],
+    border: [f32; 4],
+    accent: [f32; 4],
+    btn_bg: [f32; 4],
+    btn_sel_bg: [f32; 4],
+    text_main: [f32; 4],
+    text_muted: [f32; 4],
+    grid_line: [f32; 4],
+}
+
+fn arty_c2_theme(ru: bool) -> ArtyC2Theme {
+    if ru {
+        // RU ASUNO: deep olive-graphite + warm amber/gold accents.
+        ArtyC2Theme {
+            title: "АСУНО",
+            panel_bg: [0.085, 0.098, 0.064, 0.84],
+            card_inner_bg: [0.055, 0.066, 0.044, 0.88],
+            border: [0.74, 0.64, 0.34, 0.88],
+            accent: [0.96, 0.76, 0.24, 0.98],
+            btn_bg: [0.095, 0.112, 0.072, 0.96],
+            btn_sel_bg: [0.22, 0.24, 0.12, 0.98],
+            text_main: [0.95, 0.95, 0.86, 0.98],
+            text_muted: [0.76, 0.78, 0.64, 0.90],
+            grid_line: [0.84, 0.76, 0.44, 0.14],
+        }
+    } else {
+        // NATO SUO: slate-sage tactical dark + cyan/mint accents.
+        ArtyC2Theme {
+            title: "НАТО СУО",
+            panel_bg: [0.060, 0.092, 0.092, 0.84],
+            card_inner_bg: [0.040, 0.064, 0.066, 0.88],
+            border: [0.36, 0.70, 0.66, 0.88],
+            accent: [0.38, 0.92, 0.82, 0.98],
+            btn_bg: [0.072, 0.112, 0.116, 0.96],
+            btn_sel_bg: [0.12, 0.25, 0.25, 0.98],
+            text_main: [0.92, 0.97, 0.95, 0.98],
+            text_muted: [0.68, 0.82, 0.78, 0.90],
+            grid_line: [0.42, 0.84, 0.78, 0.14],
+        }
+    }
+}
+
+fn try_reserve_map_label(
+    placed: &mut Vec<UiRect>,
+    safe_map: UiRect,
+    w: f32,
+    h: f32,
+    rect: UiRect,
+) -> bool {
+    if rect.x < safe_map.x.max(4.0)
+        || rect.y < safe_map.y.max(4.0)
+        || rect.x + rect.w > (safe_map.x + safe_map.w).min(w - 4.0)
+        || rect.y + rect.h > (safe_map.y + safe_map.h).min(h - 4.0)
+    {
+        return false;
+    }
+    let padded = UiRect::new(rect.x - 1.5, rect.y - 1.5, rect.w + 3.0, rect.h + 3.0);
+    if placed.iter().any(|&p| rects_overlap(p, padded)) {
+        return false;
+    }
+    placed.push(padded);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_arty_c2_button(
+    b: &mut HudBatch,
+    r: UiRect,
+    label: &str,
+    key_hint: &str,
+    style: UiBtnStyle,
+    hovered: bool,
+    theme: &ArtyC2Theme,
+    progress_fill: Option<f32>,
+    scale: f32,
+) {
+    let (mut bg, mut border, ink) = match style {
+        UiBtnStyle::Normal => (theme.btn_bg, theme.border, theme.text_main),
+        UiBtnStyle::Selected => (theme.btn_sel_bg, theme.accent, theme.text_main),
+        UiBtnStyle::PrimaryAmber => (TAC_AMBER_BG, TAC_AMBER_BORDER, TAC_DARK_TEXT),
+        UiBtnStyle::PrimaryGreen => (TAC_GREEN_BG, TAC_GREEN_BORDER, TAC_CREAM),
+        UiBtnStyle::Danger => (TAC_DANGER_BG, TAC_DANGER_BORDER, TAC_CREAM),
+        UiBtnStyle::Disabled => (TAC_DISABLED_BG, TAC_DISABLED_BORDER, TAC_DISABLED_TEXT),
+    };
+    if hovered && style != UiBtnStyle::Disabled {
+        bg[0] = (bg[0] + 0.06).min(1.0);
+        bg[1] = (bg[1] + 0.07).min(1.0);
+        bg[2] = (bg[2] + 0.06).min(1.0);
+        border = [
+            (border[0] + 0.12).min(1.0),
+            (border[1] + 0.12).min(1.0),
+            (border[2] + 0.12).min(1.0),
+            1.0,
+        ];
+    }
+    bg[3] = 1.0;
+    let cut = (r.h * 0.16).clamp(3.0, 5.5);
+    b.chamfered_panel(r.x, r.y, r.w, r.h, cut, bg, border, 1.35);
+
+    // Optional live outrigger deploy/retract fill bar inside button body.
+    if let Some(frac) = progress_fill {
+        let f = frac.clamp(0.0, 1.0);
+        if f > 0.01 && f < 0.995 {
+            let fw = ((r.w - 4.0) * f).max(2.0);
+            b.rect(
+                r.x + 2.0,
+                r.y + 2.0,
+                fw,
+                (r.h - 4.0).max(2.0),
+                [theme.accent[0], theme.accent[1], theme.accent[2], 0.28],
+            );
+        }
+    }
+
+    // 2.5 px active LED indicator bar along bottom edge for selected/primary controls.
+    if style == UiBtnStyle::Selected || style == UiBtnStyle::Danger {
+        let led_col = if style == UiBtnStyle::Danger {
+            TAC_DANGER_BORDER
+        } else {
+            theme.accent
+        };
+        let inset = (cut + 2.0).min(r.w * 0.25);
+        let led_w = (r.w - inset * 2.0).max(4.0);
+        b.rect(r.x + (r.w - led_w) * 0.5, r.y + r.h - 2.5, led_w, 2.5, led_col);
+    }
+
+    let inner_w = (r.w - 4.0).max(5.0);
+    let cx = (r.x + r.w * 0.5).round();
+    let short_hint = if key_hint == "ПРОБЕЛ" && r.w < 68.0 {
+        "ПРБ"
+    } else {
+        key_hint
+    };
+    let show_hint = !short_hint.is_empty()
+        && r.h >= 34.0
+        && legible_text_width(short_hint, 1.0) <= inner_w;
+
+    if show_hint {
+        let hint_y = (r.y + r.h - 11.0).round();
+        let avail_lbl_h = (hint_y - r.y - 4.0).max(7.0);
+        let pref_s = (1.15 * scale).min(avail_lbl_h / 7.0).max(1.0);
+        let lbl_s = fitted_font(label, pref_s, inner_w).max(1.0);
+        let disp = truncate_to_width(label, lbl_s, inner_w);
+        let lbl_y = (r.y + 3.0 + (avail_lbl_h - 7.0 * lbl_s) * 0.5).round();
+        if !disp.is_empty() && lbl_y + 7.0 * lbl_s <= hint_y - 1.0 {
+            let tw = legible_text_width(&disp, lbl_s);
+            let tx = (cx - tw * 0.5).clamp(r.x + 2.0, (r.x + r.w - tw - 2.0).max(r.x + 2.0));
+            b.text_shadow(tx, lbl_y, lbl_s, &disp, ink);
+        }
+        let hint_col = if style == UiBtnStyle::PrimaryAmber {
+            [0.20, 0.16, 0.06, 0.94]
+        } else {
+            theme.text_muted
+        };
+        let hw = legible_text_width(short_hint, 1.0);
+        let hx = (cx - hw * 0.5).round().clamp(r.x + 2.0, (r.x + r.w - hw - 2.0).max(r.x + 2.0));
+        b.text(hx, hint_y, 1.0, short_hint, hint_col);
+    } else {
+        let pref_s = (1.18 * scale).min((r.h - 6.0) / 7.0).max(1.0);
+        let lbl_s = fitted_font(label, pref_s, inner_w).max(1.0);
+        let disp = truncate_to_width(label, lbl_s, inner_w);
+        if !disp.is_empty() {
+            let tw = legible_text_width(&disp, lbl_s);
+            let tx = (cx - tw * 0.5).clamp(r.x + 2.0, (r.x + r.w - tw - 2.0).max(r.x + 2.0));
+            let ty = (r.y + (r.h - 7.0 * lbl_s) * 0.5).round();
+            b.text_shadow(tx, ty, lbl_s, &disp, ink);
+        }
+    }
+}
+
+/// Full C2 Artillery Tactical Map (`M`): 2 live themes (NATO SUO / RU ASUNO) on frosted SDF glass,
+/// 3 non-overlapping zones (Top Header + Live North Compass, Always-Visible Right Ballistic Card,
+/// 3-Cluster Bottom Dock) + projected 50/100m grid, dynamic scale bar, heading arrow & MLRS ±20° danger sector.
 fn draw_artillery_tactical_map(
     b: &mut HudBatch,
     t: &ExtractedTacticalHud,
@@ -1340,57 +1617,203 @@ fn draw_artillery_tactical_map(
 ) {
     let caps = &t.arty_caps;
     let sol_ref = t.arty_solution.as_ref();
-    let cx = w * 0.5;
-    let cy = h * 0.5;
+    let theme = arty_c2_theme(t.arty_theme_ru);
+    let m = arty_map_metrics(w, h);
+    let s = m.scale;
+    let mut placed_map_labels: Vec<UiRect> = Vec::with_capacity(24);
 
-    // 1. 3D-projected recon markers & laser spots directly over the free map!
-    if let Some(ref snap) = t.arty_snapshot {
-        draw_recon_blips_3d(b, snap, clip_from_rel, cam_sec, w, h, 14.0);
+    // 1. Cartography layer: projected 50 m / 100 m tactical grid inside safe_map_rect.
+    if clip_from_rel.is_some() {
+        let grid_step = if t.arty_altitude_m < 65.0 { 50.0 } else { 100.0 };
+        let base_x = (t.arty_center_x / grid_step).floor() * grid_step;
+        let base_z = (t.arty_center_z / grid_step).floor() * grid_step;
+        let gy = caps.own_pos[1];
+        let sm = m.safe_map_rect;
+        let in_map = |px: f32, py: f32| {
+            px >= sm.x && px <= sm.x + sm.w && py >= sm.y && py <= sm.y + sm.h
+        };
+        for k in -4..=4 {
+            let gx = base_x + f64::from(k) * grid_step;
+            let mut prev: Option<(f32, f32)> = None;
+            for j in -4..=4 {
+                let gz = base_z + f64::from(j) * grid_step;
+                let cur = project_world_pt([gx, gy, gz], clip_from_rel, cam_sec, w, h);
+                if let (Some((x0, y0)), Some((x1, y1))) = (prev, cur)
+                    && (in_map(x0, y0) || in_map(x1, y1))
+                {
+                    b.line(x0, y0, x1, y1, 1.0, theme.grid_line);
+                }
+                prev = cur;
+            }
+            let gz = base_z + f64::from(k) * grid_step;
+            let mut prev_h: Option<(f32, f32)> = None;
+            for j in -4..=4 {
+                let gx2 = base_x + f64::from(j) * grid_step;
+                let cur = project_world_pt([gx2, gy, gz], clip_from_rel, cam_sec, w, h);
+                if let (Some((x0, y0)), Some((x1, y1))) = (prev_h, cur)
+                    && (in_map(x0, y0) || in_map(x1, y1))
+                {
+                    b.line(x0, y0, x1, y1, 1.0, theme.grid_line);
+                }
+                prev_h = cur;
+            }
+        }
     }
 
-    // 2. Own vehicle marker on map.
-    if let Some((vx, vy)) = project_world_pt(caps.own_pos, clip_from_rel, cam_sec, w, h) {
-        draw_corner_bracket(b, vx, vy, 14.0, 5.5, 2.0, TAC_OLIVE_SEL_BORDER);
+    // 2. Own vehicle marker + heading arrow (`caps.own_yaw_rad`) + MLRS cab danger sector (±20°).
+    if let Some((vx, vy)) = project_world_pt(caps.own_pos, clip_from_rel, cam_sec, w, h)
+        && m.safe_map_rect.contains(Vec2::new(vx, vy))
+    {
+        let yaw = f64::from(caps.own_yaw_rad);
+        if caps.mlrs_mode != MlrsFireMode::None {
+            let fan_r = 22.0_f64;
+            let half_rad = 20.0_f64.to_radians();
+            let steps = 8usize;
+            let mut rim: Vec<(f32, f32)> = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = yaw - half_rad + (2.0 * half_rad) * (i as f64 / steps as f64);
+                let pt = [
+                    caps.own_pos[0] - a.sin() * fan_r,
+                    caps.own_pos[1] + 0.5,
+                    caps.own_pos[2] + a.cos() * fan_r,
+                ];
+                if let Some(sp) = project_world_pt(pt, clip_from_rel, cam_sec, w, h) {
+                    rim.push(sp);
+                }
+            }
+            for seg in rim.windows(2) {
+                b.push_tri(
+                    [vx, vy],
+                    [seg[0].0, seg[0].1],
+                    [seg[1].0, seg[1].1],
+                    [0.96, 0.28, 0.18, 0.22],
+                );
+            }
+            if let (Some(&first), Some(&last)) = (rim.first(), rim.last()) {
+                let edge_col = [0.98, 0.44, 0.22, 0.78];
+                b.line(vx, vy, first.0, first.1, 1.4, edge_col);
+                b.line(vx, vy, last.0, last.1, 1.4, edge_col);
+            }
+        }
+        // Own-vehicle forward heading arrow.
+        let fwd_pt = [
+            caps.own_pos[0] - yaw.sin() * 18.0,
+            caps.own_pos[1] + 0.5,
+            caps.own_pos[2] + yaw.cos() * 18.0,
+        ];
+        if let Some((hx, hy)) = project_world_pt(fwd_pt, clip_from_rel, cam_sec, w, h) {
+            let dx = hx - vx;
+            let dy = hy - vy;
+            let len = dx.hypot(dy);
+            if len > 6.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let px = -uy;
+                let py = ux;
+                b.line(vx, vy, hx, hy, 2.0, theme.accent);
+                let head = 7.0 * s;
+                b.push_tri(
+                    [hx, hy],
+                    [hx - ux * head + px * head * 0.55, hy - uy * head + py * head * 0.55],
+                    [hx - ux * head - px * head * 0.55, hy - uy * head - py * head * 0.55],
+                    theme.accent,
+                );
+            }
+        }
+        draw_corner_bracket(b, vx, vy, 13.0, 5.0, 2.0, theme.accent);
         let tag = match caps.mlrs_mode {
             MlrsFireMode::None => "САУ",
             _ => "РСЗО",
         };
-        b.text_centered(vx, vy + 18.0, 1.2, tag, TAC_CREAM);
+        let ts = 1.1 * s;
+        let tw = legible_text_width(tag, ts);
+        let tr = UiRect::new(vx - tw * 0.5, vy + 16.0, tw, 7.0 * ts);
+        if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, tr) {
+            b.text_shadow(tr.x, tr.y, ts, tag, theme.text_main);
+        }
     }
 
-    // 3. Ballistic trajectory arc (3D parabolic curve + ground reference dashed line).
-    let feasible = sol_ref.is_none_or(|s| s.feasible);
+    // 3. 3D-projected recon markers & laser spots strictly inside `safe_map_rect`.
+    if let Some(ref snap) = t.arty_snapshot {
+        for blip in &snap.blips {
+            let Some((bx, by)) = project_world_pt(blip.pos, clip_from_rel, cam_sec, w, h) else {
+                continue;
+            };
+            if !m.safe_map_rect.contains(Vec2::new(bx, by)) {
+                continue;
+            }
+            let bcol = match blip.team {
+                1 => [0.42, 0.92, 0.72, 0.95],
+                2 => [0.98, 0.34, 0.24, 0.96],
+                _ => theme.text_main,
+            };
+            draw_corner_bracket(b, bx, by, 8.5, 3.8, 1.6, bcol);
+            b.rect(bx - 2.5, by - 2.5, 5.0, 5.0, bcol);
+            if blip.unit_kind == 6 {
+                b.arc(bx, by, 24.0, 0.0, 360.0, 24, 1.2, [0.98, 0.42, 0.22, 0.55]);
+            }
+            let kind_tag = match blip.unit_kind {
+                0 => "ТАНК",
+                1 => "САУ",
+                2 => "РСЗО",
+                3 => "ПЕХ",
+                4 | 5 => "БПЛА",
+                _ => "РЭБ",
+            };
+            let lbl = if blip.team == 2 && blip.remaining_s > 0.5 {
+                format!("{kind_tag} {:.0}С", blip.remaining_s)
+            } else {
+                kind_tag.to_owned()
+            };
+            let ls = 1.05 * s;
+            let lr = UiRect::new(bx + 11.0, by - 3.5 * ls, legible_text_width(&lbl, ls), 7.0 * ls);
+            if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, lr) {
+                b.text_shadow(lr.x, lr.y, ls, &lbl, bcol);
+            }
+        }
+        for spot in &snap.laser_spots {
+            let Some((sx, sy)) = project_world_pt(spot.pos, clip_from_rel, cam_sec, w, h) else {
+                continue;
+            };
+            if !m.safe_map_rect.contains(Vec2::new(sx, sy)) {
+                continue;
+            }
+            let col = [1.0, 0.26, 0.20, 0.96];
+            b.arc(sx, sy, 9.5, 0.0, 360.0, 20, 1.8, col);
+            let lbl = format!("ЛАЗЕР {:.0}С", spot.remaining_s);
+            let ls = 1.05 * s;
+            let lr = UiRect::new(sx + 12.0, sy - 3.5 * ls, legible_text_width(&lbl, ls), 7.0 * ls);
+            if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, lr) {
+                b.text_shadow(lr.x, lr.y, ls, &lbl, col);
+            }
+        }
+    }
+
+    // 4. Ballistic trajectory arc + CEP dispersion ellipse + target reticle.
+    let feasible = sol_ref.is_none_or(|sol| sol.feasible);
     let ret_col = if feasible {
-        TAC_AMBER_BORDER
+        theme.accent
     } else {
         TAC_DANGER_BORDER
     };
     let aim_target = t.arty_target_a.unwrap_or(t.arty_target_world);
-    let apex_opt = sol_ref.map(|s| f64::from(s.apex_y));
+    let apex_opt = sol_ref.map(|sol| f64::from(sol.apex_y));
     let arc_pts = sample_ballistic_arc(caps.own_pos, aim_target, apex_opt, t.arty_arc == 1, 28);
     if let (Some((gx, gy)), Some((tx, ty))) = (
         project_world_pt(caps.own_pos, clip_from_rel, cam_sec, w, h),
         project_world_pt(aim_target, clip_from_rel, cam_sec, w, h),
     ) {
-        draw_dashed_line(b, gx, gy, tx, ty, 8.0, 6.0, 1.5, [0.85, 0.90, 0.72, 0.45]);
+        draw_dashed_line(b, gx, gy, tx, ty, 8.0, 6.0, 1.4, [theme.border[0], theme.border[1], theme.border[2], 0.44]);
     }
     for seg in arc_pts.windows(2) {
         if let (Some((x0, y0)), Some((x1, y1))) = (
             project_world_pt(seg[0], clip_from_rel, cam_sec, w, h),
             project_world_pt(seg[1], clip_from_rel, cam_sec, w, h),
         ) {
-            b.line(
-                x0,
-                y0,
-                x1,
-                y1,
-                2.2,
-                [ret_col[0], ret_col[1], ret_col[2], 0.88],
-            );
+            b.line(x0, y0, x1, y1, 2.2, [ret_col[0], ret_col[1], ret_col[2], 0.88]);
         }
     }
 
-    // 4. World-projected CEP dispersion ellipse (scaled by live aim_bloom!).
     let (disp_lat, disp_long, yaw_rad, obstacle) = if let Some(sol) = sol_ref {
         let bloom_mult = 1.0 + sol.aim_bloom.clamp(0.0, 2.5);
         (
@@ -1402,13 +1825,12 @@ fn draw_artillery_tactical_map(
     } else {
         (10.0, 16.0, 0.0, None)
     };
-    let segs = 40usize;
     let cyaw = yaw_rad.cos();
     let syaw = yaw_rad.sin();
     let mut projected_any_cep = false;
-    for i in 0..segs {
-        let a0 = (i as f64 / segs as f64) * std::f64::consts::TAU;
-        let a1 = ((i + 1) as f64 / segs as f64) * std::f64::consts::TAU;
+    for i in 0..40usize {
+        let a0 = (i as f64 / 40.0) * std::f64::consts::TAU;
+        let a1 = ((i + 1) as f64 / 40.0) * std::f64::consts::TAU;
         let lx0 = a0.cos() * disp_lat;
         let lz0 = a0.sin() * disp_long;
         let lx1 = a1.cos() * disp_lat;
@@ -1429,70 +1851,42 @@ fn draw_artillery_tactical_map(
         ) {
             projected_any_cep = true;
             if i % 2 == 0 {
-                b.line(
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    2.0,
-                    [ret_col[0], ret_col[1], ret_col[2], 0.90],
-                );
+                b.line(x0, y0, x1, y1, 2.0, [ret_col[0], ret_col[1], ret_col[2], 0.90]);
             }
         }
     }
-    let (rx, ry) = project_world_pt(aim_target, clip_from_rel, cam_sec, w, h).unwrap_or((cx, cy));
-    if !projected_any_cep {
-        b.arc(rx, ry, 28.0, 0.0, 360.0, 32, 2.0, ret_col);
+    let map_cx = m.safe_map_rect.x + m.safe_map_rect.w * 0.5;
+    let map_cy = m.safe_map_rect.y + m.safe_map_rect.h * 0.5;
+    let (rx, ry) =
+        project_world_pt(aim_target, clip_from_rel, cam_sec, w, h).unwrap_or((map_cx, map_cy));
+    if !projected_any_cep && m.safe_map_rect.contains(Vec2::new(rx, ry)) {
+        b.arc(rx, ry, 26.0, 0.0, 360.0, 32, 2.0, ret_col);
+    }
+    if m.safe_map_rect.contains(Vec2::new(rx, ry)) {
+        draw_corner_bracket(b, rx, ry, 12.0, 5.0, 2.1, ret_col);
+        b.line(rx - 6.5, ry, rx + 6.5, ry, 1.6, ret_col);
+        b.line(rx, ry - 6.5, rx, ry + 6.5, 1.6, ret_col);
     }
 
-    // Target crosshair + live distance / TOF / readiness pill.
-    draw_corner_bracket(b, rx, ry, 13.0, 5.0, 2.2, ret_col);
-    b.line(rx - 7.0, ry, rx + 7.0, ry, 1.6, ret_col);
-    b.line(rx, ry - 7.0, rx, ry + 7.0, 1.6, ret_col);
-    let dist_m = (aim_target[0] - caps.own_pos[0]).hypot(aim_target[2] - caps.own_pos[2]);
-    let conv_pct = sol_ref
-        .map(|s| ((1.0 - s.aim_bloom.clamp(0.0, 1.0)) * 100.0).round() as u32)
-        .unwrap_or(100);
-    let state_word = if sol_ref.is_none() {
-        "—"
-    } else if !feasible {
-        "НЕТ РЕШ."
-    } else if caps.reload_progress < 0.99 && caps.mlrs_mode == MlrsFireMode::None {
-        "ПЕРЕЗАР."
-    } else if conv_pct < 92 {
-        "СВЕДЕНИЕ"
-    } else {
-        "ГОТОВ"
-    };
-    let ret_tag = if let Some(sol) = sol_ref {
-        format!("{dist_m:.0}М  {:.1}С  {state_word}", sol.flight_time_s)
-    } else {
-        format!("{dist_m:.0}М  {state_word}")
-    };
-
-    // 5. Platform-specific pattern overlays: Grad Area circle, Grad Line A->B, HIMARS numbered pins!
+    // 5. Platform-specific pattern overlays (Grad Area, Grad Line A-B, HIMARS numbered pins).
+    let mut himars_pins: Vec<[f64; 3]> = Vec::new();
+    if let Some(a) = t.arty_target_a {
+        himars_pins.push(a);
+        himars_pins.extend_from_slice(&t.arty_extra_targets);
+    }
     if caps.mlrs_mode == MlrsFireMode::AreaCreepingSalvo {
         if t.arty_fire_mode == 2 {
-            // Grad Area circle (`zone_radius_m`).
-            let r = f64::from(t.arty_zone_radius_m);
+            let r = f64::from(t.arty_zone_radius_m.max(25.0));
             for i in 0..36usize {
                 let a0 = (i as f64 / 36.0) * std::f64::consts::TAU;
                 let a1 = ((i + 1) as f64 / 36.0) * std::f64::consts::TAU;
-                let p0 = [
-                    aim_target[0] + a0.cos() * r,
-                    aim_target[1] + 0.5,
-                    aim_target[2] + a0.sin() * r,
-                ];
-                let p1 = [
-                    aim_target[0] + a1.cos() * r,
-                    aim_target[1] + 0.5,
-                    aim_target[2] + a1.sin() * r,
-                ];
+                let p0 = [aim_target[0] + a0.cos() * r, aim_target[1] + 0.5, aim_target[2] + a0.sin() * r];
+                let p1 = [aim_target[0] + a1.cos() * r, aim_target[1] + 0.5, aim_target[2] + a1.sin() * r];
                 if let (Some((x0, y0)), Some((x1, y1))) = (
                     project_world_pt(p0, clip_from_rel, cam_sec, w, h),
                     project_world_pt(p1, clip_from_rel, cam_sec, w, h),
                 ) {
-                    b.line(x0, y0, x1, y1, 1.8, [0.95, 0.78, 0.28, 0.72]);
+                    b.line(x0, y0, x1, y1, 1.8, [0.95, 0.78, 0.28, 0.74]);
                 }
             }
         } else if t.arty_fire_mode == 3
@@ -1503,123 +1897,399 @@ fn draw_artillery_tactical_map(
                 project_world_pt(pa, clip_from_rel, cam_sec, w, h),
                 project_world_pt(pb, clip_from_rel, cam_sec, w, h),
             ) {
-                draw_dashed_line(b, ax, ay, bx, by, 10.0, 6.0, 2.6, TAC_AMBER_BORDER);
-                b.chamfered_panel(
-                    ax - 12.0,
-                    ay - 26.0,
-                    24.0,
-                    18.0,
-                    3.0,
-                    TAC_AMBER_BG,
-                    TAC_AMBER_BORDER,
-                    1.2,
-                );
-                b.text_centered(ax, ay - 21.0, 1.2, "А", TAC_DARK_TEXT);
-                b.chamfered_panel(
-                    bx - 12.0,
-                    by - 26.0,
-                    24.0,
-                    18.0,
-                    3.0,
-                    TAC_AMBER_BG,
-                    TAC_AMBER_BORDER,
-                    1.2,
-                );
-                b.text_centered(bx, by - 21.0, 1.2, "Б", TAC_DARK_TEXT);
+                draw_dashed_line(b, ax, ay, bx, by, 10.0, 6.0, 2.4, TAC_AMBER_BORDER);
+                for (px, py, ch) in [(ax, ay, "А"), (bx, by, "Б")] {
+                    let br = UiRect::new(px - 11.0, py - 24.0, 22.0, 17.0);
+                    if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, br) {
+                        b.chamfered_panel(br.x, br.y, br.w, br.h, 3.0, TAC_AMBER_BG, TAC_AMBER_BORDER, 1.2);
+                        b.text_centered(br.x + br.w * 0.5, br.y + 5.0, 1.1, ch, TAC_DARK_TEXT);
+                    }
+                }
             }
         }
     } else if caps.mlrs_mode == MlrsFireMode::MultiTargetGmlrs {
-        let mut pins = Vec::new();
-        if let Some(a) = t.arty_target_a {
-            pins.push(a);
-            pins.extend_from_slice(&t.arty_extra_targets);
-        }
-        for (i, pt) in pins.iter().enumerate() {
-            if let Some((px, py)) = project_world_pt(*pt, clip_from_rel, cam_sec, w, h) {
-                draw_corner_bracket(b, px, py, 10.0, 4.0, 1.8, TAC_AMBER_BORDER);
+        for (i, pt) in himars_pins.iter().enumerate() {
+            if let Some((px, py)) = project_world_pt(*pt, clip_from_rel, cam_sec, w, h)
+                && m.safe_map_rect.contains(Vec2::new(px, py))
+            {
+                draw_corner_bracket(b, px, py, 9.5, 4.0, 1.8, TAC_AMBER_BORDER);
                 let tag = format!("#{}", i + 1);
-                b.chamfered_panel(
-                    px - 14.0,
-                    py - 26.0,
-                    28.0,
-                    18.0,
-                    3.0,
-                    TAC_OLIVE_SEL_BG,
-                    TAC_AMBER_BORDER,
-                    1.2,
-                );
-                b.text_centered(px, py - 21.0, 1.2, &tag, TAC_CREAM);
+                let br = UiRect::new(px - 14.0, py - 24.0, 28.0, 17.0);
+                if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, br) {
+                    b.chamfered_panel(br.x, br.y, br.w, br.h, 3.0, theme.btn_sel_bg, TAC_AMBER_BORDER, 1.2);
+                    b.text_centered(br.x + br.w * 0.5, br.y + 5.0, 1.1, &tag, theme.text_main);
+                }
             }
         }
     }
 
-    // Crest obstacle warning marker.
+    // Crest obstacle marker.
     if let Some(obs) = obstacle {
         let (ox_px, oy_px) =
-            project_world_pt(obs, clip_from_rel, cam_sec, w, h).unwrap_or((rx, ry - 40.0));
-        b.line(
-            ox_px - 10.0,
-            oy_px - 10.0,
-            ox_px + 10.0,
-            oy_px + 10.0,
-            2.4,
-            TAC_DANGER_BORDER,
-        );
-        b.line(
-            ox_px + 10.0,
-            oy_px - 10.0,
-            ox_px - 10.0,
-            oy_px + 10.0,
-            2.4,
-            TAC_DANGER_BORDER,
-        );
-        b.text_centered(
-            ox_px,
-            oy_px - 24.0,
-            1.3,
-            "ПЕРЕКРЫТО РЕЛЬЕФОМ",
-            TAC_DANGER_BORDER,
+            project_world_pt(obs, clip_from_rel, cam_sec, w, h).unwrap_or((rx, ry - 36.0));
+        if m.safe_map_rect.contains(Vec2::new(ox_px, oy_px)) {
+            b.line(ox_px - 9.0, oy_px - 9.0, ox_px + 9.0, oy_px + 9.0, 2.2, TAC_DANGER_BORDER);
+            b.line(ox_px + 9.0, oy_px - 9.0, ox_px - 9.0, oy_px + 9.0, 2.2, TAC_DANGER_BORDER);
+            let lbl = "РЕЛЬЕФ!";
+            let ls = 1.1 * s;
+            let lw = legible_text_width(lbl, ls);
+            let lr = UiRect::new(ox_px - lw * 0.5, oy_px - 22.0, lw, 7.0 * ls);
+            if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, lr) {
+                b.text_shadow(lr.x, lr.y, ls, lbl, TAC_DANGER_BORDER);
+            }
+        }
+    }
+
+    // Compact target pill near reticle (strictly inside safe_map_rect and never saying ГОТОВ without live solution).
+    let dist_m = (aim_target[0] - caps.own_pos[0]).hypot(aim_target[2] - caps.own_pos[2]);
+    let ret_tag = if let Some(sol) = sol_ref {
+        let st = if !sol.feasible { "НЕТ РЕШ." } else { "ЦЕЛЬ" };
+        format!("{dist_m:.0}М · {:.1}С · {st}", sol.flight_time_s)
+    } else {
+        format!("{dist_m:.0}М")
+    };
+    let ret_fs = (1.05 * s).max(1.0);
+    let ret_w = legible_text_width(&ret_tag, ret_fs) + 12.0;
+    let ret_h = (7.0 * ret_fs + 8.0).round();
+    let cand_y = if ry + 18.0 + ret_h <= m.safe_map_rect.y + m.safe_map_rect.h {
+        ry + 18.0
+    } else {
+        ry - 18.0 - ret_h
+    };
+    let pill_r = UiRect::new(
+        (rx - ret_w * 0.5).clamp(m.safe_map_rect.x + 2.0, (m.safe_map_rect.x + m.safe_map_rect.w - ret_w - 2.0).max(m.safe_map_rect.x + 2.0)),
+        cand_y,
+        ret_w,
+        ret_h,
+    );
+    if !m.compact && try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, pill_r) {
+        b.chamfered_panel(pill_r.x, pill_r.y, pill_r.w, pill_r.h, 3.5, theme.card_inner_bg, ret_col, 1.15);
+        b.text_shadow(pill_r.x + 6.0, pill_r.y + 4.0, ret_fs, &ret_tag, theme.text_main);
+    }
+
+    // 6. Dynamic Cartography Scale Bar (bottom-left of safe_map_rect).
+    if m.safe_map_rect.w >= 150.0 && m.safe_map_rect.h >= 110.0 {
+        let px_per_m = match (
+            project_world_pt([t.arty_center_x, caps.own_pos[1], t.arty_center_z], clip_from_rel, cam_sec, w, h),
+            project_world_pt([t.arty_center_x + 50.0, caps.own_pos[1], t.arty_center_z], clip_from_rel, cam_sec, w, h),
+        ) {
+            (Some((x0, y0)), Some((x1, y1))) => ((x1 - x0).hypot(y1 - y0) / 50.0).clamp(0.15, 25.0),
+            _ => (h / (t.arty_altitude_m.max(24.0) * 1.15)).clamp(0.25, 20.0),
+        };
+        let mut chosen_m = 100.0_f32;
+        for &cand in &[25.0_f32, 50.0, 100.0, 250.0, 500.0] {
+            let px = cand * px_per_m;
+            if px >= 44.0 * s && px <= 128.0 * s {
+                chosen_m = cand;
+                break;
+            }
+        }
+        let bar_px = (chosen_m * px_per_m).clamp(40.0 * s, (m.safe_map_rect.w - 24.0).min(132.0 * s));
+        let sb_lbl = format!("{chosen_m:.0} М");
+        let sb_fs = 1.0 * s;
+        let sb_x = m.safe_map_rect.x + 8.0 * s;
+        let sb_y = m.safe_map_rect.y + m.safe_map_rect.h - 10.0 * s;
+        let lbl_rect = UiRect::new(sb_x, sb_y - 7.0 * sb_fs - 4.0, legible_text_width(&sb_lbl, sb_fs), 7.0 * sb_fs);
+        if try_reserve_map_label(&mut placed_map_labels, m.safe_map_rect, w, h, lbl_rect) {
+            b.line(sb_x, sb_y, sb_x + bar_px, sb_y, 1.8, theme.text_main);
+            b.line(sb_x, sb_y - 4.0 * s, sb_x, sb_y + 1.0, 1.6, theme.text_main);
+            b.line(sb_x + bar_px, sb_y - 4.0 * s, sb_x + bar_px, sb_y + 1.0, 1.6, theme.text_main);
+            b.text_shadow(lbl_rect.x, lbl_rect.y, sb_fs, &sb_lbl, theme.text_main);
+        }
+    }
+
+    // ==================== ZONE 1: TOP HEADER STRIP + LIVE NORTH COMPASS ====================
+    let hdr = m.top_header_rect;
+    b.ui_panel(hdr.x, hdr.y, hdr.w, hdr.h, -5.0 * s, theme.panel_bg, theme.border, true, w, h);
+    b.rect(hdr.x + 6.0, hdr.y + 1.0, (hdr.w - 12.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.14]);
+
+    // Center: Live North Compass rotated by `t.arty_cam_yaw_deg`.
+    let ccx = (hdr.x + hdr.w * 0.5).round();
+    let ccy = (hdr.y + hdr.h * 0.5).round();
+    let dial_r = (hdr.h * 0.33).clamp(6.5, 13.0);
+    let cam_yaw_rad = t.arty_cam_yaw_deg.to_radians();
+    let (ndx, ndy) = (cam_yaw_rad.sin(), cam_yaw_rad.cos());
+    let hdg_deg = (t.arty_cam_yaw_deg - 180.0).rem_euclid(360.0);
+    let dial_cx = if w >= 460.0 { ccx - 22.0 * s } else { ccx - 6.0 };
+    b.arc(dial_cx, ccy, dial_r, 0.0, 360.0, 20, 1.2, theme.border);
+    let tip = [dial_cx + ndx * (dial_r - 1.5), ccy + ndy * (dial_r - 1.5)];
+    let perp = [-ndy, ndx];
+    let base_l = [dial_cx - ndx * 2.5 + perp[0] * 3.0, ccy - ndy * 2.5 + perp[1] * 3.0];
+    let base_r = [dial_cx - ndx * 2.5 - perp[0] * 3.0, ccy - ndy * 2.5 - perp[1] * 3.0];
+    b.push_tri(tip, base_l, base_r, [0.98, 0.36, 0.24, 0.98]);
+
+    let compass_txt = if w >= 460.0 {
+        format!("С {:03.0}°", hdg_deg)
+    } else {
+        "С".to_owned()
+    };
+    let comp_fs = if m.compact { 1.0 } else { (1.12 * s).max(1.0) };
+    let comp_tx = (dial_cx + dial_r + 5.0).round();
+    let comp_ty = (ccy - 3.5 * comp_fs).round();
+    b.text_shadow(comp_tx, comp_ty, comp_fs, &compass_txt, theme.accent);
+    let compass_left_bound = dial_cx - dial_r - 8.0;
+    let compass_right_bound = comp_tx + legible_text_width(&compass_txt, comp_fs) + 8.0;
+
+    // Left: Platform name + ammo count + reload/ready micro progress bar.
+    let left_x = (hdr.x + (if m.compact { 6.0 } else { 12.0 * s })).round();
+    let left_avail = (compass_left_bound - left_x).max(20.0);
+    let left_fs = if m.compact { 1.0 } else { (1.20 * s).max(1.0) };
+    let left_raw = if w >= 780.0 {
+        format!("{} · {} ШТ · {}", caps.display_name, caps.ammo_remaining, caps.shell_name)
+    } else {
+        format!("{} · {}ШТ", caps.display_name, caps.ammo_remaining)
+    };
+    let left_txt = truncate_to_width(&left_raw, left_fs, left_avail);
+    let left_ty = (hdr.y + (hdr.h - 7.0 * left_fs) * 0.5 - if m.compact { 0.5 } else { 1.5 }).round();
+    if !left_txt.is_empty() {
+        b.text_shadow(left_x, left_ty, left_fs, &left_txt, theme.text_main);
+    }
+    let prog_w = left_avail.min(180.0 * s);
+    let prog_col = if caps.reload_progress >= 0.99 {
+        theme.accent
+    } else {
+        TAC_AMBER_BORDER
+    };
+    b.ui_progress_bar(
+        left_x,
+        hdr.y + hdr.h - 4.5,
+        prog_w,
+        2.5,
+        caps.reload_progress,
+        [0.08, 0.10, 0.08, 0.85],
+        prog_col,
+        [0.0; 4],
+    );
+
+    // Right: clickable `[M/ESC]` close button + clickable `КАРТА`/`ТРАЕКТ.` view toggle + altitude.
+    let close_hov = t.arty_cursor_px.is_some_and(|p| m.close_btn_rect.contains(p));
+    let close_lbl = if m.close_btn_rect.w >= 54.0 { "M/ESC" } else { "M" };
+    draw_arty_c2_button(b, m.close_btn_rect, close_lbl, "", UiBtnStyle::Normal, close_hov, &theme, None, s);
+
+    let mut right_bound = m.close_btn_rect.x - 6.0;
+    if let Some(vr) = m.view_btn_rect {
+        let vhov = t.arty_cursor_px.is_some_and(|p| vr.contains(p));
+        let vlbl = if t.arty_trajectory_view { "ТРАЕКТ." } else { "КАРТА" };
+        let vstyle = if t.arty_trajectory_view {
+            UiBtnStyle::Selected
+        } else {
+            UiBtnStyle::Normal
+        };
+        draw_arty_c2_button(b, vr, vlbl, "", vstyle, vhov, &theme, None, s);
+        right_bound = vr.x - 8.0;
+    }
+    let alt_txt = format!("H {:.0}М", t.arty_altitude_m);
+    let alt_fs = if m.compact { 1.0 } else { (1.10 * s).max(1.0) };
+    let alt_w = legible_text_width(&alt_txt, alt_fs);
+    if right_bound - alt_w >= compass_right_bound + 4.0 {
+        b.text_shadow(
+            (right_bound - alt_w).round(),
+            (hdr.y + (hdr.h - 7.0 * alt_fs) * 0.5).round(),
+            alt_fs,
+            &alt_txt,
+            theme.text_muted,
         );
     }
 
-    // 6. Top olive header bar + platform-gated mode chips (Variant 2 top bar!).
-    let hdr_txt = format!(
-        "{}  -  {} ШТ  -  {}  -  H {:.0}М",
-        caps.display_name, caps.ammo_remaining, caps.shell_name, t.arty_altitude_m
-    );
-    let hdr_w = (hdr_txt.chars().count() as f32 * 8.8 + 36.0)
-        .max(360.0)
-        .min((w - 24.0).max(1.0));
-    let mut backing = TAC_OLIVE_BG;
-    backing[3] = 1.;
-    b.chamfered_panel(
-        (w - hdr_w) * 0.5,
-        10.0,
-        hdr_w,
-        30.0,
-        6.0,
-        backing,
-        TAC_OLIVE_BORDER,
-        1.5,
-    );
-    let title_w = hdr_w - 16.;
-    map_caption(
-        b,
-        UiRect::new(cx - title_w * 0.5, 10., title_w, 30.),
-        &hdr_txt,
-        1.35,
-        TAC_CREAM,
-    );
+    // ==================== ZONE 2: RIGHT BALLISTIC CARD (ALWAYS VISIBLE!) ====================
+    let card = m.right_card_rect;
+    b.ui_panel(card.x, card.y, card.w, card.h, -6.0 * s, theme.panel_bg, theme.border, true, w, h);
+    b.rect(card.x + 6.0, card.y + 1.0, (card.w - 12.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.14]);
 
-    let top_chips = build_artillery_top_chips(w, caps, t.arty_fire_mode);
-    for chip in &top_chips {
-        let hovered = t.arty_cursor_px.is_some_and(|p| chip.rect.contains(p));
-        draw_tactical_button(b, chip.rect, &chip.label, "", chip.style, hovered);
+    let cpad = if m.compact { 6.0 } else { (10.0 * s).round() };
+    let cx0 = card.x + cpad;
+    let cw = (card.w - cpad * 2.0).max(40.0);
+    let reason = artillery_disabled_reason(
+        caps,
+        t.arty_fire_mode,
+        t.arty_target_a.is_some(),
+        t.arty_target_b.is_some(),
+        sol_ref,
+    );
+    let alert_h = if reason.is_some() {
+        if m.compact { 22.0 } else { (32.0 * s).round() }
+    } else {
+        0.0
+    };
+    let content_max_y = card.y + card.h - cpad - if alert_h > 0.0 { alert_h + 4.0 } else { 0.0 };
+
+    // Card header: Theme badge left + live status right (NEVER says ГОТОВ without a live solution!).
+    let mut cy = (card.y + cpad).round();
+    let ch_fs = if m.compact { 1.0 } else { (1.12 * s).max(1.0) };
+    let (status_txt, status_col) = if sol_ref.is_none() {
+        (if m.compact { "—" } else { "ОЖИДАНИЕ" }, theme.text_muted)
+    } else if caps.is_salvo_or_mrsi_active() {
+        ("ЗАЛП", TAC_AMBER_BORDER)
+    } else if reason.is_some() {
+        ("БЛОК", TAC_DANGER_BORDER)
+    } else {
+        ("ГОТОВ", TAC_GREEN_BORDER)
+    };
+    let st_w = legible_text_width(status_txt, ch_fs);
+    let title_disp = truncate_to_width(theme.title, ch_fs, (cw - st_w - 6.0).max(18.0));
+    b.text_shadow(cx0, cy, ch_fs, &title_disp, theme.accent);
+    b.text_shadow((cx0 + cw - st_w).round(), cy, ch_fs, status_txt, status_col);
+    cy += (7.0 * ch_fs + if m.compact { 5.0 } else { 7.0 * s }).round();
+    b.rect(cx0, cy - 2.0, cw, 1.0, [theme.border[0], theme.border[1], theme.border[2], 0.45]);
+    cy += if m.compact { 3.0 } else { (5.0 * s).round() };
+
+    // Ballistic numbers (always drawn — warnings NEVER overwrite them!).
+    let row_fs = if m.compact { 1.0 } else { (1.10 * s).max(1.0) };
+    let row_step = if m.compact { 13.0 } else { (19.0 * s).round() };
+    let az_val = sol_ref.map_or_else(
+        || "—".to_owned(),
+        |sol| format!("{:05.1}°", sol.target_yaw_rad.to_degrees().rem_euclid(360.0)),
+    );
+    let el_val = sol_ref.map_or_else(
+        || "—".to_owned(),
+        |sol| format!("{:.1}°", sol.target_pitch_rad.to_degrees()),
+    );
+    let tof_val = sol_ref.map_or_else(
+        || "—".to_owned(),
+        |sol| format!("{:.1}С", sol.flight_time_s),
+    );
+    let apex_val = sol_ref.map_or_else(
+        || "—".to_owned(),
+        |sol| format!("{:.0}М", sol.apex_y),
+    );
+    let cep_val = sol_ref.map_or_else(
+        || "—".to_owned(),
+        |sol| format!("{:.0}×{:.0}М", sol.disp_long_m, sol.disp_lat_m),
+    );
+    for (lbl, val) in [
+        ("АЗМ", az_val.as_str()),
+        ("УГЛ", el_val.as_str()),
+        ("ПОЛЁТ", tof_val.as_str()),
+        ("ВЕРШ", apex_val.as_str()),
+        ("КВО", cep_val.as_str()),
+    ] {
+        if cy + 7.0 * row_fs > content_max_y {
+            break;
+        }
+        let val_w = legible_text_width(val, row_fs);
+        let lbl_disp = truncate_to_width(lbl, row_fs, (cw - val_w - 6.0).max(12.0));
+        b.text_shadow(cx0, cy, row_fs, &lbl_disp, theme.text_muted);
+        b.text_shadow((cx0 + cw - val_w).round(), cy, row_fs, val, theme.text_main);
+        cy += row_step;
     }
 
-    // 7. Compact Variant-2 bottom olive bar + disabled reason banner directly above it!
-    let target_count = usize::from(t.arty_target_a.is_some()) + t.arty_extra_targets.len();
-    let (bar_rect, bar_btns) = build_artillery_bar_buttons(
+    // Convergence progress bar (`СВЕДЕНИЕ`).
+    if cy + 7.0 * row_fs <= content_max_y {
+        let conv_lbl = if m.compact { "СВЕД." } else { "СВЕДЕНИЕ" };
+        let (conv_frac, conv_txt) = if let Some(sol) = sol_ref {
+            let f = (1.0 - sol.aim_bloom.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            (f, format!("{:.0}%", f * 100.0))
+        } else {
+            (0.0, "—".to_owned())
+        };
+        let lw = legible_text_width(conv_lbl, row_fs);
+        let rw = legible_text_width(&conv_txt, row_fs);
+        b.text_shadow(cx0, cy, row_fs, conv_lbl, theme.text_muted);
+        b.text_shadow((cx0 + cw - rw).round(), cy, row_fs, &conv_txt, theme.text_main);
+        let bx = cx0 + lw + 6.0;
+        let bw = (cw - lw - rw - 12.0).max(0.0);
+        if bw >= 16.0 {
+            let bar_col = if conv_frac > 0.85 {
+                TAC_GREEN_BORDER
+            } else {
+                theme.accent
+            };
+            b.ui_progress_bar(
+                bx,
+                cy + 1.0,
+                bw,
+                (5.5 * row_fs).max(5.0),
+                conv_frac,
+                theme.card_inner_bg,
+                bar_col,
+                [theme.border[0], theme.border[1], theme.border[2], 0.50],
+            );
+        }
+        cy += row_step + if m.compact { 2.0 } else { (4.0 * s).round() };
+    }
+
+    // Mode-specific block: MRSI ×N / Salvo window / HIMARS GMLRS target list `#1..#6` with clickable `[×]`.
+    if !m.compact && cy + row_step <= content_max_y {
+        b.rect(cx0, cy - 3.0, cw, 1.0, [theme.border[0], theme.border[1], theme.border[2], 0.35]);
+        match caps.mlrs_mode {
+            MlrsFireMode::None if t.arty_fire_mode == 1 && t.arty_mrsi_rounds >= 2 => {
+                let m_lbl = format!("MRSI ×{}", t.arty_mrsi_rounds);
+                b.text_shadow(cx0, cy, row_fs, &m_lbl, theme.accent);
+                if let Some(sol) = sol_ref
+                    && sol.salvo_last_impact_s > 0.1
+                {
+                    let win = format!("{:.1}-{:.1}С", sol.salvo_first_impact_s, sol.salvo_last_impact_s);
+                    let ww = legible_text_width(&win, row_fs);
+                    b.text_shadow((cx0 + cw - ww).round(), cy, row_fs, &win, theme.text_main);
+                }
+            }
+            MlrsFireMode::AreaCreepingSalvo => {
+                let s_lbl = format!("ЗАЛП {} РАК.", t.arty_salvo_count.max(1));
+                b.text_shadow(cx0, cy, row_fs, &s_lbl, theme.accent);
+                if let Some(sol) = sol_ref
+                    && sol.salvo_last_impact_s > 0.1
+                {
+                    let win = format!("{:.1}-{:.1}С", sol.salvo_first_impact_s, sol.salvo_last_impact_s);
+                    let ww = legible_text_width(&win, row_fs);
+                    b.text_shadow((cx0 + cw - ww).round(), cy, row_fs, &win, theme.text_main);
+                }
+            }
+            MlrsFireMode::MultiTargetGmlrs => {
+                let hdr_t = format!("ЦЕЛИ GMLRS {}/{}", himars_pins.len(), caps.max_targets);
+                b.text_shadow(cx0, cy, row_fs, &hdr_t, theme.accent);
+                let del_rects = build_himars_target_delete_rects(&m, himars_pins.len());
+                for (idx, del_r) in del_rects {
+                    if let Some(pt) = himars_pins.get(idx) {
+                        let d_m = (pt[0] - caps.own_pos[0]).hypot(pt[2] - caps.own_pos[2]);
+                        let row_txt = format!("#{} · {:.0}М", idx + 1, d_m);
+                        let avail = (del_r.x - cx0 - 6.0).max(20.0);
+                        let disp = truncate_to_width(&row_txt, row_fs, avail);
+                        let ty = (del_r.y + (del_r.h - 7.0 * row_fs) * 0.5).round();
+                        b.text_shadow(cx0, ty, row_fs, &disp, theme.text_main);
+                        let dhov = t.arty_cursor_px.is_some_and(|p| del_r.contains(p));
+                        b.chamfered_panel(
+                            del_r.x,
+                            del_r.y,
+                            del_r.w,
+                            del_r.h,
+                            2.5,
+                            if dhov { TAC_DANGER_BG } else { theme.card_inner_bg },
+                            if dhov { TAC_DANGER_BORDER } else { theme.border },
+                            1.1,
+                        );
+                        let xw = legible_text_width("×", 1.0);
+                        b.text(
+                            (del_r.x + (del_r.w - xw) * 0.5).round(),
+                            (del_r.y + (del_r.h - 7.0) * 0.5).round(),
+                            1.0,
+                            "×",
+                            if dhov { TAC_CREAM } else { TAC_DANGER_BORDER },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Dedicated Alerts Footer inside the bottom of the right ballistic card.
+    if let Some(msg) = reason {
+        let ay = (card.y + card.h - cpad - alert_h).round();
+        b.chamfered_panel(cx0, ay, cw, alert_h, 4.0, TAC_DANGER_BG, TAC_DANGER_BORDER, 1.25);
+        let afs = if m.compact { 1.0 } else { (1.05 * s).max(1.0) };
+        let disp = truncate_to_width(msg, afs, (cw - 8.0).max(16.0));
+        let aw = legible_text_width(&disp, afs);
+        b.text_shadow(
+            (cx0 + (cw - aw) * 0.5).round(),
+            (ay + (alert_h - 7.0 * afs) * 0.5).round(),
+            afs,
+            &disp,
+            TAC_CREAM,
+        );
+    }
+
+    // ==================== ZONE 3: BOTTOM 3-CLUSTER DOCK + LEGEND ====================
+    let dock = build_artillery_dock_layout(
         w,
         h,
         caps,
@@ -1630,196 +2300,214 @@ fn draw_artillery_tactical_map(
         t.arty_salvo_count,
         t.arty_zone_radius_m,
         t.arty_trajectory_view,
-        target_count,
+        himars_pins.len(),
         t.arty_target_a.is_some(),
         t.arty_target_b.is_some(),
         sol_ref,
     );
-
-    // Keep the caption in the map area, clear of the header and status banner.
-    let header_end = top_chips
-        .iter()
-        .map(|chip| chip.rect.y + chip.rect.h)
-        .fold(40., f32::max);
-    let banner_top = bar_rect.y - 28.;
-    let tag_w = ret_tag.chars().count() as f32 * 7.8 + 16.;
-    let tag_y = if ry + 44. <= banner_top {
-        ry + 20.
-    } else {
-        ry - 40.
-    };
-    if tag_y >= header_end + 4.
-        && tag_y + 24. <= banner_top
-        && (0.0..=w).contains(&rx)
-        && tag_w + 8. <= w
-    {
-        let tag_x = (rx - tag_w * 0.5).clamp(4., w - tag_w - 4.);
-        b.chamfered_panel(tag_x, tag_y, tag_w, 20., 4., TAC_OLIVE_DARK, ret_col, 1.2);
-        b.text_centered(tag_x + tag_w * 0.5, tag_y + 5., 1.15, &ret_tag, TAC_CREAM);
-    }
-
-    if let Some(reason) = artillery_disabled_reason(
-        caps,
-        t.arty_fire_mode,
-        t.arty_target_a.is_some(),
-        t.arty_target_b.is_some(),
-        sol_ref,
-    ) {
-        let rw = (reason.chars().count() as f32 * 8.2 + 28.0)
-            .max(220.0)
-            .min(bar_rect.w);
-        let rx0 = (w - rw) * 0.5;
-        let ry0 = banner_top;
-        b.chamfered_panel(
-            rx0,
-            ry0,
-            rw,
-            22.0,
-            4.0,
-            TAC_DANGER_BG,
-            TAC_DANGER_BORDER,
-            1.3,
-        );
-        let scale = fitted_font(reason, 1.15, rw - 12.);
-        b.text_centered(cx, ry0 + 11.0 - 3.5 * scale, scale, reason, TAC_CREAM);
-    } else if let Some(sol) = sol_ref {
-        let info = format!(
-            "АЗМ {:.1}°  УГЛ {:.1}°  ПОЛЁТ {:.1}С  ВЕРШ. {:.0}М  РАСС. {:.0}X{:.0}М",
-            sol.target_yaw_rad.to_degrees(),
-            sol.target_pitch_rad.to_degrees(),
-            sol.flight_time_s,
-            sol.apex_y,
-            sol.disp_long_m,
-            sol.disp_lat_m
-        );
-        let iw = (info.chars().count() as f32 * 7.2 + 24.0).min(bar_rect.w);
-        let iy = bar_rect.y - 26.0;
-        b.chamfered_panel(
-            (w - iw) * 0.5,
-            iy,
-            iw,
-            20.0,
-            4.0,
-            TAC_OLIVE_DARK,
-            TAC_OLIVE_BORDER,
-            1.1,
-        );
-        let width = iw - 12.;
-        map_caption(
-            b,
-            UiRect::new(cx - width * 0.5, iy, width, 20.),
-            &info,
-            1.05,
-            TAC_CREAM_MUTED,
-        );
-    }
-
-    b.chamfered_panel(
-        bar_rect.x,
-        bar_rect.y,
-        bar_rect.w,
-        bar_rect.h,
-        7.0,
-        TAC_OLIVE_BG,
-        TAC_OLIVE_BORDER,
-        1.6,
+    b.ui_panel(
+        dock.bar_rect.x,
+        dock.bar_rect.y,
+        dock.bar_rect.w,
+        dock.bar_rect.h,
+        -7.0 * s,
+        theme.panel_bg,
+        theme.border,
+        true,
+        w,
+        h,
     );
-    for btn in &bar_btns {
+    b.rect(
+        dock.bar_rect.x + 8.0,
+        dock.bar_rect.y + 1.0,
+        (dock.bar_rect.w - 16.0).max(4.0),
+        1.0,
+        [1.0, 1.0, 1.0, 0.14],
+    );
+    for &dx in &dock.divider_xs {
+        b.line(
+            dx,
+            dock.bar_rect.y + 8.0,
+            dx,
+            dock.bar_rect.y + dock.bar_rect.h - 8.0,
+            1.2,
+            [theme.border[0], theme.border[1], theme.border[2], 0.50],
+        );
+    }
+    for btn in &dock.buttons {
         let hovered = t.arty_cursor_px.is_some_and(|p| btn.rect.contains(p));
-        let r = btn.rect;
-        if fitted_font(&btn.label, 1., r.w - 6.) >= 1.
-            && fitted_font(&btn.key_hint, 1., r.w - 4.) >= 1.
-        {
-            draw_tactical_button(b, r, &btn.label, &btn.key_hint, btn.style, hovered);
-            continue;
-        }
-        draw_tactical_button(b, r, "", "", btn.style, hovered);
-        let ink = if btn.style == UiBtnStyle::PrimaryAmber {
-            TAC_DARK_TEXT
-        } else {
-            TAC_CREAM
-        };
-        let hint = btn.key_hint.as_str();
-        let height = if hint.is_empty() { r.h } else { r.h - 10. };
-        // A 6 px advance includes the final blank pixel. Leave one pixel
-        // between the actual 5 px glyphs and each edge on compressed buttons.
-        map_caption(
+        let prog = (btn.action == ArtyBtnAction::ToggleDeploy).then_some(caps.deploy_progress);
+        draw_arty_c2_button(
             b,
-            UiRect::new(r.x + 1., r.y, r.w - 1., height),
+            btn.rect,
             &btn.label,
-            1.,
-            ink,
+            &btn.key_hint,
+            btn.style,
+            hovered,
+            &theme,
+            prog,
+            s,
         );
-        if !hint.is_empty() {
-            let hint = if hint == "ПРОБЕЛ" && r.w < 40. {
-                "ПРБ"
-            } else {
-                hint
-            };
-            b.text_centered(
-                (r.x + r.w * 0.5).round(),
-                (r.y + r.h - 10.).round(),
-                1.,
-                hint,
-                ink,
+    }
+
+    // Slim bottom control legend strip when viewport height permits.
+    if let Some(lr) = m.legend_rect {
+        let legend_raw = "ЛКМ: ЦЕЛЬ · ПКМ: ПОВОРОТ · WASD/СКМ: КАРТА · КОЛЕСО: МАСШТАБ · [G] ВИД · [ПРОБЕЛ] ОГОНЬ";
+        let lfs = (1.02 * s).max(1.0);
+        let disp = truncate_to_width(legend_raw, lfs, (lr.w - 16.0).max(40.0));
+        if !disp.is_empty() {
+            let lw = legible_text_width(&disp, lfs);
+            let pill_w = (lw + 18.0).min(lr.w);
+            let pill_x = ((w - pill_w) * 0.5).round();
+            b.chamfered_panel(pill_x, lr.y, pill_w, lr.h, 3.0, theme.card_inner_bg, [theme.border[0], theme.border[1], theme.border[2], 0.45], 1.0);
+            b.text_shadow(
+                (pill_x + (pill_w - lw) * 0.5).round(),
+                (lr.y + (lr.h - 7.0 * lfs) * 0.5).round(),
+                lfs,
+                &disp,
+                theme.text_muted,
             );
         }
     }
 }
 
 fn draw_ew_jammer_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let pw = 396.0_f32;
-    let ph = 236.0_f32;
-    let ox = (w - pw) * 0.5;
-    let oy = super::radio_ew::radio_panel_top(h, ph);
+    let layout = ew_panel_layout(w, h);
+    let s = layout.scale;
+    let p = layout.panel;
+    let pad = (14.0 * s).round();
     let accent = if t.ew_active {
-        [1.0, 0.36, 0.20, 0.96]
+        [0.98, 0.36, 0.22, 0.98]
     } else {
-        [0.86, 0.78, 0.32, 0.94]
+        [0.94, 0.76, 0.24, 0.96]
     };
-    b.rect(ox, oy, pw, ph, [0.05, 0.05, 0.04, 0.90]);
-    b.rect_outline(ox, oy, pw, ph, 1.8, accent);
-    b.text(ox + 14.0, oy + 12.0, 1.7, "EW JAMMER DECK [F7 / ;]", accent);
-    let tx_lbl = if t.ew_active { "TX ACTIVE" } else { "STANDBY" };
-    b.text(
-        ox + 14.0,
-        oy + 38.0,
-        1.9,
-        &format!(
-            "{:.2} MHZ  {}",
-            t.ew_center_freq_khz as f32 / 1000.0,
-            tx_lbl
-        ),
+    let border = if t.ew_active {
+        [0.96, 0.42, 0.26, 0.92]
+    } else {
+        TAC_OLIVE_BORDER
+    };
+
+    b.ui_panel(p.x, p.y, p.w, p.h, -7.0 * s, [0.085, 0.098, 0.068, 0.84], border, true, w, h);
+    b.rect(p.x + 8.0, p.y + 1.0, (p.w - 16.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.14]);
+
+    let title_fs = (1.35 * s).max(1.0);
+    b.text_shadow(p.x + pad, p.y + (12.0 * s).round(), title_fs, "ПУЛЬТ РЭБ [F7 / ;]", TAC_CREAM);
+
+    // Status pill + clickable close `[×]`.
+    let status_txt = if t.ew_active { "ПОДАВЛЕНИЕ ВКЛ" } else { "ОЖИДАНИЕ" };
+    let pill_w = (legible_text_width(status_txt, 1.05 * s) + 16.0 * s).min(p.w * 0.42);
+    let pill_h = (20.0 * s).round();
+    let pill_x = layout.btn_close.x - pill_w - (6.0 * s).round();
+    let pill_y = layout.btn_close.y + (layout.btn_close.h - pill_h) * 0.5;
+    b.ui_pill(
+        pill_x,
+        pill_y,
+        pill_w,
+        pill_h,
+        status_txt,
+        (1.02 * s).max(1.0),
+        if t.ew_active { TAC_DANGER_BG } else { TAC_OLIVE_DARK },
         accent,
+        if t.ew_active { [1.0, 0.88, 0.82, 1.0] } else { accent },
     );
-    b.text(
-        ox + 14.0,
-        oy + 64.0,
-        1.45,
-        &format!(
-            "MODE: {}  BW {} KHZ",
-            ew_mode_label(t.ew_jam_mode),
-            t.ew_bandwidth_khz
-        ),
-        [0.92, 0.92, 0.86, 0.92],
+    let close_hov = t.ew_cursor_px.is_some_and(|cp| layout.btn_close.contains(cp));
+    b.ui_button(
+        layout.btn_close.x,
+        layout.btn_close.y,
+        layout.btn_close.w,
+        layout.btn_close.h,
+        -3.5 * s,
+        "×",
+        (1.15 * s).max(1.0),
+        close_hov,
+        false,
+        TAC_DANGER_BORDER,
     );
+
+    let freq_txt = format!("{:.2} МГЦ", t.ew_center_freq_khz as f32 / 1000.0);
+    b.text_shadow(p.x + pad, p.y + (38.0 * s).round(), (1.75 * s).max(1.0), &freq_txt, accent);
+    let mode_txt = format!(
+        "РЕЖИМ: {} · ПОЛОСА {} КГЦ",
+        ew_mode_label(t.ew_jam_mode),
+        t.ew_bandwidth_khz
+    );
+    let mode_fs = (1.12 * s).max(1.0);
+    let mode_disp = truncate_to_width(&mode_txt, mode_fs, (p.w - pad * 2.0).max(40.0));
+    b.text_shadow(p.x + pad, p.y + (62.0 * s).round(), mode_fs, &mode_disp, TAC_CREAM_MUTED);
+
     draw_spectrum_widget(
         b,
-        ox + 14.0,
-        oy + 90.0,
-        pw - 28.0,
-        96.0,
+        layout.spectrum.x,
+        layout.spectrum.y,
+        layout.spectrum.w,
+        layout.spectrum.h,
         t.radio_spectrum.as_ref(),
         t.ew_center_freq_khz,
         accent,
     );
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 24.0,
-        1.35,
-        "[L/R] FREQ  [TAB] MODE  [SPACE] TX  [ESC] CLOSE",
-        [0.78, 0.80, 0.72, 0.88],
+
+    // Clickable interactive control buttons with hover/active feedback.
+    let btn_fs = (1.12 * s).max(1.0);
+    let hov_minus = t.ew_cursor_px.is_some_and(|cp| layout.btn_freq_minus.contains(cp));
+    let hov_plus = t.ew_cursor_px.is_some_and(|cp| layout.btn_freq_plus.contains(cp));
+    let hov_mode = t.ew_cursor_px.is_some_and(|cp| layout.btn_mode.contains(cp));
+    let hov_power = t.ew_cursor_px.is_some_and(|cp| layout.btn_power.contains(cp));
+    b.ui_button(
+        layout.btn_freq_minus.x,
+        layout.btn_freq_minus.y,
+        layout.btn_freq_minus.w,
+        layout.btn_freq_minus.h,
+        -4.0 * s,
+        "-",
+        btn_fs,
+        hov_minus,
+        false,
+        TAC_AMBER_BORDER,
     );
+    b.ui_button(
+        layout.btn_freq_plus.x,
+        layout.btn_freq_plus.y,
+        layout.btn_freq_plus.w,
+        layout.btn_freq_plus.h,
+        -4.0 * s,
+        "+",
+        btn_fs,
+        hov_plus,
+        false,
+        TAC_AMBER_BORDER,
+    );
+    b.ui_button(
+        layout.btn_mode.x,
+        layout.btn_mode.y,
+        layout.btn_mode.w,
+        layout.btn_mode.h,
+        -4.0 * s,
+        "[TAB] РЕЖИМ",
+        btn_fs,
+        hov_mode,
+        false,
+        TAC_AMBER_BORDER,
+    );
+    b.ui_button(
+        layout.btn_power.x,
+        layout.btn_power.y,
+        layout.btn_power.w,
+        layout.btn_power.h,
+        -4.0 * s,
+        if t.ew_active { "[ПРБ] ВЫКЛ" } else { "[ПРБ] ВКЛ" },
+        btn_fs,
+        hov_power,
+        t.ew_active,
+        accent,
+    );
+
+    let leg_fs = (0.98 * s).max(1.0);
+    let leg = truncate_to_width(
+        "[←/→ / КОЛЕСО] ЧАСТОТА · [КЛИК] СПЕКТР · [ESC] ЗАКРЫТЬ",
+        leg_fs,
+        (p.w - pad * 2.0).max(40.0),
+    );
+    b.text_shadow_centered(p.x + p.w * 0.5, p.y + p.h - (18.0 * s).round(), leg_fs, &leg, TAC_CREAM_MUTED);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1833,8 +2521,7 @@ fn draw_spectrum_widget(
     tuned_khz: u32,
     accent: [f32; 4],
 ) {
-    b.rect(x, y, w, h, [0.02, 0.03, 0.02, 0.94]);
-    b.rect_outline(x, y, w, h, 1.0, [0.28, 0.38, 0.30, 0.80]);
+    b.chamfered_panel(x, y, w, h, 3.0, [0.03, 0.04, 0.03, 0.94], [0.32, 0.42, 0.30, 0.80], 1.1);
     let freq_to_x = |khz: u32| -> f32 {
         let u = ((khz.saturating_sub(30_000)) as f32 / 78_000.0).clamp(0.0, 1.0);
         x + u * w
@@ -1848,13 +2535,13 @@ fn draw_spectrum_widget(
                 x0,
                 y + 2.0,
                 (x1 - x0).max(4.0),
-                h - 4.0,
+                (h - 4.0).max(2.0),
                 [1.0, 0.22, 0.14, alpha],
             );
         }
         for pk in &s.peaks {
             let px = freq_to_x(pk.freq_khz);
-            let ph = (f32::from(pk.strength_u8) / 255.0) * (h - 10.0);
+            let ph = (f32::from(pk.strength_u8) / 255.0) * (h - 10.0).max(4.0);
             let pcol = if pk.kind == 2 {
                 [0.35, 1.0, 0.55, 0.95]
             } else {
@@ -1864,22 +2551,43 @@ fn draw_spectrum_widget(
         }
     }
     let tx = freq_to_x(tuned_khz);
-    b.line(tx, y, tx, y + h, 1.8, accent);
-    b.text(x + 4.0, y + 4.0, 1.1, "30M", [0.60, 0.70, 0.62, 0.80]);
-    b.text(x + w - 34.0, y + 4.0, 1.1, "108M", [0.60, 0.70, 0.62, 0.80]);
+    b.line(tx, y + 1.0, tx, y + h - 1.0, 1.8, accent);
+    b.text(x + 5.0, y + 4.0, 1.0, "30 МГЦ", [0.64, 0.74, 0.62, 0.84]);
+    b.text_right(x + w - 5.0, y + 4.0, 1.0, "108 МГЦ", [0.64, 0.74, 0.62, 0.84]);
 }
 
 fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let pw = 290.0_f32;
-    let ph = 312.0_f32;
-    let ox = w - pw - 20.0;
-    let oy = (h - ph) * 0.5;
-    let accent = [0.42, 0.88, 0.56, 0.94];
-    b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.86]);
-    b.rect_outline(ox, oy, pw, ph, 1.6, accent);
-    b.text(ox + 12.0, oy + 12.0, 1.65, "СНАРЯЖЕНИЕ [G]", accent);
+    let layout = compute_plate_carrier_layout(w, h);
+    let s = layout.scale;
+    let ease = ease_out_cubic(t.gear_panel_open_t);
+    let dy = ((1.0 - ease) * 10.0 * s).round();
+    let p = UiRect::new(layout.panel.x, layout.panel.y + dy, layout.panel.w, layout.panel.h);
+    let pad = (12.0 * s).round();
+    let accent = [0.94, 0.74, 0.24, 0.96 * ease];
+    let border = [0.68, 0.70, 0.46, 0.88 * ease];
 
-    let (rows, kg, nvg_on) = if let Some(ref g) = t.gear {
+    b.ui_panel(
+        p.x,
+        p.y,
+        p.w,
+        p.h,
+        -7.0 * s,
+        [0.085, 0.098, 0.068, 0.82 * ease],
+        border,
+        true,
+        w,
+        h,
+    );
+    b.rect(p.x + 8.0, p.y + 1.0, (p.w - 16.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.14 * ease]);
+
+    let title_fs = (1.35 * s).max(1.0);
+    b.text_shadow(p.x + pad, p.y + (10.0 * s).round(), title_fs, "СНАРЯЖЕНИЕ [G]", [TAC_CREAM[0], TAC_CREAM[1], TAC_CREAM[2], ease]);
+
+    let close_r = UiRect::new(layout.close_btn.x, layout.close_btn.y + dy, layout.close_btn.w, layout.close_btn.h);
+    let close_hov = t.gear_cursor_px.is_some_and(|cp| layout.close_btn.contains(cp));
+    b.ui_button(close_r.x, close_r.y, close_r.w, close_r.h, -3.5 * s, "×", (1.15 * s).max(1.0), close_hov, false, TAC_DANGER_BORDER);
+
+    let (rows, kg, nvg_on, action_kind, action_prog_q) = if let Some(ref g) = t.gear {
         (
             [
                 ("ШЛЕМ", g.helmet_id.as_str(), g.helmet_dur_q),
@@ -1887,618 +2595,1060 @@ fn draw_plate_carrier_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, 
                 ("ПЛИТА ПЕРЕД", g.front_plate_id.as_str(), g.front_plate_dur_q),
                 ("ПЛИТА ЗАД", g.back_plate_id.as_str(), g.back_plate_dur_q),
                 ("РЮКЗАК", g.backpack_id.as_str(), 255),
-                (
-                    "ПНВ",
-                    if (g.gear_flags & GEAR_FLAG_NVG_ACTIVE) != 0 {
-                        "ВКЛ"
-                    } else {
-                        "УБРАН"
-                    },
-                    255,
-                ),
+                ("ПНВ", "", 255),
             ],
             f32::from(g.total_gear_kg_q) * 0.01,
             (g.gear_flags & GEAR_FLAG_NVG_ACTIVE) != 0,
+            g.active_action_kind,
+            g.active_action_progress_q,
         )
     } else {
         (
             [
-                ("ШЛЕМ", "ПУСТО", 0),
-                ("ЖИЛЕТ", "ПУСТО", 0),
-                ("ПЛИТА ПЕРЕД", "ПУСТО", 0),
-                ("ПЛИТА ЗАД", "ПУСТО", 0),
-                ("РЮКЗАК", "ПУСТО", 0),
-                ("ПНВ", "ВЫКЛ", 0),
+                ("ШЛЕМ", "", 0),
+                ("ЖИЛЕТ", "", 0),
+                ("ПЛИТА ПЕРЕД", "", 0),
+                ("ПЛИТА ЗАД", "", 0),
+                ("РЮКЗАК", "", 0),
+                ("ПНВ", "", 0),
             ],
             0.0,
             false,
+            255,
+            0,
         )
     };
 
-    for (idx, (lbl, item, dur)) in rows.iter().enumerate() {
-        let ry = oy + 40.0 + idx as f32 * 38.0;
+    for (idx, (slot_lbl, item_id, dur)) in rows.iter().enumerate() {
+        let rr = UiRect::new(
+            layout.row_rects[idx].x,
+            layout.row_rects[idx].y + dy,
+            layout.row_rects[idx].w,
+            layout.row_rects[idx].h,
+        );
+        let eq_r = UiRect::new(
+            layout.equip_btns[idx].x,
+            layout.equip_btns[idx].y + dy,
+            layout.equip_btns[idx].w,
+            layout.equip_btns[idx].h,
+        );
+        let un_r = UiRect::new(
+            layout.unequip_btns[idx].x,
+            layout.unequip_btns[idx].y + dy,
+            layout.unequip_btns[idx].w,
+            layout.unequip_btns[idx].h,
+        );
         let sel = idx == t.gear_selected_row;
-        b.rect(
-            ox + 10.0,
-            ry,
-            pw - 20.0,
-            32.0,
-            if sel {
-                [0.10, 0.22, 0.14, 0.90]
-            } else {
-                [0.06, 0.08, 0.07, 0.78]
-            },
-        );
+        let row_hov = t.gear_cursor_px.is_some_and(|cp| layout.row_rects[idx].contains(cp));
+        let bg = if sel {
+            [0.16, 0.20, 0.12, 0.92 * ease]
+        } else if row_hov {
+            [0.12, 0.15, 0.09, 0.88 * ease]
+        } else {
+            [0.06, 0.08, 0.05, 0.82 * ease]
+        };
+        let brd = if sel {
+            accent
+        } else if row_hov {
+            [0.72, 0.76, 0.54, 0.90 * ease]
+        } else {
+            [0.34, 0.38, 0.26, 0.72 * ease]
+        };
+        b.chamfered_panel(rr.x, rr.y, rr.w, rr.h, 4.0 * s, bg, brd, if sel { 1.35 } else { 1.0 });
         if sel {
-            b.rect_outline(ox + 10.0, ry, pw - 20.0, 32.0, 1.2, accent);
+            b.rect(rr.x + 2.0, rr.y + 4.0, 2.5, (rr.h - 8.0).max(4.0), accent);
         }
-        let short_item = if item.is_empty() { "ПУСТО" } else { item };
-        b.text(
-            ox + 16.0,
-            ry + 6.0,
-            1.3,
-            &format!("{lbl}: {}", short_item.to_ascii_uppercase()),
-            [0.92, 0.96, 0.92, 0.95],
-        );
-        if *dur > 0 && idx < 4 {
+
+        // Left item sprite square (`item_pack::ICONS`).
+        let icon_box = (rr.h - 10.0 * s).clamp(18.0, 36.0 * s);
+        let ix = rr.x + (7.0 * s).round();
+        let iy = rr.y + ((rr.h - icon_box) * 0.5).round();
+        b.chamfered_panel(ix, iy, icon_box, icon_box, 3.0, [0.04, 0.05, 0.04, 0.90 * ease], [0.36, 0.40, 0.28, 0.75 * ease], 1.0);
+        if idx == 5 {
+            b.item_icon("fpv_goggles", ix + 2.0, iy + 2.0, (icon_box - 4.0).max(10.0), if nvg_on { ease } else { 0.45 * ease });
+        } else if !item_id.is_empty() {
+            b.item_icon(icon_id_for_item(item_id), ix + 2.0, iy + 2.0, (icon_box - 4.0).max(10.0), ease);
+        }
+
+        let text_x = ix + icon_box + (8.0 * s).round();
+        let text_right_limit = eq_r.x - (6.0 * s).round();
+        let text_avail = (text_right_limit - text_x).max(24.0);
+
+        // Top line: slot title + optional `БР2..БР5` armor class pill.
+        let slot_fs = (0.95 * s).max(1.0);
+        let badge = if idx < 4 { gear_armor_class_badge(item_id) } else { None };
+        let badge_w = if badge.is_some() { (30.0 * s).round() } else { 0.0 };
+        let slot_disp = truncate_to_width(slot_lbl, slot_fs, (text_avail - badge_w - 4.0).max(16.0));
+        b.text_shadow(text_x, rr.y + (5.0 * s).round(), slot_fs, &slot_disp, TAC_CREAM_MUTED);
+        if let Some(cls) = badge {
+            let (bbg, bbd, bfg) = armor_badge_colors(cls);
+            let px = (text_x + legible_text_width(&slot_disp, slot_fs) + 5.0 * s).min(text_right_limit - badge_w);
+            b.ui_pill(px, rr.y + (3.5 * s).round(), badge_w, (13.0 * s).round(), cls, (0.92 * s).max(1.0), bbg, bbd, bfg);
+        }
+
+        // Middle line: localized Russian item name.
+        let name_str = if idx == 5 {
+            if nvg_on { "ПНВ АКТИВЕН".to_owned() } else { "ПНВ УБРАН".to_owned() }
+        } else {
+            gear_display_name_ru(item_id)
+        };
+        let name_fs = (1.06 * s).max(1.0);
+        let name_disp = truncate_to_width(&name_str, name_fs, text_avail);
+        let name_col = if (idx < 5 && item_id.is_empty()) || (idx == 5 && !nvg_on) {
+            TAC_CREAM_MUTED
+        } else {
+            TAC_CREAM
+        };
+        b.text_shadow(text_x, rr.y + (18.0 * s).round(), name_fs, &name_disp, name_col);
+
+        // Durability bar for armor rows (`0..4`).
+        if idx < 4 && !item_id.is_empty() && *dur > 0 && rr.h >= 38.0 {
             let frac = f32::from(*dur) / 255.0;
-            let bar_w = (pw - 36.0) * frac;
             let bcol = if frac > 0.6 {
-                [0.30, 0.90, 0.45, 0.90]
+                TAC_GREEN_BORDER
             } else if frac > 0.3 {
-                [0.95, 0.74, 0.20, 0.92]
+                TAC_AMBER_BORDER
             } else {
-                [0.96, 0.25, 0.20, 0.95]
+                TAC_DANGER_BORDER
             };
-            b.rect(
-                ox + 16.0,
-                ry + 23.0,
-                pw - 36.0,
-                4.0,
-                [0.12, 0.14, 0.13, 0.90],
+            b.ui_progress_bar(
+                text_x,
+                rr.y + rr.h - (8.0 * s).round(),
+                text_avail,
+                (4.0 * s).round().max(3.0),
+                frac,
+                [0.08, 0.10, 0.08, 0.90],
+                bcol,
+                [0.28, 0.32, 0.24, 0.55],
             );
-            b.rect(ox + 16.0, ry + 23.0, bar_w, 4.0, bcol);
+        }
+
+        // Right clickable action buttons: `[НАДЕТЬ]` / `[СНЯТЬ]` (or `[ВКЛ]` / `[ВЫКЛ]` for NVG).
+        let eq_hov = t.gear_cursor_px.is_some_and(|cp| layout.equip_btns[idx].contains(cp));
+        let un_hov = t.gear_cursor_px.is_some_and(|cp| layout.unequip_btns[idx].contains(cp));
+        let b_fs = (0.95 * s).max(1.0);
+        if idx == 5 {
+            let comb = UiRect::new(eq_r.x, eq_r.y, un_r.x + un_r.w - eq_r.x, eq_r.h);
+            b.ui_button(
+                comb.x,
+                comb.y,
+                comb.w,
+                comb.h,
+                -3.0 * s,
+                if nvg_on { "ВЫКЛ ПНВ" } else { "ВКЛ ПНВ" },
+                b_fs,
+                eq_hov || un_hov,
+                nvg_on,
+                TAC_GREEN_BORDER,
+            );
+        } else {
+            b.ui_button(eq_r.x, eq_r.y, eq_r.w, eq_r.h, -3.0 * s, "НАДЕТЬ", b_fs, eq_hov, false, accent);
+            b.ui_button(un_r.x, un_r.y, un_r.w, un_r.h, -3.0 * s, "СНЯТЬ", b_fs, un_hov, false, TAC_DANGER_BORDER);
         }
     }
 
-    b.text(
-        ox + 12.0,
-        oy + ph - 38.0,
-        1.45,
-        &format!(
-            "ВЕС: {:.1} КГ  ПНВ: {}",
-            kg,
-            if nvg_on { "ВКЛ" } else { "ВЫКЛ" }
-        ),
-        accent,
+    // Active gear action progress bar (when equipping/swapping plate/vest/helmet) OR weight summary.
+    let bp_btn = UiRect::new(
+        layout.open_bp_btn.x,
+        layout.open_bp_btn.y + dy,
+        layout.open_bp_btn.w,
+        layout.open_bp_btn.h,
     );
-    b.text(
-        ox + 12.0,
-        oy + ph - 20.0,
-        1.05,
-        "[ЛКМ] НАДЕТЬ  [ПКМ] СНЯТЬ  [B] РЮКЗАК",
-        [0.70, 0.80, 0.74, 0.86],
+    let info_y = bp_btn.y - (22.0 * s).round();
+    if action_kind != 255 && action_prog_q > 0 {
+        let frac = f32::from(action_prog_q) / 255.0;
+        let lbl = format!("ДЕЙСТВИЕ {:.0}%", frac * 100.0);
+        b.text_shadow(p.x + pad, info_y, (1.05 * s).max(1.0), &lbl, accent);
+        let bw = (p.w - pad * 2.0 - 110.0 * s).max(40.0);
+        b.ui_progress_bar(
+            p.x + p.w - pad - bw,
+            info_y + 1.0,
+            bw,
+            (8.0 * s).round(),
+            frac,
+            TAC_OLIVE_DARK,
+            accent,
+            border,
+        );
+    } else {
+        let w_txt = format!("ОБЩИЙ ВЕС: {:.1} КГ", kg);
+        b.text_shadow(p.x + pad, info_y, (1.10 * s).max(1.0), &w_txt, accent);
+        let hint = "[1-9/КЛИК] СЛОТ";
+        b.text_shadow_right(p.x + p.w - pad, info_y + 1.0, (0.98 * s).max(1.0), hint, TAC_CREAM_MUTED);
+    }
+
+    let bp_hov = t.gear_cursor_px.is_some_and(|cp| layout.open_bp_btn.contains(cp));
+    b.ui_button(
+        bp_btn.x,
+        bp_btn.y,
+        bp_btn.w,
+        bp_btn.h,
+        -4.5 * s,
+        "[B] ОТКРЫТЬ РЮКЗАК",
+        (1.12 * s).max(1.0),
+        bp_hov,
+        false,
+        accent,
     );
 }
 
-fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, _h: f32) {
-    let cols = 6usize;
-    let cell = 76.0_f32;
-    let gap = 6.0_f32;
+fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
+    let has_bp = t
+        .backpack
+        .as_ref()
+        .is_some_and(|bp| !bp.backpack_id.is_empty() && bp.capacity > 0)
+        || t.gear.as_ref().is_some_and(|g| !g.backpack_id.is_empty());
     let cap = t
         .backpack
         .as_ref()
         .map(|bp| usize::from(bp.capacity.clamp(6, 30)))
         .unwrap_or(18);
-    let rows = cap.div_ceil(cols);
-    let pw = cols as f32 * (cell + gap) + 24.0;
-    let ph = rows as f32 * (38.0 + gap) + 64.0;
-    let ox = (w - pw) * 0.5;
-    let oy = 20.0;
-    let accent = [0.46, 0.86, 0.64, 0.94];
+    let layout = compute_backpack_layout(w, h, cap, has_bp);
+    let s = layout.scale;
+    let ease = ease_out_cubic(t.gear_panel_open_t);
+    let dy = ((1.0 - ease) * 10.0 * s).round();
+    let p = UiRect::new(layout.panel.x, layout.panel.y + dy, layout.panel.w, layout.panel.h);
+    let pad = (14.0 * s).round();
+    let accent = [0.94, 0.74, 0.24, 0.96 * ease];
+    let border = [0.64, 0.70, 0.46, 0.88 * ease];
 
-    // Top-docked unblurred grid leaving lower viewport open.
-    b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.86]);
-    b.rect_outline(ox, oy, pw, ph, 1.6, accent);
-    let title = t
-        .backpack
-        .as_ref()
-        .map(|bp| {
-            format!(
-                "BACKPACK: {} ({:.1} KG)",
-                bp.backpack_id.to_ascii_uppercase(),
-                f32::from(bp.total_weight_kg_q) * 0.01
-            )
-        })
-        .unwrap_or_else(|| "BACKPACK [B]".to_owned());
-    b.text(ox + 12.0, oy + 10.0, 1.5, &title, accent);
-
-    for slot in 0..cap {
-        let r = slot / cols;
-        let c = slot % cols;
-        let sx = ox + 12.0 + c as f32 * (cell + gap);
-        let sy = oy + 36.0 + r as f32 * (38.0 + gap);
-        let sel = slot == t.gear_selected_bp_slot;
-        b.rect(
-            sx,
-            sy,
-            cell,
-            38.0,
-            if sel {
-                [0.12, 0.24, 0.16, 0.92]
-            } else {
-                [0.06, 0.08, 0.07, 0.82]
-            },
-        );
-        b.rect_outline(
-            sx,
-            sy,
-            cell,
-            38.0,
-            1.1,
-            if sel {
-                accent
-            } else {
-                [0.24, 0.30, 0.26, 0.78]
-            },
-        );
-        if let Some(entry) = t
-            .backpack
-            .as_ref()
-            .and_then(|bp| bp.slots.iter().find(|s| usize::from(s.slot_index) == slot))
-        {
-            let short: String = entry.display_name.chars().take(9).collect();
-            b.text(sx + 4.0, sy + 6.0, 1.15, &short, [0.92, 0.96, 0.92, 0.95]);
-            b.text(
-                sx + 4.0,
-                sy + 22.0,
-                1.15,
-                &format!("X{}", entry.count),
-                accent,
-            );
-        }
-    }
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 18.0,
-        1.2,
-        "[LMB/ENT] TAKE  [RMB/SHF+ENT] DEPOSIT  [B/ESC] CLOSE",
-        [0.72, 0.82, 0.76, 0.86],
+    b.ui_panel(
+        p.x,
+        p.y,
+        p.w,
+        p.h,
+        -7.0 * s,
+        [0.085, 0.098, 0.068, 0.82 * ease],
+        border,
+        true,
+        w,
+        h,
     );
-}
+    b.rect(p.x + 8.0, p.y + 1.0, (p.w - 16.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.14 * ease]);
 
-fn draw_attachment_tile_icon(
-    b: &mut HudBatch,
-    rect: UiRect,
-    slot_kind: u8,
-    item_id: &str,
-    equipped: bool,
-    mag_rounds: Option<u8>,
-) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    let s = (rect.w / 36.0).clamp(0.55, 1.6);
-    let fg = if equipped {
-        [0.96, 0.98, 1.0, 1.0]
-    } else {
-        [0.74, 0.81, 0.87, 0.94]
-    };
-    let dim = [0.46, 0.54, 0.61, 0.90];
+    let close_r = UiRect::new(layout.close_btn.x, layout.close_btn.y + dy, layout.close_btn.w, layout.close_btn.h);
+    let close_hov = t.gear_cursor_px.is_some_and(|cp| layout.close_btn.contains(cp));
+    b.ui_button(close_r.x, close_r.y, close_r.w, close_r.h, -3.5 * s, "×", (1.15 * s).max(1.0), close_hov, false, TAC_DANGER_BORDER);
 
-    if item_id.is_empty() {
-        // Crisp vector `∅` (detach / iron-sight symbol).
-        let r = 8.5 * s;
-        b.arc(cx, cy, r, 0.0, 360.0, 20, 1.8 * s, fg);
-        b.line(cx - r * 0.82, cy + r * 0.82, cx + r * 0.82, cy - r * 0.82, 1.8 * s, fg);
+    let gear_btn = UiRect::new(
+        layout.open_gear_btn.x,
+        layout.open_gear_btn.y + dy,
+        layout.open_gear_btn.w,
+        layout.open_gear_btn.h,
+    );
+    let gear_hov = t.gear_cursor_px.is_some_and(|cp| layout.open_gear_btn.contains(cp));
+
+    if !layout.has_backpack {
+        b.text_shadow(p.x + pad, p.y + (12.0 * s).round(), (1.30 * s).max(1.0), "РЮКЗАК [B]", accent);
+        let msg = "РЮКЗАК НЕ НАДЕТ · [G] СНАРЯЖЕНИЕ";
+        let mfs = (1.12 * s).max(1.0);
+        let disp = truncate_to_width(msg, mfs, (p.w - pad * 2.0).max(40.0));
+        b.text_shadow_centered(p.x + p.w * 0.5, p.y + (48.0 * s).round(), mfs, &disp, TAC_CREAM);
+        b.ui_button(
+            gear_btn.x,
+            gear_btn.y,
+            gear_btn.w,
+            gear_btn.h,
+            -4.5 * s,
+            "[G] ОТКРЫТЬ СНАРЯЖЕНИЕ",
+            (1.12 * s).max(1.0),
+            gear_hov,
+            false,
+            accent,
+        );
         return;
     }
 
-    match slot_kind {
-        0 => {
-            // Optic silhouette: 1x holo/red-dot vs magnified scope tube + zoom tag.
-            let zoom_tag = if item_id.contains("8x") || item_id.contains("pm2") {
-                Some("8X")
-            } else if item_id.contains("4x") || item_id.contains("acog") || item_id.contains("pso1")
-            {
-                Some("4X")
-            } else if item_id.contains("1p78") {
-                Some("2.8X")
-            } else {
-                None
-            };
-            if let Some(tag) = zoom_tag {
-                b.rect(cx - 12.0 * s, cy - 6.0 * s, 24.0 * s, 6.0 * s, fg);
-                b.rect(cx - 14.0 * s, cy - 7.5 * s, 5.0 * s, 9.0 * s, dim);
-                b.rect(cx + 8.0 * s, cy - 7.5 * s, 6.0 * s, 9.0 * s, dim);
-                b.rect(cx - 2.0 * s, cy - 9.0 * s, 4.0 * s, 3.0 * s, fg);
-                let ts = fitted_font(tag, (1.02 * s).max(1.0), (rect.w - 4.0).max(12.0));
-                b.text_centered(cx, rect.y + rect.h - 7.0 * ts - 2.5 * s, ts, tag, fg);
-            } else {
-                // Compact 1x collimator hood + glowing reticle dot.
-                b.rect_outline(cx - 9.0 * s, cy - 8.0 * s, 18.0 * s, 13.0 * s, 1.8 * s, fg);
-                b.rect(cx - 10.0 * s, cy + 5.0 * s, 20.0 * s, 3.0 * s, dim);
-                b.rect(cx - 1.8 * s, cy - 3.3 * s, 3.6 * s, 3.6 * s, [1.0, 0.24, 0.20, 0.98]);
-            }
+    let bp_id = t
+        .backpack
+        .as_ref()
+        .map(|bp| bp.backpack_id.as_str())
+        .or_else(|| t.gear.as_ref().map(|g| g.backpack_id.as_str()))
+        .unwrap_or("");
+    let title = gear_display_name_ru(bp_id);
+    let title_avail = (gear_btn.x - (p.x + pad) - 8.0).max(40.0);
+    let tfs = (1.28 * s).max(1.0);
+    let title_disp = truncate_to_width(&title, tfs, title_avail);
+    b.text_shadow(p.x + pad, p.y + (12.0 * s).round(), tfs, &title_disp, TAC_CREAM);
+
+    b.ui_button(
+        gear_btn.x,
+        gear_btn.y,
+        gear_btn.w,
+        gear_btn.h,
+        -3.5 * s,
+        "[G] СНАРЯЖЕНИЕ",
+        (0.98 * s).max(1.0),
+        gear_hov,
+        false,
+        accent,
+    );
+
+    // Capacity & weight progress bars below header.
+    let used = t.backpack.as_ref().map_or(0, |bp| bp.slots.len());
+    let weight_kg = t
+        .backpack
+        .as_ref()
+        .map_or(0.0, |bp| f32::from(bp.total_weight_kg_q) * 0.01);
+    let max_weight_kg = (cap as f32 * 0.85).max(12.0);
+    let stat_y = p.y + (38.0 * s).round();
+    let half_w = ((p.w - pad * 2.0 - 12.0 * s) * 0.5).max(50.0);
+    let cap_txt = format!("{used}/{cap} ЯЧ.");
+    let wt_txt = format!("{weight_kg:.1} КГ");
+    b.text_shadow(p.x + pad, stat_y, (1.0 * s).max(1.0), &cap_txt, TAC_CREAM_MUTED);
+    b.ui_progress_bar(
+        p.x + pad + (62.0 * s).round(),
+        stat_y + 1.0,
+        (half_w - 64.0 * s).max(20.0),
+        (7.0 * s).round(),
+        used as f32 / cap.max(1) as f32,
+        TAC_OLIVE_DARK,
+        TAC_GREEN_BORDER,
+        [0.36, 0.42, 0.30, 0.65],
+    );
+    let wt_x = p.x + pad + half_w + (12.0 * s).round();
+    b.text_shadow(wt_x, stat_y, (1.0 * s).max(1.0), &wt_txt, accent);
+    let wt_frac = (weight_kg / max_weight_kg).clamp(0.0, 1.0);
+    let wt_col = if wt_frac > 0.85 {
+        TAC_DANGER_BORDER
+    } else {
+        accent
+    };
+    b.ui_progress_bar(
+        wt_x + (54.0 * s).round(),
+        stat_y + 1.0,
+        (half_w - 56.0 * s).max(20.0),
+        (7.0 * s).round(),
+        wt_frac,
+        TAC_OLIVE_DARK,
+        wt_col,
+        [0.36, 0.42, 0.30, 0.65],
+    );
+
+    // Square item cells with GPU item_icon sprites, count badges, micro durability bar & transfer flash!
+    let mut hovered_slot: Option<usize> = None;
+    for (slot, raw_r) in layout.cell_rects.iter().enumerate() {
+        let cr = UiRect::new(raw_r.x, raw_r.y + dy, raw_r.w, raw_r.h);
+        let is_hov = t.gear_cursor_px.is_some_and(|cp| raw_r.contains(cp));
+        if is_hov {
+            hovered_slot = Some(slot);
         }
-        1 => {
-            // Muzzle: elongated suppressor can vs slotted brake/flash hider.
-            if item_id.contains("supp") || item_id.contains("rc2") {
-                b.rect(cx - 13.0 * s, cy - 4.0 * s, 26.0 * s, 8.0 * s, fg);
-                b.rect(cx - 13.0 * s, cy - 4.0 * s, 4.0 * s, 8.0 * s, dim);
-                b.line(cx - 3.0 * s, cy - 4.0 * s, cx - 3.0 * s, cy + 4.0 * s, 1.3 * s, dim);
-                b.line(cx + 5.0 * s, cy - 4.0 * s, cx + 5.0 * s, cy + 4.0 * s, 1.3 * s, dim);
-            } else {
-                b.rect(cx - 11.0 * s, cy - 4.5 * s, 22.0 * s, 9.0 * s, fg);
-                for dx in [-4.5_f32, 0.5, 5.5] {
-                    b.rect(cx + dx * s, cy - 3.0 * s, 2.5 * s, 6.0 * s, [0.08, 0.11, 0.14, 0.95]);
-                }
-            }
-        }
-        2 => {
-            // Underbarrel: vertical vs angled foregrip.
-            b.rect(cx - 11.0 * s, cy - 9.0 * s, 22.0 * s, 3.5 * s, dim);
-            if item_id.contains("afg") || item_id.contains("angled") {
-                b.line(cx - 8.0 * s, cy - 5.5 * s, cx + 6.0 * s, cy + 6.0 * s, 5.5 * s, fg);
-                b.rect(cx + 3.0 * s, cy + 3.0 * s, 7.0 * s, 4.0 * s, fg);
-            } else {
-                b.rect(cx - 3.5 * s, cy - 5.5 * s, 7.0 * s, 16.0 * s, fg);
-                b.rect(cx - 4.5 * s, cy + 8.5 * s, 9.0 * s, 2.5 * s, dim);
-            }
-        }
-        3 => {
-            // Tactical side: laser emitter box vs tactical flashlight.
-            if item_id.contains("klesh") {
-                b.rect(cx - 11.0 * s, cy - 4.5 * s, 18.0 * s, 9.0 * s, fg);
-                b.rect(cx + 7.0 * s, cy - 6.0 * s, 4.5 * s, 12.0 * s, dim);
-                b.rect(cx + 11.5 * s, cy - 4.0 * s, 2.5 * s, 8.0 * s, [1.0, 0.96, 0.78, 0.98]);
-            } else {
-                b.rect(cx - 11.0 * s, cy - 5.5 * s, 18.0 * s, 11.0 * s, fg);
-                b.rect(cx - 8.0 * s, cy - 7.5 * s, 6.0 * s, 2.0 * s, dim);
-                let beam_col = if item_id.contains("perst") {
-                    [0.32, 0.98, 0.48, 0.98]
-                } else {
-                    [1.0, 0.28, 0.22, 0.98]
-                };
-                b.rect(cx + 7.0 * s, cy - 2.0 * s, 3.5 * s, 4.0 * s, beam_col);
-                b.line(cx + 10.5 * s, cy, cx + 15.0 * s, cy, 1.6 * s, beam_col);
-            }
-        }
-        _ => {
-            // Magazine silhouette + live round-count badge in bottom-right corner.
-            let wide = item_id.contains("_60");
-            let mw = if wide { 13.0 * s } else { 9.5 * s };
-            b.rect(cx - mw * 0.5, cy - 11.0 * s, mw, 18.0 * s, fg);
-            b.rect(cx - mw * 0.5 + 1.5 * s, cy + 6.0 * s, mw, 4.0 * s, dim);
-            b.line(
-                cx - mw * 0.35,
-                cy - 4.0 * s,
-                cx + mw * 0.35,
-                cy - 4.0 * s,
-                1.2 * s,
-                [0.10, 0.13, 0.16, 0.85],
+        let sel = slot == t.gear_selected_bp_slot;
+        let flash = if t.gear_transfer_flash_slot == Some(slot) {
+            t.gear_transfer_flash_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill = if flash > 0.02 {
+            [
+                0.10 + 0.34 * flash,
+                0.18 + 0.30 * flash,
+                0.10 + 0.12 * flash,
+                0.94 * ease,
+            ]
+        } else if sel {
+            [0.16, 0.22, 0.13, 0.92 * ease]
+        } else if is_hov {
+            [0.12, 0.16, 0.10, 0.88 * ease]
+        } else {
+            [0.055, 0.070, 0.050, 0.84 * ease]
+        };
+        let brd = if flash > 0.02 {
+            TAC_AMBER_BORDER
+        } else if sel {
+            accent
+        } else if is_hov {
+            [0.74, 0.78, 0.56, 0.92 * ease]
+        } else {
+            [0.30, 0.36, 0.26, 0.74 * ease]
+        };
+        b.chamfered_panel(cr.x, cr.y, cr.w, cr.h, 3.5 * s, fill, brd, if sel || flash > 0.02 { 1.45 } else { 1.0 });
+
+        if let Some(entry) = t
+            .backpack
+            .as_ref()
+            .and_then(|bp| bp.slots.iter().find(|sl| usize::from(sl.slot_index) == slot))
+        {
+            let icon_sz = (cr.w * 0.68).max(16.0);
+            b.item_icon(
+                icon_id_for_item(&entry.item_id),
+                cr.x + (cr.w - icon_sz) * 0.5,
+                cr.y + (cr.h - icon_sz) * 0.42,
+                icon_sz,
+                ease,
             );
-            if let Some(cnt) = mag_rounds {
-                let badge = cnt.to_string();
-                let bs = (1.05 * s).clamp(1.0, 1.45);
-                let bw = badge.chars().count() as f32 * 6.0 * bs + 4.0 * s;
-                let bh = 7.0 * bs + 3.0 * s;
-                let bx = rect.x + rect.w - bw - 1.5;
-                let by = rect.y + rect.h - bh - 1.5;
-                b.rect(bx, by, bw, bh, [0.04, 0.06, 0.09, 0.90]);
-                let bcol = if cnt > 0 {
-                    [0.90, 0.96, 0.91, 1.0]
+            if entry.count > 1 {
+                let cnt = format!("×{}", entry.count);
+                b.text_shadow_right(
+                    cr.x + cr.w - 3.0,
+                    cr.y + cr.h - 11.0,
+                    1.0,
+                    &cnt,
+                    TAC_AMBER_BORDER,
+                );
+            }
+            if entry.durability_q < 255 {
+                let df = f32::from(entry.durability_q) / 255.0;
+                let dcol = if df > 0.6 {
+                    TAC_GREEN_BORDER
+                } else if df > 0.3 {
+                    TAC_AMBER_BORDER
                 } else {
-                    [0.92, 0.38, 0.36, 1.0]
+                    TAC_DANGER_BORDER
                 };
-                b.text(bx + 2.0 * s, by + 1.5 * s, bs, &badge, bcol);
+                b.ui_progress_bar(
+                    cr.x + 3.0,
+                    cr.y + cr.h - 4.5,
+                    (cr.w - 6.0).max(4.0),
+                    2.5,
+                    df,
+                    [0.06, 0.08, 0.06, 0.90],
+                    dcol,
+                    [0.0; 4],
+                );
             }
         }
+    }
+
+    // Hover / selection inspector footer inside the backpack panel.
+    let insp = UiRect::new(
+        layout.inspector_rect.x,
+        layout.inspector_rect.y + dy,
+        layout.inspector_rect.w,
+        layout.inspector_rect.h,
+    );
+    b.chamfered_panel(insp.x, insp.y, insp.w, insp.h, 4.0 * s, [0.05, 0.06, 0.045, 0.88 * ease], [0.36, 0.42, 0.28, 0.72 * ease], 1.0);
+    let insp_slot = hovered_slot.unwrap_or(t.gear_selected_bp_slot);
+    let insp_entry = t
+        .backpack
+        .as_ref()
+        .and_then(|bp| bp.slots.iter().find(|sl| usize::from(sl.slot_index) == insp_slot));
+    if let Some(entry) = insp_entry {
+        let ic_sz = (insp.h - 12.0 * s).clamp(18.0, 34.0 * s);
+        b.item_icon(
+            icon_id_for_item(&entry.item_id),
+            insp.x + 8.0 * s,
+            insp.y + (insp.h - ic_sz) * 0.5,
+            ic_sz,
+            ease,
+        );
+        let tx = insp.x + ic_sz + 16.0 * s;
+        let tw = (insp.x + insp.w - tx - 10.0 * s).max(40.0);
+        let full_name = gear_display_name_ru(&entry.item_id);
+        let nfs = (1.12 * s).max(1.0);
+        let name_disp = truncate_to_width(&full_name, nfs, tw - 48.0 * s);
+        b.text_shadow(tx, insp.y + 7.0 * s, nfs, &name_disp, TAC_CREAM);
+        if let Some(cls) = gear_armor_class_badge(&entry.item_id) {
+            let (bbg, bbd, bfg) = armor_badge_colors(cls);
+            b.ui_pill(insp.x + insp.w - 40.0 * s, insp.y + 5.0 * s, 32.0 * s, 14.0 * s, cls, 1.0, bbg, bbd, bfg);
+        }
+        let dur_pct = (f32::from(entry.durability_q) / 255.0 * 100.0).round() as u32;
+        let sub = format!("КОЛ-ВО: {} · ПРОЧН.: {}% · [ЛКМ] ВЗЯТЬ · [ПКМ] ПОЛОЖИТЬ", entry.count, dur_pct);
+        let sfs = (0.96 * s).max(1.0);
+        let sub_disp = truncate_to_width(&sub, sfs, tw);
+        b.text_shadow(tx, insp.y + insp.h - 16.0 * s, sfs, &sub_disp, TAC_CREAM_MUTED);
+    } else {
+        let hint = "[ЛКМ] ВЗЯТЬ · [ПКМ] ПОЛОЖИТЬ В ЯЧЕЙКУ · [1-9 / КЛИК] ВЫБРАТЬ СЛОТ ХОТБАРА";
+        let hfs = (1.0 * s).max(1.0);
+        let disp = truncate_to_width(hint, hfs, (insp.w - 16.0).max(40.0));
+        b.text_shadow_centered(insp.x + insp.w * 0.5, insp.y + (insp.h - 7.0 * hfs) * 0.5, hfs, &disp, TAC_CREAM_MUTED);
     }
 }
 
-/// Diegetic 3D-anchored weapon customization card matching `WeaponCalloutRenderer.java`.
+/// Crysis / Tarkov live 3D weapon customization HUD (`C`):
+/// 5 always-visible clickable frosted-glass rail chips with 45° leader lines from pulsing 3D rail pins
+/// + compact ~295 px frosted slide-out option tray with GPU `item_icon` sprites & 3–4 green/red stat delta bars.
 fn draw_weapon_customize_callout(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
-    let (slot, options, active_idx, slot_anchors, cursor_px, mag_rounds, mag_cap, elapsed_s) =
-        if !t.weapon_customize_options.is_empty() {
-            (
-                t.gear_customize_slot.min(4),
-                t.weapon_customize_options.clone(),
-                t.weapon_customize_active_idx,
-                t.weapon_customize_slot_anchors,
-                None,
-                t.weapon_customize_mag_rounds,
-                t.weapon_customize_mag_cap,
-                0.0_f32,
-            )
+    let snap = live_customize_hud_snapshot();
+    let use_t_opts = !t.weapon_customize_options.is_empty();
+    let (
+        slot,
+        options,
+        active_idx,
+        slot_anchors,
+        chip_centers,
+        equipped_ids,
+        cursor_px,
+        hovered_slot,
+        hovered_opt,
+        hover_stats,
+        open_t,
+        mag_rounds,
+        mag_cap,
+        elapsed_s,
+    ) = if use_t_opts {
+        let slot = t.gear_customize_slot.min(4);
+        (
+            slot,
+            t.weapon_customize_options.clone(),
+            t.weapon_customize_active_idx,
+            t.weapon_customize_slot_anchors,
+            None,
+            t.active_weapon_attachments.clone(),
+            t.gear_cursor_px,
+            t.weapon_customize_hovered_slot,
+            t.weapon_customize_hovered_opt,
+            t.weapon_customize_hover_stats.clone(),
+            t.gear_panel_open_t,
+            t.weapon_customize_mag_rounds,
+            t.weapon_customize_mag_cap,
+            0.0_f32,
+        )
+    } else if snap.active {
+        let sx = if snap.viewport_px[0].is_finite() && snap.viewport_px[0] >= 1.0 {
+            w / snap.viewport_px[0]
         } else {
-            let snap = live_customize_hud_snapshot();
-            if snap.active {
-                let sx = if snap.viewport_px[0].is_finite() && snap.viewport_px[0] >= 1.0 {
-                    w / snap.viewport_px[0]
-                } else {
-                    1.0
-                };
-                let sy = if snap.viewport_px[1].is_finite() && snap.viewport_px[1] >= 1.0 {
-                    h / snap.viewport_px[1]
-                } else {
-                    1.0
-                };
-                let anchors = snap.slot_anchors.map(|opt| {
-                    opt.and_then(|[ax, ay]| {
-                        let px = ax * sx;
-                        let py = ay * sy;
-                        (px.is_finite() && py.is_finite()).then_some([px, py])
-                    })
-                });
-                let cur = snap.cursor_px.and_then(|c| {
-                    let px = c.x * sx;
-                    let py = c.y * sy;
-                    (px.is_finite() && py.is_finite()).then_some(Vec2::new(px, py))
-                });
-                (
-                    snap.slot.min(4),
-                    snap.options,
-                    snap.active_idx,
-                    anchors,
-                    cur,
-                    snap.mag_rounds,
-                    snap.mag_cap,
-                    snap.elapsed_s,
-                )
-            } else {
-                let slot = t.gear_customize_slot.min(4);
-                let eq_id = t.active_weapon_attachments[usize::from(slot)].as_str();
-                let mut opts = vec![CustomizeSlotOption {
-                    label_ru: customize_empty_label_ru(slot).to_owned(),
-                    item_id: String::new(),
-                    target_inv_slot: -1,
-                    equipped: eq_id.is_empty(),
-                    mag_rounds: None,
-                }];
-                let act = if !eq_id.is_empty() {
-                    opts.push(CustomizeSlotOption {
-                        label_ru: attachment_name_ru(eq_id),
-                        item_id: eq_id.to_owned(),
-                        target_inv_slot: -1,
-                        equipped: true,
-                        mag_rounds: None,
-                    });
-                    1
-                } else {
-                    0
-                };
-                (slot, opts, act, [None; 5], None, 0, 0, 0.0_f32)
-            }
+            1.0
         };
+        let sy = if snap.viewport_px[1].is_finite() && snap.viewport_px[1] >= 1.0 {
+            h / snap.viewport_px[1]
+        } else {
+            1.0
+        };
+        let scale_pt = |opt: Option<[f32; 2]>| {
+            opt.and_then(|[ax, ay]| {
+                let px = ax * sx;
+                let py = ay * sy;
+                (px.is_finite() && py.is_finite()).then_some([px, py])
+            })
+        };
+        let anchors = snap.slot_anchors.map(scale_pt);
+        let centers = snap.chip_centers.map(scale_pt);
+        let cur = t.gear_cursor_px.or_else(|| {
+            snap.cursor_px.and_then(|c| {
+                let px = c.x * sx;
+                let py = c.y * sy;
+                (px.is_finite() && py.is_finite()).then_some(Vec2::new(px, py))
+            })
+        });
+        (
+            snap.slot.min(4),
+            snap.options,
+            snap.active_idx,
+            anchors,
+            Some(centers),
+            snap.equipped_ids,
+            cur,
+            t.weapon_customize_hovered_slot.or(snap.hovered_slot),
+            t.weapon_customize_hovered_opt.or(snap.hovered_opt),
+            t.weapon_customize_hover_stats.clone().or(snap.hover_stats),
+            if snap.panel_open_t > 0.0 {
+                snap.panel_open_t
+            } else {
+                t.gear_panel_open_t
+            },
+            snap.mag_rounds,
+            snap.mag_cap,
+            snap.elapsed_s,
+        )
+    } else {
+        let slot = t.gear_customize_slot.min(4);
+        let eq_id = t.active_weapon_attachments[usize::from(slot)].as_str();
+        let mut opts = vec![CustomizeSlotOption {
+            label_ru: customize_empty_label_ru(slot).to_owned(),
+            item_id: String::new(),
+            target_inv_slot: -1,
+            equipped: eq_id.is_empty(),
+            mag_rounds: None,
+        }];
+        let act = if !eq_id.is_empty() {
+            opts.push(CustomizeSlotOption {
+                label_ru: attachment_name_ru(eq_id),
+                item_id: eq_id.to_owned(),
+                target_inv_slot: -1,
+                equipped: true,
+                mag_rounds: None,
+            });
+            1
+        } else {
+            0
+        };
+        (
+            slot,
+            opts,
+            act,
+            t.weapon_customize_slot_anchors,
+            None,
+            t.active_weapon_attachments.clone(),
+            t.gear_cursor_px,
+            t.weapon_customize_hovered_slot,
+            t.weapon_customize_hovered_opt,
+            t.weapon_customize_hover_stats.clone(),
+            t.gear_panel_open_t,
+            t.weapon_customize_mag_rounds,
+            t.weapon_customize_mag_cap,
+            0.0_f32,
+        )
+    };
 
     let active_idx = active_idx.min(options.len().saturating_sub(1));
-    let active_opt = options.get(active_idx);
-    let mut active_name = match active_opt {
-        Some(opt) if !opt.item_id.is_empty() => opt.label_ru.clone(),
-        _ => customize_empty_label_ru(slot).to_owned(),
-    };
-    if slot == 4 && active_opt.is_some_and(|o| !o.item_id.is_empty()) && mag_cap > 0 {
-        active_name = format!("{active_name} ({mag_rounds}/{mag_cap})");
-    }
-
-    let card = compute_customize_card_layout(
+    let layout = compute_customize_rail_layout(
         w,
         h,
         slot,
-        &active_name,
         &options,
         active_idx,
-        slot_anchors[usize::from(slot)],
+        slot_anchors,
+        chip_centers,
     );
-    let sc = card.scale;
+    let s = layout.scale;
+    let ease = ease_out_cubic(open_t);
+    let slide_y = ((1.0 - ease) * 8.0 * s).round();
     let pulse = if elapsed_s.is_finite() {
         0.5 + 0.5 * (elapsed_s * 5.2).sin()
     } else {
         0.5
     };
 
-    // 1. Clickable 3D slot anchor markers directly on the held 3D firearm.
-    let card_bg = [0.06, 0.08, 0.10, 0.88];
-    let white = [1.0, 1.0, 1.0, 0.98];
-    for (idx, anchor_opt) in slot_anchors.iter().enumerate() {
-        let Some([nx, ny]) = *anchor_opt else {
-            continue;
-        };
-        if !nx.is_finite() || !ny.is_finite() || nx < 4.0 || nx > w - 4.0 || ny < 4.0 || ny > h - 4.0
-        {
-            continue;
-        }
-        let selected = idx == usize::from(slot);
-        let hovered = cursor_px
-            .is_some_and(|cp| (cp.x - nx).hypot(cp.y - ny) <= 18.0 * sc);
-        if selected {
-            let r = 6.0 * sc;
-            b.rect(nx - r, ny - r, r * 2.0, r * 2.0, [0.06, 0.09, 0.12, 0.86]);
-            b.rect_outline(nx - r, ny - r, r * 2.0, r * 2.0, 1.5, white);
-            let brk = (10.0 + 2.0 * pulse) * sc;
-            draw_corner_bracket(b, nx, ny, brk, 4.5 * sc, 1.7, white);
-            b.rect(nx - 2.0 * sc, ny - 2.0 * sc, 4.0 * sc, 4.0 * sc, white);
+    let accent = [0.95, 0.76, 0.24, 0.98 * ease];
+    let cyan = [0.42, 0.92, 0.86, 0.96 * ease];
+    let glass_bg = [0.075, 0.092, 0.072, 0.80 * ease];
+    let glass_sel = [0.14, 0.19, 0.13, 0.88 * ease];
+
+    // 1. Pulsing 3D anchor pins + 45° bent leader lines to all 5 clickable frosted rail chips!
+    for idx in 0..5usize {
+        let [ax, ay] = layout.anchor_pts[idx];
+        let chip = UiRect::new(
+            layout.chip_rects[idx].x,
+            layout.chip_rects[idx].y + slide_y,
+            layout.chip_rects[idx].w,
+            layout.chip_rects[idx].h,
+        );
+        let is_sel = idx == usize::from(slot);
+        let is_hov = hovered_slot == Some(idx as u8)
+            || cursor_px.is_some_and(|cp| layout.chip_rects[idx].contains(cp));
+        let has_eq = !equipped_ids[idx].is_empty();
+
+        // Nearest edge attachment point on the chip.
+        let cx_mid = chip.x + chip.w * 0.5;
+        let cy_mid = chip.y + chip.h * 0.5;
+        let (tx, ty) = if ax < chip.x {
+            (chip.x, cy_mid)
+        } else if ax > chip.x + chip.w {
+            (chip.x + chip.w, cy_mid)
+        } else if ay < chip.y {
+            (cx_mid, chip.y)
         } else {
-            let r = if hovered { 5.5 * sc } else { 4.2 * sc };
-            let col = if hovered {
-                white
-            } else {
-                [0.64, 0.72, 0.78, 0.78]
-            };
-            b.rect(nx - r, ny - r, r * 2.0, r * 2.0, [0.05, 0.08, 0.10, 0.74]);
-            b.rect_outline(nx - r, ny - r, r * 2.0, r * 2.0, 1.2, col);
-            b.rect(nx - 1.3 * sc, ny - 1.3 * sc, 2.6 * sc, 2.6 * sc, col);
+            (cx_mid, chip.y + chip.h)
+        };
+
+        // Crisp 45° leader line: anchor -> 45° elbow -> horizontal/vertical landing on chip.
+        let dx = tx - ax;
+        let dy = ty - ay;
+        let diag = dx.abs().min(dy.abs());
+        let ex = ax + dx.signum() * diag;
+        let ey = ay + dy.signum() * diag;
+        let line_col = if is_sel {
+            accent
+        } else if is_hov {
+            cyan
+        } else {
+            [0.64, 0.72, 0.62, 0.55 * ease]
+        };
+        let thick = if is_sel { 1.75 } else { 1.2 };
+        b.line(ax, ay, ex, ey, thick, line_col);
+        b.line(ex, ey, tx, ty, thick, line_col);
+
+        // Pulsing 3D rail anchor pin with crisp `push_tri` diamond/pointer accent (zero scanline loops!).
+        let pin_r = if is_sel { (5.0 + 1.6 * pulse) * s } else { 3.5 * s };
+        b.arc(ax, ay, pin_r, 0.0, 360.0, 16, if is_sel { 1.8 } else { 1.2 }, line_col);
+        let d = 2.6 * s;
+        b.push_tri([ax, ay - d], [ax + d, ay], [ax, ay + d], line_col);
+        b.push_tri([ax, ay - d], [ax, ay + d], [ax - d, ay], line_col);
+
+        // Frosted-glass rail chip `[1..5] RAIL_NAME` + equipped indicator dot.
+        let chip_brd = if is_sel {
+            accent
+        } else if is_hov {
+            cyan
+        } else {
+            [0.54, 0.60, 0.44, 0.80 * ease]
+        };
+        b.ui_panel(
+            chip.x,
+            chip.y,
+            chip.w,
+            chip.h,
+            -5.0 * s,
+            if is_sel { glass_sel } else { glass_bg },
+            chip_brd,
+            true,
+            w,
+            h,
+        );
+        if is_sel {
+            b.rect(chip.x + 5.0, chip.y + chip.h - 2.5, (chip.w - 10.0).max(4.0), 2.5, accent);
+        }
+
+        // Key pill `[1..5]`.
+        let key_s = format!("{}", idx + 1);
+        let kp_sz = (18.0 * s).round();
+        b.ui_pill(
+            chip.x + (6.0 * s).round(),
+            chip.y + ((chip.h - kp_sz) * 0.5).round(),
+            kp_sz,
+            kp_sz,
+            &key_s,
+            (1.0 * s).max(1.0),
+            if is_sel { TAC_AMBER_BG } else { TAC_OLIVE_DARK },
+            chip_brd,
+            if is_sel { TAC_DARK_TEXT } else { TAC_CREAM },
+        );
+
+        let rail_lbl = customize_rail_chip_label_ru(idx as u8);
+        let rfs = (1.06 * s).max(1.0);
+        let lx = chip.x + kp_sz + (11.0 * s).round();
+        let l_avail = (chip.x + chip.w - lx - 16.0 * s).max(20.0);
+        let r_disp = truncate_to_width(rail_lbl, rfs, l_avail);
+        b.text_shadow(
+            lx,
+            chip.y + (if has_eq { 6.0 * s } else { (chip.h - 7.0 * rfs) * 0.5 }).round(),
+            rfs,
+            &r_disp,
+            if is_sel { TAC_CREAM } else { TAC_CREAM_MUTED },
+        );
+        if has_eq {
+            let eq_short = truncate_to_width(&attachment_name_ru(&equipped_ids[idx]), (0.85 * s).max(1.0), l_avail);
+            b.text(lx, chip.y + chip.h - (12.0 * s).round(), (0.85 * s).max(1.0), &eq_short, [0.70, 0.92, 0.62, 0.92 * ease]);
+        }
+
+        // Equipped badge dot on right side of chip.
+        let dot_x = chip.x + chip.w - (10.0 * s).round();
+        let dot_y = chip.y + chip.h * 0.5;
+        let dot_r = (3.4 * s).max(2.5);
+        if has_eq {
+            b.arc(dot_x, dot_y, dot_r, 0.0, 360.0, 12, dot_r, TAC_GREEN_BORDER);
+        } else {
+            b.arc(dot_x, dot_y, dot_r, 0.0, 360.0, 12, 1.2, [0.46, 0.52, 0.44, 0.72 * ease]);
         }
     }
 
-    // 2. Floating translucent dark-glass card + crisp 1.5 px white frame + bottom triangular pointer.
-    let r = card.card_rect;
-    let x0 = r.x;
-    let y0 = r.y;
-    let x1 = r.x + r.w;
-    let y1 = r.y + r.h;
-    let ph = card.pointer_h;
-    let tri_half = (ph - 1.0).max(4.0);
-    let tip_x = card.clamped_tip_x;
-    let bw = 1.5;
+    // 2. Compact ~295 px frosted slide-out option tray (NEVER obscures the other 4 rail chips!).
+    let tray = UiRect::new(
+        layout.tray_rect.x,
+        layout.tray_rect.y + slide_y,
+        layout.tray_rect.w,
+        layout.tray_rect.h,
+    );
+    b.ui_panel(tray.x, tray.y, tray.w, tray.h, -7.0 * s, glass_bg, accent, true, w, h);
+    b.rect(tray.x + 8.0, tray.y + 1.0, (tray.w - 16.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.16 * ease]);
 
-    b.rect(x0, y0, r.w, r.h, card_bg);
-    // Top, left, right white frame.
-    b.rect(x0, y0, r.w, bw, white);
-    b.rect(x0, y0, bw, r.h, white);
-    b.rect(x1 - bw, y0, bw, r.h, white);
-    // Bottom white frame split cleanly around the pointer base.
-    let left_seg = (tip_x - tri_half - x0).max(0.0);
-    if left_seg > 0.5 {
-        b.rect(x0, y1 - bw, left_seg, bw, white);
-    }
-    let right_start = (tip_x + tri_half).min(x1);
-    let right_seg = (x1 - right_start).max(0.0);
-    if right_seg > 0.5 {
-        b.rect(right_start, y1 - bw, right_seg, bw, white);
-    }
-    // Filled downward pointer triangle + crisp white diagonal sides.
-    let steps = ph.ceil().max(1.0) as i32;
-    for dy in 0..steps {
-        let frac = 1.0 - (dy as f32 / ph.max(1.0));
-        let half = (tri_half * frac).max(0.0);
-        if half > 0.25 {
-            b.rect(tip_x - half, y1 + dy as f32, half * 2.0, 1.2, card_bg);
-        }
-    }
-    b.line(tip_x - tri_half, y1 - 0.5, tip_x, y1 + ph, bw, white);
-    b.line(tip_x + tri_half, y1 - 0.5, tip_x, y1 + ph, bw, white);
-
-    // 3. Header row: Russian slot name left + k/N counter right.
-    let inner_w = (r.w - card.pad_x * 2.0).max(24.0);
+    let pad = (10.0 * s).round();
+    let inner_w = (tray.w - pad * 2.0).max(40.0);
     let slot_title = customize_slot_name_ru(slot);
     let counter = format!("{}/{}", active_idx + 1, options.len().max(1));
-    let cnt_w = counter.chars().count() as f32 * 6.0 * card.font_hdr;
-    let hdr_s = fitted_font(slot_title, card.font_hdr, (inner_w - cnt_w - 12.0).max(24.0));
-    b.text(
-        x0 + card.pad_x,
-        card.hdr_y,
-        hdr_s,
-        slot_title,
-        [0.95, 0.97, 0.99, 1.0],
-    );
-    b.text_right(
-        x1 - card.pad_x,
-        card.hdr_y,
-        hdr_s,
-        &counter,
-        [0.64, 0.72, 0.78, 0.95],
+    let hfs = (1.15 * s).max(1.0);
+    let cnt_w = legible_text_width(&counter, hfs);
+    let st_disp = truncate_to_width(slot_title, hfs, (inner_w - cnt_w - 10.0).max(24.0));
+    b.text_shadow(tray.x + pad, tray.y + pad, hfs, &st_disp, accent);
+    b.text_shadow_right(tray.x + tray.w - pad, tray.y + pad, hfs, &counter, TAC_CREAM_MUTED);
+    b.rect(
+        tray.x + pad,
+        tray.y + pad + (22.0 * s).round(),
+        inner_w,
+        1.0,
+        [accent[0], accent[1], accent[2], 0.40],
     );
 
-    // 4. Active attachment name in crisp Russian.
-    let name_s = fitted_font(&active_name, card.font_name, inner_w);
-    b.text(
-        x0 + card.pad_x,
-        card.name_y,
-        name_s,
-        &active_name,
-        [0.85, 0.91, 0.96, 1.0],
-    );
-
-    // 5. Visual option tile strip (`∅` + stylized miniature icons + active white border).
-    for (i, tile_rect) in card.tile_rects.iter().enumerate() {
-        let Some(opt) = options.get(card.visible_start + i) else {
+    // Option rows inside the compact tray (`b.item_icon` + Russian name + equipped pill).
+    for (i, raw_r) in layout.option_rects.iter().enumerate() {
+        let opt_idx = layout.visible_start + i;
+        let Some(opt) = options.get(opt_idx) else {
             continue;
         };
-        let is_cur = opt.equipped;
-        let is_hov = cursor_px.is_some_and(|cp| tile_rect.contains(cp));
-        let fill = if is_cur {
-            [0.18, 0.24, 0.30, 0.92]
+        let rr = UiRect::new(raw_r.x, raw_r.y + slide_y, raw_r.w, raw_r.h);
+        let is_eq = opt.equipped;
+        let is_hov = hovered_opt == Some(opt_idx)
+            || cursor_px.is_some_and(|cp| raw_r.contains(cp));
+        let row_bg = if is_eq {
+            [0.16, 0.24, 0.14, 0.92 * ease]
         } else if is_hov {
-            [0.14, 0.19, 0.24, 0.88]
+            [0.14, 0.22, 0.22, 0.92 * ease]
         } else {
-            [0.10, 0.13, 0.17, 0.78]
+            [0.055, 0.072, 0.056, 0.80 * ease]
         };
-        let border = if is_cur {
-            white
+        let row_brd = if is_eq {
+            TAC_GREEN_BORDER
         } else if is_hov {
-            [0.82, 0.88, 0.94, 0.95]
+            cyan
         } else {
-            [0.34, 0.40, 0.46, 0.76]
+            [0.34, 0.40, 0.30, 0.72 * ease]
         };
-        let thick = if is_cur { 1.8 } else if is_hov { 1.4 } else { 1.1 };
-        b.rect(tile_rect.x, tile_rect.y, tile_rect.w, tile_rect.h, fill);
-        b.rect_outline(
-            tile_rect.x,
-            tile_rect.y,
-            tile_rect.w,
-            tile_rect.h,
-            thick,
-            border,
+        b.chamfered_panel(rr.x, rr.y, rr.w, rr.h, 4.0 * s, row_bg, row_brd, if is_eq || is_hov { 1.35 } else { 1.0 });
+
+        let ic_box = (rr.h - 6.0 * s).clamp(18.0, 28.0 * s);
+        let ix = rr.x + (5.0 * s).round();
+        let iy = rr.y + ((rr.h - ic_box) * 0.5).round();
+        if opt.item_id.is_empty() {
+            b.text_centered(ix + ic_box * 0.5, iy + (ic_box - 7.0 * 1.3 * s) * 0.5, (1.3 * s).max(1.0), "∅", TAC_CREAM_MUTED);
+        } else {
+            b.item_icon(icon_id_for_item(&opt.item_id), ix, iy, ic_box, ease);
+        }
+
+        let badge_w = if is_eq { (38.0 * s).round() } else { 0.0 };
+        let tx = ix + ic_box + (7.0 * s).round();
+        let avail_w = (rr.x + rr.w - tx - badge_w - 8.0 * s).max(20.0);
+        let label = if slot == 4 && !opt.item_id.is_empty() {
+            if let Some(r) = opt.mag_rounds {
+                format!("{} ({r})", opt.label_ru)
+            } else if is_eq && mag_cap > 0 {
+                format!("{} ({mag_rounds}/{mag_cap})", opt.label_ru)
+            } else {
+                opt.label_ru.clone()
+            }
+        } else {
+            opt.label_ru.clone()
+        };
+        let lfs = (1.02 * s).max(1.0);
+        let disp = truncate_to_width(&label, lfs, avail_w);
+        b.text_shadow(
+            tx,
+            rr.y + ((rr.h - 7.0 * lfs) * 0.5).round(),
+            lfs,
+            &disp,
+            if is_eq || is_hov { TAC_CREAM } else { TAC_CREAM_MUTED },
         );
-        draw_attachment_tile_icon(b, *tile_rect, slot, &opt.item_id, is_cur, opt.mag_rounds);
+        if is_eq {
+            let ph = (15.0 * s).round();
+            b.ui_pill(
+                rr.x + rr.w - badge_w - 4.0 * s,
+                rr.y + ((rr.h - ph) * 0.5).round(),
+                badge_w,
+                ph,
+                "УСТ.",
+                (0.92 * s).max(1.0),
+                TAC_GREEN_BG,
+                TAC_GREEN_BORDER,
+                TAC_CREAM,
+            );
+        }
     }
 
-    // 6. Footer control legend.
-    let foot_s = fitted_font(CUSTOMIZE_FOOTER_RU, card.font_footer, inner_w);
-    b.text(
-        x0 + card.pad_x,
-        card.footer_y,
-        foot_s,
-        CUSTOMIZE_FOOTER_RU,
-        [0.64, 0.72, 0.78, 0.92],
+    // 3. Bottom Stat Delta Inspector inside the compact tray (3–4 green/red bars!).
+    let stats_r = UiRect::new(
+        layout.stats_rect.x,
+        layout.stats_rect.y + slide_y,
+        layout.stats_rect.w,
+        layout.stats_rect.h,
     );
+    b.chamfered_panel(
+        stats_r.x,
+        stats_r.y,
+        stats_r.w,
+        stats_r.h,
+        4.0 * s,
+        [0.045, 0.060, 0.048, 0.88 * ease],
+        [0.36, 0.44, 0.34, 0.72 * ease],
+        1.0,
+    );
+
+    let fallback_stats;
+    let stats_ref = match hover_stats.as_ref() {
+        Some(hs) => Some(hs),
+        None => {
+            let opt = hovered_opt
+                .and_then(|i| options.get(i))
+                .or_else(|| options.get(active_idx));
+            if let Some(o) = opt {
+                fallback_stats = compute_customize_hover_stats(None, "", &equipped_ids, slot, o, false);
+                Some(&fallback_stats)
+            } else {
+                None
+            }
+        }
+    };
+
+    if let Some(st) = stats_ref {
+        let sp = (7.0 * s).round();
+        let sw = (stats_r.w - sp * 2.0).max(40.0);
+        let sub_w = legible_text_width(&st.subtitle, (0.90 * s).max(1.0));
+        let t_disp = truncate_to_width(&st.title, (1.02 * s).max(1.0), (sw - sub_w - 8.0).max(20.0));
+        b.text_shadow(stats_r.x + sp, stats_r.y + sp, (1.02 * s).max(1.0), &t_disp, TAC_CREAM);
+        let sub_col = if st.subtitle.contains("ПРЕДПРОСМ") {
+            cyan
+        } else {
+            TAC_GREEN_BORDER
+        };
+        b.text_shadow_right(stats_r.x + stats_r.w - sp, stats_r.y + sp, (0.90 * s).max(1.0), &st.subtitle, sub_col);
+
+        let mut by = stats_r.y + sp + (18.0 * s).round();
+        let step = (20.0 * s).round();
+        let bar_h = (5.0 * s).round().max(4.0);
+        for bar in st.bars.iter().take(4) {
+            if by + step * 0.6 > stats_r.y + stats_r.h - 2.0 {
+                break;
+            }
+            let bfs = (0.90 * s).max(1.0);
+            b.text_shadow(stats_r.x + sp, by, bfs, bar.label, TAC_CREAM_MUTED);
+            let val_col = if (bar.preview_01 - bar.base_01).abs() > 0.005 {
+                if bar.delta_good {
+                    [0.34, 0.96, 0.50, 1.0]
+                } else {
+                    [0.98, 0.34, 0.26, 1.0]
+                }
+            } else {
+                TAC_CREAM
+            };
+            b.text_shadow_right(stats_r.x + stats_r.w - sp, by, bfs, &bar.value_text, val_col);
+
+            let bar_y = by + (10.0 * s).round();
+            let lo = bar.base_01.min(bar.preview_01).clamp(0.0, 1.0);
+            let hi = bar.base_01.max(bar.preview_01).clamp(0.0, 1.0);
+            b.ui_progress_bar(
+                stats_r.x + sp,
+                bar_y,
+                sw,
+                bar_h,
+                lo,
+                [0.08, 0.10, 0.08, 0.92],
+                [0.64, 0.72, 0.62, 0.92],
+                [0.24, 0.30, 0.24, 0.60],
+            );
+            if hi - lo > 0.005 {
+                let dcol = if bar.delta_good {
+                    [0.28, 0.92, 0.46, 0.98]
+                } else {
+                    [0.96, 0.30, 0.22, 0.98]
+                };
+                b.rect(
+                    stats_r.x + sp + sw * lo,
+                    bar_y,
+                    (sw * (hi - lo)).max(2.0),
+                    bar_h,
+                    dcol,
+                );
+            }
+            by += step;
+        }
+    }
+
+    // 4. Slim bottom-center key legend strip.
+    let fr = layout.footer_rect;
+    b.ui_panel(fr.x, fr.y, fr.w, fr.h, -4.0 * s, [0.06, 0.075, 0.055, 0.78 * ease], [0.46, 0.52, 0.38, 0.75 * ease], true, w, h);
+    let ffs = (1.02 * s).max(1.0);
+    let f_disp = truncate_to_width(CUSTOMIZE_FOOTER_RU, ffs, (fr.w - 16.0).max(40.0));
+    b.text_shadow_centered(fr.x + fr.w * 0.5, fr.y + (fr.h - 7.0 * ffs) * 0.5, ffs, &f_disp, TAC_CREAM_MUTED);
 }
 
 fn draw_mag_packing_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f32) {
     let Some(ref mp) = t.mag_pack else {
         return;
     };
-    let pw = 360.0_f32;
-    let ph = 180.0_f32;
-    let ox = (w - pw) * 0.5;
-    let oy = h - ph - 36.0;
-    let accent = [0.95, 0.76, 0.24, 0.95];
-    b.rect(ox, oy, pw, ph, [0.03, 0.04, 0.04, 0.88]);
-    b.rect_outline(ox, oy, pw, ph, 1.6, accent);
-    b.text(
-        ox + 12.0,
-        oy + 10.0,
-        1.6,
-        &format!("MAG PACK: {}", mp.mag_id.to_ascii_uppercase()),
+    let layout = compute_mag_pack_layout(w, h);
+    let s = layout.scale;
+    let ease = ease_out_cubic(t.gear_panel_open_t);
+    let dy = ((1.0 - ease) * 10.0 * s).round();
+    let p = UiRect::new(layout.panel.x, layout.panel.y + dy, layout.panel.w, layout.panel.h);
+    let pad = (14.0 * s).round();
+    let accent = [0.95, 0.76, 0.24, 0.96 * ease];
+
+    b.ui_panel(
+        p.x,
+        p.y,
+        p.w,
+        p.h,
+        -7.0 * s,
+        [0.085, 0.098, 0.068, 0.84 * ease],
         accent,
+        true,
+        w,
+        h,
     );
-    b.text(
-        ox + 12.0,
-        oy + 38.0,
-        1.6,
-        &format!(
-            "LOADED {}/{}   BOX {}/{}",
-            mp.mag_rounds.len(),
-            mp.mag_cap,
-            mp.box_count,
-            mp.box_cap
-        ),
-        [0.92, 0.96, 0.90, 0.95],
+    b.rect(p.x + 8.0, p.y + 1.0, (p.w - 16.0).max(4.0), 1.0, [1.0, 1.0, 1.0, 0.14 * ease]);
+
+    let icon_sz = (24.0 * s).round();
+    b.item_icon(icon_id_for_item(&mp.mag_id), p.x + pad, p.y + (10.0 * s).round(), icon_sz, ease);
+    let title = format!("СНАРЯЖЕНИЕ: {}", attachment_name_ru(&mp.mag_id));
+    let tfs = (1.22 * s).max(1.0);
+    let title_avail = (layout.btn_close.x - (p.x + pad + icon_sz + 8.0 * s) - 8.0).max(40.0);
+    let title_disp = truncate_to_width(&title, tfs, title_avail);
+    b.text_shadow(p.x + pad + icon_sz + (8.0 * s).round(), p.y + (14.0 * s).round(), tfs, &title_disp, accent);
+
+    let close_r = UiRect::new(layout.btn_close.x, layout.btn_close.y + dy, layout.btn_close.w, layout.btn_close.h);
+    let close_hov = t.gear_cursor_px.is_some_and(|cp| layout.btn_close.contains(cp));
+    b.ui_button(close_r.x, close_r.y, close_r.w, close_r.h, -3.5 * s, "×", (1.15 * s).max(1.0), close_hov, false, TAC_DANGER_BORDER);
+
+    let stats_txt = format!(
+        "В МАГАЗИНЕ: {}/{}  ·  ПАЧКА: {}/{}",
+        mp.mag_rounds.len(),
+        mp.mag_cap,
+        mp.box_count,
+        mp.box_cap
     );
-    // Visual brass cartridge stack bar.
+    b.text_shadow(p.x + pad, p.y + (42.0 * s).round(), (1.16 * s).max(1.0), &stats_txt, TAC_CREAM);
+
+    // Visual brass cartridge stack bar inside dark recessed tray.
     let cap = usize::from(mp.mag_cap.max(1));
-    let seg_w = ((pw - 28.0) / cap as f32).clamp(4.0, 14.0);
+    let bar_x = p.x + pad;
+    let bar_y = p.y + (66.0 * s).round();
+    let bar_w = (p.w - pad * 2.0).max(60.0);
+    let bar_h = (52.0 * s).round();
+    b.chamfered_panel(bar_x, bar_y, bar_w, bar_h, 4.0 * s, [0.04, 0.05, 0.04, 0.92 * ease], [0.34, 0.40, 0.28, 0.72 * ease], 1.0);
+    let seg_w = ((bar_w - 10.0) / cap as f32).clamp(3.0, 14.0 * s);
     for i in 0..cap {
         let filled = i < mp.mag_rounds.len();
         b.rect(
-            ox + 14.0 + i as f32 * seg_w,
-            oy + 72.0,
-            (seg_w - 2.0).max(2.0),
-            44.0,
+            bar_x + 5.0 + i as f32 * seg_w,
+            bar_y + 6.0,
+            (seg_w - 2.0).max(1.5),
+            (bar_h - 12.0).max(8.0),
             if filled {
-                [0.92, 0.72, 0.22, 0.94]
+                [0.92, 0.72, 0.22, 0.96 * ease]
             } else {
-                [0.12, 0.14, 0.13, 0.80]
+                [0.12, 0.14, 0.12, 0.78 * ease]
             },
         );
     }
-    b.text_centered(
-        ox + pw * 0.5,
-        oy + ph - 26.0,
-        1.25,
-        "[SPACE/LMB] LOAD  [BKSP/RMB] UNLOAD  [TAB] BOX  [ESC] DONE",
-        [0.80, 0.86, 0.82, 0.90],
+
+    if mp.reject_reason != 0 {
+        let warn = match mp.reject_reason {
+            1 => "НЕПОДХОДЯЩИЙ КАЛИБР ПАЧКИ",
+            2 => "МАГАЗИН ПОЛОН",
+            3 => "ПАЧКА ПАТРОНОВ ПУСТА",
+            _ => "НЕТ ДОСТУПНЫХ ПАТРОНОВ",
+        };
+        b.text_shadow_centered(p.x + p.w * 0.5, bar_y + bar_h + (5.0 * s).round(), (1.0 * s).max(1.0), warn, TAC_DANGER_BORDER);
+    }
+
+    let load_r = UiRect::new(layout.btn_load.x, layout.btn_load.y + dy, layout.btn_load.w, layout.btn_load.h);
+    let unload_r = UiRect::new(layout.btn_unload.x, layout.btn_unload.y + dy, layout.btn_unload.w, layout.btn_unload.h);
+    let box_r = UiRect::new(layout.btn_box.x, layout.btn_box.y + dy, layout.btn_box.w, layout.btn_box.h);
+    let bfs = (1.06 * s).max(1.0);
+    b.ui_button(
+        load_r.x,
+        load_r.y,
+        load_r.w,
+        load_r.h,
+        -4.0 * s,
+        "[ПРБ] +1 ПАТР.",
+        bfs,
+        t.gear_cursor_px.is_some_and(|cp| layout.btn_load.contains(cp)),
+        false,
+        TAC_GREEN_BORDER,
+    );
+    b.ui_button(
+        unload_r.x,
+        unload_r.y,
+        unload_r.w,
+        unload_r.h,
+        -4.0 * s,
+        "[BKSP] -1 ПАТР.",
+        bfs,
+        t.gear_cursor_px.is_some_and(|cp| layout.btn_unload.contains(cp)),
+        false,
+        TAC_DANGER_BORDER,
+    );
+    b.ui_button(
+        box_r.x,
+        box_r.y,
+        box_r.w,
+        box_r.h,
+        -4.0 * s,
+        "[TAB] ПАЧКА",
+        bfs,
+        t.gear_cursor_px.is_some_and(|cp| layout.btn_box.contains(cp)),
+        false,
+        accent,
     );
 }
 
@@ -2623,5 +3773,67 @@ mod tests {
                 .iter()
                 .all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite())
         );
+
+        // 5. Crysis/Tarkov Weapon Customize (`C`), Backpack (`B` filled + empty), Mag Packing (`Shift+R`).
+        let mut b5 = HudBatch::new();
+        let st_cust = ExtractedTacticalHud {
+            gear_panel: GearPanelKind::WeaponCustomize,
+            gear_customize_slot: 0,
+            weapon_customize_options: vec![
+                CustomizeSlotOption {
+                    label_ru: "ШТАТНАЯ МЕХАНИКА".to_owned(),
+                    item_id: String::new(),
+                    target_inv_slot: -1,
+                    equipped: true,
+                    mag_rounds: None,
+                },
+                CustomizeSlotOption {
+                    label_ru: "1П87 (ВАЛДАЙ)".to_owned(),
+                    item_id: "optic_1p87".to_owned(),
+                    target_inv_slot: -2,
+                    equipped: false,
+                    mag_rounds: None,
+                },
+            ],
+            weapon_customize_slot_anchors: [
+                Some([540.0, 290.0]),
+                Some([320.0, 340.0]),
+                Some([440.0, 410.0]),
+                Some([390.0, 320.0]),
+                Some([580.0, 460.0]),
+            ],
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b5, &st_cust, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(b5.verts.len() > 200);
+        assert!(b5.verts.iter().all(|v| v.pos_px[0].is_finite() && v.pos_px[1].is_finite()));
+
+        let mut b6 = HudBatch::new();
+        let st_bp_empty = ExtractedTacticalHud {
+            gear_panel: GearPanelKind::Backpack,
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b6, &st_bp_empty, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(b6.verts.len() > 60);
+
+        let mut b7 = HudBatch::new();
+        let st_bp_full = ExtractedTacticalHud {
+            gear_panel: GearPanelKind::Backpack,
+            backpack: gp.backpack,
+            gear_transfer_flash_01: 0.8,
+            gear_transfer_flash_slot: Some(0),
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b7, &st_bp_full, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(b7.verts.len() > 200);
+
+        let mut b8 = HudBatch::new();
+        let st_mp = ExtractedTacticalHud {
+            gear_panel: GearPanelKind::MagPacking,
+            mag_pack: gp.mag_pack,
+            ..Default::default()
+        };
+        draw_tactical_hud_2d(&mut b8, &st_mp, 1280.0, 720.0, None, [0, 0, 0]);
+        assert!(b8.verts.len() > 150);
     }
 }

@@ -31,10 +31,13 @@ use crate::audio::{
 };
 use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
+use crate::tactical::UiRect;
 use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::gear_ui::GearUiState;
 use crate::tactical::uav::UavControlState;
-use crate::vehicle::control::{VehicleControlState, mc_look_dir};
+use crate::vehicle::control::{
+    VehicleCameraMode, VehicleControlState, mc_look_dir, vehicle_hull_quat,
+};
 
 #[derive(SystemParam)]
 pub struct RadioUiGuard<'w, 's> {
@@ -114,12 +117,92 @@ impl std::fmt::Debug for RadioLink {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CabRadioAimInfo {
+    pub vehicle_id: u32,
+    pub aimed: bool,
+    pub scanning: bool,
+    pub powered: bool,
+    pub is_green: bool,
+    pub anchor_px: [f32; 2],
+    pub size_px: f32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AimedEwJammerInfo {
+    pub jammer_id: u32,
+    pub pos: [f64; 3],
+    pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EwPanelLayout {
+    pub scale: f32,
+    pub panel: UiRect,
+    pub spectrum: UiRect,
+    pub btn_freq_minus: UiRect,
+    pub btn_freq_plus: UiRect,
+    pub btn_mode: UiRect,
+    pub btn_power: UiRect,
+    pub btn_close: UiRect,
+}
+
+#[must_use]
+pub(crate) fn ew_panel_layout(w: f32, h: f32) -> EwPanelLayout {
+    let safe_w = if w.is_finite() { w.max(200.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(200.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(0.85, 1.45);
+    let pw = (420.0 * scale).round().min((safe_w - 16.0).max(200.0));
+    let ph = (268.0 * scale).round().min((safe_h - 32.0).max(180.0));
+    let ox = ((safe_w - pw) * 0.5).round();
+    let oy = radio_panel_top(safe_h, ph).round();
+    let pad = (14.0 * scale).round();
+    let inner_w = (pw - pad * 2.0).max(60.0);
+
+    let close_sz = (22.0 * scale).round();
+    let btn_close = UiRect::new(ox + pw - pad - close_sz, oy + (10.0 * scale).round(), close_sz, close_sz);
+
+    let spec_y = oy + (84.0 * scale).round();
+    let spec_h = (92.0 * scale).round().min((ph - (170.0 * scale).round()).max(46.0));
+    let spectrum = UiRect::new(ox + pad, spec_y, inner_w, spec_h);
+
+    let btn_y = spec_y + spec_h + (10.0 * scale).round();
+    let btn_h = (30.0 * scale).round();
+    let gap = (6.0 * scale).round();
+    let step_w = (44.0 * scale).round();
+    let remain = (inner_w - step_w * 2.0 - gap * 3.0).max(80.0);
+    let mode_w = (remain * 0.52).round();
+    let power_w = (remain - mode_w).max(40.0);
+    let mut x = ox + pad;
+    let btn_freq_minus = UiRect::new(x, btn_y, step_w, btn_h);
+    x += step_w + gap;
+    let btn_freq_plus = UiRect::new(x, btn_y, step_w, btn_h);
+    x += step_w + gap;
+    let btn_mode = UiRect::new(x, btn_y, mode_w, btn_h);
+    x += mode_w + gap;
+    let btn_power = UiRect::new(x, btn_y, power_w, btn_h);
+
+    EwPanelLayout {
+        scale,
+        panel: UiRect::new(ox, oy, pw, ph),
+        spectrum,
+        btn_freq_minus,
+        btn_freq_plus,
+        btn_mode,
+        btn_power,
+        btn_close,
+    }
+}
+
 #[derive(Resource, Debug)]
 pub struct RadioEwState {
     pub qa_input: Option<RadioPointer>,
     ui: RadioUi,
     pub radio_panel_open: bool,
     pub ew_panel_open: bool,
+    pub ew_cursor_px: Option<Vec2>,
+    cab_aim_cache: Option<CabRadioAimInfo>,
+    aimed_ew_jammer: Option<AimedEwJammerInfo>,
     pub handheld_power: bool,
     pub handheld_freq_khz: u32,
     pub handheld_vol_01: f32,
@@ -162,6 +245,9 @@ impl Default for RadioEwState {
             qa_input: None,
             ui: RadioUi::default(),
             ew_panel_open: false,
+            ew_cursor_px: None,
+            cab_aim_cache: None,
+            aimed_ew_jammer: None,
             handheld_power: true,
             handheld_freq_khz: 88_000,
             handheld_vol_01: 0.75,
@@ -205,6 +291,21 @@ impl RadioEwState {
 
     pub(crate) fn cab_powered(&self, id: u32) -> bool {
         self.ui.cabs.get(&id).is_some_and(|s| s.tune.power)
+    }
+
+    pub(crate) fn cab_aim(&self) -> Option<CabRadioAimInfo> {
+        let mut info = self.cab_aim_cache?;
+        info.powered = self.cab_powered(info.vehicle_id);
+        info.scanning = self
+            .ui
+            .cabs
+            .get(&info.vehicle_id)
+            .is_some_and(|s| s.tune.power && s.tune.scanning);
+        Some(info)
+    }
+
+    pub(crate) fn aimed_ew_jammer(&self) -> Option<AimedEwJammerInfo> {
+        self.aimed_ew_jammer.clone()
     }
 
     pub(crate) fn inspection_pose(&self) -> Option<super::radio_ui::model::Pose> {
@@ -287,10 +388,131 @@ pub fn ew_bandwidth_for_mode(jam_mode: u8) -> u16 {
 #[must_use]
 pub fn ew_mode_label(jam_mode: u8) -> &'static str {
     match jam_mode {
-        0 => "UAV BAND",
-        1 => "RF NARROW 1MHZ",
-        _ => "RF WIDE 24MHZ",
+        0 => "ДИАПАЗОН БПЛА",
+        1 => "УЗКИЙ 1 МГЦ",
+        _ => "ШИРОКИЙ 24 МГЦ",
     }
+}
+
+fn cab_hit_box(eye: glam::Vec3, ray: glam::Vec3, half: glam::Vec3) -> bool {
+    if !eye.is_finite() || !ray.is_finite() || !half.is_finite() || ray.length_squared() < 0.9 {
+        return false;
+    }
+    let mut near = 0_f32;
+    let mut far = 2.6_f32;
+    for ((o, d), h) in eye
+        .to_array()
+        .into_iter()
+        .zip(ray.to_array())
+        .zip(half.to_array())
+    {
+        let extent = h + 0.04;
+        if d.abs() < 1e-6 {
+            if o.abs() > extent {
+                return false;
+            }
+        } else {
+            let a = (-extent - o) / d;
+            let b = (extent - o) / d;
+            near = near.max(a.min(b));
+            far = far.min(a.max(b));
+        }
+    }
+    near <= far
+}
+
+fn project_cab_radio_aim(
+    ctrl: &VehicleControlState,
+    world: &Sector0ClientWorldState,
+    catalog: &crate::vehicle::catalog::VehicleSpecCatalog,
+    camera: Quat,
+    viewport: Vec2,
+    radio: &RadioEwState,
+) -> Option<CabRadioAimInfo> {
+    if ctrl.camera_mode != VehicleCameraMode::FirstPersonCab || ctrl.first_person_optics {
+        return None;
+    }
+    let id = ctrl.seated_vehicle_id?;
+    let vehicle = world.vehicles.get(&id)?;
+    if vehicle.is_knocked_out() {
+        return None;
+    }
+    let spec = catalog.get(&vehicle.spec_id)?;
+    let panel = spec.cab_radio.as_ref()?;
+    let units = spec.units_per_meter;
+    if !units.is_finite()
+        || units <= 0.0
+        || !camera.is_finite()
+        || !ctrl.active_fov_deg.is_finite()
+        || viewport.x < 1.0
+        || viewport.y < 1.0
+    {
+        return None;
+    }
+    let hull = vehicle_hull_quat(vehicle);
+    let center = glam::Vec3::from(panel.center_u) * glam::Vec3::new(-1.0, 1.0, 1.0) / units;
+    let half = glam::Vec3::from(panel.half_extents_u) / units;
+    let eye = hull.inverse()
+        * (ctrl.last_camera_world_pos - DVec3::from_array(vehicle.smooth_pos())).as_vec3();
+    let cam_q = glam::Quat::from_array(camera.to_array());
+    let delta = eye - center;
+    let view = cam_q.inverse() * (hull * -delta);
+    let aimed = cab_hit_box(delta, hull.inverse() * (cam_q * glam::Vec3::NEG_Z), half);
+    let mut anchor = Vec2::splat(0.5);
+    let mut size = 0.1_f32;
+    if view.is_finite() && view.z < -0.02 {
+        let focal = 0.5 / (ctrl.active_fov_deg.clamp(1.0, 175.0).to_radians() * 0.5).tan();
+        let scale = focal / -view.z;
+        anchor += Vec2::new(view.x * viewport.y / viewport.x, -view.y) * scale;
+        anchor = anchor.clamp(Vec2::splat(0.08), Vec2::splat(0.92));
+        size = (half.x * 2.0 * scale).clamp(0.10, 0.35);
+    }
+    let powered = radio.cab_powered(id);
+    let scanning = radio
+        .ui
+        .cabs
+        .get(&id)
+        .is_some_and(|s| s.tune.power && s.tune.scanning);
+    Some(CabRadioAimInfo {
+        vehicle_id: id,
+        aimed,
+        scanning,
+        powered,
+        is_green: panel.style == sector0_data::vehicle::CabRadioStyle::UsaTacticalGreen,
+        anchor_px: [anchor.x * viewport.x, anchor.y * viewport.y],
+        size_px: size * viewport.y,
+    })
+}
+
+fn find_aimed_world_ew_jammer(
+    world_state: &Sector0ClientWorldState,
+    ptf: &PhysicsTransform,
+) -> Option<AimedEwJammerInfo> {
+    let eye = DVec3::new(
+        ptf.translation.x,
+        ptf.translation.y + 1.62,
+        ptf.translation.z,
+    );
+    let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+    world_state
+        .ew_jammers
+        .values()
+        .filter(|j| j.placement_mode != 0)
+        .filter_map(|j| {
+            let jp = DVec3::from_array(j.pos);
+            let d = eye.distance(jp);
+            let dot = look.dot((jp - eye).as_vec3().normalize_or_zero());
+            (d <= 5.5 && dot > 0.72).then_some((
+                AimedEwJammerInfo {
+                    jammer_id: j.jammer_id,
+                    pos: j.pos,
+                    active: j.active,
+                },
+                d,
+            ))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(info, _)| info)
 }
 
 /// Deterministic QA RF spectrum preview with live signals + active EW jamming curtain.
@@ -384,6 +606,9 @@ pub fn poll_radio_ew_controls(
         radio.update_mic(false);
         radio.radio_panel_open = false;
         radio.ew_panel_open = false;
+        radio.ew_cursor_px = None;
+        radio.cab_aim_cache = None;
+        radio.aimed_ew_jammer = None;
         radio.ui = RadioUi::default();
         radio.ui.block_ptt = key_held;
         radio.qa_input = None;
@@ -508,6 +733,11 @@ pub fn poll_radio_ew_controls(
     if let Some(p) = &mut radio.qa_input {
         p.wheel = 0.;
     }
+    let cam_rot = guard
+        .camera
+        .iter()
+        .next()
+        .map_or(Quat::IDENTITY, |tf| tf.rotation);
     let blocked = modal_blocked || radio.ew_panel_open || !focused || !alive;
     let frame = Frame {
         dt,
@@ -522,11 +752,7 @@ pub fn poll_radio_ew_controls(
         ctrl: &guard.vehicle_ctrl,
         world: &world_state,
         catalog: &guard.catalog,
-        camera: guard
-            .camera
-            .iter()
-            .next()
-            .map_or(Quat::IDENTITY, |tf| tf.rotation),
+        camera: cam_rot,
     };
     if let Some(feedback) = radio.ui.update(frame, &mut keys) {
         guard.cues.write(feedback.cue);
@@ -536,6 +762,23 @@ pub fn poll_radio_ew_controls(
             let _ = send_sector0_client_message(&mut conn, &ClientMessage::RadioDeviceControl(cmd));
         }
     }
+    let next_cab_aim = project_cab_radio_aim(
+        &guard.vehicle_ctrl,
+        &world_state,
+        &guard.catalog,
+        cam_rot,
+        size,
+        &radio,
+    );
+    radio.cab_aim_cache = next_cab_aim;
+    radio.aimed_ew_jammer = if !guard.vehicle_ctrl.is_seated() && alive {
+        player_q
+            .iter()
+            .next()
+            .and_then(|ptf| find_aimed_world_ew_jammer(&world_state, ptf))
+    } else {
+        None
+    };
     radio.radio_panel_open = radio.ui.panel.is_some();
     if preview && !radio.radio_panel_open {
         radio.qa.spectrum = None;
@@ -581,6 +824,7 @@ pub fn poll_radio_ew_controls(
     }
 
     if modal_blocked || radio.radio_panel_open || !focused || !alive {
+        radio.ew_cursor_px = None;
         return;
     }
 
@@ -682,6 +926,7 @@ pub fn poll_radio_ew_controls(
     }
 
     if !radio.radio_panel_open && !radio.ew_panel_open {
+        radio.ew_cursor_px = None;
         return;
     }
 
@@ -689,6 +934,7 @@ pub fn poll_radio_ew_controls(
         keys.clear_just_pressed(KeyCode::Escape);
         radio.radio_panel_open = false;
         radio.ew_panel_open = false;
+        radio.ew_cursor_px = None;
         return;
     }
 
@@ -723,25 +969,55 @@ pub fn poll_radio_ew_controls(
     let lmb_just = buttons.just_pressed(MouseButton::Left);
 
     if radio.ew_panel_open {
+        radio.ew_cursor_px = cursor_px;
         let mut changed = false;
-        let pw = 396.0_f32;
-        let ph = 236.0_f32;
-        let ox = (win_w - pw) * 0.5;
-        let oy = radio_panel_top(win_h, ph);
-        if lmb_just
-            && let Some(cp) = cursor_px
-            && cp.x >= ox + 14.0
-            && cp.x <= ox + pw - 14.0
-            && cp.y >= oy + 90.0
-            && cp.y <= oy + 186.0
-        {
-            let u = ((cp.x - (ox + 14.0)) / (pw - 28.0)).clamp(0.0, 1.0);
-            let target_khz = (30_000.0 + u * 78_000.0).round() as u32;
-            radio.ew_center_freq_khz = clamp_radio_freq_khz((target_khz / 50) * 50);
-            changed = true;
-            sound_requests.write(PlaySoundRequest {
-                relative_path: "radio/knob_tick.ogg".to_owned(),
-            });
+        let layout = ew_panel_layout(win_w, win_h);
+        if lmb_just && let Some(cp) = cursor_px {
+            if layout.btn_close.contains(cp) {
+                radio.ew_panel_open = false;
+                radio.ew_cursor_px = None;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "radio/button_press.ogg".to_owned(),
+                });
+                return;
+            } else if layout.btn_power.contains(cp) {
+                radio.ew_active = !radio.ew_active;
+                changed = true;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "radio/toggle_clunk.ogg".to_owned(),
+                });
+            } else if layout.btn_mode.contains(cp) {
+                radio.ew_jam_mode = (radio.ew_jam_mode + 1) % 3;
+                radio.ew_bandwidth_khz = ew_bandwidth_for_mode(radio.ew_jam_mode);
+                changed = true;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "radio/button_press.ogg".to_owned(),
+                });
+            } else if layout.btn_freq_minus.contains(cp) {
+                radio.ew_center_freq_khz = (radio.ew_center_freq_khz as i32 - step_khz)
+                    .clamp(RADIO_FREQ_MIN_KHZ as i32, RADIO_FREQ_MAX_KHZ as i32)
+                    as u32;
+                changed = true;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "radio/knob_tick.ogg".to_owned(),
+                });
+            } else if layout.btn_freq_plus.contains(cp) {
+                radio.ew_center_freq_khz = (radio.ew_center_freq_khz as i32 + step_khz)
+                    .clamp(RADIO_FREQ_MIN_KHZ as i32, RADIO_FREQ_MAX_KHZ as i32)
+                    as u32;
+                changed = true;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "radio/knob_tick.ogg".to_owned(),
+                });
+            } else if layout.spectrum.contains(cp) {
+                let u = ((cp.x - layout.spectrum.x) / layout.spectrum.w.max(1.0)).clamp(0.0, 1.0);
+                let target_khz = (30_000.0 + u * 78_000.0).round() as u32;
+                radio.ew_center_freq_khz = clamp_radio_freq_khz((target_khz / 50) * 50);
+                changed = true;
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: "radio/knob_tick.ogg".to_owned(),
+                });
+            }
         }
         if freq_delta != 0 {
             let next = (radio.ew_center_freq_khz as i32 + freq_delta)
@@ -1245,5 +1521,63 @@ mod tests {
         let gain = radio.ui.gain(&pkt);
         assert!(gain > 0.1);
         assert_eq!(radio.active_rx_freq_khz(), 94_200);
+    }
+
+    #[test]
+    fn cab_aim_and_aimed_ew_jammer_export_live_state() {
+        use sector0_protocol::messages::EwJammerEntry;
+
+        let mut radio = RadioEwState::default();
+        assert!(radio.cab_aim().is_none());
+        assert!(radio.aimed_ew_jammer().is_none());
+
+        radio.cab_aim_cache = Some(CabRadioAimInfo {
+            vehicle_id: 12,
+            aimed: true,
+            scanning: false,
+            powered: false,
+            is_green: true,
+            anchor_px: [640.0, 360.0],
+            size_px: 120.0,
+        });
+        let cab = radio.ui.cabs.entry(12).or_default();
+        cab.tune.power = true;
+        cab.tune.scanning = true;
+        let info = radio.cab_aim().expect("cab aim");
+        assert_eq!(info.vehicle_id, 12);
+        assert!(info.aimed && info.powered && info.scanning && info.is_green);
+
+        let mut world = Sector0ClientWorldState::default();
+        world.ew_jammers.insert(
+            77,
+            EwJammerEntry {
+                jammer_id: 77,
+                owner_entity_id: 1,
+                team_id: 1,
+                placement_mode: 1,
+                active: true,
+                jam_mode: 1,
+                center_freq_khz: 88_000,
+                half_bw_khz: 500,
+                pos: [0.0, 1.62, 3.0],
+                yaw_rad: 0.0,
+                attach_vehicle_id: 0,
+                attach_bone: String::new(),
+                attach_local_pos: [0.0; 3],
+                attach_local_normal: [0.0, 1.0, 0.0],
+                radius_m: 120.0,
+                battery_ratio: 1.0,
+                hp_ratio: 1.0,
+                just_destroyed: false,
+            },
+        );
+        let ptf = PhysicsTransform::default(); // yaw=0 -> looks +Z
+        let hit = find_aimed_world_ew_jammer(&world, &ptf).expect("aimed jammer");
+        assert_eq!(hit.jammer_id, 77);
+        assert!(hit.active);
+
+        let layout = ew_panel_layout(1280.0, 720.0);
+        assert!(layout.panel.x >= 0.0 && layout.panel.y >= 0.0);
+        assert!(layout.btn_power.w > 40.0 && layout.btn_mode.w > 40.0);
     }
 }

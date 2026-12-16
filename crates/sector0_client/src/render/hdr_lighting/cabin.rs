@@ -31,7 +31,21 @@ fn active(env: &ExtractedHdrEnv, ctrl: &VehicleControlState) -> bool {
 
 /// Build a world-to-cabin rotation and a camera offset relative to the radio.
 /// Subtract large world coordinates in f64 before converting to block units.
+#[cfg(test)]
 fn space(panel: &CabRadioDef, u: f32, hull: Quat, from_hull: DVec3, on: bool) -> Option<CabLight> {
+    space_with_flags(panel, u, hull, from_hull, on, false, false)
+}
+
+/// Same as [`space`], also packing `aimed` (+4) and `scanning` (+8) into `CabLight::eye[3]`.
+fn space_with_flags(
+    panel: &CabRadioDef,
+    u: f32,
+    hull: Quat,
+    from_hull: DVec3,
+    on: bool,
+    aimed: bool,
+    scanning: bool,
+) -> Option<CabLight> {
     if !u.is_finite() || u <= 0. || !hull.is_finite() || !hull.is_normalized() {
         return None;
     }
@@ -45,11 +59,12 @@ fn space(panel: &CabRadioDef, u: f32, hull: Quat, from_hull: DVec3, on: bool) ->
     {
         return None;
     }
-    let mode = match (on, panel.style) {
+    let base = match (on, panel.style) {
         (false, _) => 1.,
         (true, CabRadioStyle::RuAnalogAmber) => 2.,
         (true, CabRadioStyle::UsaTacticalGreen) => 3.,
     };
+    let mode = base + if aimed { 4. } else { 0. } + if scanning { 8. } else { 0. };
     Some(CabLight {
         eye: eye.extend(mode).to_array(),
         x: (hull * Vec3::X).extend(center.x).to_array(),
@@ -83,16 +98,26 @@ pub(super) fn extract(main: &MainWorld, env: &ExtractedHdrEnv) -> Option<(u32, C
     {
         return None;
     }
-    let on = main
+    let (on, aimed, scanning) = main
         .get_resource::<RadioEwState>()
-        .is_some_and(|radio| radio.cab_powered(id));
+        .map(|radio| {
+            let aim = radio.cab_aim().filter(|info| info.vehicle_id == id);
+            (
+                radio.cab_powered(id),
+                aim.is_some_and(|info| info.aimed),
+                aim.is_some_and(|info| info.scanning),
+            )
+        })
+        .unwrap_or((false, false, false));
     let offset = ctrl.last_camera_world_pos - DVec3::from_array(vehicle.smooth_pos());
-    let light = space(
+    let light = space_with_flags(
         panel,
         spec.units_per_meter,
         vehicle.smooth_hull_quat(),
         offset,
         on,
+        aimed,
+        scanning,
     )?;
     Some((id, light))
 }
@@ -161,5 +186,54 @@ mod tests {
         env.config.preset = super::super::Sector0ShaderPreset::Off;
         assert!(!active(&env, &ctrl));
         assert_eq!(bytemuck::bytes_of(&CabLight::default()), &[0; 64]);
+    }
+
+    #[test]
+    fn cab_space_packs_aimed_and_scanning_flags_into_mode_w() {
+        let catalog = VehicleSpecCatalog::load_from_assets(&default_assets_root());
+        for (id, on_base, expect_green) in [
+            ("bm21_grad", 2.0_f32, false),
+            ("m142_himars", 3.0_f32, true),
+        ] {
+            let spec = catalog.get(id).unwrap();
+            let panel = spec.cab_radio.as_ref().unwrap();
+            let u = spec.units_per_meter;
+            let seat = spec.seats.iter().find(|s| s.id == "driver_main").unwrap();
+            let eye = Vec3::from_array(seat.eye_pos) * Vec3::new(-1., 1., 1.) / u;
+            for on in [false, true] {
+                for aimed in [false, true] {
+                    for scanning in [false, true] {
+                        let light = space_with_flags(
+                            panel,
+                            u,
+                            Quat::IDENTITY,
+                            eye.as_dvec3(),
+                            on,
+                            aimed,
+                            scanning,
+                        )
+                        .unwrap();
+                        let expected_base = if on { on_base } else { 1.0 };
+                        let expected_w = expected_base
+                            + if aimed { 4.0 } else { 0.0 }
+                            + if scanning { 8.0 } else { 0.0 };
+                        assert_eq!(light.eye[3], expected_w);
+
+                        // Mirror exact WGSL bit-unpacking math.
+                        let raw = (light.eye[3] + 0.5).floor();
+                        let base = raw - (raw / 4.0).floor() * 4.0;
+                        let dec_aimed = (raw - (raw / 8.0).floor() * 8.0) >= 3.5;
+                        let dec_scanning = raw >= 7.5;
+                        let dec_powered = base > 1.5;
+                        let dec_green = base > 2.5;
+                        assert_eq!(base, expected_base);
+                        assert_eq!(dec_aimed, aimed);
+                        assert_eq!(dec_scanning, scanning);
+                        assert_eq!(dec_powered, on);
+                        assert_eq!(dec_green, on && expect_green);
+                    }
+                }
+            }
+        }
     }
 }

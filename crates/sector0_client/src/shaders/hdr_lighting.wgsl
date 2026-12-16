@@ -11,7 +11,7 @@ struct HdrLightingUniforms {
     stars: vec4<f32>,              // rotation, star brightness and quality
     cover: vec4<f32>,              // camera xz with cloud drift, height above camera, range
     moon: vec4<f32>,               // moon direction
-    cab_eye: vec4<f32>,            // relative to panel, 0 inactive, 1 dark, 2 amber, 3 green
+    cab_eye: vec4<f32>,            // relative to panel; w packs base (0 off, 1 dark, 2 amber, 3 green) + 4 aimed + 8 scanning
     cab_x: vec4<f32>,              // local axes in world coordinates, panel X
     cab_y: vec4<f32>,              // panel half width
     cab_z: vec4<f32>,              // panel half height
@@ -432,22 +432,51 @@ fn cabin_lighting(
         let reflection = 0.60 + 0.27 * max(normal.y,0.0) + 0.55 * rim;
         lit += vec3<f32>(0.0016,0.0025,0.0038) * moon * reflection;
     }
-    let panel_extent = vec2<f32>(u.cab_y.w,u.cab_z.w);
+    let raw_mode = floor(u.cab_eye.w + 0.5);
+    let base_mode = raw_mode - floor(raw_mode / 4.0) * 4.0;
+    let aimed = (raw_mode - floor(raw_mode / 8.0) * 8.0) >= 3.5;
+    let scanning = raw_mode >= 7.5;
+    let powered = base_mode > 1.5;
+    let is_green = base_mode > 2.5;
+    let panel_extent = vec2<f32>(u.cab_y.w, u.cab_z.w);
     let on_panel = all(abs(p.xy) < panel_extent) && abs(p.z) < 0.074;
-    let powered = u.cab_eye.w > 1.5;
+    let accent = select(vec3<f32>(1.0, 0.42, 0.11), vec3<f32>(0.16, 1.0, 0.38), is_green);
+    let t_sec = u.camera_offset_time.w;
     if (on_panel && !character) {
         // Use the physical panel bounds and its own coloured pixels. A painted
         // bezel remains dark. The luminous face follows the actual power state.
-        let color = max(albedo.r,albedo.g) - albedo.b;
-        let face = smoothstep(0.01,0.25, normal.z);
-        let emit = smoothstep(0.045,0.13,color) * select(1.0, mix(0.42, 1.0, face), powered);
-        let lamp = albedo * (0.55 + 0.18 * (1.0 - day));
-        lit = mix(lit, select(lit * 0.12, max(lit, lamp), powered), emit);
+        let color = max(albedo.r, albedo.g) - albedo.b;
+        let face = smoothstep(0.01, 0.25, normal.z);
+        let emit = smoothstep(0.045, 0.13, color) * select(1.0, mix(0.42, 1.0, face), powered);
+        let scan_pulse = select(1.0, 0.90 + 0.16 * sin(t_sec * 6.5), scanning);
+        let lamp = albedo * (0.95 + 0.35 * (1.0 - day)) * scan_pulse;
+        lit = mix(lit, select(lit * 0.28, max(lit, lamp), powered), emit);
+        if (!powered && face > 0.1) {
+            // Subtle warm standby LED in the bottom-right corner so unpowered radios stay findable in dim cabs.
+            let led_pos = vec2<f32>(panel_extent.x * 0.74, -panel_extent.y * 0.66);
+            let led_r = max(min(panel_extent.x, panel_extent.y) * 0.10, 0.008);
+            let led_d = length(p.xy - led_pos);
+            let led_glow = (1.0 - smoothstep(led_r * 0.35, led_r * 1.45, led_d))
+                * (0.65 + 0.35 * sin(t_sec * 2.4));
+            lit += vec3<f32>(0.96, 0.30, 0.08) * led_glow * (0.55 + 0.45 * (1.0 - day));
+        }
+    }
+    if (aimed && !character && abs(p.z) < 0.085) {
+        // Pulsing 3D HDR frame around the radio bezel perimeter when looking at it.
+        let d_box = abs(p.xy) - panel_extent;
+        let sd_panel = length(max(d_box, vec2<f32>(0.0))) + min(max(d_box.x, d_box.y), 0.0);
+        let ring = (1.0 - smoothstep(0.005, 0.013, abs(sd_panel + 0.002)))
+            * (1.0 - smoothstep(0.055, 0.085, abs(p.z)));
+        if (ring > 0.005) {
+            let pulse = 0.78 + 0.22 * sin(t_sec * 5.2);
+            let frame_col = select(vec3<f32>(1.0, 0.54, 0.14), vec3<f32>(0.22, 1.0, 0.44), is_green);
+            lit = max(lit, frame_col * (1.40 * pulse * ring));
+        }
     }
     if (powered) {
-        let accent = select(vec3<f32>(1.0,0.42,0.11),vec3<f32>(0.16,1.0,0.38), u.cab_eye.w > 2.5);
-        let falloff = 1.0 - smoothstep(0.07,0.44,length(p * vec3<f32>(0.80,1.4,1.0)));
-        lit += accent * (albedo + vec3<f32>(0.045)) * falloff * falloff * (0.15 - 0.11 * day);
+        let scan_glow = select(1.0, 0.90 + 0.18 * sin(t_sec * 6.5), scanning);
+        let falloff = 1.0 - smoothstep(0.07, 0.44, length(p * vec3<f32>(0.80, 1.4, 1.0)));
+        lit += accent * (albedo + vec3<f32>(0.045)) * falloff * falloff * (0.19 - 0.11 * day) * scan_glow;
     }
     return mix(hdr, lit, edge);
 }

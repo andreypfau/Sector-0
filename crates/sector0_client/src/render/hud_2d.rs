@@ -4,7 +4,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery
 use bevy::render::view::ViewTarget;
 use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 #[path = "foot_panel.rs"]
 mod foot_panel;
 #[path = "hotbar.rs"]
@@ -29,20 +29,27 @@ use sector0_protocol::messages::{
 
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::control::active_weapon_state;
-use crate::infantry::state::{InfantryControlState, medical_state_should_show_hud};
+use crate::infantry::state::{
+    InfantryControlState, ToastIcon, ToastKind, compute_med_inspect_layout,
+    medical_state_should_show_hud,
+};
 use crate::menu::{MenuAction, MenuFocusField, Sector0MenuState};
 #[path = "title.rs"]
 mod title;
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};
-use crate::render::config::OpticsMode;
+use crate::render::config::{OpticsMode, Sector0RenderConfig, Sector0ShaderPreset};
 use crate::render::post_chain::run_post_chain;
+use crate::render::world_callout::{
+    WorldCallout, WorldCalloutAnimator, draw_world_callout, draw_world_callouts,
+    project_world_callout,
+};
 use crate::render::xray_pip::{XRayPipTargets, has_any_body_injury};
 use crate::tactical::artillery::{ArtilleryMapState, ArtilleryTheme};
 use crate::tactical::gear_ui::{
     GearPanelKind, GearUiState, active_backpack, active_local_gear, active_mag_pack,
 };
 use crate::tactical::hud_draw::{ExtractedTacticalHud, draw_tactical_hud_2d};
-use crate::tactical::radio_ew::RadioEwState;
+use crate::tactical::radio_ew::{AimedEwJammerInfo, CabRadioAimInfo, RadioEwState};
 use crate::tactical::uav::{
     UavCameraKind, UavControlState, active_uav_record, active_uav_telemetry,
 };
@@ -259,8 +266,18 @@ struct ExtractedHudState {
     ess_on: bool,
     hunter_killer_active: bool,
     optic_smoke_veil_s: f32,
+    #[allow(dead_code)]
     boarding_prompt: Option<String>,
+    nearest_vehicle_callout: Option<WorldCallout>,
+    cab_aim: Option<CabRadioAimInfo>,
+    aimed_ew_jammer: Option<AimedEwJammerInfo>,
+    hdr_preset_off: bool,
+    frame_dt: f32,
+    elapsed_s: f32,
     infantry_toasts: Vec<crate::infantry::state::DiegeticToast>,
+    infantry_held_med_id: Option<String>,
+    infantry_held_med_name: Option<String>,
+    infantry_held_med_charges: Option<i32>,
     infantry_mounted_ads: bool,
     infantry_ads_progress: f32,
     infantry_optic_id: String,
@@ -314,7 +331,16 @@ impl Default for ExtractedHudState {
             hunter_killer_active: false,
             optic_smoke_veil_s: 0.0,
             boarding_prompt: None,
+            nearest_vehicle_callout: None,
+            cab_aim: None,
+            aimed_ew_jammer: None,
+            hdr_preset_off: false,
+            frame_dt: 1.0 / 60.0,
+            elapsed_s: 0.0,
             infantry_toasts: Vec::new(),
+            infantry_held_med_id: None,
+            infantry_held_med_name: None,
+            infantry_held_med_charges: None,
             infantry_mounted_ads: false,
             infantry_ads_progress: 0.0,
             infantry_optic_id: String::new(),
@@ -502,6 +528,13 @@ fn extract_hud_state(
         return;
     };
     let catalog = main.get_resource::<VehicleSpecCatalog>();
+    if let Some(time) = main.get_resource::<Time>() {
+        state.frame_dt = time.delta_secs().clamp(0.0, 0.1);
+        state.elapsed_s = time.elapsed_secs();
+    }
+    state.hdr_preset_off = main
+        .get_resource::<Sector0RenderConfig>()
+        .is_some_and(|cfg| cfg.preset == Sector0ShaderPreset::Off);
     state.latest_xray_hit = world_state.latest_xray_hit.clone();
     state.infantry_med_motion = None;
 
@@ -692,17 +725,28 @@ fn extract_hud_state(
                     }
                 }
         }
+        if let Some(slot) = state
+            .hotbar_slots
+            .get(usize::from(state.selected_hotbar_slot))
+            .and_then(Option::as_ref)
+        {
+            let key = slot.item_id.strip_prefix("sector0:").unwrap_or(&slot.item_id);
+            if let Some(name) = localize_med_item_ru(key) {
+                state.infantry_held_med_id = Some(key.to_owned());
+                state.infantry_held_med_name = Some(name.to_owned());
+                state.infantry_held_med_charges = slot
+                    .med_charges
+                    .or_else(|| (slot.count > 0).then_some(i32::from(slot.count)));
+            }
+        }
         if let (Some(cat), Some(ptf)) = (catalog, ptf_opt) {
             let ppos = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
             let look = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
             if let Some(vid) = find_boardable_vehicle(ppos, look, world_state, cat)
                 && let Some(rec) = world_state.vehicles.get(&vid)
             {
-                let name = cat
-                    .get(&rec.spec_id)
-                    .map(|s| s.display_name.to_ascii_uppercase())
-                    .unwrap_or_else(|| rec.spec_id.to_ascii_uppercase());
-                state.boarding_prompt = Some(format!("[E] ENTER {name}"));
+                state.nearest_vehicle_callout =
+                    Some(build_nearest_vehicle_callout(vid, rec, ppos, world_state, cat));
             }
         }
         if let Some(inf) = main.get_resource::<InfantryControlState>() {
@@ -828,6 +872,8 @@ fn extract_hud_state(
                 let dz = p[2] - l.pos[2];
                 dx * dx + dy * dy + dz * dz > 24.5
             });
+        state.tactical.aimed_launcher = uav.aimed_launcher.clone();
+        state.tactical.aimed_landed_uav = uav.aimed_landed_uav.clone();
         if let Some(ref live) = state.tactical.uav_live
             && let Some(fib) = world_state.fiber_filaments.get(&live.uav_id)
         {
@@ -849,6 +895,7 @@ fn extract_hud_state(
             .as_ref()
             .is_some_and(|v| ArtilleryTheme::for_spec(&v.spec_id) == ArtilleryTheme::RuAsuno);
         state.tactical.arty_trajectory_view = arty.trajectory_view;
+        state.tactical.arty_cam_yaw_deg = arty.cam_yaw_deg;
         state.tactical.arty_center_x = arty.center_x;
         state.tactical.arty_center_z = arty.center_z;
         state.tactical.arty_target_world = arty.target_world;
@@ -873,25 +920,19 @@ fn extract_hud_state(
             .snapshot
             .clone()
             .or_else(|| world_state.tactical_map.clone());
-        if arty.open {
-            if let Some(ref sample) = arty.qa.sample_tile {
-                state.tactical.arty_sat_tiles.push(sample.clone());
-            } else {
-                let cx = (arty.center_x / 64.0).floor() as i32;
-                let cz = (arty.center_z / 64.0).floor() as i32;
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        if let Some(tile) = world_state.map_tiles.get(&(cx + dx, cz + dz)) {
-                            state.tactical.arty_sat_tiles.push(tile.clone());
-                        }
-                    }
-                }
-            }
-        }
     }
     if let Some(radio) = main.get_resource::<RadioEwState>() {
         state.tactical.radio_panel_open = radio.radio_panel_open;
         state.tactical.ew_panel_open = radio.ew_panel_open;
+        if radio.ew_panel_open {
+            state.tactical.ew_cursor_px = radio.ew_cursor_px.or_else(|| {
+                main.try_query_filtered::<&Window, With<bevy::window::PrimaryWindow>>()
+                    .and_then(|mut q| q.single(&main).ok())
+                    .and_then(Window::physical_cursor_position)
+            });
+        }
+        state.cab_aim = radio.cab_aim();
+        state.aimed_ew_jammer = radio.aimed_ew_jammer();
         state.tactical.radio_display = radio.display(
             main.get_resource::<Time>()
                 .map_or(0., |time| time.elapsed_secs()),
@@ -914,6 +955,13 @@ fn extract_hud_state(
     if let Some(gear_ui) = main.get_resource::<GearUiState>() {
         state.tactical.gear_panel = gear_ui.active_panel;
         state.tactical.bench = gear_ui.bench;
+        state.tactical.gear_cursor_px = gear_ui.cursor_px;
+        state.tactical.gear_panel_open_t = gear_ui.panel_open_t;
+        state.tactical.gear_transfer_flash_01 = gear_ui.transfer_flash_01;
+        state.tactical.gear_transfer_flash_slot = gear_ui.transfer_flash_slot;
+        state.tactical.weapon_customize_hovered_slot = gear_ui.customize_hovered_slot;
+        state.tactical.weapon_customize_hovered_opt = gear_ui.customize_hovered_opt;
+        state.tactical.weapon_customize_hover_stats = gear_ui.customize_hover_stats.clone();
         state.tactical.inspect_hint = main
             .get_resource::<UavControlState>()
             .filter(|u| !gear_ui.is_open() && !u.is_live_feed() && !u.tablet_open)
@@ -1853,7 +1901,1264 @@ fn format_vehicle_short_name(spec_id: &str) -> String {
         "leopard_2a7v" => "LEOPARD 2A7V".to_owned(),
         "bradley_m2a4" => "M2A4 BRADLEY".to_owned(),
         "bmp3m" => "БМП-3М".to_owned(),
+        "bm21_grad" => "БМ-21 ГРАД".to_owned(),
+        "m142_himars" => "M142 HIMARS".to_owned(),
+        "m109a7_paladin" => "M109A7 PALADIN".to_owned(),
+        "msta_s_2s19" => "2С19 МСТА-С".to_owned(),
         _ => spec_id.replace('_', " ").to_ascii_uppercase(),
+    }
+}
+
+fn format_uav_short_name(spec_id: &str) -> String {
+    let lo = spec_id.to_ascii_lowercase();
+    if lo.contains("mavic") {
+        "MAVIC 3T".to_owned()
+    } else if lo.contains("fpv") {
+        "FPV-ДРОН".to_owned()
+    } else if lo.contains("puma") {
+        "RQ-20 PUMA".to_owned()
+    } else if lo.contains("lancet") {
+        "ЛАНЦЕТ-3".to_owned()
+    } else if lo.contains("shahed") {
+        "ШАХЕД-136".to_owned()
+    } else {
+        spec_id.replace('_', " ").to_ascii_uppercase()
+    }
+}
+
+fn localize_med_item_ru(id: &str) -> Option<&'static str> {
+    match id {
+        "field_plaster" => Some("ПОЛЕВОЙ ПЛАСТЫРЬ"),
+        "aseptic_bandage" | "bandage_field" => Some("АСЕПТИЧЕСКИЙ БИНТ"),
+        "tourniquet_cat" => Some("ЖГУТ CAT"),
+        "hemostatic_gauze" => Some("ГЕМОСТАТИК"),
+        "alu_splint" | "splint_sam" => Some("ШИНА SAM"),
+        "ifak_medkit" | "ifak_kit" => Some("АПТЕЧКА IFAK"),
+        "cms_kit" => Some("ХИРУРГ. НАБОР CMS"),
+        "analgin_blister" | "painkiller_tabs" => Some("АНАЛЬГИН"),
+        "charcoal_blister" => Some("АКТИВИР. УГОЛЬ"),
+        "adrenaline_syringe" => Some("ШПРИЦ АДРЕНАЛИНА"),
+        "morphine_syringe" => Some("ШПРИЦ МОРФИНА"),
+        "water_bottle" | "canteen_water" => Some("ВОДА"),
+        "energy_drink" => Some("ЭНЕРГЕТИК"),
+        "tushonka_can" => Some("ТУШЁНКА"),
+        "ration_bar" | "mre_ration" => Some("СУХПАЁК"),
+        _ => None,
+    }
+}
+
+fn fit_text_scale(text: &str, preferred: f32, max_w: f32, max_h: f32) -> f32 {
+    let chars = text.chars().count().max(1) as f32;
+    let by_w = (max_w - 2.0).max(1.0) / (chars * 6.0);
+    let by_h = (max_h - 2.0).max(1.0) / 7.0;
+    preferred.min(by_w).min(by_h).max(0.32)
+}
+
+fn text_shadow_right_clamped(
+    b: &mut HudBatch,
+    rx: f32,
+    y: f32,
+    scale: f32,
+    text: &str,
+    color: [f32; 4],
+    min_x: f32,
+) {
+    let off = (scale * 0.6).round().max(1.0);
+    let tw = text.chars().count() as f32 * 6.0 * scale;
+    let x = (rx - tw - off).max(min_x);
+    b.text_shadow(x, y, scale, text, color);
+}
+
+fn build_nearest_vehicle_callout(
+    vid: u32,
+    rec: &ClientVehicleRecord,
+    player_pos: DVec3,
+    world_state: &Sector0ClientWorldState,
+    catalog: &VehicleSpecCatalog,
+) -> WorldCallout {
+    let spec = catalog.get(&rec.spec_id);
+    let geo = catalog.geo(&rec.spec_id);
+    let vehicle_name = match rec.spec_id.as_str() {
+        "m1a2_sepv3_abrams"
+        | "t90m_proryv"
+        | "leopard_2a7v"
+        | "bradley_m2a4"
+        | "bmp3m"
+        | "bm21_grad"
+        | "m142_himars"
+        | "m109a7_paladin"
+        | "msta_s_2s19" => format_vehicle_short_name(&rec.spec_id),
+        _ => spec
+            .map(|s| s.display_name.to_ascii_uppercase())
+            .unwrap_or_else(|| format_vehicle_short_name(&rec.spec_id)),
+    };
+    let upm = spec
+        .map(|s| s.units_per_meter)
+        .filter(|u| u.is_finite() && *u > 0.0)
+        .unwrap_or(16.0);
+    let hull_pos = DVec3::from_array(rec.smooth_pos());
+    let hull_quat = rec.smooth_hull_quat();
+
+    // Check MLRS/wheeled cab doors first (tracks live rotated door leaf pivot).
+    if let Some(g) = geo {
+        let door_candidates = [
+            (
+                true,
+                g.find_bone("door_left")
+                    .or_else(|| g.find_bone("cab_door_left"))
+                    .or_else(|| g.find_bone("door_l")),
+            ),
+            (
+                false,
+                g.find_bone("door_right")
+                    .or_else(|| g.find_bone("cab_door_right"))
+                    .or_else(|| g.find_bone("door_r")),
+            ),
+        ];
+        let mut best_door: Option<(bool, DVec3, f64)> = None;
+        for (is_left, bone_opt) in door_candidates {
+            let Some(bone) = bone_opt else {
+                continue;
+            };
+            let pivot_m = Vec3::new(-bone.pivot[0], bone.pivot[1], bone.pivot[2]) / upm;
+            let rest_mid_m = bone.cubes.first().map_or(
+                pivot_m + Vec3::new(0.0, 0.0, 0.45),
+                |c| {
+                    let cx = c.origin[0] + c.size[0] * 0.5;
+                    let cy = c.origin[1] + c.size[1] * 0.5;
+                    let cz = c.origin[2] + c.size[2] * 0.5;
+                    Vec3::new(-cx, cy, cz) / upm
+                },
+            );
+            let open_rad = if rec.cab_doors_open {
+                if is_left {
+                    -65.0_f32.to_radians()
+                } else {
+                    65.0_f32.to_radians()
+                }
+            } else {
+                0.0
+            };
+            let live_local = pivot_m + Quat::from_rotation_y(open_rad) * (rest_mid_m - pivot_m);
+            let world_pt = hull_pos + (hull_quat * live_local).as_dvec3();
+            let dist_sq = world_pt.distance_squared(player_pos);
+            if best_door.is_none_or(|(_, _, d)| dist_sq < d) {
+                best_door = Some((is_left, world_pt, dist_sq));
+            }
+        }
+        if let Some((is_left, door_world, _)) = best_door {
+            let id = (u64::from(vid) << 8) | if is_left { 0x11 } else { 0x12 };
+            return if rec.cab_doors_open {
+                WorldCallout {
+                    id,
+                    world_pos: door_world.to_array(),
+                    key: "ПКМ/E".to_owned(),
+                    action: "СЕСТЬ (ВОДИТЕЛЬ)".to_owned(),
+                    subtitle: Some(vehicle_name),
+                    secondary: Some("[F] ЗАКРЫТЬ".to_owned()),
+                    accent: [0.56, 0.92, 0.44, 1.0],
+                }
+            } else {
+                WorldCallout {
+                    id,
+                    world_pos: door_world.to_array(),
+                    key: "F".to_owned(),
+                    action: "ОТКРЫТЬ ДВЕРЬ".to_owned(),
+                    subtitle: Some(vehicle_name),
+                    secondary: None,
+                    accent: [0.96, 0.76, 0.28, 1.0],
+                }
+            };
+        }
+    }
+
+    // Tanks / SPGs / open-hatch vehicles: anchor to nearest free seat/hatch pivot.
+    let mut best_seat: Option<(usize, DVec3, f64)> = None;
+    if let Some(s) = spec {
+        let turret_piv = catalog.turret_pivot_local_m(&rec.spec_id);
+        let turret_rot = Quat::from_rotation_y(rec.smooth_turret_yaw_rad());
+        let has_free = s
+            .seats
+            .iter()
+            .any(|seat| world_state.seat_occupant(vid, &seat.id).is_none());
+        for (idx, seat) in s.seats.iter().enumerate() {
+            if has_free && world_state.seat_occupant(vid, &seat.id).is_some() {
+                continue;
+            }
+            let mut local_m = Vec3::new(-seat.eye_pos[0], seat.eye_pos[1], seat.eye_pos[2]) / upm;
+            if !matches!(
+                seat.parent_bone.as_str(),
+                "hull_body" | "chassis" | "cab" | "root" | ""
+            ) {
+                local_m = turret_piv + turret_rot * (local_m - turret_piv);
+            }
+            let world_pt = hull_pos + (hull_quat * local_m).as_dvec3();
+            let dist_sq = world_pt.distance_squared(player_pos);
+            if best_seat.is_none_or(|(_, _, d)| dist_sq < d) {
+                best_seat = Some((idx, world_pt, dist_sq));
+            }
+        }
+    }
+    let (seat_idx, hatch_world) = best_seat.map_or_else(
+        || (0usize, hull_pos + (hull_quat * Vec3::new(0.0, 1.8, 0.0)).as_dvec3()),
+        |(idx, pt, _)| (idx, pt),
+    );
+    WorldCallout {
+        id: (u64::from(vid) << 8) | 0x20 | (seat_idx as u64 & 0x0F),
+        world_pos: hatch_world.to_array(),
+        key: "E".to_owned(),
+        action: "СЕСТЬ".to_owned(),
+        subtitle: Some(format!("{vehicle_name} · ЛЮК")),
+        secondary: None,
+        accent: [0.96, 0.76, 0.28, 1.0],
+    }
+}
+
+fn has_blocking_callout_modal(st: &ExtractedHudState) -> bool {
+    st.infantry_med_inspect_open
+        || st.tactical.arty_open
+        || st.tactical.uav_tablet_open
+        || st.tactical.radio_panel_open
+        || st.tactical.ew_panel_open
+        || st.tactical.gear_panel != GearPanelKind::None
+        || st.tactical.bench.is_some()
+}
+
+fn resolve_infantry_world_callout(st: &ExtractedHudState) -> Option<WorldCallout> {
+    if has_blocking_callout_modal(st) || st.infantry_ads_progress > 0.35 {
+        return None;
+    }
+    if let Some(ref l) = st.tactical.aimed_launcher {
+        let name = if l.spec_id.to_ascii_lowercase().contains("lancet") {
+            "ПУ ЛАНЦЕТ-3"
+        } else {
+            "ПУ ШАХЕД-136"
+        };
+        let can_pack = l.state == 0 || l.state == 3;
+        if l.holding_matching_drone && l.state == 3 {
+            return Some(WorldCallout {
+                id: 0x4000_0000 | u64::from(l.id),
+                world_pos: [l.pos[0], l.pos[1] + 0.85, l.pos[2]],
+                key: "ПКМ".to_owned(),
+                action: "ЗАРЯДИТЬ БПЛА".to_owned(),
+                subtitle: Some(name.to_owned()),
+                secondary: Some("[E] КАРТА ПУСКА · [SHFT+E] СВЕРН.".to_owned()),
+                accent: [0.46, 0.94, 0.52, 1.0],
+            });
+        }
+        let secondary = if l.state == 3 && !l.needs_drone_item {
+            Some("[R] ЗАРЯД · [SHFT+E] СВЕРН.".to_owned())
+        } else if l.state == 3 && l.needs_drone_item {
+            Some("НУЖЕН БПЛА · [SHFT+E] СВЕРН.".to_owned())
+        } else if can_pack {
+            Some("[SHFT+E] СВЕРН.".to_owned())
+        } else {
+            None
+        };
+        return Some(WorldCallout {
+            id: 0x4000_0000 | u64::from(l.id),
+            world_pos: [l.pos[0], l.pos[1] + 0.85, l.pos[2]],
+            key: "E".to_owned(),
+            action: "КАРТА ПУСКА".to_owned(),
+            subtitle: Some(name.to_owned()),
+            secondary,
+            accent: [0.96, 0.76, 0.28, 1.0],
+        });
+    }
+    if let Some(ref r) = st.tactical.aimed_landed_uav {
+        return Some(WorldCallout {
+            id: 0x5000_0000 | u64::from(r.uav_id),
+            world_pos: [r.pos[0], r.pos[1] + 0.25, r.pos[2]],
+            key: "E".to_owned(),
+            action: "ЗАБРАТЬ БПЛА".to_owned(),
+            subtitle: Some(format_uav_short_name(&r.spec_id)),
+            secondary: None,
+            accent: [0.42, 0.90, 0.80, 1.0],
+        });
+    }
+    if let Some(ref j) = st.aimed_ew_jammer {
+        return Some(WorldCallout {
+            id: 0x6000_0000 | u64::from(j.jammer_id),
+            world_pos: [j.pos[0], j.pos[1] + 0.40, j.pos[2]],
+            key: "SHFT+F".to_owned(),
+            action: "ЗАБРАТЬ РЭБ".to_owned(),
+            subtitle: Some(if j.active {
+                "КУПОЛ РЭБ · АКТИВЕН".to_owned()
+            } else {
+                "КУПОЛ РЭБ · ВЫКЛ.".to_owned()
+            }),
+            secondary: Some("[F7] НАСТРОЙКА РЭБ".to_owned()),
+            accent: if j.active {
+                [0.96, 0.58, 0.24, 1.0]
+            } else {
+                [0.62, 0.84, 0.94, 1.0]
+            },
+        });
+    }
+    st.nearest_vehicle_callout.clone()
+}
+
+fn resolve_cab_radio_world_pos(st: &ExtractedHudState) -> Option<[f64; 3]> {
+    let rec = st.seated_vehicle.as_ref()?;
+    let spec = st.seated_spec.as_ref()?;
+    let panel = spec.cab_radio.as_ref()?;
+    let u = spec.units_per_meter;
+    if !u.is_finite() || u <= 0.0 {
+        return None;
+    }
+    let center_local = Vec3::from_array(panel.center_u) * Vec3::new(-1.0, 1.0, 1.0) / u;
+    let world = DVec3::from_array(rec.smooth_pos()) + (rec.smooth_hull_quat() * center_local).as_dvec3();
+    Some(world.to_array())
+}
+
+fn resolve_cab_screen_anchor(cab: CabRadioAimInfo, w: f32, h: f32) -> [f32; 2] {
+    let [ax, ay] = cab.anchor_px;
+    if !ax.is_finite() || !ay.is_finite() {
+        return [w * 0.5, h * 0.5];
+    }
+    let px = if (0.0..=1.0).contains(&ax) && (0.0..=1.0).contains(&ay) && w > 2.0 && h > 2.0 {
+        ax * w
+    } else {
+        ax
+    };
+    let py = if (0.0..=1.0).contains(&ax) && (0.0..=1.0).contains(&ay) && w > 2.0 && h > 2.0 {
+        ay * h
+    } else {
+        ay
+    };
+    [
+        px.clamp(8.0, (w - 8.0).max(8.0)),
+        py.clamp(8.0, (h - 8.0).max(8.0)),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cab_radio_off_brackets(
+    b: &mut HudBatch,
+    cab: CabRadioAimInfo,
+    radio_world_pos: Option<[f64; 3]>,
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
+    elapsed_s: f32,
+    w: f32,
+    h: f32,
+) {
+    let [ax, ay] = radio_world_pos
+        .and_then(|wp| project_world_callout(wp, clip_from_rel, cam_sec, w, h))
+        .unwrap_or_else(|| resolve_cab_screen_anchor(cab, w, h));
+    let s = (h / 720.0).clamp(0.8, 2.0);
+    let raw_sz = if cab.size_px.is_finite() && cab.size_px > 0.0 {
+        if cab.size_px <= 1.0 {
+            cab.size_px * h
+        } else {
+            cab.size_px
+        }
+    } else {
+        84.0 * s
+    };
+    let box_w = raw_sz.clamp(40.0 * s, (w * 0.42).max(40.0));
+    let box_h = (box_w * (228.0 / 384.0)).clamp(24.0 * s, (h * 0.36).max(24.0));
+    let pulse = 0.72 + 0.28 * (elapsed_s * 5.2).sin();
+    let pad = (1.0 - pulse) * 3.0 * s;
+    let x0 = (ax - box_w * 0.5 - pad).clamp(4.0, (w - 16.0).max(4.0));
+    let y0 = (ay - box_h * 0.5 - pad).clamp(4.0, (h - 16.0).max(4.0));
+    let x1 = (ax + box_w * 0.5 + pad).clamp(x0 + 8.0, (w - 4.0).max(x0 + 8.0));
+    let y1 = (ay + box_h * 0.5 + pad).clamp(y0 + 8.0, (h - 4.0).max(y0 + 8.0));
+    let col = if cab.is_green {
+        [0.24, 1.0, 0.46, 0.94 * pulse]
+    } else {
+        [1.0, 0.62, 0.16, 0.94 * pulse]
+    };
+    b.sdf_border(
+        x0,
+        y0,
+        x1 - x0,
+        y1 - y0,
+        3.0 * s,
+        1.15 * s,
+        [col[0], col[1], col[2], 0.34 * pulse],
+    );
+    let arm = ((x1 - x0).min(y1 - y0) * 0.26).clamp(6.0, 20.0 * s);
+    let thick = (2.0 * s).clamp(1.4, 3.0);
+    for (cx_p, cy_p, dx, dy) in [
+        (x0, y0, 1.0_f32, 1.0_f32),
+        (x1, y0, -1.0, 1.0),
+        (x0, y1, 1.0, -1.0),
+        (x1, y1, -1.0, -1.0),
+    ] {
+        b.shadow_line(cx_p, cy_p, cx_p + dx * arm, cy_p, thick, col);
+        b.shadow_line(cx_p, cy_p, cx_p, cy_p + dy * arm, thick, col);
+    }
+}
+
+fn draw_toast_icon(
+    b: &mut HudBatch,
+    icon: ToastIcon,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    col: [f32; 4],
+) {
+    let r = half.max(3.0);
+    match icon {
+        ToastIcon::None => {}
+        ToastIcon::Ammo => {
+            let bw = r * 0.62;
+            let bh = r * 1.1;
+            b.rect(cx - bw * 0.5, cy - bh * 0.15, bw, bh * 0.78, col);
+            b.push_tri(
+                [cx - bw * 0.5, cy - bh * 0.15],
+                [cx, cy - bh * 0.85],
+                [cx + bw * 0.5, cy - bh * 0.15],
+                col,
+            );
+        }
+        ToastIcon::FireMode => {
+            for (idx, dy) in [-r * 0.52, 0.0, r * 0.52].into_iter().enumerate() {
+                let len = r * (1.25 - idx as f32 * 0.16);
+                b.rect(cx - len * 0.5, cy + dy - r * 0.14, len, r * 0.28, col);
+            }
+        }
+        ToastIcon::Nvg => {
+            let lens_r = r * 0.44;
+            let off = r * 0.46;
+            b.sdf_border(
+                cx - off - lens_r,
+                cy - lens_r,
+                lens_r * 2.0,
+                lens_r * 2.0,
+                lens_r,
+                (r * 0.22).max(1.2),
+                col,
+            );
+            b.sdf_border(
+                cx + off - lens_r,
+                cy - lens_r,
+                lens_r * 2.0,
+                lens_r * 2.0,
+                lens_r,
+                (r * 0.22).max(1.2),
+                col,
+            );
+            b.rect(cx - off * 0.45, cy - r * 0.14, off * 0.9, r * 0.24, col);
+        }
+        ToastIcon::Bipod => {
+            let th = (r * 0.24).max(1.2);
+            b.rect(cx - r * 0.55, cy - r * 0.55, r * 1.1, th, col);
+            b.line(cx - r * 0.15, cy - r * 0.45, cx - r * 0.72, cy + r * 0.65, th, col);
+            b.line(cx + r * 0.15, cy - r * 0.45, cx + r * 0.72, cy + r * 0.65, th, col);
+        }
+        ToastIcon::Medical => {
+            let arm = r * 1.35;
+            let bar = (r * 0.44).max(2.0);
+            b.rect(cx - arm * 0.5, cy - bar * 0.5, arm, bar, col);
+            b.rect(cx - bar * 0.5, cy - arm * 0.5, bar, arm, col);
+        }
+        ToastIcon::Radio => {
+            let th = (r * 0.22).max(1.2);
+            b.line(cx, cy + r * 0.68, cx, cy - r * 0.55, th, col);
+            b.arc(cx, cy - r * 0.35, r * 0.45, -45.0, 45.0, 6, th, col);
+            b.arc(cx, cy - r * 0.35, r * 0.45, 135.0, 225.0, 6, th, col);
+            b.arc(cx, cy - r * 0.35, r * 0.78, -45.0, 45.0, 6, th, col);
+            b.arc(cx, cy - r * 0.35, r * 0.78, 135.0, 225.0, 6, th, col);
+        }
+        ToastIcon::Warning => {
+            let th = (r * 0.24).max(1.2);
+            b.line(cx, cy - r * 0.72, cx - r * 0.76, cy + r * 0.64, th, col);
+            b.line(cx, cy - r * 0.72, cx + r * 0.76, cy + r * 0.64, th, col);
+            b.line(cx - r * 0.76, cy + r * 0.64, cx + r * 0.76, cy + r * 0.64, th, col);
+            b.rect(cx - th * 0.5, cy - r * 0.28, th, r * 0.48, col);
+            b.rect(cx - th * 0.5, cy + r * 0.30, th, th, col);
+        }
+    }
+}
+
+fn draw_med_inspect_modal(
+    b: &mut HudBatch,
+    st: &ExtractedHudState,
+    w: f32,
+    h: f32,
+    med_pip_active: bool,
+) {
+    let anim = PanelAnim {
+        open_t: st.infantry_med_open_t.clamp(0.0, 1.0),
+        ..PanelAnim::default()
+    };
+    let ease = anim.ease_out();
+    if ease <= 0.005 {
+        return;
+    }
+    let alpha = ease;
+    let layout = compute_med_inspect_layout(w, h);
+    let s = layout.scale;
+    let [px, py_base, pw, ph] = layout.panel;
+    let dy = ((1.0 - ease) * 10.0 * s).min((h - (py_base + ph)).max(0.0));
+    let py = py_base + dy;
+    let pad = (12.0 * s).min(pw * 0.08).min(ph * 0.08);
+    let header_h = (34.0 * s).min(ph * 0.18);
+
+    // 1. Frosted-glass outer triage panel.
+    b.ui_panel(
+        px,
+        py,
+        pw,
+        ph,
+        -(7.0 * s),
+        [0.064, 0.080, 0.058, 0.84 * alpha],
+        [0.48, 0.64, 0.44, 0.90 * alpha],
+        true,
+        w,
+        h,
+    );
+
+    // Header bar.
+    let title = if st.infantry_med_inspect.is_some() || st.infantry_med_inspect_waiting {
+        "ОСМОТР БОЙЦА"
+    } else {
+        "СОСТОЯНИЕ ПЕРСОНАЖА"
+    };
+    let title_max_w = ((pw - pad * 2.0) * 0.58).max(8.0);
+    let title_sc = fit_text_scale(title, 1.48 * s, title_max_w, header_h - 4.0 * s);
+    b.text_shadow(
+        px + pad,
+        py + (header_h - 7.0 * title_sc) * 0.5,
+        title_sc,
+        title,
+        [0.72, 0.96, 0.74, alpha],
+    );
+    let mode_lbl = if st.infantry_med_zone_explicit {
+        "[0] АВТО · [ESC]"
+    } else {
+        "АВТОВЫБОР · [ESC]"
+    };
+    let mode_max_w = ((pw - pad * 2.0) * 0.40).max(8.0);
+    let mode_sc = fit_text_scale(mode_lbl, 1.05 * s, mode_max_w, header_h - 4.0 * s);
+    text_shadow_right_clamped(
+        b,
+        px + pw - pad,
+        py + (header_h - 7.0 * mode_sc) * 0.5,
+        mode_sc,
+        mode_lbl,
+        [CREAM_MUTED[0], CREAM_MUTED[1], CREAM_MUTED[2], 0.90 * alpha],
+        px + pad + title_max_w,
+    );
+    b.rect(
+        px + pad,
+        py + header_h,
+        (pw - pad * 2.0).max(1.0),
+        1.0,
+        [0.46, 0.60, 0.42, 0.42 * alpha],
+    );
+
+    // 2. 7 clickable body-zone cards with HP bar, visible max_hp_cap notch, and med_icons.png sprites.
+    let full_names = [
+        "ГОЛОВА",
+        "ГРУДЬ",
+        "ЖИВОТ",
+        "ЛЕВАЯ РУКА",
+        "ПРАВАЯ РУКА",
+        "ЛЕВАЯ НОГА",
+        "ПРАВАЯ НОГА",
+    ];
+    let short_names = [
+        "ГОЛОВА",
+        "ГРУДЬ",
+        "ЖИВОТ",
+        "ЛЕВ. РУКА",
+        "ПРАВ. РУКА",
+        "ЛЕВ. НОГА",
+        "ПРАВ. НОГА",
+    ];
+    let amber = [0.98, 0.76, 0.28, alpha];
+    let hover_cyan = [0.72, 0.94, 0.96, 0.86 * alpha];
+    for i in 0..7 {
+        let [rx, ry_base, rw, rh] = layout.zone_rows[i];
+        let ry = ry_base + dy;
+        let is_selected = st.infantry_med_motion.map_or(
+            !st.infantry_med_inspect_waiting && st.infantry_med_selected_zone == i,
+            |m| m.0 == i,
+        );
+        let is_hovered = st.infantry_med_hovered_zone == Some(i);
+
+        let (card_top, card_bot, card_bd, card_bw) = if is_selected {
+            (
+                [0.24, 0.20, 0.09, 0.90 * alpha],
+                [0.16, 0.13, 0.06, 0.92 * alpha],
+                amber,
+                (1.5 * s).clamp(1.0, 2.0),
+            )
+        } else if is_hovered {
+            (
+                [0.13, 0.17, 0.16, 0.86 * alpha],
+                [0.09, 0.12, 0.12, 0.88 * alpha],
+                hover_cyan,
+                (1.25 * s).clamp(1.0, 1.8),
+            )
+        } else {
+            (
+                [0.082, 0.100, 0.074, 0.78 * alpha],
+                [0.058, 0.072, 0.054, 0.82 * alpha],
+                [0.36, 0.44, 0.32, 0.56 * alpha],
+                1.0,
+            )
+        };
+        let row_r = (3.5 * s).min(rh * 0.25);
+        b.sdf_rect_grad(rx, ry, rw, rh, row_r, card_top, card_bot);
+        b.sdf_border(rx, ry, rw, rh, row_r, card_bw, card_bd);
+        if is_selected {
+            b.rect(
+                rx + 1.0,
+                ry + 2.0,
+                (2.5 * s).clamp(1.5, 3.5),
+                (rh - 4.0).max(2.0),
+                amber,
+            );
+        }
+
+        // [1..7] key pill.
+        let kp_x = rx + (5.0 * s).min(rw * 0.04);
+        let kp_w = (16.0 * s).clamp(10.0, rw * 0.13);
+        let kp_h = (rh - 5.0 * s).clamp(8.0, 16.0 * s);
+        let kp_y = ry + (rh - kp_h) * 0.5;
+        let kp_bg = if is_selected {
+            [0.95, 0.72, 0.24, alpha]
+        } else if is_hovered {
+            [0.24, 0.34, 0.34, 0.92 * alpha]
+        } else {
+            [0.12, 0.15, 0.11, 0.88 * alpha]
+        };
+        let kp_fg = if is_selected {
+            [0.07, 0.08, 0.05, alpha]
+        } else {
+            [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha]
+        };
+        let kp_r = (2.5 * s).min(kp_h * 0.3);
+        b.sdf_rect_grad(kp_x, kp_y, kp_w, kp_h, kp_r, kp_bg, kp_bg);
+        if !is_selected {
+            b.sdf_border(kp_x, kp_y, kp_w, kp_h, kp_r, 0.9, card_bd);
+        }
+        let digit = format!("{}", i + 1);
+        let d_sc = fit_text_scale(&digit, 1.10 * s, kp_w - 2.0, kp_h - 1.0);
+        b.text_centered(
+            kp_x + kp_w * 0.5,
+            kp_y + (kp_h - 7.0 * d_sc) * 0.5,
+            d_sc,
+            &digit,
+            kp_fg,
+        );
+
+        // Extract zone HP, surgical max_hp_cap, and wound/dressing med_icons.png sprite indices.
+        let mut sprites: [Option<usize>; 3] = [None; 3];
+        let mut sprite_n = 0usize;
+        let mut push_sprite = |idx: usize| {
+            if sprite_n < 3 && !sprites[..sprite_n].contains(&Some(idx)) {
+                sprites[sprite_n] = Some(idx);
+                sprite_n += 1;
+            }
+        };
+        let (hp_frac, cap_frac, hp_str, hp_col): (Option<f32>, f32, String, [f32; 4]) =
+            if st.infantry_med_inspect_waiting {
+                (None, 1.0, "—".to_owned(), [0.72, 0.79, 0.72, 0.92 * alpha])
+            } else if let Some(z) = st
+                .infantry_med_inspect
+                .as_ref()
+                .and_then(|snap| snap.zones.get(i))
+                .or_else(|| st.infantry_medical_detailed.as_ref()?.zones.get(i))
+            {
+                let base = z.base_max_hp.max(1.0);
+                let cap_f = (z.max_hp_cap / base).clamp(0.0, 1.0);
+                let hp_f = (z.hp / base).clamp(0.0, cap_f);
+                let mut has_heavy = false;
+                let mut has_light = false;
+                let mut has_frac = false;
+                let mut has_shrap = false;
+                let mut has_burn = false;
+                for wnd in &z.wounds {
+                    match wnd.kind {
+                        1 => has_heavy = true,
+                        0 => has_light = true,
+                        2 => has_frac = true,
+                        3 => has_shrap = true,
+                        4 => has_burn = true,
+                        _ => {}
+                    }
+                }
+                for (active, idx) in [
+                    (has_heavy, 1usize),
+                    (has_light, 0),
+                    (has_frac, 2),
+                    (has_shrap, 3),
+                    (has_burn, 4),
+                    (z.dressings_mask != 0, 9),
+                ] {
+                    if active {
+                        push_sprite(idx);
+                    }
+                }
+                let col = if z.hp <= 0.01 || has_heavy {
+                    [1.0, 0.34, 0.26, alpha]
+                } else if !z.wounds.is_empty() || hp_f < 0.65 {
+                    [1.0, 0.76, 0.30, alpha]
+                } else {
+                    [0.64, 0.94, 0.68, alpha]
+                };
+                (
+                    Some(hp_f),
+                    cap_f,
+                    format!("{:.0}/{:.0}", z.hp.max(0.0), z.max_hp_cap.max(0.0)),
+                    col,
+                )
+            } else if let Some(ref m) = st.infantry_medical {
+                let z = m.zones[i];
+                let base = z.max_hp.max(1.0);
+                let hp_f = (z.hp / base).clamp(0.0, 1.0);
+                if z.bleeding {
+                    push_sprite(1);
+                }
+                if z.fractured {
+                    push_sprite(2);
+                }
+                let col = if z.hp <= 0.01 {
+                    [1.0, 0.30, 0.24, alpha]
+                } else if z.bleeding || z.fractured || hp_f < 0.65 {
+                    [1.0, 0.74, 0.26, alpha]
+                } else {
+                    [0.64, 0.94, 0.68, alpha]
+                };
+                (
+                    Some(hp_f),
+                    1.0,
+                    format!("{:.0}/{:.0}", z.hp.max(0.0), z.max_hp.max(0.0)),
+                    col,
+                )
+            } else {
+                (Some(1.0), 1.0, "OK".to_owned(), [0.74, 0.90, 0.78, alpha])
+            };
+
+        let content_x = kp_x + kp_w + (5.0 * s).min(rw * 0.04);
+        let content_r = rx + rw - (5.0 * s).min(rw * 0.04);
+        let content_w = (content_r - content_x).max(8.0);
+        let bar_h = (4.5 * s).clamp(2.5, (rh * 0.22).max(2.5));
+        let top_h = (rh - bar_h - 4.0 * s).max(6.0);
+        let top_y = ry + 2.0 * s;
+
+        // Right-aligned HP/CAP readout.
+        let hp_max_w = (content_w * 0.36).max(10.0);
+        let hp_sc = fit_text_scale(&hp_str, 1.08 * s, hp_max_w, top_h);
+        let hp_tw = hp_str.chars().count() as f32 * 6.0 * hp_sc + (hp_sc * 0.6).round().max(1.0);
+        let hp_x = (content_r - hp_tw).max(content_x + content_w * 0.55);
+        b.text_shadow(
+            hp_x,
+            top_y + (top_h - 7.0 * hp_sc) * 0.5,
+            hp_sc,
+            &hp_str,
+            hp_col,
+        );
+
+        // Wound/dressing med_icons.png sprites immediately left of HP/CAP.
+        let icon_sz = (11.0 * s).clamp(6.0, (top_h - 1.0).max(6.0));
+        let icon_gap = (2.0 * s).max(1.0);
+        let mut cursor_x = hp_x - (4.0 * s).max(2.0);
+        for sprite_idx in sprites.into_iter().take(sprite_n).flatten() {
+            let ix = cursor_x - icon_sz;
+            if ix < content_x + content_w * 0.44 {
+                break;
+            }
+            let iy = top_y + (top_h - icon_sz) * 0.5;
+            let u0 = sprite_idx as f32 / 10.0;
+            let u1 = (sprite_idx + 1) as f32 / 10.0;
+            b.push_quad(
+                ix,
+                iy,
+                ix + icon_sz,
+                iy + icon_sz,
+                [u0, 0.0],
+                [u1, 1.0],
+                [1.0, 1.0, 1.0, alpha],
+                6.0,
+            );
+            cursor_x = ix - icon_gap;
+        }
+
+        // Russian limb name.
+        let zname = if rw < 215.0 {
+            short_names[i]
+        } else {
+            full_names[i]
+        };
+        let name_max_w = (cursor_x - content_x - 2.0).max(8.0);
+        let name_sc = fit_text_scale(zname, 1.15 * s, name_max_w, top_h);
+        let name_col = if is_selected {
+            [1.0, 0.94, 0.74, alpha]
+        } else {
+            [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha]
+        };
+        b.text_shadow(
+            content_x,
+            top_y + (top_h - 7.0 * name_sc) * 0.5,
+            name_sc,
+            zname,
+            name_col,
+        );
+
+        // HP progress bar with dark-crimson hatched lost-cap segment and crisp cap tick/notch.
+        let bar_y = (ry + rh - bar_h - 2.5 * s).clamp(ry + 1.0, (ry + rh - bar_h - 1.0).max(ry + 1.0));
+        let bar_r = (bar_h * 0.4).min(2.5);
+        b.sdf_rect_grad(
+            content_x,
+            bar_y,
+            content_w,
+            bar_h,
+            bar_r,
+            [0.032, 0.042, 0.032, 0.90 * alpha],
+            [0.025, 0.032, 0.025, 0.92 * alpha],
+        );
+        if let Some(hp_f) = hp_frac {
+            if cap_frac < 0.995 {
+                let cap_x = content_x + content_w * cap_frac;
+                let lost_w = (content_x + content_w - cap_x).max(0.0);
+                if lost_w > 0.5 {
+                    b.rect(
+                        cap_x,
+                        bar_y,
+                        lost_w,
+                        bar_h,
+                        [0.36, 0.08, 0.10, 0.90 * alpha],
+                    );
+                    // Subtle hatch stripes inside lost max-HP cap zone.
+                    let step = (4.0 * s).max(2.5);
+                    let mut hx = cap_x + step * 0.5;
+                    while hx + 1.0 < content_x + content_w {
+                        b.rect(hx, bar_y, 1.0, bar_h, [0.58, 0.14, 0.16, 0.65 * alpha]);
+                        hx += step;
+                    }
+                }
+            }
+            let fill_w = content_w * hp_f;
+            if fill_w > 0.5 {
+                let bar_col = if hp_f <= 0.01 {
+                    [0.45, 0.16, 0.16, alpha]
+                } else if hp_f < 0.35 {
+                    [0.96, 0.28, 0.22, alpha]
+                } else if hp_f < 0.70 {
+                    [0.96, 0.74, 0.26, alpha]
+                } else {
+                    [0.44, 0.86, 0.52, alpha]
+                };
+                b.sdf_rect_grad(
+                    content_x,
+                    bar_y,
+                    fill_w,
+                    bar_h,
+                    bar_r.min(fill_w * 0.5),
+                    lift_srgb(bar_col, 0.06),
+                    lift_srgb(bar_col, -0.05),
+                );
+            }
+            if cap_frac < 0.995 {
+                let notch_w = (1.6 * s).clamp(1.2, 2.5);
+                let notch_x = (content_x + content_w * cap_frac - notch_w * 0.5)
+                    .clamp(content_x, (content_x + content_w - notch_w).max(content_x));
+                let ny0 = (bar_y - 1.5 * s).max(ry + 1.0);
+                let ny1 = (bar_y + bar_h + 1.5 * s).min(ry + rh - 1.0);
+                b.rect(
+                    notch_x,
+                    ny0,
+                    notch_w,
+                    (ny1 - ny0).max(bar_h),
+                    [1.0, 0.78, 0.64, 0.96 * alpha],
+                );
+            }
+        }
+    }
+
+    // 3. 3D Mannequin PiP (EXACT 6-vertex mode == 5.0 quad inside layout.pip).
+    let [pip_x, pip_y_base, pip_w, pip_h] = layout.pip;
+    let pip_y = pip_y_base + dy;
+    let pip_r = (4.0 * s).min(pip_w * 0.15).min(pip_h * 0.15);
+    b.sdf_rect_grad(
+        pip_x,
+        pip_y,
+        pip_w,
+        pip_h,
+        pip_r,
+        [0.042, 0.058, 0.046, 0.76 * alpha],
+        [0.030, 0.042, 0.034, 0.84 * alpha],
+    );
+    b.sdf_border(
+        pip_x,
+        pip_y,
+        pip_w,
+        pip_h,
+        pip_r,
+        1.0,
+        [0.42, 0.64, 0.46, 0.62 * alpha],
+    );
+    if med_pip_active && !st.infantry_med_inspect_waiting {
+        b.push_quad(
+            pip_x,
+            pip_y,
+            pip_x + pip_w,
+            pip_y + pip_h,
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [1.0, 1.0, 1.0, alpha],
+            5.0,
+        );
+    } else if st.infantry_med_inspect_waiting {
+        let wait_lbl = "ОЖИДАНИЕ...";
+        let w_sc = fit_text_scale(wait_lbl, 1.05 * s, pip_w - 6.0, pip_h - 6.0);
+        b.text_shadow_centered(
+            pip_x + pip_w * 0.5,
+            pip_y + (pip_h - 7.0 * w_sc) * 0.5,
+            w_sc,
+            wait_lbl,
+            [0.72, 0.84, 0.74, 0.90 * alpha],
+        );
+    }
+
+    // 4. Vitals panel below 3D mannequin (hydration, energy, pain, toxicity + status pills).
+    let [vx, vy_base, vw, vh] = layout.vitals;
+    let vy = vy_base + dy;
+    let vr = (4.0 * s).min(vw * 0.12).min(vh * 0.25);
+    b.sdf_rect_grad(
+        vx,
+        vy,
+        vw,
+        vh,
+        vr,
+        [0.056, 0.070, 0.052, 0.84 * alpha],
+        [0.042, 0.054, 0.040, 0.88 * alpha],
+    );
+    b.sdf_border(vx, vy, vw, vh, vr, 1.0, [0.38, 0.48, 0.36, 0.64 * alpha]);
+
+    let vpad = (5.0 * s).min(vw * 0.08).min(vh * 0.14);
+    let vi_x = vx + vpad;
+    let vi_y = vy + vpad;
+    let vi_w = (vw - vpad * 2.0).max(8.0);
+    let vi_h = (vh - vpad * 2.0).max(6.0);
+
+    if st.infantry_med_inspect_waiting {
+        let lbl = "ОЖИДАНИЕ ДАННЫХ";
+        let sc = fit_text_scale(lbl, 0.95 * s, vi_w, vi_h);
+        b.text_shadow_centered(
+            vi_x + vi_w * 0.5,
+            vi_y + (vi_h - 7.0 * sc) * 0.5,
+            sc,
+            lbl,
+            [0.70, 0.78, 0.70, 0.88 * alpha],
+        );
+    } else if let Some(target) = &st.infantry_med_inspect {
+        let row_gap = (3.0 * s).min(vi_h * 0.12);
+        let cell_h = ((vi_h - row_gap) * 0.5).max(4.0);
+        let draw_vital = |b: &mut HudBatch, cx0: f32, cy0: f32, cw: f32, ch: f32, lbl: &str, frac: f32, col: [f32; 4]| {
+            let bh = (3.5 * s).clamp(2.0, ch * 0.34);
+            let th = (ch - bh - 1.5 * s).max(4.0);
+            let val_txt = format!("{:.0}%", (frac.clamp(0.0, 1.0) * 100.0).round());
+            let sc = fit_text_scale(lbl, 0.90 * s, cw * 0.58, th);
+            b.text_shadow(cx0, cy0, sc, lbl, [CREAM_MUTED[0], CREAM_MUTED[1], CREAM_MUTED[2], alpha]);
+            let vsc = fit_text_scale(&val_txt, 0.90 * s, cw * 0.40, th);
+            text_shadow_right_clamped(b, cx0 + cw, cy0, vsc, &val_txt, col, cx0 + cw * 0.55);
+            b.ui_progress_bar(
+                cx0,
+                (cy0 + ch - bh).max(cy0),
+                cw,
+                bh,
+                frac,
+                [0.03, 0.04, 0.03, 0.90 * alpha],
+                col,
+                [0.30, 0.36, 0.28, 0.45 * alpha],
+            );
+        };
+        let col_gap = (6.0 * s).min(vi_w * 0.08);
+        let col_w = ((vi_w - col_gap) * 0.5).max(8.0);
+        draw_vital(b, vi_x, vi_y, col_w, cell_h, "БОЛЬ", target.pain_01, [0.96, 0.36, 0.26, alpha]);
+        draw_vital(
+            b,
+            vi_x + col_w + col_gap,
+            vi_y,
+            col_w,
+            cell_h,
+            "ТОКС.",
+            target.toxicity_01,
+            [0.82, 0.86, 0.26, alpha],
+        );
+        let state_lbl = match target.life_state {
+            LifeStateKind::Downed => format!("НОКАУТ · {:.0}С", target.bleedout_s.max(0.0)),
+            LifeStateKind::Dead => "ПОГИБ".to_owned(),
+            LifeStateKind::Alive => "СОСТОЯНИЕ: В СТРОЮ".to_owned(),
+        };
+        let st_col = if target.life_state == LifeStateKind::Alive {
+            [0.58, 0.92, 0.64, alpha]
+        } else {
+            [1.0, 0.36, 0.28, alpha]
+        };
+        let st_sc = fit_text_scale(&state_lbl, 0.96 * s, vi_w, cell_h);
+        b.text_shadow_centered(
+            vi_x + vi_w * 0.5,
+            vi_y + cell_h + row_gap + (cell_h - 7.0 * st_sc) * 0.5,
+            st_sc,
+            &state_lbl,
+            st_col,
+        );
+    } else if let Some(det) = &st.infantry_medical_detailed {
+        let mut pills: [Option<(&str, [f32; 4])>; 4] = [None; 4];
+        let mut pill_n = 0usize;
+        if det.painkiller_s > 0.1 {
+            pills[pill_n] = Some(("ОБЕЗБОЛ", [0.36, 0.88, 0.78, alpha]));
+            pill_n += 1;
+        }
+        if det.adrenaline_s > 0.1 {
+            pills[pill_n] = Some(("АДРЕНАЛИН", [0.98, 0.80, 0.30, alpha]));
+            pill_n += 1;
+        }
+        if det.limp_mode != 0 {
+            pills[pill_n] = Some(("ХРОМОТА", [0.98, 0.56, 0.22, alpha]));
+            pill_n += 1;
+        }
+        if det.nausea_01 >= 0.15 {
+            pills[pill_n] = Some(("ТОШНОТА", [0.88, 0.74, 0.28, alpha]));
+            pill_n += 1;
+        }
+
+        let show_pills = pill_n > 0 && vi_h >= 24.0;
+        let pill_h = if show_pills {
+            (13.0 * s).clamp(7.0, vi_h * 0.28)
+        } else {
+            0.0
+        };
+        let pill_gap = if show_pills { (3.0 * s).min(vi_h * 0.08) } else { 0.0 };
+        let grid_h = (vi_h - pill_h - pill_gap).max(8.0);
+        let row_gap = (3.0 * s).min(grid_h * 0.14);
+        let cell_h = ((grid_h - row_gap) * 0.5).max(4.0);
+        let col_gap = (6.0 * s).min(vi_w * 0.08);
+        let col_w = ((vi_w - col_gap) * 0.5).max(8.0);
+
+        let items = [
+            (
+                "ВОДА",
+                (det.hydration / 100.0).clamp(0.0, 1.0),
+                [0.34, 0.78, 0.96, alpha],
+            ),
+            (
+                "ЭНЕРГ.",
+                (det.energy / 100.0).clamp(0.0, 1.0),
+                [0.95, 0.78, 0.30, alpha],
+            ),
+            (
+                "БОЛЬ",
+                det.effective_pain_01.clamp(0.0, 1.0),
+                [0.96, 0.34, 0.26, alpha],
+            ),
+            (
+                "ТОКС.",
+                det.toxicity_01.clamp(0.0, 1.0),
+                if det.toxicity_01 >= 0.78 {
+                    [1.0, 0.28, 0.24, alpha]
+                } else {
+                    [0.76, 0.88, 0.26, alpha]
+                },
+            ),
+        ];
+        for (idx, (lbl, frac, col)) in items.into_iter().enumerate() {
+            let cx0 = vi_x + (idx % 2) as f32 * (col_w + col_gap);
+            let cy0 = vi_y + (idx / 2) as f32 * (cell_h + row_gap);
+            let bh = (3.5 * s).clamp(2.0, (cell_h * 0.32).max(2.0));
+            let th = (cell_h - bh - 1.5 * s).max(4.0);
+            let val_txt = format!("{:.0}%", (frac * 100.0).round());
+            let lsc = fit_text_scale(lbl, 0.88 * s, col_w * 0.58, th);
+            b.text_shadow(
+                cx0,
+                cy0,
+                lsc,
+                lbl,
+                [CREAM_MUTED[0], CREAM_MUTED[1], CREAM_MUTED[2], alpha],
+            );
+            let vsc = fit_text_scale(&val_txt, 0.88 * s, col_w * 0.40, th);
+            text_shadow_right_clamped(b, cx0 + col_w, cy0, vsc, &val_txt, col, cx0 + col_w * 0.54);
+            b.ui_progress_bar(
+                cx0,
+                (cy0 + cell_h - bh).max(cy0),
+                col_w,
+                bh,
+                frac,
+                [0.03, 0.04, 0.03, 0.90 * alpha],
+                col,
+                [0.30, 0.36, 0.28, 0.45 * alpha],
+            );
+        }
+
+        if show_pills {
+            let py_row = vi_y + grid_h + pill_gap;
+            let p_gap = (3.0 * s).min(vi_w * 0.03);
+            let each_w = ((vi_w - p_gap * (pill_n.saturating_sub(1) as f32)) / pill_n as f32).max(8.0);
+            let pr = (pill_h * 0.35).min(4.0);
+            for (idx, (plbl, pcol)) in pills.into_iter().take(pill_n).flatten().enumerate() {
+                let px_p = vi_x + idx as f32 * (each_w + p_gap);
+                b.sdf_rect_grad(
+                    px_p,
+                    py_row,
+                    each_w,
+                    pill_h,
+                    pr,
+                    [pcol[0] * 0.22, pcol[1] * 0.22, pcol[2] * 0.22, 0.86 * alpha],
+                    [pcol[0] * 0.14, pcol[1] * 0.14, pcol[2] * 0.14, 0.90 * alpha],
+                );
+                b.sdf_border(px_p, py_row, each_w, pill_h, pr, 0.9, pcol);
+                let psc = fit_text_scale(plbl, 0.82 * s, each_w - 3.0, pill_h - 1.0);
+                b.text_shadow_centered(
+                    px_p + each_w * 0.5,
+                    py_row + (pill_h - 7.0 * psc) * 0.5,
+                    psc,
+                    plbl,
+                    pcol,
+                );
+            }
+        }
+    } else {
+        let lbl = match st.infantry_medical.as_ref().map(|m| m.life_state) {
+            Some(LifeStateKind::Downed) => "СОСТОЯНИЕ: НОКАУТ",
+            Some(LifeStateKind::Dead) => "СОСТОЯНИЕ: ПОГИБ",
+            _ => "ВИТАЛЫ: НОРМА",
+        };
+        let sc = fit_text_scale(lbl, 0.96 * s, vi_w, vi_h);
+        b.text_shadow_centered(
+            vi_x + vi_w * 0.5,
+            vi_y + (vi_h - 7.0 * sc) * 0.5,
+            sc,
+            lbl,
+            [0.68, 0.88, 0.72, 0.92 * alpha],
+        );
+    }
+
+    // 5. Bottom held medical item strip (item_icon + Russian name + charges + hints / live progress).
+    let [hx, hy_base, hw, hh] = layout.held_strip;
+    let hy = hy_base + dy;
+    let hr = (4.5 * s).min(hh * 0.25);
+    b.sdf_rect_grad(
+        hx,
+        hy,
+        hw,
+        hh,
+        hr,
+        [0.080, 0.100, 0.070, 0.86 * alpha],
+        [0.056, 0.072, 0.050, 0.90 * alpha],
+    );
+    b.sdf_border(hx, hy, hw, hh, hr, 1.1, [0.46, 0.56, 0.40, 0.74 * alpha]);
+
+    let hpad = (6.0 * s).min(hw * 0.05).min(hh * 0.18);
+    let ico_sz = (hh - hpad * 2.0).clamp(8.0, 30.0 * s);
+    let ix = hx + hpad;
+    let iy = hy + (hh - ico_sz) * 0.5;
+    b.sdf_rect_grad(
+        ix,
+        iy,
+        ico_sz,
+        ico_sz,
+        (3.0 * s).min(ico_sz * 0.25),
+        [0.045, 0.058, 0.044, 0.88 * alpha],
+        [0.032, 0.042, 0.032, 0.92 * alpha],
+    );
+    b.sdf_border(
+        ix,
+        iy,
+        ico_sz,
+        ico_sz,
+        (3.0 * s).min(ico_sz * 0.25),
+        0.9,
+        [0.44, 0.54, 0.38, 0.60 * alpha],
+    );
+    if let Some(ref med_id) = st.infantry_held_med_id {
+        let inset = (2.0 * s).min(ico_sz * 0.15);
+        b.item_icon(med_id, ix + inset, iy + inset, (ico_sz - inset * 2.0).max(4.0), alpha);
+    } else {
+        draw_toast_icon(
+            b,
+            ToastIcon::Medical,
+            ix + ico_sz * 0.5,
+            iy + ico_sz * 0.5,
+            ico_sz * 0.34,
+            [0.52, 0.62, 0.50, 0.65 * alpha],
+        );
+    }
+
+    let tx = ix + ico_sz + (8.0 * s).min(hw * 0.05);
+    let tr = hx + hw - hpad;
+    let tw_avail = (tr - tx).max(10.0);
+    let inner_h = (hh - hpad * 1.4).max(8.0);
+    let top_row_h = (inner_h * 0.54).max(5.0);
+    let bot_row_h = (inner_h - top_row_h).max(4.0);
+    let top_row_y = hy + hpad * 0.7;
+    let bot_row_y = top_row_y + top_row_h;
+
+    let med_name = st
+        .infantry_held_med_name
+        .as_deref()
+        .unwrap_or("НЕТ МЕДИКАМЕНТА В РУКЕ");
+    let charges_str = st
+        .infantry_held_med_charges
+        .filter(|&c| c > 0)
+        .map(|c| format!("×{c}"));
+    let ch_reserve = if charges_str.is_some() {
+        (36.0 * s).min(tw_avail * 0.25)
+    } else {
+        0.0
+    };
+    let name_sc = fit_text_scale(med_name, 1.22 * s, (tw_avail - ch_reserve).max(8.0), top_row_h);
+    let name_col = if st.infantry_held_med_id.is_some() {
+        [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha]
+    } else {
+        [CREAM_MUTED[0], CREAM_MUTED[1], CREAM_MUTED[2], 0.85 * alpha]
+    };
+    b.text_shadow(
+        tx,
+        top_row_y + (top_row_h - 7.0 * name_sc) * 0.5,
+        name_sc,
+        med_name,
+        name_col,
+    );
+    if let Some(ref ch_txt) = charges_str {
+        let ch_sc = fit_text_scale(ch_txt, 1.15 * s, ch_reserve.max(8.0), top_row_h);
+        text_shadow_right_clamped(
+            b,
+            tr,
+            top_row_y + (top_row_h - 7.0 * ch_sc) * 0.5,
+            ch_sc,
+            ch_txt,
+            amber,
+            tx + (tw_avail - ch_reserve).max(0.0),
+        );
+    }
+
+    if let Some((_, progress, _)) = st.infantry_med_motion {
+        let bh = (4.0 * s).clamp(2.0, bot_row_h * 0.45);
+        b.ui_progress_bar(
+            tx,
+            (bot_row_y + bot_row_h - bh).max(bot_row_y),
+            tw_avail,
+            bh,
+            progress,
+            [0.03, 0.04, 0.03, 0.90 * alpha],
+            [0.68, 0.92, 0.52, alpha],
+            [0.44, 0.56, 0.38, 0.55 * alpha],
+        );
+        let prog_lbl = "ЛЕЧЕНИЕ · ОТПУСТИТЕ ПКМ ДЛЯ ОТМЕНЫ";
+        let psc = fit_text_scale(prog_lbl, 0.92 * s, tw_avail, (bot_row_h - bh).max(4.0));
+        b.text_shadow(tx, bot_row_y, psc, prog_lbl, [0.88, 0.96, 0.72, alpha]);
+    } else {
+        let hint = if st.infantry_med_inspect_waiting {
+            "ОЖИДАНИЕ ДАННЫХ ОСМОТРА"
+        } else {
+            "[КОЛЕСО/КЛИК] СМЕНИТЬ · [ЛКМ] ЛЕЧИТЬ"
+        };
+        let hsc = fit_text_scale(hint, 0.96 * s, tw_avail, bot_row_h);
+        b.text_shadow(
+            tx,
+            bot_row_y + (bot_row_h - 7.0 * hsc) * 0.5,
+            hsc,
+            hint,
+            [0.74, 0.82, 0.72, 0.92 * alpha],
+        );
     }
 }
 
@@ -2065,6 +3370,7 @@ fn build_vehicle_hud_vertices(
         hit_pip_active,
         med_pip_active,
         None,
+        None,
     )
 }
 
@@ -2079,6 +3385,7 @@ fn build_vehicle_hud_vertices_with_scope(
     hit_pip_active: bool,
     med_pip_active: bool,
     live_scope: Option<super::viewmodel_pass::LiveScopeProjection>,
+    mut callout_anim: Option<&mut WorldCalloutAnimator>,
 ) -> (Vec<HudVertex>, [f32; 4]) {
     let mut b = HudBatch::new();
     let cx = w * 0.5;
@@ -2086,14 +3393,23 @@ fn build_vehicle_hud_vertices_with_scope(
     let mut aperture_u = [cx, cy, compute_optics_circle_radius(w, h), 0.0];
 
     if let Some(ref m) = st.menu_overlay {
+        if let Some(anim) = callout_anim.as_deref_mut() {
+            anim.update(None, st.frame_dt);
+        }
         title::draw(&mut b, w, h, m);
         return (b.verts, aperture_u);
     }
     if let Some(view) = st.tactical.bench {
+        if let Some(anim) = callout_anim.as_deref_mut() {
+            anim.update(None, st.frame_dt);
+        }
         view.draw(&mut b, w, h);
         return (b.verts, aperture_u);
     }
     if let Some(display) = &st.tactical.radio_display {
+        if let Some(anim) = callout_anim.as_deref_mut() {
+            anim.update(None, st.frame_dt);
+        }
         display.draw(&mut b, w, h);
         return (b.verts, aperture_u);
     }
@@ -2103,6 +3419,9 @@ fn build_vehicle_hud_vertices_with_scope(
         || st.tactical.arty_open
         || st.tactical.uav_tablet_open
     {
+        if let Some(anim) = callout_anim.as_deref_mut() {
+            anim.update(None, st.frame_dt);
+        }
         draw_tactical_hud_2d(&mut b, &st.tactical, w, h, clip_from_rel, cam_sec);
         return (b.verts, aperture_u);
     }
@@ -2117,6 +3436,7 @@ fn build_vehicle_hud_vertices_with_scope(
             cam_sec,
             med_pip_active,
             live_scope,
+            callout_anim,
         );
         if let Some((ref xray, ttl)) = st.latest_xray_hit {
             let ui_scale = (h / 720.0).clamp(1.0, 3.0);
@@ -2991,6 +4311,95 @@ fn build_vehicle_hud_vertices_with_scope(
         aperture_u[2] *= ui_scale;
     }
 
+    // Seated cab radio 3D WorldCallout + Preset::Off pulsing 2D corner target brackets.
+    if !st.first_person_optics && !has_blocking_callout_modal(st) {
+        if let Some(cab) = st.cab_aim
+            && cab.aimed
+            && !st.tactical.radio_panel_open
+        {
+            let radio_world_pos = resolve_cab_radio_world_pos(st);
+            if st.hdr_preset_off {
+                draw_cab_radio_off_brackets(
+                    &mut b,
+                    cab,
+                    radio_world_pos,
+                    clip_from_rel,
+                    cam_sec,
+                    st.elapsed_s,
+                    phys_w,
+                    phys_h,
+                );
+            }
+            let accent = if cab.is_green {
+                [0.24, 0.96, 0.44, 1.0]
+            } else {
+                [0.98, 0.66, 0.20, 1.0]
+            };
+            let callout = WorldCallout {
+                id: 0x3000_0000 | u64::from(cab.vehicle_id),
+                world_pos: radio_world_pos.unwrap_or([0.0, 0.0, 0.0]),
+                key: "ПКМ / F6".to_owned(),
+                action: "РАЦИЯ".to_owned(),
+                subtitle: Some("КАБИННАЯ РАДИОСТАНЦИЯ".to_owned()),
+                secondary: None,
+                accent,
+            };
+            if radio_world_pos.is_some() && clip_from_rel.is_some() {
+                draw_world_callouts(
+                    &mut b,
+                    &[callout],
+                    callout_anim,
+                    st.frame_dt,
+                    clip_from_rel,
+                    cam_sec,
+                    phys_w,
+                    phys_h,
+                );
+            } else {
+                let raw_anchor = resolve_cab_screen_anchor(cab, phys_w, phys_h);
+                if let Some(anim) = callout_anim {
+                    anim.update(Some(&callout), st.frame_dt);
+                    if let Some((active, open_t)) = anim.active() {
+                        let active_clone = active.clone();
+                        let smooth = anim.smooth_screen_pos(raw_anchor, st.frame_dt);
+                        draw_world_callout(
+                            &mut b,
+                            &active_clone,
+                            open_t,
+                            anim.elapsed_s(),
+                            smooth,
+                            phys_w,
+                            phys_h,
+                        );
+                    }
+                } else {
+                    draw_world_callout(
+                        &mut b,
+                        &callout,
+                        1.0,
+                        st.elapsed_s,
+                        raw_anchor,
+                        phys_w,
+                        phys_h,
+                    );
+                }
+            }
+        } else {
+            draw_world_callouts(
+                &mut b,
+                &[],
+                callout_anim,
+                st.frame_dt,
+                clip_from_rel,
+                cam_sec,
+                phys_w,
+                phys_h,
+            );
+        }
+    } else if let Some(anim) = callout_anim {
+        anim.update(None, st.frame_dt);
+    }
+
     if st.tactical.has_any_overlay() {
         draw_tactical_hud_2d(&mut b, &st.tactical, phys_w, phys_h, clip_from_rel, cam_sec);
     }
@@ -3491,6 +4900,7 @@ fn preparing(progress: f32, duration_ticks: u16) -> bool {
     progress * f32::from(duration_ticks) < 8.
 }
 
+#[cfg(test)]
 fn injury_label(kinds: impl IntoIterator<Item = u8>, mask: u8) -> String {
     use sector0_medical::{
         DRESS_BANDAGE, DRESS_PLASTER, DRESS_SPLINT, DRESS_STAPLES, DRESS_TAMPONADE,
@@ -3575,10 +4985,11 @@ fn draw_infantry_hud_2d(
     st: &ExtractedHudState,
     w: f32,
     h: f32,
-    _clip_from_rel: Option<Mat4>,
-    _cam_sec: [i32; 3],
+    clip_from_rel: Option<Mat4>,
+    cam_sec: [i32; 3],
     med_pip_active: bool,
     live_scope: Option<super::viewmodel_pass::LiveScopeProjection>,
+    callout_anim: Option<&mut WorldCalloutAnimator>,
 ) {
     let cx = w * 0.5;
     let cy = h * 0.5;
@@ -3951,6 +5362,25 @@ fn draw_infantry_hud_2d(
     let panel_top = foot_panel::draw(b, st, w, h);
     let toast_y = (panel_top - 34.).min(h - 74.);
 
+    // 2a. Unified 3D-anchored WorldCallout for launchers, landed UAVs, EW jammers, MLRS doors & tank hatches.
+    if !has_blocking_callout_modal(st) {
+        let active_callout = resolve_infantry_world_callout(st);
+        let callout_slice: &[WorldCallout] =
+            active_callout.as_ref().map_or(&[], std::slice::from_ref);
+        draw_world_callouts(
+            b,
+            callout_slice,
+            callout_anim,
+            st.frame_dt,
+            clip_from_rel,
+            cam_sec,
+            w,
+            h,
+        );
+    } else if let Some(anim) = callout_anim {
+        anim.update(None, st.frame_dt);
+    }
+
     // Keep progress visible when the inspection panel is closed.
     let zone_names = [
         "ГОЛОВА",
@@ -3965,8 +5395,13 @@ fn draw_infantry_hud_2d(
         .infantry_med_motion
         .filter(|_| !st.infantry_med_inspect_open)
     {
-        let toast = st.infantry_toasts.iter().any(|t| t.remaining_s > 0.01);
-        let occupied = u8::from(toast) + u8::from(st.infantry_mounted_ads);
+        let visible_toast_count = st
+            .infantry_toasts
+            .iter()
+            .filter(|t| t.remaining_s > 0.01)
+            .count()
+            .min(3) as u8;
+        let occupied = visible_toast_count + u8::from(st.infantry_mounted_ads);
         let y = (toast_y - 32. * f32::from(occupied)).max(0.);
         b.rect(cx - 74., y, 148., 24., [0.035, 0.048, 0.043, 0.76 * alpha]);
         b.rect(
@@ -3992,135 +5427,7 @@ fn draw_infantry_hud_2d(
         }
     }
     if st.infantry_med_inspect_open {
-        let first = b.verts.len();
-        let pw = 360.;
-        let ph = 260.;
-        let width = pw + 136.;
-        let x0 = cx - width * 0.5;
-        let y0 = cy - ph * 0.5;
-        b.rect(x0, y0, width, ph, [0.03, 0.045, 0.04, 0.90]);
-        b.rect_outline(x0, y0, width, ph, 1.6, [0.42, 0.92, 0.58, 0.92]);
-        b.rect(x0 + pw, y0 + 14., 1., ph - 28., [0.42, 0.92, 0.58, 0.25]);
-        if med_pip_active && !st.infantry_med_inspect_waiting {
-            b.push_quad(
-                x0 + pw + 4.,
-                cy - 92.,
-                x0 + pw + 132.,
-                cy + 92.,
-                [0., 0.],
-                [1., 1.],
-                [1.; 4],
-                5.,
-            );
-        }
-        b.text(
-            x0 + 12.0,
-            y0 + 10.0,
-            1.5,
-            "СОСТОЯНИЕ ПЕРСОНАЖА",
-            [0.55, 1.0, 0.7, 1.0],
-        );
-        for (i, zname) in zone_names.iter().enumerate() {
-            let ry = y0 + 38.0 + i as f32 * 24.0;
-            let sel = st.infantry_med_motion.map_or(
-                st.infantry_med_zone_explicit && st.infantry_med_selected_zone == i,
-                |m| m.0 == i,
-            );
-            if sel {
-                b.rect(
-                    x0 + 10.0,
-                    ry - 2.0,
-                    pw - 20.0,
-                    20.0,
-                    [0.16, 0.30, 0.20, 0.72],
-                );
-            }
-            let (hp_str, col) = if st.infantry_med_inspect_waiting {
-                ("—".to_owned(), [0.72, 0.79, 0.72, 0.95])
-            } else if let Some(z) = st
-                .infantry_med_inspect
-                .as_ref()
-                .and_then(|s| s.zones.get(i))
-                .or_else(|| st.infantry_medical_detailed.as_ref()?.zones.get(i))
-            {
-                let status = injury_label(z.wounds.iter().map(|w| w.kind), z.dressings_mask);
-                let c = if z.hp <= 0.01 || z.wounds.iter().any(|w| w.kind == 1) {
-                    [1.0, 0.38, 0.29, 1.0]
-                } else if !z.wounds.is_empty() {
-                    [1.0, 0.75, 0.36, 1.0]
-                } else {
-                    [0.72, 0.94, 0.78, 0.95]
-                };
-                (format!("{:.0}/{:.0}  {status}", z.hp, z.max_hp_cap), c)
-            } else if let Some(ref m) = st.infantry_medical {
-                let z = m.zones[i];
-                let c = if z.hp <= 0.01 {
-                    [1.0, 0.25, 0.22, 1.0]
-                } else if z.bleeding || z.fractured {
-                    [1.0, 0.72, 0.22, 1.0]
-                } else {
-                    [0.72, 0.94, 0.78, 0.95]
-                };
-                (
-                    format!(
-                        "{:.0}/{:.0}{}{}",
-                        z.hp,
-                        z.max_hp,
-                        if z.bleeding { " КРОВЬ" } else { "" },
-                        if z.fractured { " ПЕРЕЛОМ" } else { "" }
-                    ),
-                    c,
-                )
-            } else {
-                ("OK".to_owned(), [0.75, 0.88, 0.80, 0.9])
-            };
-            b.text(
-                x0 + 16.0,
-                ry + 2.0,
-                1.3,
-                &format!("{}  {zname:<12} {hp_str}", i + 1),
-                col,
-            );
-        }
-        let hint = if st.infantry_med_inspect_waiting {
-            "ОЖИДАНИЕ ДАННЫХ ОСМОТРА"
-        } else if let Some((_, progress, _)) = st.infantry_med_motion {
-            b.rect(
-                x0 + 12.,
-                y0 + ph - 52.,
-                (pw - 24.) * progress.clamp(0., 1.),
-                2.,
-                [0.74, 0.83, 0.60, 1.],
-            );
-            "ОТПУСТИТЕ ПКМ ДЛЯ ОТМЕНЫ"
-        } else if st.infantry_med_zone_explicit {
-            "ВЫБРАННАЯ ЗОНА  ·  УДЕРЖИВАЙТЕ ПКМ"
-        } else {
-            "АВТОВЫБОР  ·  УДЕРЖИВАЙТЕ ПКМ"
-        };
-        b.text(x0 + 12., y0 + ph - 42., 1.2, hint, [0.88, 0.88, 0.74, 1.]);
-        b.text(
-            x0 + 12.,
-            y0 + ph - 22.,
-            1.06,
-            "[0] АВТО   [1-7] ВЫБОР ЗОНЫ   [ESC] ЗАКРЫТЬ",
-            [0.72, 0.79, 0.72, 0.95],
-        );
-        let fit = ((w - 12.) / width).min((h - 12.) / ph).clamp(0., 1.);
-        if fit < 1. {
-            for vertex in b.verts.iter_mut().skip(first) {
-                let [x, y] = vertex.pos_px;
-                vertex.pos_px = [cx + (x - cx) * fit, cy + (y - cy) * fit];
-                if vertex.mode >= 11.0 {
-                    vertex.uv[0] *= fit;
-                    vertex.uv[1] *= fit;
-                    vertex.params[0] *= fit;
-                    vertex.params[1] *= fit;
-                    vertex.params[2] *= fit;
-                    vertex.params[3] *= fit;
-                }
-            }
-        }
+        draw_med_inspect_modal(b, st, w, h, med_pip_active);
     }
 
     // 2b. Java-parity Syringe Dose Dialer card when holding adrenaline/morphine syringe.
@@ -4213,26 +5520,7 @@ fn draw_infantry_hud_2d(
         );
     }
 
-    // 3. Vehicle boarding prompt if looking at an open vehicle (hidden during ADS or medical inspect).
-    if !st.infantry_med_inspect_open
-        && st.infantry_ads_progress <= 0.35
-        && let Some(prompt) = &st.boarding_prompt
-    {
-        let pw = prompt.chars().count() as f32 * 12.0 + 24.0;
-        b.chamfered_panel(
-            cx - pw * 0.5,
-            cy + 44.0,
-            pw,
-            28.0,
-            5.0,
-            OLIVE_BG,
-            OLIVE_BORDER,
-            1.4,
-        );
-        b.text_centered(cx, cy + 51.0, 1.9, prompt, CREAM_TEXT);
-    }
-
-    // 4. `[ MOUNT ]` chip when weapon is stabilized on cover & ADS.
+    // 3. `[ УПОР ]` frosted pill when weapon is stabilized on cover & ADS, floating above toasts.
     let visible_toasts: Vec<&crate::infantry::state::DiegeticToast> = st
         .infantry_toasts
         .iter()
@@ -4240,75 +5528,166 @@ fn draw_infantry_hud_2d(
         .filter(|t| t.remaining_s > 0.01)
         .take(3)
         .collect();
+    let toast_s = (h / 720.0).clamp(0.78, 1.75);
+    let toast_h = (28.0 * toast_s).clamp(20.0, 44.0);
+    let toast_gap = (5.0 * toast_s).round().max(3.0);
+    let toast_step = toast_h + toast_gap;
+
     if !st.infantry_med_inspect_open && st.infantry_mounted_ads {
-        let txt = "[ MOUNT ]";
-        let mw = txt.chars().count() as f32 * 10.0 + 18.0;
+        let txt = "[ УПОР ]";
+        let mh = (22.0 * toast_s).clamp(16.0, 34.0);
+        let pref_sc = (1.35 * toast_s).clamp(0.95, 2.2);
+        let mw = (txt.chars().count() as f32 * 6.0 * pref_sc + 22.0 * toast_s)
+            .min((w - 16.0).max(48.0));
         let mount_y = if !visible_toasts.is_empty() {
-            toast_y - 27.0 - (visible_toasts.len().saturating_sub(1) as f32) * 32.0
+            toast_y - (visible_toasts.len() as f32) * toast_step - 2.0 * toast_s
         } else {
             toast_y
-        };
-        b.chamfered_panel(
-            cx - mw * 0.5,
+        }
+        .clamp(8.0, (h - mh - 8.0).max(8.0));
+        let mount_x = (cx - mw * 0.5).clamp(8.0, (w - mw - 8.0).max(8.0));
+        b.ui_panel(
+            mount_x,
             mount_y,
             mw,
-            22.0,
-            4.0,
-            OLIVE_BG,
-            OLIVE_BORDER_SEL,
-            1.2,
+            mh,
+            -(4.0 * toast_s),
+            [0.082, 0.102, 0.070, 0.84],
+            [0.88, 0.90, 0.72, 0.94],
+            true,
+            w,
+            h,
         );
-        b.text_centered(cx, mount_y + 5., 1.5, txt, CREAM_TEXT);
+        let fit_sc = fit_text_scale(txt, pref_sc, mw - 8.0 * toast_s, mh - 4.0 * toast_s);
+        b.text_shadow_centered(
+            mount_x + mw * 0.5,
+            mount_y + (mh - 7.0 * fit_sc) * 0.5,
+            fit_sc,
+            txt,
+            CREAM_TEXT,
+        );
     }
 
-    // 5. Keep transient toast stack clear of the compass at every GUI scale (up to 3 stacked).
+    // 4. Stacked frosted Russian toast cards (up to 3, slide-in 140ms, fade-out 260ms, repeat pill + pulse).
     for (idx, toast) in visible_toasts.iter().enumerate() {
-        let alpha = (toast.remaining_s / 0.26).clamp(0.0, 1.0);
-        if alpha <= 0.01 {
+        let exit_alpha = (toast.remaining_s / 0.26).clamp(0.0, 1.0);
+        if exit_alpha <= 0.01 {
             continue;
         }
-        let label = if toast.repeat_count > 1 {
-            format!("{} ×{}", toast.text, toast.repeat_count)
+        let enter_t = (toast.age_s / 0.14).clamp(0.0, 1.0);
+        let enter_ease = 1.0 - (1.0 - enter_t).powi(3);
+        let alpha = (0.35 + 0.65 * enter_ease) * exit_alpha;
+        let pulse = toast.pulse_t.clamp(0.0, 1.0);
+        let shake_x = if pulse > 0.01 {
+            (pulse * std::f32::consts::TAU * 2.0).sin() * 3.5 * toast_s * pulse
         } else {
-            toast.text.clone()
+            0.0
         };
-        let accent = toast.color;
-        let tw = (label.chars().count() as f32 * 11.0 + 28.0).max(120.0).min((w - 16.0).max(60.0));
-        let x0 = (cx - tw * 0.5).clamp(8.0, (w - tw - 8.0).max(8.0));
-        let y0 = (toast_y - idx as f32 * 32.0).clamp(8.0, (h - 32.0).max(8.0));
-        b.sdf_rect_grad(
+        let slide_x = (1.0 - enter_ease) * 14.0 * toast_s;
+        let slide_y = (1.0 - enter_ease) * 6.0 * toast_s;
+
+        let sev = match toast.kind {
+            ToastKind::Info => [0.46, 0.78, 0.92, alpha],
+            ToastKind::Mode => [0.96, 0.76, 0.28, alpha],
+            ToastKind::Warning => [0.98, 0.56, 0.20, alpha],
+            ToastKind::Danger => [0.98, 0.28, 0.24, alpha],
+        };
+        let has_icon = toast.icon != ToastIcon::None;
+        let icon_slot = if has_icon { 16.0 * toast_s } else { 0.0 };
+        let rep_txt = (toast.repeat_count > 1).then(|| format!("×{}", toast.repeat_count));
+        let rep_scale = (1.12 * toast_s * (1.0 + 0.08 * pulse)).clamp(0.85, 2.0);
+        let rep_w = rep_txt.as_deref().map_or(0.0, |rt| {
+            (rt.chars().count() as f32 * 6.0 * rep_scale + 12.0 * toast_s).max(24.0 * toast_s)
+        });
+        let text_sc = (1.42 * toast_s).clamp(0.95, 2.2);
+        let text_w = toast.text.chars().count() as f32 * 6.0 * text_sc;
+        let pad_l = 12.0 * toast_s + if has_icon { icon_slot + 5.0 * toast_s } else { 0.0 };
+        let pad_r = 10.0 * toast_s + if rep_w > 0.0 { rep_w + 6.0 * toast_s } else { 0.0 };
+        let tw = (pad_l + text_w + pad_r)
+            .max(118.0 * toast_s)
+            .min((w - 16.0).max(56.0));
+        let x0 = (cx - tw * 0.5 + slide_x + shake_x).clamp(8.0, (w - tw - 8.0).max(8.0));
+        let y0 = (toast_y - idx as f32 * toast_step + slide_y)
+            .clamp(8.0, (h - toast_h - 8.0).max(8.0));
+
+        b.ui_panel(
             x0,
             y0,
             tw,
-            28.0,
-            -4.0,
-            [
-                OLIVE_BG_DARK[0],
-                OLIVE_BG_DARK[1],
-                OLIVE_BG_DARK[2],
-                0.86 * alpha,
-            ],
-            [
-                OLIVE_BG_DARK[0] * 0.85,
-                OLIVE_BG_DARK[1] * 0.85,
-                OLIVE_BG_DARK[2] * 0.85,
-                0.90 * alpha,
-            ],
+            toast_h,
+            -(4.5 * toast_s),
+            [0.068, 0.084, 0.060, 0.82 * alpha],
+            [sev[0], sev[1], sev[2], (0.68 + 0.28 * pulse).min(1.0) * alpha],
+            true,
+            w,
+            h,
         );
+        // Colored left severity accent bar.
+        let bar_w = (3.5 * toast_s).clamp(2.5, 5.0);
+        let bar_inset = (2.5 * toast_s).min(toast_h * 0.2);
         b.rect(
-            x0,
-            y0,
-            3.0,
-            28.0,
-            [accent[0], accent[1], accent[2], accent[3] * alpha],
+            x0 + 1.5,
+            y0 + bar_inset,
+            bar_w,
+            (toast_h - bar_inset * 2.0).max(2.0),
+            sev,
         );
-        b.text_shadow_centered(
-            x0 + tw * 0.5,
-            y0 + 8.0,
-            1.75,
-            &label,
+        if has_icon {
+            draw_toast_icon(
+                b,
+                toast.icon,
+                x0 + 8.0 * toast_s + icon_slot * 0.5,
+                y0 + toast_h * 0.5,
+                (icon_slot * 0.44).max(3.5),
+                sev,
+            );
+        }
+        let avail_tw = (tw - pad_l - pad_r).max(12.0);
+        let fit_sc = fit_text_scale(&toast.text, text_sc, avail_tw, toast_h - 6.0 * toast_s);
+        let text_x = if has_icon || rep_w > 0.0 {
+            x0 + pad_l
+        } else {
+            let rendered_w = toast.text.chars().count() as f32 * 6.0 * fit_sc;
+            x0 + (tw - rendered_w) * 0.5
+        };
+        b.text_shadow(
+            text_x,
+            y0 + (toast_h - 7.0 * fit_sc) * 0.5,
+            fit_sc,
+            &toast.text,
             [CREAM_TEXT[0], CREAM_TEXT[1], CREAM_TEXT[2], alpha],
         );
+        if let Some(ref rt) = rep_txt {
+            let pop_h = (toast_h - 8.0 * toast_s).clamp(12.0, toast_h - 4.0)
+                * (1.0 + 0.06 * pulse);
+            let ph_clamped = pop_h.min(toast_h - 2.0);
+            let rx = (x0 + tw - rep_w - 6.0 * toast_s).max(x0 + pad_l);
+            let ry = y0 + (toast_h - ph_clamped) * 0.5;
+            let pr = (ph_clamped * 0.35).min(5.0);
+            b.sdf_rect_grad(
+                rx,
+                ry,
+                rep_w,
+                ph_clamped,
+                pr,
+                [
+                    sev[0] * (0.28 + 0.22 * pulse),
+                    sev[1] * (0.28 + 0.22 * pulse),
+                    sev[2] * (0.28 + 0.22 * pulse),
+                    0.92 * alpha,
+                ],
+                [sev[0] * 0.18, sev[1] * 0.18, sev[2] * 0.18, 0.94 * alpha],
+            );
+            b.sdf_border(rx, ry, rep_w, ph_clamped, pr, 1.0, sev);
+            let r_fit = fit_text_scale(rt, rep_scale, rep_w - 4.0, ph_clamped - 2.0);
+            b.text_shadow_centered(
+                rx + rep_w * 0.5,
+                ry + (ph_clamped - 7.0 * r_fit) * 0.5,
+                r_fit,
+                rt,
+                [1.0, 0.98, 0.92, alpha],
+            );
+        }
     }
 }
 
@@ -4324,6 +5703,7 @@ pub(crate) fn draw_vehicle_hud_2d(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<ResMut<Hud2dPipeline>>,
+    mut callout_anim: Local<WorldCalloutAnimator>,
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
@@ -4346,12 +5726,18 @@ pub(crate) fn draw_vehicle_hud_2d(
             .as_ref()
             .is_some_and(medical_state_should_show_hud);
     let has_tactical = extracted.0.tactical.has_any_overlay();
+    let has_world_callout = extracted.0.nearest_vehicle_callout.is_some()
+        || extracted.0.cab_aim.is_some_and(|c| c.aimed)
+        || extracted.0.aimed_ew_jammer.is_some()
+        || extracted.0.tactical.aimed_launcher.is_some()
+        || extracted.0.tactical.aimed_landed_uav.is_some()
+        || callout_anim.active().is_some();
     if extracted.0.menu_overlay.is_none()
         && extracted.0.seated_vehicle.is_none()
-        && extracted.0.boarding_prompt.is_none()
         && extracted.0.latest_xray_hit.is_none()
         && !has_infantry_hud
         && !has_tactical
+        && !has_world_callout
     {
         return;
     }
@@ -4399,6 +5785,7 @@ pub(crate) fn draw_vehicle_hud_2d(
         hit_pip_active,
         med_pip_active,
         live_scope,
+        Some(&mut *callout_anim),
     );
     if let Some(probe) = geometry.as_deref().and_then(|geo| geo.probe.as_ref()) {
         let mut batch = HudBatch { verts };
@@ -4978,5 +6365,267 @@ mod tests {
         assert!(motion.hover_alpha(7) > 0.5 && motion.hover_alpha(7) < 1.0);
         motion.smooth_hover(None, 0.05);
         assert!(motion.hover_alpha(7) < 0.5);
+    }
+
+    #[test]
+    fn med_inspect_draws_vitals_cap_notch_and_held_med_and_keeps_toasts_on_top() {
+        let mut inf = InfantryControlState::default();
+        inf.push_toast(
+            "ЩЕЛЧОК — ПУСТО",
+            [1.0, 0.4, 0.25, 1.0],
+            ToastKind::Warning,
+            ToastIcon::Ammo,
+        );
+        inf.push_toast(
+            "ЩЕЛЧОК — ПУСТО",
+            [1.0, 0.4, 0.25, 1.0],
+            ToastKind::Warning,
+            ToastIcon::Ammo,
+        );
+        inf.push_toast(
+            "РЕЖИМ: АВТО",
+            [0.96, 0.76, 0.28, 1.0],
+            ToastKind::Mode,
+            ToastIcon::FireMode,
+        );
+        let mut zones = std::array::from_fn(|i| sector0_protocol::DetailedZoneEntry {
+            zone: sector0_protocol::BodyZone::try_from(i as u8).unwrap(),
+            hp: 55.0,
+            max_hp_cap: 70.0,
+            base_max_hp: 70.0,
+            dressings_mask: 0,
+            wounds: Vec::new(),
+        });
+        zones[1].hp = 38.0;
+        zones[1].max_hp_cap = 54.0;
+        zones[1].base_max_hp = 85.0;
+        zones[1].dressings_mask = 1;
+        zones[1].wounds.push(sector0_protocol::WoundWireEntry {
+            wound_id: 1,
+            kind: 1,
+            severity_01: 0.8,
+            surface_side: 0,
+            surface_u: 0.5,
+            surface_v: 0.5,
+        });
+        let det = MedicalDetailedStateMsg {
+            entity_id: 1,
+            life_state: LifeStateKind::Alive,
+            bleedout_s: 0.0,
+            death_elapsed_s: 0.0,
+            posture: 0,
+            knockdown_impulse: [0.0; 3],
+            energy: 68.0,
+            hydration: 54.0,
+            pain_01: 0.45,
+            effective_pain_01: 0.35,
+            painkiller_s: 40.0,
+            painkiller_strength: 0.5,
+            toxicity_01: 0.22,
+            nausea_01: 0.20,
+            adrenaline_s: 15.0,
+            vomit_event_seq: 0,
+            cough_event_seq: 0,
+            limp_mode: 1,
+            movement_speed_mult: 0.85,
+            weapon_mods: sector0_protocol::WeaponModsWire {
+                aim_sway_mult: 1.0,
+                recoil_mult: 1.0,
+                ads_speed_mult: 1.0,
+                reload_speed_mult: 1.0,
+                med_procedure_speed_mult: 1.0,
+                impaired_arm_flags: 0,
+            },
+            zones,
+        };
+        let mut st = ExtractedHudState {
+            player_connected: true,
+            infantry_med_inspect_open: true,
+            infantry_med_selected_zone: 1,
+            infantry_med_hovered_zone: Some(3),
+            infantry_med_open_t: 1.0,
+            infantry_medical_detailed: Some(det),
+            infantry_held_med_id: Some("ifak_medkit".to_owned()),
+            infantry_held_med_name: Some("АПТЕЧКА IFAK".to_owned()),
+            infantry_held_med_charges: Some(3),
+            infantry_syringe_id: Some("morphine_syringe".to_owned()),
+            infantry_syringe_dose: 50,
+            infantry_toasts: inf.toasts,
+            ..ExtractedHudState::default()
+        };
+        for (w, h) in [(320.0, 240.0), (1280.0, 720.0), (2520.0, 1080.0)] {
+            let (verts, _) =
+                build_vehicle_hud_vertices(&st, w, h, None, [0; 3], false, false, true);
+            assert_eq!(verts.iter().filter(|v| v.mode == 5.0).count(), 6);
+            assert!(verts.iter().any(|v| v.mode == 14.0));
+            assert!(verts.iter().any(|v| v.mode == 6.0));
+            assert!(verts.iter().any(|v| v.mode == 9.0));
+            assert!(
+                verts.iter().all(|v| {
+                    v.pos_px[0].is_finite()
+                        && v.pos_px[1].is_finite()
+                        && (0.0..=w).contains(&v.pos_px[0])
+                        && (0.0..=h).contains(&v.pos_px[1])
+                }),
+                "out-of-bounds med_inspect vertex at {w}x{h}"
+            );
+            // Verify toasts and syringe dose dialer draw AFTER the med inspect modal (no early return).
+            let mut st_no_top = st.clone();
+            st_no_top.infantry_toasts.clear();
+            st_no_top.infantry_syringe_id = None;
+            let (base_verts, _) =
+                build_vehicle_hud_vertices(&st_no_top, w, h, None, [0; 3], false, false, true);
+            assert!(verts.len() > base_verts.len());
+        }
+        // Waiting state drops the PiP quad completely.
+        st.infantry_med_inspect_waiting = true;
+        let (wait_verts, _) =
+            build_vehicle_hud_vertices(&st, 1280.0, 720.0, None, [0; 3], false, false, true);
+        assert_eq!(wait_verts.iter().filter(|v| v.mode == 5.0).count(), 0);
+    }
+
+    #[test]
+    fn world_callouts_render_for_all_six_objects_and_cab_off_brackets() {
+        let assert_in_bounds = |verts: &[HudVertex], w: f32, h: f32, label: &str| {
+            assert!(!verts.is_empty(), "{label} emitted no vertices");
+            assert!(
+                verts.iter().any(|v| v.mode == 14.0),
+                "{label} missing frosted WorldCallout panel"
+            );
+            assert!(
+                verts.iter().all(|v| {
+                    v.pos_px[0].is_finite()
+                        && v.pos_px[1].is_finite()
+                        && (0.0..=w).contains(&v.pos_px[0])
+                        && (0.0..=h).contains(&v.pos_px[1])
+                }),
+                "{label} had out-of-bounds vertices"
+            );
+        };
+
+        // 1 & 2: MLRS door / Tank hatch via nearest_vehicle_callout.
+        let mut st_door = ExtractedHudState {
+            player_connected: true,
+            nearest_vehicle_callout: Some(WorldCallout {
+                id: 0x111,
+                world_pos: [0.0, 1.5, -3.0],
+                key: "F".to_owned(),
+                action: "ОТКРЫТЬ ДВЕРЬ".to_owned(),
+                subtitle: Some("БМ-21 ГРАД".to_owned()),
+                secondary: None,
+                accent: [0.96, 0.76, 0.28, 1.0],
+            }),
+            ..ExtractedHudState::default()
+        };
+        let (v_door, _) =
+            build_vehicle_hud_vertices(&st_door, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_door, 1280.0, 720.0, "mlrs_door");
+
+        // Suppressed when medical inspect modal is open.
+        let mut st_modal = st_door.clone();
+        st_modal.infantry_med_inspect_open = true;
+        st_door.nearest_vehicle_callout = None;
+        st_door.infantry_med_inspect_open = true;
+        let (v_modal_with, _) =
+            build_vehicle_hud_vertices(&st_modal, 1280.0, 720.0, None, [0; 3], false, false, false);
+        let (v_modal_without, _) =
+            build_vehicle_hud_vertices(&st_door, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_eq!(v_modal_with.len(), v_modal_without.len());
+
+        // 4: Aimed Shahed/Lancet launcher.
+        let st_launcher = ExtractedHudState {
+            player_connected: true,
+            tactical: ExtractedTacticalHud {
+                aimed_launcher: Some(crate::tactical::uav::AimedLauncherCallout {
+                    id: 9,
+                    pos: [2.0, 64.0, -4.0],
+                    state: 3,
+                    spec_id: "shahed_136".to_owned(),
+                    holding_matching_drone: true,
+                    needs_drone_item: true,
+                }),
+                ..ExtractedTacticalHud::default()
+            },
+            ..ExtractedHudState::default()
+        };
+        let (v_launcher, _) = build_vehicle_hud_vertices(
+            &st_launcher,
+            1280.0,
+            720.0,
+            None,
+            [0; 3],
+            false,
+            false,
+            false,
+        );
+        assert_in_bounds(&v_launcher, 1280.0, 720.0, "aimed_launcher");
+
+        // 5: Aimed landed UAV.
+        let st_uav = ExtractedHudState {
+            player_connected: true,
+            tactical: ExtractedTacticalHud {
+                aimed_landed_uav: Some(crate::tactical::uav::AimedLandedUavCallout {
+                    uav_id: 14,
+                    pos: [1.0, 64.0, -2.5],
+                    spec_id: "mavic_3t".to_owned(),
+                }),
+                ..ExtractedTacticalHud::default()
+            },
+            ..ExtractedHudState::default()
+        };
+        let (v_uav, _) =
+            build_vehicle_hud_vertices(&st_uav, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_uav, 1280.0, 720.0, "aimed_landed_uav");
+
+        // 6: Aimed deployed EW jammer.
+        let st_ew = ExtractedHudState {
+            player_connected: true,
+            aimed_ew_jammer: Some(AimedEwJammerInfo {
+                jammer_id: 5,
+                pos: [-1.5, 64.0, -3.0],
+                active: true,
+            }),
+            ..ExtractedHudState::default()
+        };
+        let (v_ew, _) =
+            build_vehicle_hud_vertices(&st_ew, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_ew, 1280.0, 720.0, "aimed_ew_jammer");
+
+        // 3: Seated cab radio callout + Preset::Off pulsing 2D brackets.
+        let mut st_cab = ExtractedHudState {
+            seated_vehicle: Some(ClientVehicleRecord {
+                vehicle_id: 3,
+                spec_id: "bm21_grad".to_owned(),
+                ..ClientVehicleRecord::default()
+            }),
+            seated_seat_id: "driver_main".to_owned(),
+            camera_mode: VehicleCameraMode::FirstPersonCab,
+            hdr_preset_off: false,
+            cab_aim: Some(CabRadioAimInfo {
+                vehicle_id: 3,
+                aimed: true,
+                scanning: false,
+                powered: false,
+                is_green: false,
+                anchor_px: [640.0, 420.0],
+                size_px: 112.0,
+            }),
+            ..ExtractedHudState::default()
+        };
+        let (v_cab_hdr, _) =
+            build_vehicle_hud_vertices(&st_cab, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_cab_hdr, 1280.0, 720.0, "cab_radio_hdr");
+
+        st_cab.hdr_preset_off = true;
+        let (v_cab_off, _) =
+            build_vehicle_hud_vertices(&st_cab, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert_in_bounds(&v_cab_off, 1280.0, 720.0, "cab_radio_off_brackets");
+        assert!(v_cab_off.len() > v_cab_hdr.len());
+
+        // Suppressed in 1P vehicle optics.
+        st_cab.first_person_optics = true;
+        let (v_opt, _) =
+            build_vehicle_hud_vertices(&st_cab, 1280.0, 720.0, None, [0; 3], false, false, false);
+        assert!(v_opt.iter().all(|v| v.mode != 14.0));
     }
 }

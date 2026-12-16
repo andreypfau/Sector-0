@@ -286,10 +286,12 @@ impl SavedArtyPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtyBtnAction {
     ToggleView,
+    CloseMap,
     ModePoint,
     ModeMrsi,
     ModeGradArea,
     ModeGradLine,
+    ModeGmlrs,
     ToggleArc,
     StepChargePrev,
     StepChargeNext,
@@ -300,10 +302,183 @@ pub enum ArtyBtnAction {
     StepZonePrev,
     StepZoneNext,
     PopHimarsTarget,
+    RemoveHimarsTarget(usize),
     ToggleDeploy,
     ExecuteFire,
     ClearMarkers,
     StopMission,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ArtyMapMetrics {
+    pub scale: f32,
+    pub margin: f32,
+    pub compact: bool,
+    pub top_header_rect: UiRect,
+    pub close_btn_rect: UiRect,
+    pub view_btn_rect: Option<UiRect>,
+    pub right_card_rect: UiRect,
+    pub bottom_dock_rect: UiRect,
+    pub legend_rect: Option<UiRect>,
+    pub safe_map_rect: UiRect,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtyDockLayout {
+    pub bar_rect: UiRect,
+    pub buttons: Vec<ArtyUiButton>,
+    pub divider_xs: Vec<f32>,
+}
+
+/// Shared responsive C2 metrics for the Artillery Tactical Map (`M`) across `320×240..3440×1440`.
+#[must_use]
+pub fn arty_map_metrics(w: f32, h: f32) -> ArtyMapMetrics {
+    let safe_w = if w.is_finite() { w.max(240.0) } else { 1280.0 };
+    let safe_h = if h.is_finite() { h.max(180.0) } else { 720.0 };
+    let scale = (safe_h / 720.0).clamp(1.0, 1.85);
+    let compact = safe_w < 620.0 || safe_h < 340.0;
+    let margin = if compact { 6.0 } else { (12.0 * scale).round() };
+    let gap = if compact { 6.0 } else { (10.0 * scale).round() };
+
+    // Zone 1: Top header strip (36 * scale on standard viewports, slim 26 px on tiny 320x240).
+    let hdr_h = if safe_h < 320.0 {
+        26.0
+    } else {
+        (36.0 * scale).round()
+    };
+    let top_header_rect = UiRect::new(margin, margin, (safe_w - margin * 2.0).max(100.0), hdr_h);
+    let inner_btn_pad = if compact { 3.0 } else { (5.0 * scale).round() };
+    let btn_h = (hdr_h - inner_btn_pad * 2.0).max(16.0);
+    let close_w = if safe_w < 460.0 {
+        36.0
+    } else {
+        (68.0 * scale).round()
+    };
+    let close_btn_rect = UiRect::new(
+        (top_header_rect.x + top_header_rect.w - close_w - inner_btn_pad).round(),
+        (top_header_rect.y + inner_btn_pad).round(),
+        close_w,
+        btn_h,
+    );
+    let view_btn_rect = if safe_w >= 560.0 {
+        let vw = (78.0 * scale).round();
+        Some(UiRect::new(
+            (close_btn_rect.x - vw - (6.0 * scale).round()).round(),
+            (top_header_rect.y + inner_btn_pad).round(),
+            vw,
+            btn_h,
+        ))
+    } else {
+        None
+    };
+
+    // Optional slim control legend below the dock when viewport height permits.
+    let legend_rect = if safe_h >= 420.0 {
+        let lh = (18.0 * scale).round();
+        Some(UiRect::new(
+            margin,
+            (safe_h - margin - lh).round(),
+            (safe_w - margin * 2.0).max(120.0),
+            lh,
+        ))
+    } else {
+        None
+    };
+
+    // Zone 3: Bottom 3-cluster control dock.
+    let dock_h = if safe_h < 320.0 {
+        44.0
+    } else {
+        (56.0 * scale).round()
+    };
+    let dock_bottom = legend_rect.map_or(safe_h - margin, |l| l.y - (5.0 * scale).round());
+    let dock_y = (dock_bottom - dock_h).max(top_header_rect.y + top_header_rect.h + gap);
+    let dock_max_w = (safe_w - margin * 2.0).max(120.0);
+    let dock_w = if compact {
+        dock_max_w
+    } else {
+        (980.0 * scale).round().min(dock_max_w)
+    };
+    let bottom_dock_rect = UiRect::new(
+        ((safe_w - dock_w) * 0.5).round(),
+        dock_y.round(),
+        dock_w,
+        dock_h,
+    );
+
+    // Zone 2: Right ballistic card (always visible, never hidden by alerts!).
+    let card_y = top_header_rect.y + top_header_rect.h + gap;
+    let avail_mid_h = (bottom_dock_rect.y - card_y - gap).max(90.0);
+    let card_w = if safe_w < 380.0 {
+        (safe_w * 0.46).floor().clamp(124.0, 152.0)
+    } else if safe_w < 620.0 {
+        (safe_w * 0.42).floor().clamp(150.0, 210.0)
+    } else {
+        (252.0 * scale).round().min((safe_w * 0.34).floor())
+    };
+    let desired_card_h = (368.0 * scale).round().min(avail_mid_h);
+    let right_card_rect = UiRect::new(
+        (safe_w - margin - card_w).round(),
+        card_y.round(),
+        card_w,
+        desired_card_h.round(),
+    );
+
+    let safe_map_rect = UiRect::new(
+        margin,
+        card_y.round(),
+        (right_card_rect.x - margin - gap).max(40.0),
+        avail_mid_h.round(),
+    );
+
+    ArtyMapMetrics {
+        scale,
+        margin,
+        compact,
+        top_header_rect,
+        close_btn_rect,
+        view_btn_rect,
+        right_card_rect,
+        bottom_dock_rect,
+        legend_rect,
+        safe_map_rect,
+    }
+}
+
+/// Computes clickable `[×]` target-delete rectangles inside the right ballistic card for HIMARS (`#1..#6`).
+#[must_use]
+pub fn build_himars_target_delete_rects(
+    metrics: &ArtyMapMetrics,
+    target_count: usize,
+) -> Vec<(usize, UiRect)> {
+    if target_count == 0 || metrics.compact {
+        return Vec::new();
+    }
+    let s = metrics.scale;
+    let card = metrics.right_card_rect;
+    let pad = (10.0 * s).round();
+    let row_h = (19.0 * s).round();
+    let list_y = card.y + (168.0 * s).round();
+    let max_bottom = card.y + card.h - (54.0 * s).round();
+    let btn_sz = (16.0 * s).round();
+    let count = target_count.min(6);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let ry = list_y + i as f32 * row_h;
+        if ry + row_h > max_bottom {
+            break;
+        }
+        out.push((
+            i,
+            UiRect::new(
+                (card.x + card.w - pad - btn_sz).round(),
+                (ry + (row_h - btn_sz) * 0.5).round(),
+                btn_sz,
+                btn_sz,
+            ),
+        ));
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -437,6 +612,27 @@ impl ArtilleryMapState {
             return true;
         }
         false
+    }
+
+    pub fn remove_himars_target_at(&mut self, idx: usize) -> bool {
+        if idx == 0 {
+            if self.target_a.is_none() {
+                return false;
+            }
+            self.target_a = if self.extra_targets.is_empty() {
+                None
+            } else {
+                Some(self.extra_targets.remove(0))
+            };
+            self.force_aim_sync = true;
+            true
+        } else if idx - 1 < self.extra_targets.len() {
+            self.extra_targets.remove(idx - 1);
+            self.force_aim_sync = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// Normalizes fire mode, arc, charge, MRSI, salvo, and pins to the active vehicle spec.
@@ -800,9 +996,9 @@ pub fn build_artillery_top_chips(
         }
         MlrsFireMode::MultiTargetGmlrs => {
             specs.push((
-                ArtyBtnAction::PopHimarsTarget,
+                ArtyBtnAction::ModeGmlrs,
                 "GMLRS ЦЕЛИ".to_owned(),
-                true,
+                fire_mode == 4,
                 true,
             ));
         }
@@ -840,7 +1036,339 @@ pub fn build_artillery_top_chips(
         .collect()
 }
 
-/// Builds the Variant-2 compact bottom olive control bar (single source of truth for click + draw).
+/// Builds the 3-cluster C2 bottom control dock (Group 1: Mode/Params | Group 2: Outriggers | Group 3: Fire/Clear).
+/// Single source of truth for click hit-testing and HUD rendering, with ZERO duplicate controls.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_artillery_dock_layout(
+    w: f32,
+    h: f32,
+    caps: &ArtyCapabilities,
+    fire_mode: u8,
+    arc: u8,
+    charge_index: u8,
+    mrsi_rounds: u8,
+    salvo_count: u8,
+    zone_radius_m: f32,
+    _trajectory_view: bool,
+    target_count: usize,
+    has_target_a: bool,
+    has_target_b: bool,
+    solution: Option<&IndirectSolutionMsg>,
+) -> ArtyDockLayout {
+    let m = arty_map_metrics(w, h);
+    let s = m.scale;
+    let bar_h = m.bottom_dock_rect.h;
+    let bar_y = m.bottom_dock_rect.y;
+    let btn_h = if m.compact {
+        (bar_h - 10.0).max(28.0)
+    } else {
+        (38.0 * s).round().min(bar_h - 10.0)
+    };
+    let btn_y = (bar_y + (bar_h - btn_h) * 0.5).round();
+    let gap = if m.compact { 4.0 } else { (6.0 * s).round() };
+    let div_gap = if m.compact { 8.0 } else { (16.0 * s).round() };
+
+    type ItemSpec = (ArtyBtnAction, String, String, UiBtnStyle, bool, f32);
+    let mut g1: Vec<ItemSpec> = Vec::new();
+    let mut g2: Vec<ItemSpec> = Vec::new();
+    let mut g3: Vec<ItemSpec> = Vec::new();
+
+    // Group 1: Mode & Fire-Control Parameters (strictly platform-gated, 0 duplicates).
+    match caps.mlrs_mode {
+        MlrsFireMode::None => {
+            g1.push((
+                ArtyBtnAction::ModePoint,
+                "ТОЧКА".to_owned(),
+                String::new(),
+                if fire_mode == 0 {
+                    UiBtnStyle::Selected
+                } else {
+                    UiBtnStyle::Normal
+                },
+                true,
+                78.0 * s,
+            ));
+            if caps.mrsi_max_rounds >= 2 {
+                let fcc_ok = (caps.ext_flags & EXT_FLAG_FCC_DISABLED) == 0;
+                let lbl = if fire_mode == 1 && mrsi_rounds >= 2 {
+                    format!("MRSI ×{mrsi_rounds}")
+                } else {
+                    "MRSI".to_owned()
+                };
+                g1.push((
+                    ArtyBtnAction::CycleMrsi,
+                    lbl,
+                    "TAB".to_owned(),
+                    if !fcc_ok {
+                        UiBtnStyle::Disabled
+                    } else if fire_mode == 1 {
+                        UiBtnStyle::Selected
+                    } else {
+                        UiBtnStyle::Normal
+                    },
+                    fcc_ok,
+                    88.0 * s,
+                ));
+            }
+            if caps.allow_high_angle {
+                let lbl = if arc == 0 { "НИЗК." } else { "ВЫС." };
+                g1.push((
+                    ArtyBtnAction::ToggleArc,
+                    lbl.to_owned(),
+                    "J".to_owned(),
+                    if arc == 1 {
+                        UiBtnStyle::Selected
+                    } else {
+                        UiBtnStyle::Normal
+                    },
+                    true,
+                    78.0 * s,
+                ));
+            }
+            if caps.charge_count > 1 {
+                let lbl = if charge_index == 0xFF {
+                    "ЗАР. АВТО".to_owned()
+                } else {
+                    format!("ЗАР. {}/{}", charge_index + 1, caps.charge_count)
+                };
+                g1.push((
+                    ArtyBtnAction::CycleCharge,
+                    lbl,
+                    "Q/E".to_owned(),
+                    if charge_index != 0xFF {
+                        UiBtnStyle::Selected
+                    } else {
+                        UiBtnStyle::Normal
+                    },
+                    true,
+                    102.0 * s,
+                ));
+            }
+        }
+        MlrsFireMode::AreaCreepingSalvo => {
+            let mode_lbl = if fire_mode == 3 {
+                "ЛИНИЯ А-Б".to_owned()
+            } else {
+                format!("ЗОНА R{:.0}М", zone_radius_m)
+            };
+            let mode_act = if fire_mode == 3 {
+                ArtyBtnAction::ModeGradArea
+            } else {
+                ArtyBtnAction::ModeGradLine
+            };
+            g1.push((
+                mode_act,
+                mode_lbl,
+                "TAB".to_owned(),
+                UiBtnStyle::Selected,
+                true,
+                114.0 * s,
+            ));
+            g1.push((
+                ArtyBtnAction::StepSalvoPrev,
+                "-".to_owned(),
+                String::new(),
+                UiBtnStyle::Normal,
+                true,
+                32.0 * s,
+            ));
+            g1.push((
+                ArtyBtnAction::StepSalvoNext,
+                format!("ЗАЛП {salvo_count}"),
+                "Q/E".to_owned(),
+                UiBtnStyle::Selected,
+                true,
+                88.0 * s,
+            ));
+            g1.push((
+                ArtyBtnAction::StepSalvoNext,
+                "+".to_owned(),
+                String::new(),
+                UiBtnStyle::Normal,
+                true,
+                32.0 * s,
+            ));
+            if fire_mode == 2 {
+                g1.push((
+                    ArtyBtnAction::StepZonePrev,
+                    "R-".to_owned(),
+                    String::new(),
+                    UiBtnStyle::Normal,
+                    zone_radius_m > 25.5,
+                    36.0 * s,
+                ));
+                g1.push((
+                    ArtyBtnAction::StepZoneNext,
+                    "R+".to_owned(),
+                    String::new(),
+                    UiBtnStyle::Normal,
+                    zone_radius_m < 89.5,
+                    36.0 * s,
+                ));
+            }
+        }
+        MlrsFireMode::MultiTargetGmlrs => {
+            // Clicking "GMLRS ЦЕЛИ" selects/confirms GMLRS multi-target mode and NEVER deletes targets!
+            g1.push((
+                ArtyBtnAction::ModeGmlrs,
+                format!("GMLRS {}/{}", target_count, caps.max_targets),
+                String::new(),
+                UiBtnStyle::Selected,
+                true,
+                118.0 * s,
+            ));
+            if caps.allow_high_angle {
+                let lbl = if arc == 0 { "НИЗК." } else { "ВЫС." };
+                g1.push((
+                    ArtyBtnAction::ToggleArc,
+                    lbl.to_owned(),
+                    "J".to_owned(),
+                    if arc == 1 {
+                        UiBtnStyle::Selected
+                    } else {
+                        UiBtnStyle::Normal
+                    },
+                    true,
+                    78.0 * s,
+                ));
+            }
+        }
+    }
+
+    // Group 2: Outriggers / Rear Spade deployment with live progress fill.
+    if caps.deploy_kind != DeployKind::None {
+        let jack_broken = (caps.ext_flags & EXT_FLAG_JACK_DISABLED) != 0;
+        let lbl = if jack_broken {
+            "ОПОРЫ ПОВР.".to_owned()
+        } else if caps.is_deploying() || caps.is_undeploying() {
+            format!("ОПОРЫ {:.0}%", caps.deploy_progress * 100.0)
+        } else if caps.is_deployed() {
+            "ОПОРЫ OK".to_owned()
+        } else {
+            "ОПОРЫ".to_owned()
+        };
+        let style = if jack_broken {
+            UiBtnStyle::Disabled
+        } else if caps.is_deployed() {
+            UiBtnStyle::Selected
+        } else {
+            UiBtnStyle::Normal
+        };
+        g2.push((
+            ArtyBtnAction::ToggleDeploy,
+            lbl,
+            "N".to_owned(),
+            style,
+            !jack_broken,
+            106.0 * s,
+        ));
+    }
+
+    // Group 3: Primary Fire (turns red `[СТОП]` during active salvo!) + Clear Markers.
+    let disabled_reason =
+        artillery_disabled_reason(caps, fire_mode, has_target_a, has_target_b, solution);
+    let can_fire = disabled_reason.is_none();
+    let salvo_active = caps.is_salvo_or_mrsi_active();
+    if salvo_active {
+        g3.push((
+            ArtyBtnAction::StopMission,
+            "СТОП".to_owned(),
+            "BKSP".to_owned(),
+            UiBtnStyle::Danger,
+            true,
+            124.0 * s,
+        ));
+    } else {
+        let fire_lbl = if caps.mlrs_mode != MlrsFireMode::None {
+            "ПУСК"
+        } else {
+            "ОГОНЬ"
+        };
+        g3.push((
+            ArtyBtnAction::ExecuteFire,
+            fire_lbl.to_owned(),
+            "ПРОБЕЛ".to_owned(),
+            if can_fire {
+                UiBtnStyle::PrimaryAmber
+            } else {
+                UiBtnStyle::Disabled
+            },
+            can_fire,
+            124.0 * s,
+        ));
+    }
+    let has_any_marker = has_target_a || has_target_b || target_count > 0;
+    g3.push((
+        ArtyBtnAction::ClearMarkers,
+        "СБРОС".to_owned(),
+        "C".to_owned(),
+        if has_any_marker {
+            UiBtnStyle::Normal
+        } else {
+            UiBtnStyle::Disabled
+        },
+        has_any_marker,
+        82.0 * s,
+    ));
+
+    let groups: Vec<Vec<ItemSpec>> = [g1, g2, g3]
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .collect();
+    let total_btns: usize = groups.iter().map(Vec::len).sum();
+    let inner_pad = if m.compact { 6.0 } else { (12.0 * s).round() };
+    let raw_btn_w: f32 = groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|i| i.5)
+        .sum();
+    let intra_gaps: f32 = groups
+        .iter()
+        .map(|g| gap * (g.len().saturating_sub(1) as f32))
+        .sum();
+    let inter_gaps = div_gap * (groups.len().saturating_sub(1) as f32);
+    let raw_w = raw_btn_w + intra_gaps + inter_gaps + inner_pad * 2.0;
+
+    let max_bar_w = (w - m.margin * 2.0).max(120.0);
+    let fit_scale = (max_bar_w / raw_w.max(1.0)).min(1.0);
+    let bar_w = (raw_w * fit_scale).min(max_bar_w);
+    let bar_x = ((w - bar_w) * 0.5).round();
+    let bar_rect = UiRect::new(bar_x, bar_y, bar_w, bar_h);
+
+    let mut x = bar_x + inner_pad * fit_scale;
+    let mut buttons = Vec::with_capacity(total_btns);
+    let mut divider_xs = Vec::with_capacity(groups.len().saturating_sub(1));
+    for (gi, group) in groups.into_iter().enumerate() {
+        if gi > 0 {
+            divider_xs.push((x + div_gap * fit_scale * 0.5).round());
+            x += div_gap * fit_scale;
+        }
+        for (bi, (action, label, key_hint, style, enabled, bw)) in group.into_iter().enumerate() {
+            if bi > 0 {
+                x += gap * fit_scale;
+            }
+            let sw = bw * fit_scale;
+            buttons.push(ArtyUiButton {
+                action,
+                rect: UiRect::new(x, btn_y, sw, btn_h),
+                label,
+                key_hint,
+                style,
+                enabled,
+            });
+            x += sw;
+        }
+    }
+
+    ArtyDockLayout {
+        bar_rect,
+        buttons,
+        divider_xs,
+    }
+}
+
+/// Builds the compact bottom control dock `(bar_rect, buttons)` (delegates to `build_artillery_dock_layout`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_artillery_bar_buttons(
@@ -859,293 +1387,23 @@ pub fn build_artillery_bar_buttons(
     has_target_b: bool,
     solution: Option<&IndirectSolutionMsg>,
 ) -> (UiRect, Vec<ArtyUiButton>) {
-    let bar_h = 54.0;
-    let bar_y = h - bar_h - 14.0;
-    let btn_h = 34.0;
-    let btn_y = bar_y + (bar_h - btn_h) * 0.5;
-    let gap = 7.0;
-
-    let mut items: Vec<(ArtyBtnAction, String, String, UiBtnStyle, bool, f32)> = Vec::new();
-
-    // 1. Platform-specific fire-control buttons (left group).
-    match caps.mlrs_mode {
-        MlrsFireMode::None => {
-            if caps.allow_high_angle {
-                let lbl = if arc == 0 {
-                    "ДУГА НИЗК"
-                } else {
-                    "ДУГА ВЫС"
-                };
-                items.push((
-                    ArtyBtnAction::ToggleArc,
-                    lbl.to_owned(),
-                    "J".to_owned(),
-                    if arc == 1 {
-                        UiBtnStyle::Selected
-                    } else {
-                        UiBtnStyle::Normal
-                    },
-                    true,
-                    112.0,
-                ));
-            }
-            if caps.charge_count > 1 {
-                let lbl = if charge_index == 0xFF {
-                    "ЗАРЯД АВТО".to_owned()
-                } else {
-                    format!("ЗАРЯД {}/{}", charge_index + 1, caps.charge_count)
-                };
-                items.push((
-                    ArtyBtnAction::CycleCharge,
-                    lbl,
-                    "Q/E".to_owned(),
-                    if charge_index != 0xFF {
-                        UiBtnStyle::Selected
-                    } else {
-                        UiBtnStyle::Normal
-                    },
-                    true,
-                    124.0,
-                ));
-            }
-            if caps.mrsi_max_rounds >= 2 {
-                let fcc_ok = (caps.ext_flags & EXT_FLAG_FCC_DISABLED) == 0;
-                let lbl = if fire_mode == 1 && mrsi_rounds >= 2 {
-                    format!("MRSI X{mrsi_rounds}")
-                } else {
-                    "MRSI ВЫКЛ".to_owned()
-                };
-                items.push((
-                    ArtyBtnAction::CycleMrsi,
-                    lbl,
-                    "TAB".to_owned(),
-                    if !fcc_ok {
-                        UiBtnStyle::Disabled
-                    } else if fire_mode == 1 {
-                        UiBtnStyle::Selected
-                    } else {
-                        UiBtnStyle::Normal
-                    },
-                    fcc_ok,
-                    108.0,
-                ));
-            }
-        }
-        MlrsFireMode::AreaCreepingSalvo => {
-            items.push((
-                ArtyBtnAction::StepSalvoPrev,
-                "-".to_owned(),
-                String::new(),
-                UiBtnStyle::Normal,
-                true,
-                30.0,
-            ));
-            items.push((
-                ArtyBtnAction::StepSalvoNext,
-                format!("ЗАЛП {salvo_count}"),
-                "Q/E".to_owned(),
-                UiBtnStyle::Selected,
-                true,
-                98.0,
-            ));
-            items.push((
-                ArtyBtnAction::StepSalvoNext,
-                "+".to_owned(),
-                String::new(),
-                UiBtnStyle::Normal,
-                true,
-                30.0,
-            ));
-            let mode_lbl = if fire_mode == 3 {
-                "ЛИНИЯ А-Б".to_owned()
-            } else {
-                format!("ЗОНА R{:.0}М", zone_radius_m)
-            };
-            let mode_act = if fire_mode == 3 {
-                ArtyBtnAction::ModeGradArea
-            } else {
-                ArtyBtnAction::ModeGradLine
-            };
-            items.push((
-                mode_act,
-                mode_lbl,
-                "TAB".to_owned(),
-                UiBtnStyle::Selected,
-                true,
-                118.0,
-            ));
-            if fire_mode == 2 {
-                items.push((
-                    ArtyBtnAction::StepZonePrev,
-                    "R-".to_owned(),
-                    String::new(),
-                    UiBtnStyle::Normal,
-                    zone_radius_m > 25.5,
-                    34.0,
-                ));
-                items.push((
-                    ArtyBtnAction::StepZoneNext,
-                    "R+".to_owned(),
-                    String::new(),
-                    UiBtnStyle::Normal,
-                    zone_radius_m < 89.5,
-                    34.0,
-                ));
-            }
-        }
-        MlrsFireMode::MultiTargetGmlrs => {
-            items.push((
-                ArtyBtnAction::PopHimarsTarget,
-                format!("ЦЕЛИ {}/{} [-1]", target_count, caps.max_targets),
-                String::new(),
-                if target_count > 0 {
-                    UiBtnStyle::Normal
-                } else {
-                    UiBtnStyle::Disabled
-                },
-                target_count > 0,
-                142.0,
-            ));
-            if caps.allow_high_angle {
-                let lbl = if arc == 0 {
-                    "ДУГА НИЗК"
-                } else {
-                    "ДУГА ВЫС"
-                };
-                items.push((
-                    ArtyBtnAction::ToggleArc,
-                    lbl.to_owned(),
-                    "J".to_owned(),
-                    if arc == 1 {
-                        UiBtnStyle::Selected
-                    } else {
-                        UiBtnStyle::Normal
-                    },
-                    true,
-                    110.0,
-                ));
-            }
-        }
-    }
-
-    if caps.deploy_kind != DeployKind::None {
-        let jack_broken = (caps.ext_flags & EXT_FLAG_JACK_DISABLED) != 0;
-        let lbl = if jack_broken {
-            "ОПОРЫ ПОВР.".to_owned()
-        } else if caps.is_deploying() || caps.is_undeploying() {
-            format!("ОПОРЫ {:.0}%", caps.deploy_progress * 100.0)
-        } else if caps.is_deployed() {
-            "ОПОРЫ ОК".to_owned()
-        } else {
-            "ОПОРЫ".to_owned()
-        };
-        let style = if jack_broken {
-            UiBtnStyle::Disabled
-        } else if caps.is_deployed() {
-            UiBtnStyle::Selected
-        } else {
-            UiBtnStyle::Normal
-        };
-        items.push((
-            ArtyBtnAction::ToggleDeploy,
-            lbl,
-            "N".to_owned(),
-            style,
-            !jack_broken,
-            106.0,
-        ));
-    }
-
-    // 2. View mode toggle (Variant 2 center: КАРТА / ТРАЕКТОРИЯ).
-    items.push((
-        ArtyBtnAction::ToggleView,
-        if trajectory_view {
-            "ТРАЕКТОРИЯ".to_owned()
-        } else {
-            "КАРТА 58°".to_owned()
-        },
-        "G".to_owned(),
-        if trajectory_view {
-            UiBtnStyle::Selected
-        } else {
-            UiBtnStyle::Normal
-        },
-        true,
-        118.0,
-    ));
-
-    // 3. Separate Primary Fire button (Amber) + separate Clear Markers & Stop Mission buttons!
-    let disabled_reason =
-        artillery_disabled_reason(caps, fire_mode, has_target_a, has_target_b, solution);
-    let can_fire = disabled_reason.is_none();
-    let salvo_active = caps.is_salvo_or_mrsi_active();
-    let fire_lbl = if caps.mlrs_mode != MlrsFireMode::None {
-        "ПУСК"
-    } else {
-        "ОГОНЬ"
-    };
-    items.push((
-        ArtyBtnAction::ExecuteFire,
-        fire_lbl.to_owned(),
-        "ПРОБЕЛ".to_owned(),
-        if can_fire {
-            UiBtnStyle::PrimaryAmber
-        } else {
-            UiBtnStyle::Disabled
-        },
-        can_fire,
-        126.0,
-    ));
-    let has_any_marker = has_target_a || has_target_b || target_count > 0;
-    items.push((
-        ArtyBtnAction::ClearMarkers,
-        "СБРОС".to_owned(),
-        "C".to_owned(),
-        if has_any_marker {
-            UiBtnStyle::Normal
-        } else {
-            UiBtnStyle::Disabled
-        },
-        has_any_marker,
-        82.0,
-    ));
-    items.push((
-        ArtyBtnAction::StopMission,
-        "СТОП".to_owned(),
-        "BKSP".to_owned(),
-        if salvo_active {
-            UiBtnStyle::Danger
-        } else {
-            UiBtnStyle::Disabled
-        },
-        salvo_active,
-        84.0,
-    ));
-
-    let raw_w: f32 = items.iter().map(|i| i.5).sum::<f32>()
-        + gap * (items.len().saturating_sub(1) as f32)
-        + 24.0;
-    let max_bar_w = (w - 28.0).max(1.0);
-    let scale = (max_bar_w / raw_w).min(1.0);
-    let bar_w = (raw_w * scale).min(max_bar_w);
-    let bar_x = (w - bar_w) * 0.5;
-    let bar_rect = UiRect::new(bar_x, bar_y, bar_w, bar_h);
-
-    let mut x = bar_x + 12.0 * scale;
-    let mut out = Vec::with_capacity(items.len());
-    for (action, label, key_hint, style, enabled, bw) in items {
-        let sw = bw * scale;
-        out.push(ArtyUiButton {
-            action,
-            rect: UiRect::new(x, btn_y, sw, btn_h),
-            label,
-            key_hint,
-            style,
-            enabled,
-        });
-        x += sw + gap * scale;
-    }
-    (bar_rect, out)
+    let dock = build_artillery_dock_layout(
+        w,
+        h,
+        caps,
+        fire_mode,
+        arc,
+        charge_index,
+        mrsi_rounds,
+        salvo_count,
+        zone_radius_m,
+        trajectory_view,
+        target_count,
+        has_target_a,
+        has_target_b,
+        solution,
+    );
+    (dock.bar_rect, dock.buttons)
 }
 
 /// Computes visible 64-block satellite tile coordinates around `(center_x, center_z)` (capped at 16).
@@ -1313,6 +1571,9 @@ fn apply_artillery_action(
             }
             arty.trajectory_view = !arty.trajectory_view;
         }
+        ArtyBtnAction::CloseMap => {
+            close_artillery_map(arty, Some(conn));
+        }
         ArtyBtnAction::ModePoint => {
             if caps.mlrs_mode == MlrsFireMode::None {
                 arty.fire_mode = 0;
@@ -1361,6 +1622,12 @@ fn apply_artillery_action(
                 arty.force_aim_sync = true;
             }
         }
+        ArtyBtnAction::ModeGmlrs => {
+            if caps.mlrs_mode == MlrsFireMode::MultiTargetGmlrs {
+                arty.fire_mode = 4;
+                arty.force_aim_sync = true;
+            }
+        }
         ArtyBtnAction::ToggleArc => {
             if caps.allow_high_angle {
                 arty.arc ^= 1;
@@ -1401,6 +1668,9 @@ fn apply_artillery_action(
         }
         ArtyBtnAction::PopHimarsTarget => {
             arty.pop_last_himars_target();
+        }
+        ArtyBtnAction::RemoveHimarsTarget(idx) => {
+            arty.remove_himars_target_at(idx);
         }
         ArtyBtnAction::ToggleDeploy => {
             if caps.deploy_kind != DeployKind::None
@@ -1723,7 +1993,9 @@ pub fn poll_artillery_controls(
         .unwrap_or((Vec2::new(1280.0, 720.0), None));
     arty.last_cursor_px = cursor_px;
 
-    let (bar_rect, bar_buttons) = build_artillery_bar_buttons(
+    let metrics = arty_map_metrics(viewport_px.x, viewport_px.y);
+    let himars_count = arty.all_himars_targets().len();
+    let dock = build_artillery_dock_layout(
         viewport_px.x,
         viewport_px.y,
         &caps,
@@ -1734,42 +2006,77 @@ pub fn poll_artillery_controls(
         arty.salvo_count,
         arty.zone_radius_m,
         arty.trajectory_view,
-        arty.all_himars_targets().len(),
+        himars_count,
         arty.target_a.is_some(),
         arty.target_b.is_some(),
         live_solution.as_ref(),
     );
-    let top_chips = build_artillery_top_chips(viewport_px.x, &caps, arty.fire_mode);
-    let top_header_rect = UiRect::new(viewport_px.x * 0.5 - 320.0, 8.0, 640.0, 68.0);
+    let himars_del_btns = if caps.mlrs_mode == MlrsFireMode::MultiTargetGmlrs {
+        build_himars_target_delete_rects(&metrics, himars_count)
+    } else {
+        Vec::new()
+    };
 
-    // Check clickable UI buttons BEFORE map click handling so UI clicks never leak onto terrain!
+    // Check clickable UI zones BEFORE map click handling so UI clicks never leak onto terrain!
     let over_ui = cursor_px.is_some_and(|p| {
-        bar_rect.contains(p)
-            || top_header_rect.contains(p)
-            || bar_buttons.iter().any(|b| b.rect.contains(p))
-            || top_chips.iter().any(|b| b.rect.contains(p))
+        dock.bar_rect.contains(p)
+            || metrics.top_header_rect.contains(p)
+            || metrics.right_card_rect.contains(p)
+            || metrics.legend_rect.is_some_and(|r| r.contains(p))
+            || dock.buttons.iter().any(|b| b.rect.contains(p))
     });
 
-    if buttons.just_pressed(MouseButton::Left)
-        && let Some(cpos) = cursor_px
-        && let Some(btn) = bar_buttons
-            .iter()
-            .chain(top_chips.iter())
-            .find(|b| b.rect.contains(cpos))
-    {
-        if btn.enabled
+    if buttons.just_pressed(MouseButton::Left) && let Some(cpos) = cursor_px {
+        if metrics.close_btn_rect.contains(cpos) {
+            let mut conn_opt = connections.iter_mut().next();
+            close_artillery_map(&mut arty, conn_opt.as_deref_mut());
+            sound_requests.write(PlaySoundRequest {
+                relative_path: "radio/button_press.ogg".to_owned(),
+            });
+            return;
+        }
+        if let Some(vr) = metrics.view_btn_rect
+            && vr.contains(cpos)
             && let Some(mut conn) = connections.iter_mut().next()
         {
             apply_artillery_action(
-                btn.action,
+                ArtyBtnAction::ToggleView,
                 &mut arty,
                 &caps,
                 live_solution.as_ref(),
                 &mut conn,
                 &mut sound_requests,
             );
+            return;
         }
-        return;
+        if let Some((idx, _)) = himars_del_btns.iter().find(|(_, r)| r.contains(cpos))
+            && let Some(mut conn) = connections.iter_mut().next()
+        {
+            apply_artillery_action(
+                ArtyBtnAction::RemoveHimarsTarget(*idx),
+                &mut arty,
+                &caps,
+                live_solution.as_ref(),
+                &mut conn,
+                &mut sound_requests,
+            );
+            return;
+        }
+        if let Some(btn) = dock.buttons.iter().find(|b| b.rect.contains(cpos)) {
+            if btn.enabled
+                && let Some(mut conn) = connections.iter_mut().next()
+            {
+                apply_artillery_action(
+                    btn.action,
+                    &mut arty,
+                    &caps,
+                    live_solution.as_ref(),
+                    &mut conn,
+                    &mut sound_requests,
+                );
+            }
+            return;
+        }
     }
 
     // Compute camera & ground picking.
@@ -2329,16 +2636,18 @@ mod tests {
         let (_, btns) = build_artillery_bar_buttons(
             1280.0, 720.0, &himars, 4, 0, 0xFF, 0, 6, 40.0, false, 2, true, false, None,
         );
-        assert!(
-            btns.iter()
-                .any(|b| b.action == ArtyBtnAction::PopHimarsTarget)
-        );
+        // Clicking "GMLRS" mode button must select GMLRS mode and NEVER delete targets.
+        assert!(btns.iter().any(|b| b.action == ArtyBtnAction::ModeGmlrs));
+        assert!(!btns.iter().any(|b| b.action == ArtyBtnAction::PopHimarsTarget));
         assert!(!btns.iter().any(|b| b.action == ArtyBtnAction::CycleMrsi));
         assert!(
             !btns
                 .iter()
                 .any(|b| b.action == ArtyBtnAction::StepSalvoNext)
         );
+        let top_chips = build_artillery_top_chips(1280.0, &himars, 4);
+        assert!(top_chips.iter().all(|c| c.action == ArtyBtnAction::ModeGmlrs));
+
         // Undeployed HIMARS must disable ExecuteFire with clear reason.
         let fire_btn = btns
             .iter()
@@ -2352,5 +2661,32 @@ mod tests {
 
         himars.ext_flags = EXT_FLAG_DEPLOYED;
         assert!(artillery_disabled_reason(&himars, 4, true, false, None).is_none());
+
+        // Active salvo replaces ExecuteFire with red StopMission button (zero duplicates!).
+        himars.ext_flags = EXT_FLAG_DEPLOYED | EXT_FLAG_SALVO_ACTIVE;
+        let (_, salvo_btns) = build_artillery_bar_buttons(
+            1280.0, 720.0, &himars, 4, 0, 0xFF, 0, 6, 40.0, false, 2, true, false, None,
+        );
+        assert!(salvo_btns.iter().any(|b| b.action == ArtyBtnAction::StopMission && b.style == UiBtnStyle::Danger));
+        assert!(!salvo_btns.iter().any(|b| b.action == ArtyBtnAction::ExecuteFire));
+
+        // Per-target removal removes the requested index cleanly.
+        let mut st = ArtilleryMapState::default();
+        st.target_a = Some([10.0, 0.0, 10.0]);
+        st.extra_targets.push([20.0, 0.0, 20.0]);
+        st.extra_targets.push([30.0, 0.0, 30.0]);
+        assert!(st.remove_himars_target_at(1));
+        assert_eq!(st.all_himars_targets(), vec![[10.0, 0.0, 10.0], [30.0, 0.0, 30.0]]);
+        assert!(st.remove_himars_target_at(0));
+        assert_eq!(st.all_himars_targets(), vec![[30.0, 0.0, 30.0]]);
+
+        // Metrics scale cleanly and keep all 3 zones in bounds from 320x240 to 3440x1440.
+        for (w, h) in [(320.0, 240.0), (640.0, 360.0), (1280.0, 720.0), (3440.0, 1440.0)] {
+            let m = arty_map_metrics(w, h);
+            assert!(m.scale >= 1.0 && m.scale <= 1.85);
+            assert!(m.top_header_rect.y + m.top_header_rect.h < m.right_card_rect.y);
+            assert!(m.right_card_rect.y + m.right_card_rect.h < m.bottom_dock_rect.y);
+            assert!(m.bottom_dock_rect.y + m.bottom_dock_rect.h <= h);
+        }
     }
 }
