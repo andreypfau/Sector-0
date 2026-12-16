@@ -495,6 +495,7 @@ pub(super) fn extract(
         light: [block, sky],
         length,
         destroyed_mask: 0,
+        mutilation_mask: 0,
         crushed: false,
     };
     if let Some(bones) = body.stumble.palette(body.yaw, skin.slim) {

@@ -100,19 +100,26 @@ impl Solid {
 }
 
 const DT: f32 = 0.01;
-pub const STAGGER_COUNT: usize = 11;
+pub const STAGGER_COUNT: usize = 18;
 const RELEASE: [f32; STAGGER_COUNT] = [
-    1.04, // 0: classic chest-clutch right step
-    1.29, // 1: classic chest-clutch left sway
-    0.93, // 2: classic chest-clutch knee drop
-    0.44, // 3: walking/running sudden face-plant
-    1.85, // 4: heart-clutch stagger-run forward
-    0.96, // 5: back-shot spine arch & forward pitch
-    1.12, // 6: front-shot knockback & heel-stagger
-    0.88, // 7: left-flank hit twist right & side drop
-    0.88, // 8: right-flank hit twist left & side drop
-    1.48, // 9: gut-shot double-over & kneel
+    1.04, // 0: chest-clutch right step
+    1.29, // 1: chest-clutch left sway
+    0.93, // 2: chest-clutch knee drop
+    0.48, // 3: sprint face-plant
+    1.78, // 4: heart-clutch stagger-run
+    0.96, // 5: back-shot spine arch
+    1.12, // 6: front knockback heel-stagger
+    0.88, // 7: left flank twist
+    0.88, // 8: right flank twist
+    1.48, // 9: gut-shot kneel & fetal roll
     0.82, // 10: leg-sweep buckle & spin
+    1.36, // 11: throat/collar arterial clutch
+    0.94, // 12: shoulder-spin pivot drop
+    1.52, // 13: delayed shock pause & crumple
+    0.74, // 14: crouched / cover collapse
+    0.78, // 15: back-shot sprint trip & skid
+    1.06, // 16: supine stagger-reach
+    0.62, // 17: spine-shock rigid drop
 ];
 
 /// Approximate milliseconds an NPC remains upright/stooped during stagger variant `k`
@@ -125,6 +132,26 @@ pub fn stagger_upright_ms(k: u8) -> u16 {
 // Pelvis, neck, head center, right and left arms, right and left legs.
 type Points = [Vec3; 15];
 const CHAIN: [usize; 4] = [3, 6, 9, 12];
+const LEG_SUPPORT_MASK: u16 =
+    (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14);
+const UPPER_SUPPORT_MASK: u16 = (1 << 1) | (1 << 2);
+const JOINT_NEIGHBORS: [&[usize]; 15] = [
+    &[1, 9, 12],   // 0: pelvis
+    &[0, 2, 3, 6], // 1: neck
+    &[1],          // 2: head
+    &[1, 4],       // 3: right shoulder
+    &[3, 5],       // 4: right elbow
+    &[4],          // 5: right wrist
+    &[1, 7],       // 6: left shoulder
+    &[6, 8],       // 7: left elbow
+    &[7],          // 8: left wrist
+    &[0, 10],      // 9: right hip
+    &[9, 11],      // 10: right knee
+    &[10],         // 11: right ankle
+    &[0, 13],      // 12: left hip
+    &[12, 14],     // 13: left knee
+    &[13],         // 14: left ankle
+];
 
 struct Brace {
     arm: usize,
@@ -133,6 +160,22 @@ struct Brace {
     shoulder: Vec3,
     elbow: Vec3,
     glove: Vec3,
+}
+
+#[derive(Clone, Copy)]
+struct AgonalEvent {
+    delay: f32,
+    duration: f32,
+    kind: u8,
+    right: bool,
+    amp: f32,
+    anchor: Option<[Vec3; 3]>,
+}
+
+struct AgonalState {
+    landed_at: Option<f32>,
+    count: usize,
+    events: [AgonalEvent; 2],
 }
 
 pub struct Body {
@@ -154,7 +197,45 @@ pub struct Body {
     support: usize,
     stagger_jolt: Vec3,
     stagger_release_trim: f32,
+    jolt_grace: f32,
+    sleep_terrain_hash: u64,
+    wall_slump_normal: Vec3,
+    agonal: Option<AgonalState>,
     pub impact: Option<(Vec3, f32)>,
+}
+
+fn mix_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+fn hash_unit(seed: u32, salt: u32) -> f32 {
+    (mix_u32(seed ^ salt) & 0xFFFF) as f32 / 65536.0
+}
+
+fn solids_hash(solids: &[Solid]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &(solids.len() as u64).to_le_bytes());
+    for s in solids {
+        for v in [s.min.x, s.min.y, s.min.z, s.max.x, s.max.y, s.max.z] {
+            let q = if v.is_finite() {
+                (v * 1000.0).round() as i64
+            } else {
+                i64::MIN
+            };
+            mix(&mut h, &q.to_le_bytes());
+        }
+    }
+    h
 }
 
 fn ease(t: f32, a: f32, b: f32) -> f32 {
@@ -216,18 +297,96 @@ impl Body {
             },
             stagger_jolt: Vec3::ZERO,
             stagger_release_trim: 0.,
+            jolt_grace: 0.,
+            sleep_terrain_hash: 0,
+            wall_slump_normal: Vec3::ZERO,
+            agonal: None,
             impact: None,
         };
         if b.pattern.is_none() {
             if impulse.length() >= 4.5 {
                 b.kick_blast(impulse);
-            } else if impulse.length_squared() > 0.25 {
-                b.kick(impulse);
+            } else if prone >= 0.25 {
+                b.kick_prone_spasm(impulse);
+            } else if impulse.length_squared() > 0.01 {
+                b.kick_cns_fold(impulse);
             } else {
                 b.kick(impulse + yaw * Vec3::new(0.13, 0., -0.44));
             }
         }
         b
+    }
+
+    pub fn wake(&mut self) {
+        self.resting = 0;
+    }
+
+    pub fn shift_origin(&mut self, delta: Vec3) {
+        if delta.is_finite() && delta.length_squared() > 1e-8 {
+            for (p, last) in self.p.iter_mut().zip(self.last.iter_mut()) {
+                *p -= delta;
+                *last -= delta;
+            }
+            if let Some(b) = &mut self.brace {
+                b.shoulder -= delta;
+                b.elbow -= delta;
+                b.glove -= delta;
+            }
+            if let Some(ag) = &mut self.agonal {
+                for ev in ag.events.iter_mut().take(ag.count) {
+                    if let Some(anchor) = &mut ev.anchor {
+                        for a in anchor.iter_mut() {
+                            *a -= delta;
+                        }
+                    }
+                }
+            }
+            self.wake();
+        }
+    }
+
+    /// Enables 1-2 deterministic post-landing agonal twitches (0.5..2.6 s after
+    /// landing) before final sleep (`resting == 32`).
+    pub fn enable_agonal_twitches(&mut self, seed: u32) {
+        let h0 = mix_u32(seed ^ 0x9e37_79b9);
+        let h1 = mix_u32(seed ^ 0x85eb_ca6b);
+        let count = 1 + usize::from((h0 & 1) != 0);
+        let kind0 = ((h0 >> 1) % 3) as u8;
+        let right0 = ((h0 >> 3) & 1) != 0;
+        let delay0 = 0.55 + hash_unit(seed, 0x1111) * 0.70;
+        let dur0 = 0.34 + hash_unit(seed, 0x2222) * 0.14;
+        let amp0 = 0.055 + hash_unit(seed, 0x3333) * 0.035;
+
+        let kind1 = (kind0 + 1 + ((h1 & 1) as u8)) % 3;
+        let right1 = !right0;
+        let gap = 0.30 + hash_unit(seed, 0x4444) * 0.38;
+        let dur1 = 0.28 + hash_unit(seed, 0x5555) * 0.12;
+        let delay1 = (delay0 + dur0 + gap).min(2.35 - dur1);
+        let amp1 = (0.042 + hash_unit(seed, 0x6666) * 0.025).min(amp0 * 0.8);
+
+        self.agonal = Some(AgonalState {
+            landed_at: None,
+            count,
+            events: [
+                AgonalEvent {
+                    delay: delay0,
+                    duration: dur0,
+                    kind: kind0,
+                    right: right0,
+                    amp: amp0,
+                    anchor: None,
+                },
+                AgonalEvent {
+                    delay: delay1,
+                    duration: dur1,
+                    kind: kind1,
+                    right: right1,
+                    amp: amp1,
+                    anchor: None,
+                },
+            ],
+        });
+        self.resting = self.resting.min(31);
     }
 
     pub fn feet(&self) -> [Vec3; 2] {
@@ -263,6 +422,9 @@ impl Body {
         self.last = self.p;
         self.resting = 0;
         self.pattern = None;
+        self.wall_slump_normal = Vec3::ZERO;
+        self.agonal = None;
+        self.jolt_grace = 0.;
     }
 
     pub fn release(&mut self) {
@@ -294,6 +456,7 @@ impl Body {
         }
         self.pattern = None;
         self.brace = None;
+        self.agonal = None;
         self.resting = 0;
         let speed = impulse.length();
         let clamped = impulse.clamp_length_max(5.4) * DT;
@@ -321,6 +484,67 @@ impl Body {
         }
     }
 
+    // Instant CNS "sack-of-potatoes" fold: head/neck whip along bullet trajectory
+    // while torso knockback is damped, knees buckle forward/out, and pelvis drops
+    // straight down onto the victim's own boots.
+    fn kick_cns_fold(&mut self, impulse: Vec3) {
+        if !impulse.is_finite() {
+            return;
+        }
+        self.pattern = None;
+        self.brace = None;
+        self.agonal = None;
+        self.resting = 0;
+        let imp = impulse.clamp_length_max(4.4);
+        let fwd = (self.yaw * Vec3::NEG_Z).with_y(0.).normalize_or(Vec3::NEG_Z);
+        let right = (self.yaw * Vec3::X).with_y(0.).normalize_or(Vec3::X);
+        for (i, last) in self.last.iter_mut().enumerate() {
+            let v = match i {
+                2 => imp * 1.5 - Vec3::Y * 0.65,
+                1 => imp * 1.5 - Vec3::Y * 0.95,
+                0 | 9 | 12 => -Vec3::Y * 2.65,
+                3 => right * 0.25 - Vec3::Y * 1.35,
+                6 => -right * 0.25 - Vec3::Y * 1.35,
+                4 | 5 => right * 0.38 - Vec3::Y * 0.85,
+                7 | 8 => -right * 0.38 - Vec3::Y * 0.85,
+                10 => fwd * 1.30 + right * 0.45 - Vec3::Y * 1.85,
+                13 => fwd * 1.30 - right * 0.45 - Vec3::Y * 1.85,
+                _ => Vec3::ZERO,
+            };
+            *last -= v * DT;
+        }
+    }
+
+    // Prone death spasm: brief localized jolt along bullet impulse, head drops
+    // cleanly to ground, limbs relax outward.
+    fn kick_prone_spasm(&mut self, impulse: Vec3) {
+        if !impulse.is_finite() {
+            return;
+        }
+        self.pattern = None;
+        self.brace = None;
+        self.agonal = None;
+        self.resting = 0;
+        let imp = impulse.clamp_length_max(2.4);
+        let has_imp = imp.length_squared() > 0.01;
+        let right = (self.yaw * Vec3::X).with_y(0.).normalize_or(Vec3::X);
+        let jitter = if has_imp { 0.22 } else { 0.0 };
+        for (i, last) in self.last.iter_mut().enumerate() {
+            let v = match i {
+                2 => imp * 0.45 - Vec3::Y * 1.65,
+                0 | 1 => imp * 0.55 + Vec3::Y * jitter,
+                3 => imp * 0.40 + right * 0.28 + Vec3::Y * (jitter * 0.6),
+                6 => imp * 0.40 - right * 0.28 + Vec3::Y * (jitter * 0.6),
+                4 | 5 => imp * 0.25 + right * 0.48 - Vec3::Y * 0.55,
+                7 | 8 => imp * 0.25 - right * 0.48 - Vec3::Y * 0.55,
+                10 | 11 => imp * 0.22 + right * 0.30 - Vec3::Y * 0.40,
+                13 | 14 => imp * 0.22 - right * 0.30 - Vec3::Y * 0.40,
+                _ => imp * 0.30 - Vec3::Y * 0.35,
+            };
+            *last -= v * DT;
+        }
+    }
+
     /// High-energy explosive / grenade launch: throws the torso and spreads limbs into an
     /// airborne tumble clearly distinct from bullet drops.
     pub fn kick_blast(&mut self, impulse: Vec3) {
@@ -329,6 +553,8 @@ impl Body {
         }
         self.pattern = None;
         self.brace = None;
+        self.agonal = None;
+        self.wall_slump_normal = Vec3::ZERO;
         self.resting = 0;
         let base = impulse.clamp_length_max(8.5);
         let dir = base.with_y(0.).normalize_or(Vec3::Z);
@@ -350,6 +576,67 @@ impl Body {
             };
             *point -= (base * weight + extra) * DT;
         }
+    }
+
+    /// Projects a local hit point onto the nearest of the 15 Verlet joints and
+    /// applies a localized finishing-shot jolt (1.6x hit joint, 0.85x immediate
+    /// skeleton neighbors, 0.10x distant joints, plus +0.45 Y pop-lift and a
+    /// 120 ms `jolt_grace` velocity-clamp window).
+    pub fn hit_joint_impulse(&mut self, local_hit: Vec3, impulse: Vec3, interrupt_stagger: bool) {
+        if !local_hit.is_finite() || !impulse.is_finite() {
+            return;
+        }
+        let was_stagger = self.pattern.is_some();
+        if was_stagger {
+            if interrupt_stagger {
+                self.pattern = None;
+                self.brace = None;
+            } else {
+                let local = self.yaw.inverse() * impulse.with_y(0.);
+                self.stagger_jolt = (self.stagger_jolt + local * 0.12).clamp_length_max(0.26);
+                self.stagger_release_trim = (self.stagger_release_trim + 0.24).min(0.65);
+                return;
+            }
+        }
+        let mut hit_idx = 0usize;
+        let mut best_d2 = f32::INFINITY;
+        for (i, &pt) in self.p.iter().enumerate() {
+            let d2 = pt.distance_squared(local_hit);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                hit_idx = i;
+            }
+        }
+        let imp = impulse.clamp_length_max(4.5);
+        let neighbors = JOINT_NEIGHBORS[hit_idx];
+        let grounded = self.supports != 0;
+        for (i, last) in self.last.iter_mut().enumerate() {
+            let dv = if i == hit_idx {
+                let base = if grounded && imp.y < 0. {
+                    Vec3::new(imp.x * 1.6, 0., imp.z * 1.6)
+                } else {
+                    imp * 1.6
+                };
+                base + Vec3::Y * 0.45
+            } else if neighbors.contains(&i) {
+                let base = if grounded && imp.y < 0. {
+                    Vec3::new(imp.x * 0.85, 0., imp.z * 0.85)
+                } else {
+                    imp * 0.85
+                };
+                base + Vec3::Y * 0.45
+            } else {
+                imp * 0.10
+            };
+            *last -= dv * DT;
+        }
+        if was_stagger {
+            self.last[10] += Vec3::Y * (0.85 * DT);
+            self.last[13] += Vec3::Y * (0.85 * DT);
+        }
+        self.jolt_grace = 0.12;
+        self.agonal = None;
+        self.wake();
     }
 
     /// Applies a visible ballistic jolt from a follow-up shot (`добивание`) while staggering
@@ -375,6 +662,7 @@ impl Body {
             }
             return;
         }
+        self.agonal = None;
         self.resting = 0;
         self.twitch(zone, side);
         let kick_v = impulse.clamp_length_max(2.6) * DT;
@@ -393,7 +681,7 @@ impl Body {
         }
     }
 
-    // Bodycam death & stagger choreography across 11 distinct patterns (0..=10).
+    // Bodycam death & stagger choreography across 18 distinct patterns (0..=17).
     fn stagger(&self, k: usize) -> Points {
         if k >= 3 {
             return self.stagger_extended(k);
@@ -523,8 +811,10 @@ impl Body {
         p
     }
 
-    // Patterns 3..=10: face-plant, heart-clutch stagger-run, back-shot arch,
-    // front heel-stagger, left/right flank twists, gut-shot kneel, and leg-sweep.
+    // Patterns 3..=17: face-plant, heart-clutch stagger-run, back-shot arch,
+    // front heel-stagger, flank twists, gut-shot kneel, leg-sweep, throat clutch,
+    // shoulder-spin pivot, delayed shock, crouched collapse, back-shot sprint trip,
+    // supine stagger-reach, and spine-shock rigid drop.
     fn stagger_extended(&self, k: usize) -> Points {
         let t = self.age;
         let rel = RELEASE[k];
@@ -536,58 +826,72 @@ impl Body {
 
         let (sway, drop, hip_z, pitch, yaw_twist, head_pitch, foot_l, foot_r, hand_r, hand_l) =
             match k {
-                // 3: Walk/run sudden face-plant (legs cut out, pitches straight onto face)
+                // 3: Sprint face-plant (legs cut out, pitches straight onto face)
                 3 => (
                     0.04 * mid + jx * 0.6,
-                    0.10 * shock + 0.14 * end,
-                    -0.10 * shock - 0.14 * end,
-                    -0.28 * shock - 0.42 * end + jz,
+                    0.11 * shock + 0.16 * end,
+                    -0.10 * shock - 0.16 * end,
+                    -0.30 * shock - 0.42 * end + jz,
                     0.08 * end,
                     -0.24 * shock,
-                    Vec3::new(-0.18, 0.016, 0.16 * shock + 0.14 * end),
-                    Vec3::new(0.18, 0.016, 0.08 * shock + 0.18 * end),
-                    Vec3::new(self.width + 0.26 * shock, -0.34 + 0.18 * end, -0.30 - 0.12 * end),
-                    Vec3::new(-self.width - 0.26 * shock, -0.36 + 0.16 * end, -0.28 - 0.12 * end),
+                    Vec3::new(-0.18, 0.016, 0.16 * shock + 0.16 * end),
+                    Vec3::new(0.18, 0.016, 0.08 * shock + 0.20 * end),
+                    Vec3::new(self.width + 0.26 * shock, -0.32 + 0.18 * end, -0.32 - 0.14 * end),
+                    Vec3::new(-self.width - 0.26 * shock, -0.34 + 0.16 * end, -0.30 - 0.14 * end),
                 ),
-                // 4: Heart-clutch stagger-run (clutches heart tightly, stumbles 3-4 frantic steps forward)
+                // 4: Heart-clutch stagger-run (stride/knee driven purely by self.travel,
+                // getting lower with each decaying step, hands clutching heart, knee buckle at end)
                 4 => {
-                    let stride = (t * 8.2).sin();
-                    let stride_c = (t * 8.2).cos();
-                    let run_fade = 1.0 - end * 0.72;
-                    let l_lift = (stride.max(0.0) * 0.11 * run_fade).min(0.12);
-                    let r_lift = ((-stride).max(0.0) * 0.11 * run_fade).min(0.12);
+                    let travel_dist = self.travel.length();
+                    let stumble_prog = ease(t, 0.12, rel - 0.28);
+                    let step_decay = (1.0 - ease(t, 0.50, rel - 0.16)).clamp(0.18, 1.0);
+                    let step_phase = travel_dist / 0.50;
+                    let gait_sway = if travel_dist > 0.001 {
+                        (step_phase * std::f32::consts::PI).sin() * 0.085 * step_decay
+                    } else {
+                        0.0
+                    };
+                    let gait_bob = if travel_dist > 0.001 {
+                        (step_phase * std::f32::consts::PI).cos().abs() * 0.028 * step_decay
+                    } else {
+                        0.0
+                    };
                     (
-                        0.09 * stride * run_fade + 0.12 * end + jx,
-                        0.09 * shock + 0.03 * stride_c.abs() * run_fade + 0.18 * end,
-                        -0.08 * shock - 0.10 * end,
-                        -0.26 * shock - 0.05 * stride_c * run_fade - 0.38 * end + jz * 1.2,
-                        -0.14 * shock + 0.12 * stride * run_fade + 0.22 * end,
-                        -0.36 * shock - 0.16 * end,
-                        Vec3::new(-0.18, 0.016 + l_lift, -0.18 * stride * run_fade),
-                        Vec3::new(0.18, 0.016 + r_lift, 0.18 * stride * run_fade),
-                        // Both hands pressed tightly over left chest / heart
-                        Vec3::new(-0.07, -0.19, -0.27),
-                        Vec3::new(-0.02, -0.32, -0.28),
+                        gait_sway + 0.12 * end + jx,
+                        0.09 * shock + 0.06 * stumble_prog + gait_bob + 0.18 * end,
+                        -0.08 * shock - 0.06 * stumble_prog - 0.12 * end,
+                        -0.25 * shock - 0.10 * stumble_prog - 0.36 * end + jz * 1.2,
+                        -0.14 * shock + 0.14 * gait_sway + 0.22 * end,
+                        -0.35 * shock - 0.16 * end,
+                        Vec3::new(-0.19, 0.016 + 0.03 * end, -0.06 * stumble_prog),
+                        Vec3::new(0.19, 0.016 + 0.03 * end, 0.06 * stumble_prog),
+                        // Both hands snap immediately over left chest / heart
+                        Vec3::new(-0.075, -0.195, -0.275),
+                        Vec3::new(-0.025, -0.325, -0.285),
                     )
                 }
-                // 5: Back-shot arch & forward pitch (arches spine back in shock, arms fling wide, pitches forward)
+                // 5: Back-shot spine arch & forward pitch
                 5 => {
                     let arch = shock * (1.0 - ease(t, 0.24, 0.58));
                     let flail = ease(t, 0.0, 0.28) * (1.0 - 0.35 * end);
                     (
-                        -0.08 * mid + 0.14 * end + jx,
-                        0.06 * shock + 0.28 * end,
-                        -0.10 * mid - 0.22 * end,
-                        0.38 * arch - 0.78 * end + jz,
+                        -0.08 * mid + 0.12 * end + jx,
+                        0.06 * shock + 0.26 * end,
+                        -0.10 * mid - 0.20 * end,
+                        0.38 * arch - 0.72 * end + jz,
                         0.18 * arch - 0.14 * end,
                         0.42 * arch - 0.35 * end,
-                        Vec3::new(-0.16, 0.02 + 0.07 * (std::f32::consts::PI * mid).sin(), -0.22 * mid),
-                        Vec3::new(0.16, 0.02, 0.14 * mid),
+                        Vec3::new(
+                            -0.18,
+                            0.02 + 0.07 * (std::f32::consts::PI * mid).sin(),
+                            -0.12 * mid + 0.18 * end,
+                        ),
+                        Vec3::new(0.18 + 0.08 * end, 0.02, 0.14 * mid + 0.18 * end),
                         Vec3::new(self.width + 0.34 * flail, -0.32 + 0.26 * flail, -0.05 - 0.22 * end),
                         Vec3::new(-self.width - 0.32 * flail, -0.36 + 0.24 * flail, -0.05 - 0.22 * end),
                     )
                 }
-                // 6: Front-shot knockback & heel-stagger (snaps back, reels 2 steps backward onto heels)
+                // 6: Front knockback & heel-stagger (reels 2 steps backward onto heels)
                 6 => {
                     let s1 = ease(t, 0.08, 0.48);
                     let s2 = ease(t, 0.46, 0.88);
@@ -598,16 +902,28 @@ impl Body {
                         0.42 * shock + 0.34 * end + jz,
                         -0.18 * s1 + 0.22 * s2,
                         0.46 * shock + 0.18 * end,
-                        Vec3::new(-0.16, 0.02 + 0.08 * (std::f32::consts::PI * s2).sin(), 0.26 * s2),
-                        Vec3::new(0.16, 0.02 + 0.08 * (std::f32::consts::PI * s1).sin(), 0.24 * s1),
+                        Vec3::new(
+                            -0.18 - 0.08 * s2,
+                            0.02 + 0.08 * (std::f32::consts::PI * s2).sin(),
+                            0.26 * s2,
+                        ),
+                        Vec3::new(
+                            0.18 + 0.08 * s1,
+                            0.02 + 0.08 * (std::f32::consts::PI * s1).sin(),
+                            0.24 * s1,
+                        ),
                         Vec3::new(self.width + 0.28 * shock, -0.34 + 0.18 * shock, -0.22 * shock),
                         Vec3::new(-self.width - 0.24 * shock, -0.40 + 0.14 * shock, -0.18 * shock),
                     )
                 }
-                // 7 / 8: Left / Right flank hit — twist away from shot & collapse onto opposite side
+                // 7 / 8: Left / Right flank twist away from shot & collapse onto opposite side
                 7 | 8 => {
                     let dir = if k == 7 { 1.0 } else { -1.0 };
-                    let clutch_side = Vec3::new(-dir * 0.14, -0.34, -0.24);
+                    let sway_f = dir * (0.12 * shock + 0.16 * end) + jx;
+                    let yaw_f = dir * (0.36 * shock + 0.42 * end);
+                    let foot_rot = Quat::from_rotation_y(yaw_f * 0.75);
+                    let base = Vec3::new(sway_f * 0.6, 0., 0.);
+                    let clutch_side = Vec3::new(-dir * 0.14, -0.34, -0.265);
                     let reach_out = Vec3::new(dir * (self.width + 0.28 * mid), -0.38, -0.14);
                     let (hr, hl) = if k == 7 {
                         (reach_out, clutch_side)
@@ -615,49 +931,240 @@ impl Body {
                         (clutch_side, reach_out)
                     };
                     (
-                        dir * (0.16 * shock + 0.26 * end) + jx,
-                        0.14 * shock + 0.26 * end,
+                        sway_f,
+                        0.14 * shock + 0.24 * end,
                         -0.06 * mid,
                         -0.22 * shock - 0.28 * end + jz,
-                        dir * (0.48 * shock + 0.56 * end),
+                        yaw_f,
                         -0.20 * shock,
-                        Vec3::new(-0.16 + dir * 0.10 * mid, 0.02 + 0.07 * (std::f32::consts::PI * mid).sin(), 0.06 * dir),
-                        Vec3::new(0.16 + dir * 0.14 * mid, 0.02, -0.06 * dir),
+                        base + foot_rot
+                            * Vec3::new(-0.18, 0.02 + 0.06 * (std::f32::consts::PI * mid).sin(), 0.08 * dir),
+                        base + foot_rot * Vec3::new(0.18, 0.02, -0.08 * dir),
                         hr,
                         hl,
                     )
                 }
-                // 9: Gut-shot double-over & drop to knees before rolling over
+                // 9: Gut-shot double-over, kneel & fetal roll
                 9 => {
-                    let kneel = ease(t, 0.28, 0.78);
-                    let sway_kneel = (t * 4.5).sin() * 0.07 * kneel * (1.0 - end);
+                    let kneel = ease(t, 0.28, 0.80);
                     (
-                        sway_kneel + 0.22 * end + jx,
-                        0.16 * shock + 0.24 * kneel + 0.08 * end,
-                        -0.14 * shock - 0.12 * kneel,
-                        -0.58 * shock - 0.28 * kneel - 0.20 * end + jz,
-                        0.10 * kneel + 0.34 * end,
-                        -0.50 * shock - 0.18 * kneel,
-                        Vec3::new(-0.15, 0.03 + 0.04 * kneel, 0.24 * kneel),
-                        Vec3::new(0.15, 0.03 + 0.04 * kneel, 0.22 * kneel),
-                        Vec3::new(0.04, -0.46, -0.27),
-                        Vec3::new(-0.04, -0.48, -0.27),
+                        0.06 * kneel + 0.14 * end + jx,
+                        0.12 * shock + 0.16 * kneel + 0.06 * end,
+                        -0.10 * shock - 0.10 * kneel,
+                        -0.38 * shock - 0.20 * kneel - 0.10 * end + jz,
+                        0.10 * kneel + 0.28 * end,
+                        -0.44 * shock - 0.16 * kneel,
+                        Vec3::new(-0.19 + 0.04 * end, 0.02 + 0.04 * kneel, 0.26 * kneel),
+                        Vec3::new(0.19 + 0.16 * end, 0.02 + 0.04 * kneel, 0.24 * kneel),
+                        Vec3::new(0.05, -0.40, -0.285),
+                        Vec3::new(-0.05, -0.42, -0.285),
                     )
                 }
                 // 10: Leg-sweep buckle & spin
-                _ => {
+                10 => {
                     let sweep = ease(t, 0.0, 0.42);
+                    let sway_f = -0.14 * sweep - 0.12 * end + jx;
+                    let hip_zf = 0.12 * sweep + 0.14 * end;
+                    let yaw_f = -0.52 * sweep - 0.42 * end;
+                    let foot_rot = Quat::from_rotation_y(yaw_f * 0.80);
+                    let base = Vec3::new(sway_f * 0.65, 0., hip_zf * 0.4);
                     (
-                        -0.18 * sweep - 0.18 * end + jx,
-                        0.20 * sweep + 0.24 * end,
-                        0.12 * sweep + 0.14 * end,
+                        sway_f,
+                        0.18 * sweep + 0.22 * end,
+                        hip_zf,
                         0.20 * sweep + 0.30 * end + jz,
-                        -0.52 * sweep - 0.42 * end,
+                        yaw_f,
                         -0.25 * sweep,
-                        Vec3::new(-0.18, 0.02, 0.06 * sweep),
-                        Vec3::new(0.28 + 0.18 * sweep, 0.08 * (std::f32::consts::PI * sweep).sin() + 0.03, -0.28 * sweep),
-                        Vec3::new(0.18, -0.58, -0.18),
+                        base + foot_rot * Vec3::new(-0.18, 0.02, 0.06 * sweep),
+                        base + foot_rot
+                            * Vec3::new(
+                                0.24 + 0.12 * sweep,
+                                0.08 * (std::f32::consts::PI * sweep).sin() + 0.03,
+                                -0.24 * sweep,
+                            ),
+                        Vec3::new(0.24, -0.42, -0.24),
                         Vec3::new(-self.width - 0.24 * sweep, -0.34, -0.10),
+                    )
+                }
+                // 11: Throat / collar arterial clutch (hands snap to throat, head back,
+                // 1-2 blind steps, knees buckle backward)
+                11 => {
+                    let s1 = ease(t, 0.18, 0.62);
+                    let s2 = ease(t, 0.58, 1.02);
+                    (
+                        0.10 * s1 - 0.12 * s2 - 0.14 * end + jx,
+                        0.05 * shock + 0.09 * s2 + 0.24 * end,
+                        0.08 * s1 + 0.10 * s2 + 0.14 * end,
+                        0.22 * shock + 0.14 * s2 + 0.36 * end + jz,
+                        -0.16 * s1 + 0.20 * s2 - 0.18 * end,
+                        0.44 * shock + 0.18 * mid,
+                        Vec3::new(
+                            -0.18 - 0.08 * end,
+                            0.018 + 0.075 * (std::f32::consts::PI * s2).sin(),
+                            0.20 * s2,
+                        ),
+                        Vec3::new(
+                            0.18,
+                            0.018 + 0.075 * (std::f32::consts::PI * s1).sin(),
+                            -0.16 * s1 + 0.14 * s2,
+                        ),
+                        Vec3::new(0.055, -0.055, -0.268),
+                        Vec3::new(-0.065, -0.085, -0.272),
+                    )
+                }
+                // 12: Shoulder-spin pivot drop (hit shoulder yanks back, ~110 deg spiral pivot)
+                12 => {
+                    let spin = ease(t, 0.02, rel - 0.06);
+                    let sway_f = -0.10 * shock - 0.14 * end + jx;
+                    let hip_zf = 0.08 * shock + 0.14 * end;
+                    let yaw_f = -1.90 * spin;
+                    let foot_rot = Quat::from_rotation_y(yaw_f * 0.92);
+                    let base = Vec3::new(sway_f * 0.85, 0., hip_zf * 0.6);
+                    (
+                        sway_f,
+                        0.10 * shock + 0.14 * mid + 0.20 * end,
+                        hip_zf,
+                        0.18 * shock + 0.34 * end + jz,
+                        yaw_f,
+                        0.22 * shock - 0.14 * end,
+                        base + foot_rot * Vec3::new(-0.18, 0.016, 0.02),
+                        base + foot_rot
+                            * Vec3::new(
+                                0.20,
+                                0.016 + 0.08 * (std::f32::consts::PI * spin).sin(),
+                                0.22 * spin,
+                            ),
+                        Vec3::new(
+                            self.width + 0.28 * shock,
+                            -0.30 + 0.16 * shock,
+                            0.14 * shock + 0.10 * end,
+                        ),
+                        Vec3::new(0.08, -0.18, -0.285),
+                    )
+                }
+                // 13: Delayed shock "Pause & Crumple" (0.25 s stunned freeze/flinch,
+                // heavy glance down at chest, slow single step, quiet crumple downward)
+                13 => {
+                    let flinch = ease(t, 0.0, 0.10) * (1.0 - 0.5 * ease(t, 0.10, 0.25));
+                    let glance = ease(t, 0.25, 0.72);
+                    let step = ease(t, 0.58, 1.08);
+                    let crumple = ease(t, 0.98, rel + 0.06);
+                    let wrap = -0.192 * (std::f32::consts::PI * glance).sin();
+                    let hr = Vec3::new(self.width + 0.02, -0.66, -0.14)
+                        .lerp(Vec3::new(-0.04, -0.26, -0.28), glance)
+                        + Vec3::new(0., 0., wrap);
+                    let hl = Vec3::new(-self.width - 0.04, -0.66, -0.14)
+                        .lerp(Vec3::new(-self.width + 0.06, -0.44, -0.26), glance)
+                        + Vec3::new(0., 0., wrap * 0.5);
+                    (
+                        -0.05 * step + 0.09 * crumple + jx,
+                        0.02 * flinch + 0.06 * glance + 0.09 * step + 0.20 * crumple,
+                        0.03 * flinch - 0.08 * step - 0.10 * crumple,
+                        0.08 * flinch - 0.18 * glance - 0.34 * crumple + jz,
+                        -0.06 * flinch + 0.12 * step - 0.10 * crumple,
+                        0.06 * flinch - 0.48 * glance - 0.16 * crumple,
+                        Vec3::new(-0.18, 0.016, 0.12 * crumple),
+                        Vec3::new(
+                            0.19,
+                            0.016 + 0.06 * (std::f32::consts::PI * step).sin(),
+                            -0.16 * step + 0.16 * crumple,
+                        ),
+                        hr,
+                        hl,
+                    )
+                }
+                // 14: Crouched / cover collapse (stays low <= 0.62 m, low recoil, elbow brace, roll)
+                14 => {
+                    let recoil = ease(t, 0.0, 0.24);
+                    let roll = ease(t, 0.24, rel + 0.06);
+                    let sway_f = 0.12 * recoil + 0.14 * roll + jx;
+                    let hip_zf = 0.12 + 0.14 * recoil + 0.14 * roll;
+                    let yaw_f = -0.24 * recoil - 0.28 * roll;
+                    let foot_rot = Quat::from_rotation_y(yaw_f * 0.75);
+                    let base = Vec3::new(sway_f * 0.75, 0., hip_zf * 0.35);
+                    (
+                        sway_f,
+                        0.205 + 0.09 * recoil + 0.14 * roll,
+                        hip_zf,
+                        0.14 * recoil + 0.30 * roll + jz,
+                        yaw_f,
+                        0.16 * recoil - 0.12 * roll,
+                        base + foot_rot * Vec3::new(-0.19, 0.016, -0.10),
+                        base + foot_rot * Vec3::new(0.20, 0.016, 0.10),
+                        Vec3::new(self.width + 0.26, -0.40, 0.12 + 0.12 * roll),
+                        Vec3::new(-0.08, -0.20, -0.28),
+                    )
+                }
+                // 15: Back-shot sprint trip & skid (sharp spine arch + toe trip into forward skid)
+                15 => {
+                    let arch = shock * (1.0 - ease(t, 0.16, 0.42));
+                    let trip = ease(t, 0.14, 0.48);
+                    let skid = ease(t, 0.38, rel + 0.06);
+                    (
+                        -0.06 * arch + 0.10 * skid + jx,
+                        0.04 * arch + 0.12 * trip + 0.17 * skid,
+                        -0.12 * trip - 0.16 * skid,
+                        0.32 * arch - 0.34 * trip - 0.38 * skid + jz,
+                        0.14 * arch - 0.16 * skid,
+                        0.34 * arch - 0.38 * skid,
+                        Vec3::new(
+                            -0.18,
+                            0.016 + 0.09 * (std::f32::consts::PI * trip).sin(),
+                            0.24 * trip + 0.14 * skid,
+                        ),
+                        Vec3::new(0.19, 0.016, -0.14 * trip + 0.20 * skid),
+                        Vec3::new(
+                            self.width + 0.28 * arch + 0.18 * skid,
+                            -0.28 + 0.14 * arch - 0.08 * skid,
+                            -0.10 - 0.34 * skid,
+                        ),
+                        Vec3::new(
+                            -self.width - 0.26 * arch - 0.16 * skid,
+                            -0.32 + 0.14 * arch - 0.08 * skid,
+                            -0.08 - 0.32 * skid,
+                        ),
+                    )
+                }
+                // 16: Supine stagger-reach ("Last Step Back" — step back, arm reaches behind,
+                // sits back onto pelvis then head/shoulders drop back)
+                16 => {
+                    let step_back = ease(t, 0.08, 0.56);
+                    let sit = ease(t, 0.48, rel + 0.06);
+                    (
+                        -0.10 * step_back + 0.08 * sit + jx,
+                        0.08 * shock + 0.14 * step_back + 0.20 * sit,
+                        0.14 * step_back + 0.20 * sit,
+                        0.26 * shock + 0.22 * step_back + 0.28 * sit + jz,
+                        -0.24 * step_back - 0.18 * sit,
+                        0.32 * shock + 0.22 * sit,
+                        Vec3::new(-0.19, 0.016, -0.14 * sit),
+                        Vec3::new(
+                            0.19,
+                            0.016 + 0.08 * (std::f32::consts::PI * step_back).sin(),
+                            0.28 * step_back,
+                        ),
+                        Vec3::new(self.width + 0.18, -0.42 - 0.08 * sit, 0.20 + 0.14 * sit),
+                        Vec3::new(-self.width - 0.14, -0.22, -0.32),
+                    )
+                }
+                // 17: Spine-shock rigid drop (0.18 s tonic stiffening with clenched arms,
+                // then sudden limp timber drop)
+                _ => {
+                    let tonic = ease(t, 0.0, 0.10) * (1.0 - ease(t, 0.18, 0.34));
+                    let timber = ease(t, 0.20, rel + 0.04);
+                    (
+                        0.04 * tonic + 0.16 * timber + jx,
+                        -0.01 * tonic + 0.26 * timber,
+                        -0.02 * tonic - 0.14 * timber,
+                        0.16 * tonic - 0.56 * timber + jz,
+                        0.04 * tonic + 0.14 * timber,
+                        0.22 * tonic - 0.18 * timber,
+                        Vec3::new(-0.18, 0.016, 0.08 * timber),
+                        Vec3::new(0.18 + 0.10 * timber, 0.016, 0.08 * timber),
+                        Vec3::new(self.width - 0.06, -0.32, -0.28)
+                            .lerp(Vec3::new(self.width + 0.16, -0.52, -0.22), timber),
+                        Vec3::new(-self.width + 0.06, -0.32, -0.28)
+                            .lerp(Vec3::new(-self.width - 0.16, -0.52, -0.22), timber),
                     )
                 }
             };
@@ -673,6 +1180,7 @@ impl Body {
 
         let feet = [foot_r, foot_l];
         let hands = [hand_r, hand_l];
+        let knee_rot = Quat::from_rotation_y(yaw_twist * 0.85);
         for (i, side) in [1., -1.].into_iter().enumerate() {
             let l = 9 + i * 3;
             let root = hip + twist * Vec3::X * side * 0.125;
@@ -680,7 +1188,7 @@ impl Body {
             let mut knee = solve_two_bone_ik(
                 root,
                 foot,
-                root + Vec3::new(side * 0.24, 0., -1.),
+                root + knee_rot * Vec3::new(side * 0.24, 0., -1.),
                 0.375,
                 0.375,
             );
@@ -689,25 +1197,66 @@ impl Body {
 
             let a = 3 + i * 3;
             let shoulder = neck + spine * Vec3::X * side * self.width;
-            let f = ease(t, 0.02 * i as f32, 0.28 + 0.04 * i as f32);
+            let f = ease(t, 0.02 * i as f32, 0.26 + 0.04 * i as f32);
             let hang = Vec3::new(side * (self.width + 0.04), -0.708, -0.115);
-            let hand = neck + spine * hang.lerp(hands[i], f);
-            let pole = shoulder + spine * Vec3::new(side * 0.64, -0.78, -0.10);
+            let mut target = hang.lerp(hands[i], f);
+            let arc = (std::f32::consts::PI * f).sin();
+            if hands[i].z <= 0.02 {
+                // Arc forearm cleanly around front of torso so arms never clip through chest.
+                target.z -= 0.192 * arc;
+            } else {
+                // Reaching behind torso (e.g. supine brace): swing outward around ribs.
+                target.x += side * 0.14 * arc;
+            }
+            if target.y > -0.78 && target.y < 0.08 {
+                let horiz = Vec3::new(target.x, 0., target.z);
+                let r = horiz.length();
+                if r < 0.265 {
+                    let dir = if r > 1e-4 {
+                        horiz / r
+                    } else if hands[i].z <= 0.02 {
+                        Vec3::NEG_Z
+                    } else {
+                        Vec3::X * side
+                    };
+                    target.x = dir.x * 0.265;
+                    target.z = dir.z * 0.265;
+                }
+            }
+            let hand = neck + spine * target;
+            let pole_local = if hands[i].z > 0.08 {
+                Vec3::new(side * 0.68, -0.62, 0.32)
+            } else {
+                Vec3::new(side * 0.64, -0.82, -0.12)
+            };
+            let pole = shoulder + spine * pole_local;
             let elbow = solve_two_bone_ik(shoulder, hand, pole, 0.375, 0.375);
             p[a..a + 3].copy_from_slice(&[shoulder, elbow, hand]);
         }
-        let blend = ease(t, 0., 0.16);
+        let blend = ease(t, 0., if k == 14 { 0.10 } else { 0.16 });
         for (i, v) in p.iter_mut().enumerate() {
             *v = self.start[i].lerp(self.yaw * *v, blend);
         }
-        // Keep planted footworld-anchored during early travel on walking/running falls.
+        // Keep planted foot world-anchored during early travel on walking/running falls.
         let distance = self.travel.length();
-        let carry_end = if k == 4 { rel - 0.20 } else { 0.55 };
-        if distance > 0.0001 && t < carry_end && k != 9 && k != 10 {
+        let carry_end = match k {
+            4 => rel - 0.16,
+            9 => 0.45,
+            11 | 13 => 0.65,
+            15 => 0.38,
+            10 | 14 | 17 => 0.0,
+            _ => 0.55,
+        };
+        if distance > 0.0001 && t < carry_end {
             let dir = self.travel / distance;
             let stride = 0.50 - 0.16 * dir.x.abs();
             let phase = distance / stride;
             let weight = 1. - ease(t, (carry_end - 0.32).max(0.15), carry_end);
+            let lift_scale = if k == 4 {
+                (1.0 - 0.55 * ease(t, 0.35, carry_end)).max(0.35)
+            } else {
+                1.0
+            };
             for (i, side) in [1., -1.].into_iter().enumerate() {
                 let l = 9 + i * 3;
                 let start = self.yaw.inverse() * self.start[l + 2];
@@ -716,20 +1265,20 @@ impl Body {
                 let cycle = ((phase - offset) / 2.).floor().max(0.);
                 let landed = offset + cycle * 2.;
                 let swing = (phase - landed - 1.).clamp(0., 1.);
-                let at = |s: f32| Vec3::new(0.14 * side, 0.025, 0.) + dir * (s * stride);
+                let at = |s: f32| Vec3::new(0.16 * side, 0.025, 0.) + dir * (s * stride);
                 let mut foot = if lead && phase < 0.5 {
                     let u = phase * 2.;
                     let mut q = start.lerp(at(1.), ease(u, 0., 1.));
-                    q.y += 0.08 * (std::f32::consts::PI * u).sin();
+                    q.y += 0.08 * lift_scale * (std::f32::consts::PI * u).sin();
                     q
                 } else {
                     let anchor = if landed < 0. { start } else { at(landed + 0.5) };
                     let mut q = anchor.lerp(at(landed + 2.5), ease(swing, 0., 1.));
-                    q.y += 0.13 * (std::f32::consts::PI * swing).sin();
+                    q.y += 0.13 * lift_scale * (std::f32::consts::PI * swing).sin();
                     q
                 };
                 foot -= self.travel;
-                foot.x = side * (side * foot.x).clamp(0.05, 0.34);
+                foot.x = side * (side * foot.x).clamp(0.135, 0.34);
                 let hip_j = p[l];
                 let target = p[l + 2].lerp(self.yaw * foot, weight);
                 let target = hip_j + (target - hip_j).clamp_length_max(0.75);
@@ -820,7 +1369,9 @@ impl Body {
             self.age += DT;
             if let Some(k) = self.pattern {
                 self.stagger_jolt *= 0.86;
-                let release_at = (RELEASE[k] - self.stagger_release_trim).max(0.32);
+                let has_slump = self.wall_slump_normal.length_squared() > 0.5;
+                let min_rel = if has_slump { 0.18 } else { 0.32 };
+                let release_at = (RELEASE[k] - self.stagger_release_trim).max(min_rel);
                 // A boot reaching a wall cannot decide the release time of
                 // the whole rig. Solve contacts against the authored pose until
                 // the shared release window, independent of the incoming stride.
@@ -848,29 +1399,79 @@ impl Body {
                     self.p = target;
                     self.solved_head = None;
                 }
+                let has_slump = self.wall_slump_normal.length_squared() > 0.5;
+                let min_rel = if has_slump { 0.18 } else { 0.32 };
+                let release_at = (RELEASE[k] - self.stagger_release_trim).max(min_rel);
                 if self.age + 1e-5 >= release_at {
-                    let tip = [
-                        Vec3::new(0.24, -0.12, -0.74),  // 0
-                        Vec3::new(-0.54, 0., 0.74),     // 1
-                        Vec3::new(-0.16, -0.38, -0.56), // 2
-                        Vec3::new(0.06, -0.32, -1.25),  // 3: face-plant forward
-                        Vec3::new(0.26, -0.24, -1.05),  // 4: heart-clutch run collapse
-                        Vec3::new(0.12, -0.22, -1.25),  // 5: back-shot pitch forward
-                        Vec3::new(-0.20, -0.14, 1.22),  // 6: front-shot fall back
-                        Vec3::new(1.18, -0.20, -0.28),  // 7: left-flank side drop right
-                        Vec3::new(-1.18, -0.20, -0.28), // 8: right-flank side drop left
-                        Vec3::new(0.42, -0.24, -0.82),  // 9: gut-shot kneel topple
-                        Vec3::new(-0.78, -0.32, 0.88),  // 10: leg-sweep crash
-                    ][k];
-                    let imp_scale = if k < 3 { 0.22 } else { 0.28 };
-                    self.kick(self.yaw * tip + self.impulse * imp_scale);
+                    self.pattern = None;
+                    self.brace = None;
+                    self.resting = 0;
+                    if has_slump {
+                        // Back-to-wall release: strip outward bounce on upper body, keep back
+                        // hugging the wall, drop pelvis slightly forward, and fold knees out.
+                        let wn = self.wall_slump_normal;
+                        for (i, last) in self.last.iter_mut().enumerate() {
+                            let mut d = self.p[i] - *last;
+                            let vn = d.dot(wn);
+                            if i <= 8 && vn > 0.0 {
+                                d -= wn * vn;
+                            }
+                            let bias = match i {
+                                1 | 3 | 6 => -wn * 0.45 - Vec3::Y * 0.45,
+                                2 => -wn * 0.25 - Vec3::Y * 0.40,
+                                0 | 9 | 12 => wn * 0.35 - Vec3::Y * 1.15,
+                                10 | 13 => wn * 0.85 - Vec3::Y * 0.65,
+                                _ => Vec3::ZERO,
+                            };
+                            *last = self.p[i] - (d + bias * DT);
+                        }
+                    } else {
+                        let tip = match k {
+                            0 => Vec3::new(0.24, -0.12, -0.74),
+                            1 => Vec3::new(-0.54, 0., 0.74),
+                            2 => Vec3::new(-0.16, -0.38, -0.56),
+                            3 => Vec3::new(0.06, -0.32, -1.25),
+                            4 => Vec3::new(0.28, -0.28, -1.35),
+                            5 => Vec3::new(0.12, -0.22, -1.25),
+                            6 => Vec3::new(-0.20, -0.14, 1.22),
+                            7 => Vec3::new(1.18, -0.20, -0.28),
+                            8 => Vec3::new(-1.18, -0.20, -0.28),
+                            9 => Vec3::new(0.56, -0.24, -0.68),
+                            10 => Vec3::new(-0.78, -0.32, 0.88),
+                            11 => Vec3::new(-0.34, -0.24, 1.15),
+                            12 => Quat::from_rotation_y(-1.85) * Vec3::new(0.45, -0.25, 0.95),
+                            13 => Vec3::new(0.24, -0.38, -0.78),
+                            14 => Vec3::new(0.68, -0.26, 0.68),
+                            15 => Vec3::new(0.10, -0.34, -1.45),
+                            16 => Vec3::new(0.12, -0.22, 1.28),
+                            _ => Vec3::new(0.32, -0.34, -1.08),
+                        };
+                        // Seamless Kinematic -> Verlet release: preserve actual finite-difference
+                        // velocities (p - last) and add only a gentle 0.35x residual tilt bias.
+                        let imp_scale = if k < 3 { 0.22 } else { 0.28 };
+                        let bias = (self.yaw * tip + self.impulse * imp_scale)
+                            .clamp_length_max(3.6)
+                            * (0.35 * DT);
+                        for (i, last) in self.last.iter_mut().enumerate() {
+                            let w = match i {
+                                1 | 2 => 1.0,
+                                0 | 3..=8 => 0.72,
+                                9 | 12 => 0.45,
+                                _ => 0.18,
+                            };
+                            *last -= bias * w;
+                        }
+                    }
                 }
                 continue;
             }
+            let mut woke_from_terrain = false;
             if self.resting >= 32 {
                 // A body can bridge two treads with no support below the pelvis.
-                // Recheck the actual load-bearing contacts, including arms and feet.
-                if self.supports != 0
+                // Recheck terrain hash and load-bearing contacts so crater/wall blasts wake immediately.
+                let hash_changed = solids_hash(solids) != self.sleep_terrain_hash;
+                if !hash_changed
+                    && self.supports != 0
                     && self.p.iter().enumerate().all(|(i, &point)| {
                         self.supports & (1 << i) == 0
                             || ground(point).is_some_and(|y| {
@@ -888,8 +1489,12 @@ impl Body {
                     continue;
                 }
                 self.resting = 0;
+                woke_from_terrain = hash_changed;
             }
             self.simulate(&mut ground, solids, None);
+            if woke_from_terrain {
+                self.resting = 0;
+            }
         }
     }
 
@@ -946,6 +1551,140 @@ impl Body {
         {
             self.brace = None;
         }
+        // Subtle post-landing agonal twitches (opt-in via enable_agonal_twitches).
+        let mut agonal_targets: [(usize, Vec3, f32); 3] = [(usize::MAX, Vec3::ZERO, 0.); 3];
+        let mut agonal_count = 0usize;
+        let mut agonal_active = false;
+        if drive.is_none()
+            && self.pattern.is_none()
+            && let Some(ag) = &mut self.agonal
+            && let Some(landed_at) = ag.landed_at
+        {
+            let dt_land = self.age - landed_at;
+            let last_ev = ag.events[ag.count - 1];
+            if dt_land > last_ev.delay + last_ev.duration + 0.05 {
+                self.agonal = None;
+            } else {
+                let rot = basis(&previous);
+                for ev in ag.events.iter_mut().take(ag.count) {
+                    if dt_land >= ev.delay && dt_land <= ev.delay + ev.duration {
+                        agonal_active = true;
+                        let u = ((dt_land - ev.delay) / ev.duration).clamp(0., 1.);
+                        let sign = if ev.right { 1. } else { -1. };
+                        let outward =
+                            (rot * Vec3::X * sign).with_y(0.).normalize_or(Vec3::X * sign);
+                        match ev.kind {
+                            0 => {
+                                let joints = if ev.right { [10, 11, 9] } else { [13, 14, 12] };
+                                let anchor = *ev.anchor.get_or_insert([
+                                    previous[joints[0]],
+                                    previous[joints[1]],
+                                    previous[joints[2]],
+                                ]);
+                                let env =
+                                    ease(u, 0., 0.45) * (1. - 0.35 * ease(u, 0.55, 1.));
+                                let w = 0.36 * (1. - ease(u, 0.75, 1.));
+                                let dir_k = (up * 0.50 + Vec3::Y * 0.72 + outward * 0.30)
+                                    .normalize_or(Vec3::Y);
+                                let dir_a = (up * 0.85 + outward * 0.25).normalize_or(up);
+                                agonal_targets[0] =
+                                    (joints[0], anchor[0] + dir_k * (ev.amp * env), w);
+                                agonal_targets[1] =
+                                    (joints[1], anchor[1] + dir_a * (ev.amp * 0.90 * env), w);
+                                agonal_count = 2;
+                            }
+                            1 => {
+                                let joints = if ev.right { [5, 4, 3] } else { [8, 7, 6] };
+                                let anchor = *ev.anchor.get_or_insert([
+                                    previous[joints[0]],
+                                    previous[joints[1]],
+                                    previous[joints[2]],
+                                ]);
+                                let env = ease(u, 0., 0.85);
+                                let w = 0.36 * (1. - ease(u, 0.80, 1.));
+                                let arm_dir = (anchor[0] - anchor[2]).normalize_or(outward);
+                                let dir_g = if arm_dir.dot(outward) > 0.75 {
+                                    let fwd_local = (rot * Vec3::NEG_Z).with_y(0.).normalize_or(Vec3::NEG_Z);
+                                    (fwd_local * 0.72 + Vec3::Y * 0.35 - outward * 0.25)
+                                        .normalize_or(fwd_local)
+                                } else {
+                                    (outward * 0.82 - Vec3::Y * 0.55).normalize_or(outward)
+                                };
+                                let dir_e = (outward * 0.90 - Vec3::Y * 0.30)
+                                    .normalize_or(outward);
+                                agonal_targets[0] =
+                                    (joints[0], anchor[0] + dir_g * (ev.amp * env), w);
+                                agonal_targets[1] = (
+                                    joints[1],
+                                    anchor[1] + dir_e * (ev.amp * 0.60 * env),
+                                    w * 0.9,
+                                );
+                                agonal_count = 2;
+                            }
+                            _ => {
+                                let joints = if ev.right { [3, 4, 2] } else { [6, 7, 2] };
+                                let anchor = *ev.anchor.get_or_insert([
+                                    previous[joints[0]],
+                                    previous[joints[1]],
+                                    previous[joints[2]],
+                                ]);
+                                let env =
+                                    ease(u, 0., 0.45) * (1. - 0.45 * ease(u, 0.55, 1.));
+                                let w = 0.34 * (1. - ease(u, 0.75, 1.));
+                                let dir_s = (Vec3::Y * 0.60 + outward * 0.55)
+                                    .normalize_or(Vec3::Y);
+                                let dir_e = (outward * 0.85 + Vec3::Y * 0.35)
+                                    .normalize_or(outward);
+                                agonal_targets[0] =
+                                    (joints[0], anchor[0] + dir_s * (ev.amp * 0.70 * env), w);
+                                agonal_targets[1] =
+                                    (joints[1], anchor[1] + dir_e * (ev.amp * env), w);
+                                agonal_targets[2] = (
+                                    joints[2],
+                                    anchor[2] + outward * (ev.amp * 0.45 * env),
+                                    w * 0.75,
+                                );
+                                agonal_count = 3;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // During stagger, check authored pelvis/neck directly against tall vertical walls
+        // behind the victim so back-to-wall seated slump releases early and deterministically.
+        if let Some((target, _)) = &drive
+            && self.age > 0.
+            && self.age < 2.2
+            && !solids.is_empty()
+            && let Some(k) = self.pattern
+        {
+            let mut hit_n = Vec3::ZERO;
+            for idx in [0usize, 1usize] {
+                let mut probe = target[idx];
+                for s in solids {
+                    if s.max.y < target[0].y + 0.65 {
+                        continue;
+                    }
+                    let before = probe;
+                    s.resolve(&mut probe, 0.16, target[idx]);
+                    let push = probe - before;
+                    if push.length_squared() > 1e-6 && push.normalize().y.abs() < 0.3 {
+                        hit_n += push;
+                    }
+                }
+            }
+            if hit_n.length_squared() > 1e-6 {
+                let wn = hit_n.with_y(0.).normalize_or_zero();
+                let target_facing = (basis(target) * Vec3::NEG_Z).with_y(0.).normalize_or(wn);
+                if wn.length_squared() > 0.5 && target_facing.dot(wn) >= 0.35 {
+                    self.wall_slump_normal = wn;
+                    let trim = (RELEASE[k] - (self.age + 0.06)).max(0.);
+                    self.stagger_release_trim = self.stagger_release_trim.max(trim);
+                }
+            }
+        }
         let mut radii = [0.; 15];
         let mut floors = [f32::NEG_INFINITY; 15];
         for (i, p) in self.p.iter_mut().enumerate() {
@@ -964,6 +1703,11 @@ impl Body {
                     _ => (b.glove, Vec3::Y * 0.074 + curl * 0.09),
                 };
                 *p = p.lerp(base + delta * lift, 0.44 * (1. - ease(t, 0.68, 1.)));
+            }
+            for &(idx, goal, weight) in &agonal_targets[..agonal_count] {
+                if idx == i {
+                    *p = p.lerp(goal, weight);
+                }
             }
             if let Some((target, end)) = &drive {
                 // Knees and boots lose support first. The arms keep trying to
@@ -989,6 +1733,8 @@ impl Body {
         }
         let w = self.width;
         self.solved_head = None;
+        let mut wall_n_acc = Vec3::ZERO;
+        let mut wall_hit_mask: u16 = 0;
         for _ in 0..7 {
             let p = &mut self.p;
             link(p, 0, 1, 0.75);
@@ -1047,8 +1793,15 @@ impl Body {
                 // The torso is the interaction point. Keeping only the hip
                 // centred lets the chest leave the 0.52-block radius.
                 let centre = pelvis.lerp(p[1], 0.61).with_y(0.);
+                // Do not pin pelvis at y >= 0.115 above empty craters/pits: clamp relative
+                // to the actual floor under the pelvis (or void clamp -6.0 when no floor exists).
+                let y_min = if floors[0].is_finite() {
+                    (floors[0] - 0.045).max(-6.0)
+                } else {
+                    -6.0
+                };
                 let correction =
-                    (centre.clamp_length_max(0.435) - centre).with_y((0.115 - pelvis.y).max(0.));
+                    (centre.clamp_length_max(0.435) - centre).with_y((y_min - pelvis.y).max(0.));
                 if correction != Vec3::ZERO {
                     for (v, last) in p.iter_mut().zip(self.last.iter_mut()) {
                         *v += correction;
@@ -1059,15 +1812,37 @@ impl Body {
             // The long torso also needs a contact between pelvis and neck.
             let center = p[0].lerp(p[1], 0.5);
             let mut projected = center;
+            let prev_center = previous[0].lerp(previous[1], 0.5);
+            let wall_min_top = p[0].y + 0.65;
             for s in solids {
-                s.resolve(&mut projected, 0.15, previous[0].lerp(previous[1], 0.5));
+                let before = projected;
+                s.resolve(&mut projected, 0.15, prev_center);
+                if s.max.y >= wall_min_top {
+                    let push = projected - before;
+                    if push.length_squared() > 1e-8 && push.normalize().y.abs() < 0.3 {
+                        wall_n_acc += push;
+                        wall_hit_mask |= 0b11;
+                    }
+                }
             }
             p[0] += projected - center;
             p[1] += projected - center;
-            for (((point, y), r), old) in p.iter_mut().zip(floors).zip(radii).zip(previous) {
+            for (idx, (((point, y), r), old)) in
+                p.iter_mut().zip(floors).zip(radii).zip(previous).enumerate()
+            {
                 point.y = point.y.max(y);
                 for s in solids {
+                    let before = *point;
                     s.resolve(point, r, old);
+                    if matches!(idx, 0 | 1 | 2 | 3 | 6) && s.max.y >= wall_min_top {
+                        let push = *point - before;
+                        if push.length_squared() > 1e-8 && push.normalize().y.abs() < 0.3 {
+                            if idx <= 1 {
+                                wall_n_acc += push;
+                            }
+                            wall_hit_mask |= 1 << idx;
+                        }
+                    }
                 }
             }
             if !solids.is_empty() {
@@ -1089,6 +1864,17 @@ impl Body {
                             // A rotated corner bears weight above the old sphere floor.
                             floors[j] = floors[j].max(p[j].y);
                             radii[j] = p[j].y - s.max.y;
+                        } else if s.max.y >= wall_min_top {
+                            let push = p[j] - before;
+                            if push.length_squared() > 1e-8 && push.normalize().y.abs() < 0.3 {
+                                let facing_rot = (rot * Vec3::NEG_Z).with_y(0.);
+                                if self.wall_slump_normal.length_squared() > 0.5
+                                    || facing_rot.dot(push.with_y(0.)) > 0.
+                                {
+                                    wall_n_acc += push;
+                                    wall_hit_mask |= 1 << j;
+                                }
+                            }
                         }
                     }
                 }
@@ -1109,35 +1895,153 @@ impl Body {
                 }
             }
         }
+        let wall_n_now = if wall_n_acc.length_squared() > 1e-8 {
+            wall_n_acc.with_y(0.).normalize_or_zero()
+        } else {
+            Vec3::ZERO
+        };
+        let has_wall_now = wall_n_now.length_squared() > 0.5;
+        let facing = (basis(&self.p) * Vec3::NEG_Z).with_y(0.).normalize_or(Vec3::NEG_Z);
+        let back_to_wall_now = has_wall_now && facing.dot(wall_n_now) >= 0.35;
+        let pelvis_seated = self.p[0].y <= floors[0] + 0.04;
+        if back_to_wall_now
+            && self.age > 0.
+            && self.age < 2.2
+            && (self.p[0].y > floors[0] + 0.06 || self.p[1].y > floors[1] + 0.12)
+        {
+            self.wall_slump_normal = wall_n_now;
+        } else if solids.is_empty()
+            || (!has_wall_now && !pelvis_seated && drive.is_none() && self.age >= 2.2)
+        {
+            self.wall_slump_normal = Vec3::ZERO;
+        }
+        let wall_n = if has_wall_now {
+            wall_n_now
+        } else {
+            self.wall_slump_normal
+        };
+        let has_slump = wall_n.length_squared() > 0.5;
+        let back_to_wall = has_slump && facing.dot(wall_n) >= 0.35;
+        const ARM_SUPPORT_MASK: u16 =
+            (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8);
+        let pelvis_contact = (self.supports & 1) != 0;
+        let has_leg_contact = (self.supports & LEG_SUPPORT_MASK) != 0;
+        let upper_and_leg = (self.supports & UPPER_SUPPORT_MASK) != 0 && has_leg_contact;
+        let seated_wall_or_hands =
+            has_leg_contact && (has_slump || (self.supports & ARM_SUPPORT_MASK) != 0);
         let contact = self.supports & 7 != 0;
-        let supported = contact && self.supports.count_ones() >= 3;
+        let supported = ((pelvis_contact || upper_and_leg || seated_wall_or_hands)
+            && self.supports.count_ones() >= 3)
+            || (pelvis_contact && has_slump && self.supports.count_ones() >= 2);
+        let max_contact_step = if self.jolt_grace > 0. {
+            4.5 * DT
+        } else {
+            2. * DT
+        };
+        let max_contact_up = if self.jolt_grace > 0. {
+            2.5 * DT
+        } else {
+            0.5 * DT
+        };
         let mut speed = 0_f32;
         let mut core_speed = 0_f32;
         for (i, p) in self.p.iter().enumerate() {
             let mut d = *p - self.last[i];
             if p.y <= floors[i] + 0.001 {
                 d = Vec3::new(d.x, 0., d.z) * if supported { 0.33 } else { 0.61 };
+                if supported && d.length_squared() < 0.0012 * 0.0012 {
+                    d = Vec3::ZERO;
+                }
             } else if contact {
-                d.y = d.y.min(0.5 * DT);
+                d.y = d.y.min(max_contact_up);
                 d *= if supported { 0.86 } else { 0.93 };
             }
-            self.last[i] = *p - d.clamp_length_max(if contact { 2. * DT } else { 6. * DT });
+            // Wall-slide seated slump: cancel outward bounce, apply vertical sliding
+            // friction against wall, and nudge knees forward into seated fold while descending.
+            if drive.is_none() && has_slump {
+                if back_to_wall && (has_wall_now || pelvis_seated || self.age < 2.0) {
+                    let vn = d.dot(wall_n);
+                    if vn > 0.0 && (has_wall_now || i <= 8) {
+                        let strip = if i <= 8 { 1.0 } else { 0.7 };
+                        d -= wall_n * (vn * strip);
+                    }
+                    if pelvis_seated && supported {
+                        // Coulomb static friction holds the seated back against the wall
+                        // and damps hanging arms/head so the slump settles cleanly.
+                        if matches!(i, 0 | 1 | 2 | 3 | 6) {
+                            if d.y.abs() < 0.004 {
+                                d.y = 0.0;
+                            } else if d.y < 0.0 {
+                                d.y *= 0.30;
+                            }
+                            let tang = (d - wall_n * d.dot(wall_n)).with_y(0.);
+                            d -= tang * 0.78;
+                            if d.length_squared() < 0.003 * 0.003 {
+                                d = Vec3::ZERO;
+                            }
+                        } else if matches!(i, 4 | 5 | 7 | 8) {
+                            d *= 0.55;
+                            if d.length_squared() < 0.003 * 0.003 {
+                                d = Vec3::ZERO;
+                            }
+                        }
+                    } else if !pelvis_seated && self.age < 2.0 {
+                        if matches!(i, 0 | 1 | 2 | 3 | 6) && (wall_hit_mask & (1 << i)) != 0 && d.y < 0.0 {
+                            d.y *= 0.84;
+                        }
+                        match i {
+                            1 | 3 | 6 => d -= wall_n * (0.28 * DT),
+                            10 | 13 => d += wall_n * (0.65 * DT),
+                            2 if self.p[0].y < 0.68 => {
+                                d += (wall_n * 0.14 - Vec3::Y * 0.16) * DT;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if !back_to_wall && has_wall_now && !pelvis_seated && self.age < 1.8 {
+                    let vn = d.dot(wall_n);
+                    if vn > 0.0 && matches!(i, 0 | 1) {
+                        d -= wall_n * vn;
+                    }
+                }
+            }
+            self.last[i] = *p - d.clamp_length_max(if contact { max_contact_step } else { 6. * DT });
             speed = speed.max(d.length_squared());
             if i < 3 {
                 core_speed = core_speed.max(d.length_squared());
             }
         }
+        self.jolt_grace = (self.jolt_grace - DT).max(0.);
         // A trapped sleeve can flutter slightly after the load has settled.
         // Keep fast moving extremities awake, even with a stationary torso.
         let quiet =
             speed < 0.0038 * 0.0038 || (core_speed < 0.0015 * 0.0015 && speed < 0.008 * 0.008);
-        self.resting = if self.brace.is_none() && drive.is_none() && supported && quiet {
-            self.resting + 1
-        } else {
-            0
-        };
+        if drive.is_none()
+            && supported
+            && quiet
+            && let Some(ag) = &mut self.agonal
+            && ag.landed_at.is_none()
+        {
+            ag.landed_at = Some(self.age);
+        }
+        if self
+            .agonal
+            .as_ref()
+            .is_some_and(|ag| ag.landed_at.is_none() && self.age > 5.0)
+        {
+            self.agonal = None;
+        }
+        let agonal_pending = self.agonal.is_some();
+        self.resting =
+            if self.brace.is_none() && drive.is_none() && !agonal_active && supported && quiet {
+                let next = self.resting + 1;
+                if agonal_pending { next.min(31) } else { next }
+            } else {
+                0
+            };
         if self.resting == 32 {
             self.last = self.p;
+            self.sleep_terrain_hash = solids_hash(solids);
         }
     }
 
@@ -1855,6 +2759,345 @@ mod tests {
             b.p[2].z < -0.25,
             "head should snap along shot trajectory (-Z), head.z={}",
             b.p[2].z
+        );
+    }
+
+    #[test]
+    fn all_18_stagger_patterns_settle_cleanly_without_crossing_limbs_and_crouch_stays_low() {
+        assert_eq!(STAGGER_COUNT, 18);
+        let floor = [Solid::new(Vec3::new(-8., -1., -8.), Vec3::new(8., 0., 8.))];
+        for variant in 0..STAGGER_COUNT {
+            let expected_ms = ((RELEASE[variant] - 0.10).clamp(0.25, 2.5) * 1000.0) as u16;
+            assert_eq!(stagger_upright_ms(variant as u8), expected_ms);
+            let pose = Pose {
+                crouch: if variant == 14 { 1.0 } else { 0.0 },
+                sprint: if matches!(variant, 3 | 4 | 15) { 1.0 } else { 0.0 },
+                moving: if matches!(variant, 3 | 4 | 15) { 1.0 } else { 0.0 },
+                ..Default::default()
+            };
+            let mut b = Body::new(pose, false, 0., Some(variant as u32), Vec3::Z * 1.2);
+            let mut gap = [f32::INFINITY; 3];
+            let mut max_pelvis_y = 0.0_f32;
+            for tick in 0..550 {
+                if variant == 4 && tick < 120 {
+                    b.carry_root(Vec3::NEG_Z * 0.024);
+                }
+                b.advance_on(DT, &floor);
+                max_pelvis_y = max_pelvis_y.max(b.joints()[0].y);
+                for (i, pt) in b.joints().into_iter().enumerate() {
+                    assert!(pt.is_finite(), "variant {variant} non-finite joint {i}");
+                    assert!(
+                        pt.y >= -0.005,
+                        "variant {variant} joint {i} sank below ground: {}",
+                        pt.y
+                    );
+                }
+                if b.age >= 0.19 {
+                    for (g, x) in gap.iter_mut().zip(leg_clearances(&b.p)) {
+                        *g = g.min(x);
+                    }
+                }
+            }
+            assert!(
+                b.palette().iter().all(|m| m.is_finite()),
+                "variant {variant} non-finite palette"
+            );
+            assert!(b.settled(), "variant {variant} failed to settle");
+            assert!(
+                gap[0] >= 0.14 && gap[1] >= 0.24 && gap[2] >= 0.24,
+                "variant {variant} crossed limbs: {gap:?}"
+            );
+            if variant == 14 {
+                assert!(
+                    max_pelvis_y < 0.68,
+                    "crouched collapse k=14 stood up: max pelvis y={max_pelvis_y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn crater_drop_falls_past_zero_and_wakes_on_terrain_change_or_origin_shift() {
+        let floor = [Solid::new(Vec3::new(-8., -1., -8.), Vec3::new(8., 0., 8.))];
+        let pit = [Solid::new(Vec3::new(-8., -3., -8.), Vec3::new(8., -2., 8.))];
+        let wall = Solid::new(Vec3::new(-8., 0., 0.55), Vec3::new(8., 3., 1.55));
+
+        // 1. Removing floor under follow_root corpse lets it drop into a deep pit (not float at 0.115).
+        let mut b = Body::new(Pose::default(), false, 0., Some(0), Vec3::ZERO);
+        b.follow_server_root(false);
+        for _ in 0..450 {
+            b.advance_on(DT, &floor);
+        }
+        assert_eq!(b.resting, 32, "body should enter sleep on flat floor");
+        b.advance_on(DT, &pit);
+        assert_eq!(b.resting, 0, "terrain hash change must wake sleeping corpse");
+        for _ in 0..160 {
+            b.advance_on(DT, &pit);
+        }
+        assert!(
+            b.joints()[0].y < -0.5,
+            "body must drop into crater pit instead of floating, pelvis.y={}",
+            b.joints()[0].y
+        );
+
+        // 2. Completely empty solids drops below -0.5 but stays above void safety clamp -6.0.
+        let mut void_body = Body::new(Pose::default(), false, 0., Some(1), Vec3::ZERO);
+        void_body.follow_server_root(false);
+        for _ in 0..450 {
+            void_body.advance_on(DT, &floor);
+        }
+        assert_eq!(void_body.resting, 32);
+        for _ in 0..140 {
+            void_body.advance_on(DT, &[]);
+        }
+        assert!(
+            void_body.joints()[0].y < -0.5 && void_body.joints()[0].y >= -6.1,
+            "void drop out of expected range: {}",
+            void_body.joints()[0].y
+        );
+
+        // 3. Destroying an adjacent wall wakes a sleeping corpse via sleep_terrain_hash.
+        let with_wall = [floor[0], wall];
+        let mut by_wall = Body::new(Pose::default(), false, 0., Some(0), Vec3::ZERO);
+        for _ in 0..450 {
+            by_wall.advance_on(DT, &with_wall);
+        }
+        assert_eq!(by_wall.resting, 32);
+        by_wall.advance_on(DT, &floor);
+        assert_eq!(
+            by_wall.resting, 0,
+            "removing adjacent wall must wake sleeping corpse"
+        );
+
+        // 4. shift_origin translates all joints by -delta and wakes the corpse; wake() clears resting.
+        for _ in 0..100 {
+            by_wall.advance_on(DT, &floor);
+        }
+        assert_eq!(by_wall.resting, 32);
+        let before = by_wall.joints();
+        let delta = Vec3::new(0.25, -0.5, 0.15);
+        by_wall.shift_origin(delta);
+        assert_eq!(by_wall.resting, 0, "shift_origin must wake body");
+        for (a, c) in before.iter().zip(by_wall.joints().iter()) {
+            assert!(
+                (*a - delta).distance(*c) < 1e-5,
+                "joint did not shift by -delta"
+            );
+        }
+        for _ in 0..200 {
+            by_wall.advance_on(DT, &floor);
+        }
+        assert_eq!(by_wall.resting, 32);
+        by_wall.wake();
+        assert_eq!(by_wall.resting, 0, "wake() must clear resting");
+
+        // 5. Body overhanging a crater rim with only head/neck on rim must NOT sleep in mid-air.
+        let rim = Solid::new(Vec3::new(-8., -3., -8.), Vec3::new(8., 0., -0.25));
+        let crater = [pit[0], rim];
+        let mut rim_body = Body::new(
+            Pose {
+                prone: 1.,
+                ..Default::default()
+            },
+            false,
+            0.,
+            None,
+            Vec3::ZERO,
+        );
+        for _ in 0..260 {
+            rim_body.advance_on(DT, &crater);
+        }
+        assert!(
+            rim_body.joints()[0].y < -0.5,
+            "body hanging over crater rim must drop into pit instead of sleeping, pelvis.y={}",
+            rim_body.joints()[0].y
+        );
+    }
+
+    #[test]
+    fn cns_headshot_fold_collapses_near_boots_without_flying_backward() {
+        let floor = [Solid::new(Vec3::new(-8., -1., -8.), Vec3::new(8., 0., 8.))];
+        let mut b = Body::new(Pose::default(), false, 0., None, Vec3::new(0., 0., 3.2));
+        for _ in 0..260 {
+            b.advance_on(DT, &floor);
+        }
+        assert!(b.settled(), "CNS headshot fold must settle cleanly");
+        let pelvis_horiz = b.joints()[0].with_y(0.).length();
+        let chest_horiz = b.chest().with_y(0.).length();
+        assert!(
+            pelvis_horiz < 0.8 && chest_horiz < 0.8,
+            "CNS headshot fold flew too far backward: pelvis={pelvis_horiz}, chest={chest_horiz}"
+        );
+        assert!(
+            b.joints()[2].z > 0.15,
+            "head should whip along +Z shot vector, head.z={}",
+            b.joints()[2].z
+        );
+
+        // Prone death spasm stays low and settles cleanly.
+        let mut prone = Body::new(
+            Pose {
+                prone: 1.,
+                ..Default::default()
+            },
+            false,
+            0.,
+            None,
+            Vec3::new(1.8, 0., 0.),
+        );
+        for _ in 0..220 {
+            prone.advance_on(DT, &floor);
+            assert!(
+                prone.joints()[1].y < 0.65,
+                "prone death spasm lifted torso: y={}",
+                prone.joints()[1].y
+            );
+        }
+        assert!(prone.settled(), "prone death spasm must settle");
+    }
+
+    #[test]
+    fn wall_slide_seated_slump_slides_smoothly_without_bouncing_away() {
+        let floor = Solid::new(Vec3::new(-4., -1., -4.), Vec3::new(4., 0., 4.));
+        let wall = Solid::new(Vec3::new(-4., -1., 0.34), Vec3::new(4., 3., 1.34));
+        let solids = [floor, wall];
+        // Facing -Z with back close to wall (+Z), hit from front into wall.
+        let mut b = Body::new(
+            Pose::default(),
+            false,
+            0.,
+            Some(6),
+            Vec3::new(0., 0., 2.2),
+        );
+        let mut release_age = None;
+        for _ in 0..500 {
+            b.advance_on(DT, &solids);
+            if release_age.is_none() && b.variant().is_none() {
+                release_age = Some(b.age);
+            }
+            for pt in b.joints() {
+                assert!(pt.is_finite());
+                assert!(
+                    pt.z <= wall.min.z + 0.005,
+                    "joint penetrated wall: z={}",
+                    pt.z
+                );
+            }
+        }
+        let rel = release_age.expect("stagger must release on wall contact");
+        assert!(
+            rel < RELEASE[6] - 0.15,
+            "wall contact should trim release early: rel={rel}, full={}",
+            RELEASE[6]
+        );
+        assert!(
+            b.joints()[1].z > -0.45,
+            "back bounced too far away from wall: neck.z={}",
+            b.joints()[1].z
+        );
+        assert!(
+            b.joints()[10].z < b.joints()[0].z && b.joints()[13].z < b.joints()[0].z,
+            "knees should fold forward along wall normal (-Z): pelvis.z={}, knees=({}, {})",
+            b.joints()[0].z,
+            b.joints()[10].z,
+            b.joints()[13].z
+        );
+        assert!(
+            b.settled(),
+            "wall-slide seated slump must settle cleanly: resting={} supports={:#x} p0={:?} p1={:?} wn={:?} dmax={:.5}",
+            b.resting,
+            b.supports,
+            b.p[0],
+            b.p[1],
+            b.wall_slump_normal,
+            b.p.iter().zip(b.last.iter()).map(|(a, c)| a.distance(*c)).fold(0.0_f32, f32::max),
+        );
+    }
+
+    #[test]
+    fn agonal_twitches_produce_subtle_post_landing_motion_then_sleep() {
+        let floor = [Solid::new(Vec3::new(-6., -1., -6.), Vec3::new(6., 0., 6.))];
+        let run = |seed: u32| {
+            let mut b = Body::new(Pose::default(), false, 0., Some(0), Vec3::ZERO);
+            b.enable_agonal_twitches(seed);
+            let mut baseline: Option<Points> = None;
+            let mut peak = 0.0_f32;
+            for _ in 0..650 {
+                b.advance_on(DT, &floor);
+                if baseline.is_none() && b.pattern.is_none() && b.resting >= 10 {
+                    baseline = Some(b.joints());
+                } else if let Some(base) = baseline {
+                    for (a, c) in base.iter().zip(b.joints().iter()) {
+                        peak = peak.max(a.distance(*c));
+                    }
+                }
+            }
+            (b, peak)
+        };
+        for seed in [1u32, 7, 42, 99] {
+            let (a, peak) = run(seed);
+            let (b, _) = run(seed);
+            assert!(
+                peak > 0.012 && peak < 0.24,
+                "seed {seed}: agonal twitch should produce subtle post-landing motion, peak={peak}"
+            );
+            assert_eq!(
+                a.resting, 32,
+                "seed {seed}: agonal twitches must finish and allow clean sleep"
+            );
+            assert!(a.settled());
+            let diff = a
+                .joints()
+                .iter()
+                .zip(b.joints().iter())
+                .map(|(x, y)| x.distance(*y))
+                .fold(0.0_f32, f32::max);
+            assert!(diff < 1e-6, "seed {seed}: agonal twitches must be deterministic");
+        }
+    }
+
+    #[test]
+    fn hit_joint_impulse_moves_target_joint_more_than_distant_joints_and_lifts() {
+        let floor = [Solid::new(Vec3::new(-6., -1., -6.), Vec3::new(6., 0., 6.))];
+        let mut b = simulated(1, 100, 4.5);
+        assert!(b.settled());
+        let before = b.joints();
+        b.hit_joint_impulse(before[2], Vec3::new(2.8, 0.0, 0.0), true);
+        assert!(!b.settled(), "hit_joint_impulse must wake settled corpse");
+        assert!(b.jolt_grace > 0.1, "hit_joint_impulse must set jolt_grace");
+        let mut peak_head_y = before[2].y;
+        let mut max_head_move = 0.0_f32;
+        let mut max_ankle_move = 0.0_f32;
+        for _ in 0..12 {
+            b.advance_on(DT, &floor);
+            peak_head_y = peak_head_y.max(b.joints()[2].y);
+            max_head_move = max_head_move.max(b.joints()[2].distance(before[2]));
+            max_ankle_move = max_ankle_move.max(b.joints()[14].distance(before[14]));
+        }
+        assert!(
+            peak_head_y > before[2].y + 0.008,
+            "hit joint should pop vertically off floor: before={}, peak={peak_head_y}",
+            before[2].y
+        );
+        assert!(
+            max_head_move > 0.035 && max_head_move > max_ankle_move * 1.8,
+            "target joint must move significantly more than distant joint: head={max_head_move}, ankle={max_ankle_move}"
+        );
+
+        // Interrupt stagger vs non-interrupt stagger trim.
+        let mut runner = Body::new(Pose::default(), false, 0., Some(4), Vec3::NEG_Z * 1.2);
+        for _ in 0..35 {
+            runner.advance_on(DT, &floor);
+        }
+        assert_eq!(runner.variant(), Some(4));
+        runner.hit_joint_impulse(runner.joints()[1], Vec3::X * 2.0, false);
+        assert_eq!(runner.variant(), Some(4));
+        assert!(runner.stagger_release_trim > 0.0);
+        runner.hit_joint_impulse(runner.joints()[1], Vec3::X * 2.4, true);
+        assert_eq!(
+            runner.variant(),
+            None,
+            "interrupt_stagger=true must immediately transition into Verlet"
         );
     }
 }

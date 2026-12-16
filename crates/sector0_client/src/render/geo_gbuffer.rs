@@ -8,6 +8,7 @@ pub(crate) use fx::FxSockets;
 mod fall;
 pub(crate) use fall::Bodies as PlayerBodies;
 pub(crate) use fall::npc::Actors as NpcActors;
+pub(crate) use fall::{DroppedWeapons, VehicleBloodSoakEvent, VehicleBloodSoakQueue};
 pub(super) mod local;
 mod medicine;
 mod movement;
@@ -410,7 +411,10 @@ where
         }
         // Live thrown world grenades (`0x7000_0000` ID space): hide pulled pin & safety spoon
         // and shift model to its physical centroid so spin tumbles cleanly around the body center.
-        if (record.vehicle_id >> 28) == 0x7 && !bone_mats.is_empty() {
+        if (record.vehicle_id >> 28) == 0x7
+            && record.spec_id.starts_with("ordnance:")
+            && !bone_mats.is_empty()
+        {
             let min_y = baked.vertices.iter().map(|v| v.pos[1]).fold(f32::INFINITY, f32::min);
             let max_y = baked.vertices.iter().map(|v| v.pos[1]).fold(f32::NEG_INFINITY, f32::max);
             let mid_y = if min_y.is_finite() && max_y.is_finite() {
@@ -536,6 +540,8 @@ impl Plugin for Sector0GeoGBufferPlugin {
         app.insert_resource(Sector0AssetsRoot(self.assets_root.clone()));
         let sockets = FxSockets::default();
         app.insert_resource(sockets.clone());
+        app.init_resource::<fall::DroppedWeapons>()
+            .init_resource::<fall::VehicleBloodSoakQueue>();
 
         if app.get_sub_app(RenderApp).is_some() {
             app.init_resource::<fall::Bodies>()
@@ -548,6 +554,7 @@ impl Plugin for Sector0GeoGBufferPlugin {
                         cab::restore,
                         fall::step,
                         fall::npc::step,
+                        fall::dropped_weapon::step_system,
                         peer::animate,
                         local::animate,
                         cab::animate.after(crate::vehicle::camera::override_vehicle_camera),
@@ -642,6 +649,32 @@ fn extract_geo_frame(
     }
     if let Some(npcs) = main.get_resource::<NpcActors>() {
         npcs.extract(columns, main.get_resource(), &mut extracted.peers);
+    }
+    if let Some(dropped) = main.get_resource::<fall::DroppedWeapons>() {
+        for w in dropped.iter_draws() {
+            if !w.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let (block_l, sky_l) = sample_voxel_light(columns, w.pos);
+            extracted.vehicles.push(ExtractedVehicleEntry {
+                record: ClientVehicleRecord {
+                    vehicle_id: 0x7600_0000 | (w.id & 0x00FF_FFFF),
+                    spec_id: w.spec_id,
+                    pos: w.pos,
+                    prev_pos: w.pos,
+                    yaw_rad: w.yaw_rad,
+                    prev_yaw_rad: w.yaw_rad,
+                    pitch_rad: w.pitch_rad,
+                    prev_pitch_rad: w.pitch_rad,
+                    roll_rad: w.roll_rad,
+                    prev_roll_rad: w.roll_rad,
+                    state_interp_t: 1.0,
+                    ..ClientVehicleRecord::default()
+                },
+                block_light_240: block_l,
+                sky_light_240: sky_l,
+            });
+        }
     }
     if let Some(world_state) = main.get_resource::<Sector0ClientWorldState>() {
         extracted.xray_target_spec_id = world_state
@@ -951,6 +984,7 @@ fn extract_geo_frame(
                         light: [block_l, sky_l],
                         length: 0.,
                         destroyed_mask: 0,
+                        mutilation_mask: 0,
                         crushed: false,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
@@ -971,6 +1005,7 @@ fn extract_geo_frame(
                         light: [block_l, sky_l],
                         length: 0.,
                         destroyed_mask: 0,
+                        mutilation_mask: 0,
                         crushed: false,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
@@ -994,6 +1029,7 @@ fn extract_geo_frame(
                         light: [block_l, sky_l],
                         length: 0.,
                         destroyed_mask: 0,
+                        mutilation_mask: 0,
                         crushed: false,
                     });
                 } else if let Some(rig) = ent_ref.get::<peer::Rig>()
@@ -1013,6 +1049,7 @@ fn extract_geo_frame(
                         light: [block_l, sky_l],
                         length: 0.,
                         destroyed_mask: 0,
+                        mutilation_mask: 0,
                         crushed: false,
                     });
                 } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
@@ -1041,6 +1078,7 @@ fn extract_geo_frame(
                         light: [block_l, sky_l],
                         length: spec.length_m,
                         destroyed_mask: 0,
+                        mutilation_mask: 0,
                         crushed: false,
                     });
                 } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)

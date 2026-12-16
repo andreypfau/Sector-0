@@ -3,6 +3,10 @@ use super::{
     peer, pose, upload_geo_asset,
 };
 use glam::{Mat4, Quat, Vec3};
+use sector0_protocol::messages::{
+    BodyZone, MUTILATION_STAGE_CRUSHED, MUTILATION_STAGE_DESTROYED, MUTILATION_STAGE_PARTIAL,
+    mutilation_stage,
+};
 use std::path::Path;
 
 #[derive(Clone)]
@@ -20,7 +24,47 @@ pub(super) struct PeerDraw {
     pub light: [f32; 2],
     pub length: f32,
     pub destroyed_mask: u8,
+    pub mutilation_mask: u16,
     pub crushed: bool,
+}
+
+const CRUSH_FLATTEN_SCALE: Vec3 = Vec3::new(1.30, 0.18, 1.30);
+
+fn bone_zone(bone_idx: usize) -> BodyZone {
+    match bone_idx {
+        0..=1 => BodyZone::Head,
+        2..=3 => BodyZone::Thorax,
+        4 => BodyZone::Stomach,
+        5..=7 => BodyZone::RightArm,
+        8..=10 => BodyZone::LeftArm,
+        11..=13 => BodyZone::RightLeg,
+        _ => BodyZone::LeftLeg,
+    }
+}
+
+fn is_bone_crushed(bone_idx: usize, mutilation_mask: u16, crushed: bool) -> bool {
+    mutilation_stage(mutilation_mask, bone_zone(bone_idx)) == MUTILATION_STAGE_CRUSHED
+        || (crushed && mutilation_mask == 0)
+}
+
+fn apply_per_zone_crush(
+    bones: &avatar::Palette,
+    mutilation_mask: u16,
+    crushed: bool,
+) -> avatar::Palette {
+    let flatten = Mat4::from_scale(CRUSH_FLATTEN_SCALE);
+    let mut out = *bones;
+    for (idx, mat) in out.iter_mut().enumerate() {
+        if is_bone_crushed(idx, mutilation_mask, crushed) {
+            *mat = flatten * *mat;
+        }
+    }
+    out
+}
+
+fn headgear_hidden(destroyed_mask: u8, mutilation_mask: u16) -> bool {
+    mutilation_stage(mutilation_mask, BodyZone::Head) >= MUTILATION_STAGE_PARTIAL
+        || (destroyed_mask & 0x01) != 0
 }
 
 impl PeerDraw {
@@ -44,12 +88,15 @@ impl PeerDraw {
                 Some(local::View::First { arms }) => {
                     avatar::visible_skin(self.skin.slim, Some(arms))
                 }
-                _ if self.destroyed_mask != 0 || self.crushed => avatar::dismembered_skin(
-                    self.skin.slim,
-                    self.destroyed_mask,
-                    self.crushed,
-                    &mut rgba,
-                ),
+                _ if self.destroyed_mask != 0 || self.mutilation_mask != 0 || self.crushed => {
+                    avatar::dismembered_skin(
+                        self.skin.slim,
+                        self.destroyed_mask,
+                        self.mutilation_mask,
+                        self.crushed,
+                        &mut rgba,
+                    )
+                }
                 _ => avatar::skin_mesh(self.skin.slim),
             };
             let gpu = upload_geo_asset(
@@ -102,12 +149,7 @@ impl PeerDraw {
             (self.pos[1] - f64::from(section[1]) * 16.) as f32,
             (self.pos[2] - f64::from(section[2]) * 16.) as f32,
         );
-        let root = if self.crushed && self.fallen.is_some() {
-            Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos)
-                * Mat4::from_scale(Vec3::new(1.28, 0.19, 1.28))
-        } else {
-            Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos)
-        };
+        let root = Mat4::from_rotation_translation(Quat::from_rotation_y(self.yaw), pos);
         let view = self
             .local
             .as_deref()
@@ -138,7 +180,7 @@ impl PeerDraw {
                 );
                 let instance_index = instances.len() as u32;
                 let m = model.to_cols_array_2d();
-                let normal_mat = if self.crushed {
+                let normal_mat = if self.crushed || self.mutilation_mask != 0 {
                     let m3 = glam::Mat3::from_mat4(model);
                     let det = m3.determinant();
                     if det.is_finite() && det.abs() > 1e-6 {
@@ -216,6 +258,13 @@ impl PeerDraw {
                     chest,
                     chest * Mat4::from_translation(Vec3::Z * pack_z),
                 ];
+                let head_hidden = headgear_hidden(self.destroyed_mask, self.mutilation_mask);
+                let torso_torn = !self.crushed
+                    && ((mutilation_stage(self.mutilation_mask, BodyZone::Thorax)
+                        == MUTILATION_STAGE_DESTROYED
+                        && mutilation_stage(self.mutilation_mask, BodyZone::Stomach)
+                            == MUTILATION_STAGE_DESTROYED)
+                        || (self.destroyed_mask & 0x06) == 0x06);
                 for ((idx, (key, anchor)), id) in local
                     .gear
                     .iter()
@@ -223,10 +272,10 @@ impl PeerDraw {
                     .enumerate()
                     .zip([0x7300_0000, 0x7400_0000, 0x7500_0000])
                 {
-                    if idx == 0 && (self.destroyed_mask & 0x01) != 0 {
+                    if idx == 0 && head_hidden {
                         continue;
                     }
-                    if idx >= 1 && !self.crushed && (self.destroyed_mask & 0x06) == 0x06 {
+                    if idx >= 1 && torso_torn {
                         continue;
                     }
                     if !key.is_empty() {
@@ -236,7 +285,7 @@ impl PeerDraw {
             }
             let key = "equip:fpv_goggles";
             if operator.worn > 0.001
-                && (self.destroyed_mask & 0x01) == 0
+                && !headgear_hidden(self.destroyed_mask, self.mutilation_mask)
                 && let Some(asset) = reg.assets.get(key).and_then(Option::as_ref)
             {
                 push(
@@ -248,8 +297,9 @@ impl PeerDraw {
             }
         };
         if let Some(bones) = &self.fallen {
-            equipment(bones, None);
-            push(&self.skin.key, 0x8c00_0000, root, bones.as_ref());
+            let crushed_bones = apply_per_zone_crush(bones, self.mutilation_mask, self.crushed);
+            equipment(&crushed_bones, None);
+            push(&self.skin.key, 0x8c00_0000, root, &crushed_bones);
             return None;
         }
         if let Some(action) = self.pose.treatment {
@@ -363,5 +413,96 @@ impl PeerDraw {
             flash: world_point("muzzle_point")?,
             casing: world_point("eject_port")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sector0_protocol::messages::set_mutilation_stage;
+
+    fn sample_rigid_palette() -> avatar::Palette {
+        std::array::from_fn(|i| {
+            let rot = Quat::from_rotation_y(0.15 * i as f32);
+            let pos = Vec3::new(0.1 * (i as f32 - 8.0), 0.25 + 0.02 * i as f32, 0.05 * i as f32);
+            Mat4::from_rotation_translation(rot, pos)
+        })
+    }
+
+    #[test]
+    fn per_zone_crush_flattens_only_stage3_bones_and_leaves_others_volumetric() {
+        let base = sample_rigid_palette();
+        let mask = set_mutilation_stage(
+            set_mutilation_stage(0, BodyZone::LeftLeg, MUTILATION_STAGE_CRUSHED),
+            BodyZone::Thorax,
+            MUTILATION_STAGE_PARTIAL,
+        );
+        let crushed = apply_per_zone_crush(&base, mask, true);
+        let expected_det = CRUSH_FLATTEN_SCALE.x * CRUSH_FLATTEN_SCALE.y * CRUSH_FLATTEN_SCALE.z;
+        for i in 0..17 {
+            let det = glam::Mat3::from_mat4(crushed[i]).determinant();
+            if (14..=16).contains(&i) {
+                assert!(
+                    (det - expected_det).abs() < 1e-4,
+                    "Stage-3 LeftLeg bone {i} expected flattened det {expected_det}, got {det}"
+                );
+                assert!(
+                    (crushed[i].w_axis.y - base[i].w_axis.y * 0.18).abs() < 1e-5,
+                    "Stage-3 bone {i} Y must flatten by 0.18"
+                );
+                assert!(
+                    (crushed[i].w_axis.x - base[i].w_axis.x * 1.30).abs() < 1e-5,
+                    "Stage-3 bone {i} X must spread by 1.30"
+                );
+                assert!(
+                    (crushed[i].w_axis.z - base[i].w_axis.z * 1.30).abs() < 1e-5,
+                    "Stage-3 bone {i} Z must spread by 1.30"
+                );
+            } else {
+                assert!(
+                    (det - 1.0).abs() < 1e-4,
+                    "Non-Stage-3 bone {i} must stay volumetric (det ≈ 1.0), got {det}"
+                );
+                assert_eq!(crushed[i], base[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_crushed_without_mutilation_mask_flattens_all_bones() {
+        let base = sample_rigid_palette();
+        let crushed = apply_per_zone_crush(&base, 0, true);
+        let expected_det = CRUSH_FLATTEN_SCALE.x * CRUSH_FLATTEN_SCALE.y * CRUSH_FLATTEN_SCALE.z;
+        for (i, mat) in crushed.iter().enumerate() {
+            let det = glam::Mat3::from_mat4(*mat).determinant();
+            assert!(
+                (det - expected_det).abs() < 1e-4,
+                "legacy crushed bone {i} det={det}"
+            );
+        }
+        // Intact corpse leaves every bone untouched.
+        assert_eq!(apply_per_zone_crush(&base, 0, false), base);
+    }
+
+    #[test]
+    fn headgear_hides_on_head_stage1_or_higher_and_legacy_head_bit() {
+        assert!(!headgear_hidden(0, 0));
+        assert!(!headgear_hidden(
+            0x02,
+            set_mutilation_stage(0, BodyZone::Thorax, MUTILATION_STAGE_CRUSHED)
+        ));
+        assert!(headgear_hidden(
+            0,
+            set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_PARTIAL)
+        ));
+        assert!(headgear_hidden(
+            0,
+            set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_DESTROYED)
+        ));
+        assert!(headgear_hidden(
+            0,
+            set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_CRUSHED)
+        ));
+        assert!(headgear_hidden(0x01, 0));
     }
 }

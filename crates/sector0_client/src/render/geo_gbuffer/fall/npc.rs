@@ -6,10 +6,8 @@ use super::{
 };
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::protocol_bridge::Sector0ServerEvent;
-use crate::render::decal_pass::Sector0DecalStore;
-use crate::render::vfx_pass::Sector0VfxPool;
 use crate::tactical::presentation::Device;
-use bevy::prelude::{MessageReader, MessageWriter, Res, ResMut, Resource, Time};
+use bevy::prelude::{MessageReader, Res, ResMut, Resource, Time};
 use glam::{DVec3, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
@@ -18,15 +16,16 @@ use mcrs_voxel::BlockPos;
 use sector0_medical::body_pose::{TreatmentMotion, balance::recovery};
 use sector0_medical::{BodyZone as MedBodyZone, MedItemKind};
 use sector0_protocol::messages::{
-    BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, NPC_AI_EXT_HEALING, NPC_AI_EXT_MED_BANDAGE,
-    NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_PAINKILLER, NPC_AI_EXT_MED_SHIFT,
+    BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, BodyZone as ProtoBodyZone, NPC_AI_EXT_HEALING,
+    NPC_AI_EXT_MED_BANDAGE, NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_PAINKILLER, NPC_AI_EXT_MED_SHIFT,
     NPC_AI_EXT_MED_TOURNIQUET, NPC_AI_EXT_PEEK_LEFT, NPC_AI_EXT_PEEK_RIGHT, NPC_AI_EXT_THROW_SMOKE,
     NPC_AI_EXT_THROWING_GRENADE, NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED,
     NPC_AI_FLAG_FIRING, NPC_AI_FLAG_FLASHLIGHT, NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING,
     NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST,
     NPC_SKIN_VISUAL_NATO_PMC, NPC_VEST_VISUAL_6B45, NPC_VEST_VISUAL_JPC, NPC_WEAPON_VISUAL_AK12,
     NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17,
-    NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcEntry,
+    NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcEntry, mutilation_stage,
+    sync_destroyed_mask_from_mutilation,
 };
 use std::collections::BTreeMap;
 use std::f32::consts::{PI, TAU};
@@ -50,7 +49,12 @@ struct Actor {
     wounds: Vec<(sector0_protocol::messages::BodyZone, u8, u8, u8)>,
     stained_skin: Option<Skin>,
     prev_destroyed_mask: u8,
+    prev_mutilation_mask: u16,
     prev_crushed: bool,
+    last_weapon_visual_id: u8,
+    weapon_dropped: bool,
+    pending_weapon_drop: Option<(&'static str, DVec3, Vec3, f32, f32, u32)>,
+    last_hit_local: Option<(Vec3, ProtoBodyZone)>,
     pool: super::Pool,
     lean_lat: f32,
     reload_blend: f32,
@@ -76,6 +80,8 @@ struct Fall {
     followup_hits: u8,
     recovering: Option<avatar::Palette>,
     rise: f32,
+    impact_foley_until: f32,
+    arterial_accum: f32,
 }
 
 impl Fall {
@@ -225,6 +231,18 @@ fn weapon_attachments(e: &RagdollNpcEntry, held: &str) -> [String; 5] {
     out
 }
 
+fn weapon_id_from_visual(weapon_visual_id: u8) -> &'static str {
+    match weapon_visual_id {
+        NPC_WEAPON_VISUAL_AK12 => "ak12_2023",
+        NPC_WEAPON_VISUAL_M4A1 => "m4a1_block2",
+        NPC_WEAPON_VISUAL_AWM => "awm_338",
+        NPC_WEAPON_VISUAL_SVDS => "svds",
+        NPC_WEAPON_VISUAL_GLOCK17 => "glock17",
+        NPC_WEAPON_VISUAL_DEAGLE => "deagle_50",
+        _ => "",
+    }
+}
+
 fn display_keys(e: &RagdollNpcEntry) -> ([String; 3], &'static str) {
     let helmet = match e.helmet_visual_id {
         NPC_HELMET_VISUAL_6B47 => "gear:helmet_6b47",
@@ -236,15 +254,7 @@ fn display_keys(e: &RagdollNpcEntry) -> ([String; 3], &'static str) {
         NPC_VEST_VISUAL_JPC => "gear:vest_jpc_avs",
         _ => "",
     };
-    let held = match e.weapon_visual_id {
-        NPC_WEAPON_VISUAL_AK12 => "ak12_2023",
-        NPC_WEAPON_VISUAL_M4A1 => "m4a1_block2",
-        NPC_WEAPON_VISUAL_AWM => "awm_338",
-        NPC_WEAPON_VISUAL_SVDS => "svds",
-        NPC_WEAPON_VISUAL_GLOCK17 => "glock17",
-        NPC_WEAPON_VISUAL_DEAGLE => "deagle_50",
-        _ => "",
-    };
+    let held = weapon_id_from_visual(e.weapon_visual_id);
     ([helmet.into(), vest.into(), String::new()], held)
 }
 
@@ -255,17 +265,48 @@ fn is_dead(e: &RagdollNpcEntry) -> bool {
     )
 }
 
+/// Projects a root-local impact point onto the nearest of the 15 real Verlet joints
+/// (`0=Pelvis/Stomach, 1=Neck/Thorax, 2=Head, 3..=5=RightArm, 6..=8=LeftArm,
+/// 9..=11=RightLeg, 12..=14=LeftLeg`) and returns `(zone, nearest_joint_pos, dist_sq)`.
+fn classify_fallen_hit_zone(joints: &[Vec3; 15], local_hit: Vec3) -> (ProtoBodyZone, Vec3, f32) {
+    let mut best_idx = 1usize;
+    let mut best_d2 = f32::INFINITY;
+    for (idx, &jp) in joints.iter().enumerate() {
+        let d2 = jp.distance_squared(local_hit);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_idx = idx;
+        }
+    }
+    let zone = match best_idx {
+        0 => ProtoBodyZone::Stomach,
+        1 => ProtoBodyZone::Thorax,
+        2 => ProtoBodyZone::Head,
+        3..=5 => ProtoBodyZone::RightArm,
+        6..=8 => ProtoBodyZone::LeftArm,
+        9..=11 => ProtoBodyZone::RightLeg,
+        _ => ProtoBodyZone::LeftLeg,
+    };
+    (zone, joints[best_idx], best_d2)
+}
+
 impl Actor {
     fn new(msg: RagdollNpcEntry) -> Self {
         // Fresh 1-tick cannon kill or instant track crush starts with cleared prev_* so
         // step() always emits the initial gore burst; late observers (age_ms >= 600) skip replay.
+        let dead = is_dead(&msg);
         let fresh_spawn = msg.fall.is_none_or(|f| f.age_ms < 600);
-        let prev_destroyed_mask = if fresh_spawn {
+        let prev_destroyed_mask = if !dead || fresh_spawn {
             0
         } else {
             msg.destroyed_zones_mask
         };
-        let prev_crushed = if fresh_spawn {
+        let prev_mutilation_mask = if !dead || fresh_spawn {
+            0
+        } else {
+            msg.mutilation_mask
+        };
+        let prev_crushed = if !dead || fresh_spawn {
             false
         } else {
             msg.posture == NpcPosture::DeadCrushed
@@ -273,6 +314,10 @@ impl Actor {
         Self {
             pos: DVec3::from_array(msg.pos),
             yaw: PI + msg.yaw_rad,
+            last_weapon_visual_id: if dead { 0 } else { msg.weapon_visual_id },
+            weapon_dropped: dead,
+            pending_weapon_drop: None,
+            last_hit_local: None,
             msg,
             pose: Pose::default(),
             visible: false,
@@ -282,6 +327,7 @@ impl Actor {
             wounds: Vec::new(),
             stained_skin: None,
             prev_destroyed_mask,
+            prev_mutilation_mask,
             prev_crushed,
             pool: super::Pool::Waiting,
             lean_lat: 0.0,
@@ -298,6 +344,15 @@ impl Actor {
     fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
         let target = DVec3::from_array(e.pos);
         let last = self.msg;
+        if !is_dead(&last) && last.weapon_visual_id != 0 {
+            self.last_weapon_visual_id = last.weapon_visual_id;
+        }
+        if !is_dead(&e) {
+            if e.weapon_visual_id != 0 {
+                self.last_weapon_visual_id = e.weapon_visual_id;
+            }
+            self.weapon_dropped = false;
+        }
         let interrupted = if (is_dead(&e) || e.posture == NpcPosture::KnockedDown)
             && self.fall.as_ref().is_some_and(|f| f.recovering.is_some())
         {
@@ -332,6 +387,10 @@ impl Actor {
                 e.posture == NpcPosture::KnockedDown && e.ai_flags & NPC_AI_FLAG_DOWNED != 0;
             let raw_impulse = Vec3::from_array(e.impulse);
             let impulse = raw_impulse.clamp_length_max(8.5);
+            let last_head_wound = self
+                .wounds
+                .last()
+                .is_some_and(|w| w.0 == ProtoBodyZone::Head);
             let f = self.fall.get_or_insert_with(|| {
                 let late = jump
                     && (e.anim_progress > 0.6
@@ -352,6 +411,16 @@ impl Actor {
                 }
                 let mut body = solver::start(p, false, self.yaw, pattern, impulse);
                 body.follow_server_root(late && pattern.is_none());
+                if !late
+                    && e.posture == NpcPosture::DeadIntact
+                    && e.destroyed_zones_mask == 0
+                    && e.mutilation_mask == 0
+                    && (pattern.is_some() || (!last_head_wound && raw_impulse.length() < 4.5))
+                {
+                    let seed = e.npc_id.wrapping_mul(0x9e37_79b9)
+                        ^ u32::from(e.fall.map_or(0, |fl| fl.generation));
+                    body.enable_agonal_twitches(seed);
+                }
                 Fall {
                     generation: e.fall.map_or(0, |f| f.generation),
                     variant: body.variant(),
@@ -365,10 +434,59 @@ impl Actor {
                     landing: Default::default(),
                     recovering: None,
                     rise: 0.,
+                    impact_foley_until: 0.,
+                    arterial_accum: 0.,
                 }
             });
             if !jump && f.recovering.is_none() {
-                f.body.carry_root((self.pos - old).as_vec3());
+                let delta = (self.pos - old).as_vec3();
+                if f.body.variant().is_some() {
+                    f.body.carry_root(delta);
+                    if delta.y.abs() > 1e-4 {
+                        f.body.shift_origin(Vec3::new(0.0, delta.y, 0.0));
+                    }
+                } else if delta.length_squared() > 1e-8 {
+                    f.body.shift_origin(delta);
+                }
+            } else if jump && f.recovering.is_none() {
+                f.body.wake();
+            }
+            if !is_dead(&last)
+                && is_dead(&e)
+                && !self.weapon_dropped
+                && !jump
+                && e.fall.is_none_or(|fl| fl.age_ms < 600)
+            {
+                let vis = if self.last_weapon_visual_id != 0 {
+                    self.last_weapon_visual_id
+                } else if last.weapon_visual_id != 0 {
+                    last.weapon_visual_id
+                } else {
+                    e.weapon_visual_id
+                };
+                let wid = weapon_id_from_visual(vis);
+                if !wid.is_empty() {
+                    let right = glam::Quat::from_rotation_y(self.yaw) * Vec3::X;
+                    let hand_local = f.body.joints()[5];
+                    let hand_pos = if hand_local.is_finite() {
+                        self.pos + hand_local.as_dvec3()
+                    } else {
+                        self.pos + (Vec3::Y * 1.1 + right * 0.25).as_dvec3()
+                    };
+                    let raw_vel = Vec3::from_array(e.vel);
+                    let actor_vel = if raw_vel.is_finite() && raw_vel.length_squared() > 0.01 {
+                        raw_vel.clamp_length_max(8.0)
+                    } else {
+                        ((self.pos - old).as_vec3() / dt.max(0.01)).clamp_length_max(7.0)
+                    };
+                    let drop_vel = actor_vel * 0.65 + right * 0.9 + Vec3::Y * 0.7;
+                    let seed = e.npc_id ^ u32::from(e.event_seq);
+                    let delay_s = super::weapon_drop_delay(f.body.variant(), seed);
+                    self.pending_weapon_drop =
+                        Some((wid, hand_pos, drop_vel, self.yaw, delay_s, seed));
+                }
+                self.weapon_dropped = true;
+                self.last_weapon_visual_id = 0;
             }
             if e.posture == NpcPosture::GettingUp {
                 f.recovering.get_or_insert_with(|| f.body.palette());
@@ -388,14 +506,6 @@ impl Actor {
                         || (last.posture == e.posture && downed == f.downed))
                 {
                     f.followup_hits = f.followup_hits.saturating_add(1);
-                    let local_dir = glam::Quat::from_rotation_y(-self.yaw) * raw_impulse.with_y(0.);
-                    let side = if local_dir.z.abs() >= local_dir.x.abs() {
-                        u8::from(local_dir.z < 0.)
-                    } else if local_dir.x < 0. {
-                        2
-                    } else {
-                        3
-                    };
                     if raw_impulse.length() >= 4.5 && e.posture != NpcPosture::DeadCrushed {
                         f.body.kick_blast(impulse);
                     } else if e.posture != NpcPosture::DeadCrushed {
@@ -403,10 +513,14 @@ impl Actor {
                         // shot, or 2nd+ finishing shot drops them straight into directional ragdoll.
                         // Settled corpses visibly snap and rock on every follow-up shot.
                         let interrupt = raw_impulse.length() >= 2.85 || f.followup_hits >= 2;
-                        f.body.hit_jolt(
+                        let local_hit = self
+                            .last_hit_local
+                            .take()
+                            .map(|(p, _)| p)
+                            .unwrap_or_else(|| f.body.chest());
+                        f.body.hit_joint_impulse(
+                            local_hit,
                             raw_impulse.clamp_length_max(3.4),
-                            sector0_medical::BodyZone::Thorax,
-                            side,
                             interrupt,
                         );
                     }
@@ -417,8 +531,20 @@ impl Actor {
                 {
                     f.late = true;
                 }
-                if is_dead(&e) && f.downed && f.body.variant().is_none() {
-                    f.body.release();
+                if is_dead(&e) && f.downed {
+                    if f.body.variant().is_none() {
+                        f.body.release();
+                    }
+                    if e.posture == NpcPosture::DeadIntact
+                        && e.destroyed_zones_mask == 0
+                        && e.mutilation_mask == 0
+                        && !last_head_wound
+                        && raw_impulse.length() < 4.5
+                    {
+                        let seed = e.npc_id.wrapping_mul(0x9e37_79b9)
+                            ^ u32::from(e.fall.map_or(0, |fl| fl.generation));
+                        f.body.enable_agonal_twitches(seed);
+                    }
                 }
             }
             f.downed = downed;
@@ -661,18 +787,31 @@ impl Actor {
     }
 
     fn take_gore_event(&mut self) -> Option<(DVec3, Vec3, u8, bool, u32)> {
-        let mask = self.msg.destroyed_zones_mask;
+        // Strict dead-only client gate: never emit gore or dismemberment on living/downed NPCs.
+        if !is_dead(&self.msg) {
+            self.prev_destroyed_mask = 0;
+            self.prev_mutilation_mask = 0;
+            self.prev_crushed = false;
+            return None;
+        }
+        let mask = self.msg.destroyed_zones_mask
+            | (sync_destroyed_mask_from_mutilation(0, self.msg.mutilation_mask) & 0x7F);
         let crushed = self.msg.posture == NpcPosture::DeadCrushed;
         let newly_mask = mask & !self.prev_destroyed_mask;
+        let (escalated_bits, newly_crushed_zone) =
+            super::merge_mutilation_mask(&mut self.prev_mutilation_mask, self.msg.mutilation_mask);
         let newly_crushed = crushed && !self.prev_crushed;
         self.prev_destroyed_mask = mask;
         self.prev_crushed = crushed;
-        if newly_mask == 0 && !newly_crushed {
+        let effective_mask = newly_mask | escalated_bits;
+        if effective_mask == 0 && !newly_crushed {
             return None;
         }
+        let crush_burst = crushed
+            && (newly_crushed || newly_crushed_zone || self.msg.mutilation_mask == 0);
         let pal = self.palette();
         let gore_origin =
-            super::gore_origin_for_mask(self.pos, pal.as_deref(), newly_mask, crushed);
+            super::gore_origin_for_mask(self.pos, pal.as_deref(), effective_mask, crush_burst);
         let raw_impulse = Vec3::from_array(self.msg.impulse);
         let dir = if raw_impulse.is_finite() {
             raw_impulse
@@ -682,8 +821,8 @@ impl Actor {
         Some((
             gore_origin,
             dir,
-            newly_mask,
-            crushed,
+            effective_mask,
+            crush_burst,
             self.msg.npc_id ^ u32::from(self.msg.event_seq),
         ))
     }
@@ -707,7 +846,8 @@ impl Actors {
             self.skins = uniform_skins();
         }
         for (&id, &e) in &world.ragdoll_npcs {
-            let draw = e.destroyed_zones_mask & 128 == 0 && visible(DVec3::from_array(e.pos));
+            let draw =
+                (!is_dead(&e) || e.destroyed_zones_mask & 128 == 0) && visible(DVec3::from_array(e.pos));
             let actor = self.live.entry(id).or_insert_with(|| Actor::new(e));
             let generation = e.fall.map_or_else(
                 || world.npc_falls.get(&id).copied().unwrap_or_default(),
@@ -759,11 +899,21 @@ impl Actors {
             let length = catalog
                 .and_then(|c| c.render_spec(held))
                 .map_or(1., |spec| spec.length_m);
-            let destroyed_mask = a.msg.destroyed_zones_mask & 0x7F;
-            let crushed = a.msg.posture == NpcPosture::DeadCrushed;
+            let dead = is_dead(&a.msg);
+            let mutilation_mask = if dead { a.msg.mutilation_mask } else { 0 };
+            let destroyed_mask = if dead {
+                (a.msg.destroyed_zones_mask
+                    | sync_destroyed_mask_from_mutilation(0, mutilation_mask))
+                    & 0x7F
+            } else {
+                0
+            };
+            let crushed = dead && a.msg.posture == NpcPosture::DeadCrushed;
             let mut draw_skin = a.stained_skin.as_ref().unwrap_or(base_skin).clone();
-            if destroyed_mask != 0 {
-                draw_skin.key.push_str(&format!(":d{destroyed_mask:02x}"));
+            if destroyed_mask != 0 || mutilation_mask != 0 || crushed {
+                draw_skin
+                    .key
+                    .push_str(&format!(":d{destroyed_mask:02x}:m{mutilation_mask:04x}"));
             }
             if crushed {
                 draw_skin.key.push_str(":c");
@@ -787,6 +937,7 @@ impl Actors {
                 light: [block, sky],
                 length,
                 destroyed_mask,
+                mutilation_mask,
                 crushed,
             });
         }
@@ -823,9 +974,7 @@ pub(in crate::render::geo_gbuffer) fn step(
     world: Res<Sector0ClientWorldState>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
-    mut decals: ResMut<Sector0DecalStore>,
-    mut vfx: ResMut<Sector0VfxPool>,
-    mut sounds: MessageWriter<crate::audio::FallSound>,
+    mut fx: super::FallEffects,
 ) {
     let dt = time.delta_secs();
     let terrain = columns.as_deref().zip(blocks.as_deref());
@@ -835,7 +984,8 @@ pub(in crate::render::geo_gbuffer) fn step(
             cols.block(BlockPos::new(p.x, p.y, p.z)).is_ok()
         })
     });
-    // Record pixel blood/wound marks onto struck NPCs (living & dead ragdolls) on flesh impacts.
+    // Record pixel blood/wound marks onto struck NPCs (living & dead ragdolls) on flesh impacts,
+    // projecting finishing shots on fallen bodies onto the nearest of the 15 real Verlet joints.
     if !actors.skins.is_empty() {
         use sector0_protocol::messages::{BodyZone, ServerMessage};
         let Actors { live, skins, .. } = &mut *actors;
@@ -850,18 +1000,26 @@ pub(in crate::render::geo_gbuffer) fn step(
             let best = live
                 .iter_mut()
                 .filter_map(|(_, a)| {
-                    let dx = hit.x - a.pos.x;
-                    let dz = hit.z - a.pos.z;
-                    let dy = hit.y - a.pos.y;
-                    let h2 = dx * dx + dz * dz;
-                    let max_r = if a.fall.is_some() { 1.35 } else { 0.85 };
-                    (h2 <= max_r * max_r && (-0.25..=2.05).contains(&dy)).then_some((a, h2, dy))
+                    if let Some(f) = a.fall.as_ref() {
+                        let local_hit = (hit - a.pos).as_vec3();
+                        let (zone, _, d2) = classify_fallen_hit_zone(&f.body.joints(), local_hit);
+                        (d2 <= 0.65 * 0.65).then_some((a, d2, Some((zone, local_hit))))
+                    } else {
+                        let dx = hit.x - a.pos.x;
+                        let dz = hit.z - a.pos.z;
+                        let dy = hit.y - a.pos.y;
+                        let h2 = (dx * dx + dz * dz) as f32;
+                        (h2 <= 0.85 * 0.85 && (-0.25..=2.05).contains(&dy))
+                            .then_some((a, h2, None))
+                    }
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((actor, _, dy)) = best {
-                let local = glam::Quat::from_rotation_y(-actor.yaw)
-                    * (hit - actor.pos).as_vec3();
-                let zone = if dy >= 1.42 {
+            if let Some((actor, _, fallen_hit)) = best {
+                let local = glam::Quat::from_rotation_y(-actor.yaw) * (hit - actor.pos).as_vec3();
+                let dy = hit.y - actor.pos.y;
+                let zone = if let Some((fallen_zone, _)) = fallen_hit {
+                    fallen_zone
+                } else if dy >= 1.42 {
                     BodyZone::Head
                 } else if dy >= 0.72 {
                     if local.x > 0.22 {
@@ -885,7 +1043,8 @@ pub(in crate::render::geo_gbuffer) fn step(
                 } else {
                     3
                 };
-                let hash = (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
+                let hash =
+                    (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);
                 let u = 48u8.saturating_add((hash % 160) as u8);
                 let v = 40u8.saturating_add(((hash >> 8) % 168) as u8);
                 if actor.wounds.len() < 16
@@ -897,23 +1056,40 @@ pub(in crate::render::geo_gbuffer) fn step(
                     let skin = actor.stained_skin.get_or_insert_with(|| base_skin.clone());
                     super::paint_wound_mark(skin, zone, side, u, v);
                 }
-                // Trigger localized zone twitch on dying/fallen NPCs matching exact hit location.
-                if let Some(f) = actor.fall.as_mut() {
-                    let med_zone = match zone {
-                        BodyZone::Head => sector0_medical::BodyZone::Head,
-                        BodyZone::Thorax => sector0_medical::BodyZone::Thorax,
-                        BodyZone::Stomach => sector0_medical::BodyZone::Stomach,
-                        BodyZone::LeftArm => sector0_medical::BodyZone::LeftArm,
-                        BodyZone::RightArm => sector0_medical::BodyZone::RightArm,
-                        BodyZone::LeftLeg => sector0_medical::BodyZone::LeftLeg,
-                        BodyZone::RightLeg => sector0_medical::BodyZone::RightLeg,
-                    };
-                    f.body.twitch(med_zone, side);
+                // Drive localized 15-bone impulse on dying/fallen NPCs matching exact hit joint.
+                if let Some(f) = actor.fall.as_mut()
+                    && let Some((_, local_hit)) = fallen_hit
+                {
+                    actor.last_hit_local = Some((local_hit, zone));
+                    if actor.msg.posture != NpcPosture::DeadCrushed {
+                        let exit_dir = imp
+                            .exit_pos
+                            .filter(|p| p.iter().all(|v| v.is_finite()))
+                            .map(|e| (DVec3::from_array(e) - hit).as_vec3().normalize_or_zero())
+                            .filter(|d| d.length_squared() > 0.01);
+                        let raw_n = Vec3::from_array(imp.normal);
+                        let normal_dir = (raw_n.is_finite() && raw_n.length_squared() > 0.01)
+                            .then(|| -raw_n.normalize());
+                        let shot_dir = exit_dir.or(normal_dir).unwrap_or_else(|| {
+                            (local_hit - f.body.chest())
+                                .with_y(0.0)
+                                .normalize_or(Vec3::Z)
+                        });
+                        let impulse = shot_dir * 2.4;
+                        f.body.hit_joint_impulse(local_hit, impulse, !f.downed);
+                    }
                 }
             }
         }
     } else {
         for _ in server_events.read() {}
+    }
+    for a in actors.live.values_mut() {
+        if let Some((wid, hand_pos, vel, yaw, delay_s, seed)) = a.pending_weapon_drop.take()
+            && let Some(dropped) = fx.dropped_weapons.as_deref_mut()
+        {
+            dropped.spawn(wid, hand_pos, vel, yaw, delay_s, seed);
+        }
     }
     let Some((cols, blocks)) = terrain else {
         return;
@@ -922,14 +1098,15 @@ pub(in crate::render::geo_gbuffer) fn step(
     for (&id, a) in &mut actors.live {
         if let Some((gore_origin, dir, newly_mask, crushed, seed)) = a.take_gore_event() {
             super::spawn_dismemberment_gore(
-                &mut vfx,
-                &mut decals,
+                &mut fx.vfx,
+                &mut fx.decals,
                 terrain,
                 gore_origin,
                 dir,
                 newly_mask,
                 crushed,
                 seed,
+                fx.blood_soak.as_deref_mut(),
             );
         }
         if !is_dead(&a.msg) {
@@ -967,16 +1144,36 @@ pub(in crate::render::geo_gbuffer) fn step(
         terrain::collect(cols, blocks, a.pos, f.body.bounds(dt), &mut solids);
         let before = f.body.landing_points();
         if let Some(s) = f.react(id, a.pos) {
-            sounds.write(s);
+            fx.sounds.write(s);
             f.voices += 1;
         }
         f.body.advance_on(dt, &solids);
-        if let Some(hit) = f
-            .landing
-            .detect(cols, blocks, a.pos, &mut f.body, before, dt)
-        {
-            sounds.write(hit.emit(id, &mut vfx));
-        }
+        let has_helmet = a.msg.helmet_visual_id != 0
+            && (a.msg.destroyed_zones_mask & 0x01) == 0
+            && mutilation_stage(a.msg.mutilation_mask, ProtoBodyZone::Head) == 0;
+        super::emit_body_impact_foley(
+            cols,
+            blocks,
+            a.pos,
+            &mut f.body,
+            &mut f.landing,
+            &mut f.impact_foley_until,
+            before,
+            dt,
+            id,
+            has_helmet,
+            &mut fx.vfx,
+            &mut fx.sounds,
+        );
+        super::tick_throat_arterial_spray(
+            &mut fx.vfx,
+            a.pos,
+            &f.body,
+            f.variant,
+            &mut f.arterial_accum,
+            dt,
+            id ^ u32::from(f.generation),
+        );
         if is_dead(&a.msg) {
             let mut landing_pool = None;
             if matches!(a.pool, super::Pool::Waiting) && (f.body.settled() || f.body.age > 1.8) {
@@ -988,7 +1185,7 @@ pub(in crate::render::geo_gbuffer) fn step(
                     landing_pool = Some((at.with_y(top), b));
                 }
             }
-            a.pool.tick(&mut decals, id ^ 0x4000_0000, dt, landing_pool);
+            a.pool.tick(&mut fx.decals, id ^ 0x4000_0000, dt, landing_pool);
         }
     }
 }
@@ -996,6 +1193,8 @@ pub(in crate::render::geo_gbuffer) fn step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::decal_pass::Sector0DecalStore;
+    use crate::render::vfx_pass::Sector0VfxPool;
     use sector0_protocol::messages::{RagdollNpcBatchMsg, ServerMessage};
 
     fn entry(seq: u16, posture: NpcPosture) -> RagdollNpcEntry {
@@ -1375,7 +1574,24 @@ mod tests {
         for _ in 0..12 {
             b.advance(0.1, |_| None);
         }
-        assert!(b.chest().y > -0.36);
+        assert!(
+            b.chest().y < -0.5,
+            "body must fall into the open crater instead of hovering: y={}",
+            b.chest().y
+        );
+
+        // Moving the server root down into a crater shifts the local skeleton and wakes it.
+        let mut crater_entry = entry(2, NpcPosture::DeadIntact);
+        crater_entry.pos[1] = 0.0;
+        let before_world_y = a.live[&7].pos.y + f64::from(a.live[&7].fall.as_ref().unwrap().body.chest().y);
+        send(&mut w, crater_entry);
+        a.sync(&w, 0.05, |_| true);
+        let after_world_y = a.live[&7].pos.y + f64::from(a.live[&7].fall.as_ref().unwrap().body.chest().y);
+        assert!(
+            (after_world_y - before_world_y).abs() < 0.02,
+            "origin shift must preserve world chest height without snapping ({before_world_y} -> {after_world_y})"
+        );
+        assert!(!a.live[&7].fall.as_ref().unwrap().body.settled());
     }
     #[test]
     fn dimension_change_releases_only_the_previous_world_and_reordered_progress_is_ignored() {
@@ -1462,6 +1678,7 @@ mod tests {
         assert!(is_crushed);
         assert!((origin.y - 2.0) <= 0.30, "crush gore origin must stay near ground: {origin:?}");
         let mut crush_vfx = Sector0VfxPool::default();
+        let mut soak = super::super::VehicleBloodSoakQueue::default();
         super::super::spawn_dismemberment_gore(
             &mut crush_vfx,
             &mut decals,
@@ -1471,10 +1688,12 @@ mod tests {
             mask,
             is_crushed,
             seed,
+            Some(&mut soak),
         );
+        assert_eq!(soak.0.len(), 1, "tank crush must enqueue VehicleBloodSoakEvent");
         assert!(
             crush_vfx.particles.len() >= 52,
-            "expected mist + 22 chunks + 30 droplets, got {}",
+            "expected mist + 26 chunks + 34 droplets, got {}",
             crush_vfx.particles.len()
         );
         assert!(crush_vfx.particles.iter().all(|p| {
@@ -1519,6 +1738,7 @@ mod tests {
             head_mask,
             head_crushed,
             head_seed,
+            None,
         );
         assert!(
             shot_vfx.particles.len() >= 44,
@@ -1530,13 +1750,13 @@ mod tests {
             "exit-cone gore must shoot forward along shot direction"
         );
 
-        // Skin cache keys distinguish crushed (`:c`) from torn-open corpses.
+        // Skin cache keys distinguish crushed (`:d..:m..:c`) from torn-open corpses.
         let mut draws = Vec::new();
         actors.extract(None, None, &mut draws);
         let crushed_draw = draws.iter().find(|d| d.crushed).expect("crushed draw");
-        assert!(crushed_draw.skin.key.ends_with(":d7e:c"));
+        assert!(crushed_draw.skin.key.ends_with(":d7e:m0000:c"));
         let shot_draw = draws.iter().find(|d| !d.crushed).expect("headshot draw");
-        assert!(shot_draw.skin.key.ends_with(":d01"));
+        assert!(shot_draw.skin.key.ends_with(":d01:m0000"));
 
         // 3) Fresh 1-tick cannon kill fires on its first frame; late observer of 2.5s corpse does not.
         let mut fresh_kill = entry(1, NpcPosture::DeadTornOpen);
@@ -1733,5 +1953,157 @@ mod tests {
             actors.skin_for(99).expect("fallback").key,
             actors.skin_for(NPC_SKIN_VISUAL_DEFAULT).expect("default").key
         );
+    }
+
+    #[test]
+    fn dead_only_gate_strips_gore_from_living_and_downed_npcs() {
+        use sector0_protocol::messages::{MUTILATION_STAGE_PARTIAL, set_mutilation_stage};
+        let mut world = Sector0ClientWorldState::default();
+        let mut actors = Actors::default();
+        let head_stage1 = set_mutilation_stage(0, ProtoBodyZone::Head, MUTILATION_STAGE_PARTIAL);
+
+        for (seq, posture, ai_flags) in [
+            (1, NpcPosture::Standing, 0),
+            (2, NpcPosture::KnockedDown, NPC_AI_FLAG_DOWNED),
+        ] {
+            let mut e = entry(seq, posture);
+            e.ai_flags = ai_flags;
+            e.destroyed_zones_mask = 0x07;
+            e.mutilation_mask = head_stage1;
+            send(&mut world, e);
+            actors.sync(&world, 0.016, |_| true);
+            assert!(
+                actors.live.get_mut(&7).unwrap().take_gore_event().is_none(),
+                "living/downed NPC ({posture:?}) must never emit gore events"
+            );
+            let mut draws = Vec::new();
+            actors.extract(None, None, &mut draws);
+            assert_eq!(draws.len(), 1);
+            assert_eq!(draws[0].destroyed_mask, 0);
+            assert_eq!(draws[0].mutilation_mask, 0);
+            assert!(!draws[0].crushed);
+            assert!(!draws[0].skin.key.contains(":d"));
+        }
+
+        // Once dead, mutilation_mask propagates and triggers gore cleanly.
+        let mut dead = entry(3, NpcPosture::DeadTornOpen);
+        dead.destroyed_zones_mask = 0;
+        dead.mutilation_mask = head_stage1;
+        send(&mut world, dead);
+        actors.sync(&world, 0.016, |_| true);
+        let (_, _, gore_mask, gore_crushed, _) = actors
+            .live
+            .get_mut(&7)
+            .unwrap()
+            .take_gore_event()
+            .expect("dead NPC stage-1 head mutilation must trigger gore");
+        assert_eq!(gore_mask, 0x01);
+        assert!(!gore_crushed);
+        let mut draws = Vec::new();
+        actors.extract(None, None, &mut draws);
+        assert_eq!(draws[0].mutilation_mask, head_stage1);
+        assert!(draws[0].skin.key.ends_with(&format!(":d00:m{head_stage1:04x}")));
+    }
+
+    #[test]
+    fn fifteen_bone_finishing_shot_classifies_lying_head_and_limbs_accurately() {
+        let mut a = Actors::default();
+        let mut w = Sector0ClientWorldState::default();
+        let mut dead = entry(1, NpcPosture::DeadIntact);
+        dead.impulse = [1.8, 0.0, 0.0];
+        send(&mut w, dead);
+        a.sync(&w, 0.016, |_| true);
+        let f = a.live.get_mut(&7).unwrap().fall.as_mut().unwrap();
+        for _ in 0..350 {
+            f.body.advance(0.01, |_| Some(0.));
+        }
+        let joints = f.body.joints();
+        // Lying corpse head is well below standing dy >= 1.42.
+        assert!(joints[2].y < 0.65, "expected lying head, got y={}", joints[2].y);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[0]).0, ProtoBodyZone::Stomach);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[1]).0, ProtoBodyZone::Thorax);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[2]).0, ProtoBodyZone::Head);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[5]).0, ProtoBodyZone::RightArm);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[8]).0, ProtoBodyZone::LeftArm);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[11]).0, ProtoBodyZone::RightLeg);
+        assert_eq!(classify_fallen_hit_zone(&joints, joints[14]).0, ProtoBodyZone::LeftLeg);
+
+        // Localized finishing-shot hit_joint_impulse jerks the struck head joint.
+        let head_before = joints[2];
+        let foot_before = joints[11];
+        f.body.hit_joint_impulse(joints[2], Vec3::new(2.4, 0.0, 0.0), true);
+        for _ in 0..6 {
+            f.body.advance(0.01, |_| Some(0.));
+        }
+        let head_disp = (f.body.joints()[2] - head_before).length();
+        let foot_disp = (f.body.joints()[11] - foot_before).length();
+        assert!(
+            head_disp > foot_disp * 1.4 && head_disp > 0.01,
+            "headshot finishing jolt must move head ({head_disp}) more than foot ({foot_disp})"
+        );
+    }
+
+    #[test]
+    fn alive_to_dead_transition_queues_dropped_weapon_with_stagger_delay() {
+        use sector0_protocol::messages::NpcFall;
+        let mut world = Sector0ClientWorldState::default();
+        let mut actors = Actors::default();
+
+        // 1) Wound-clutch stagger (11 = throat clutch) drops captured rifle after 0.10..=0.16 s.
+        let mut alive = entry(1, NpcPosture::Standing);
+        alive.npc_id = 11;
+        alive.weapon_visual_id = NPC_WEAPON_VISUAL_AK12;
+        send(&mut world, alive);
+        actors.sync(&world, 0.016, |_| true);
+
+        let mut dead_clutch = entry(2, NpcPosture::DeadIntact);
+        dead_clutch.npc_id = 11;
+        dead_clutch.weapon_visual_id = 0; // Server clears weapon on death.
+        dead_clutch.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 0,
+            stagger: Some(11),
+        });
+        send(&mut world, dead_clutch);
+        actors.sync(&world, 0.016, |_| true);
+        let (wid, _, _, _, delay_s, _) = actors
+            .live
+            .get_mut(&11)
+            .unwrap()
+            .pending_weapon_drop
+            .take()
+            .expect("alive->dead transition must queue dropped weapon");
+        assert_eq!(wid, "ak12_2023");
+        assert!(
+            (0.10..=0.16).contains(&delay_s),
+            "wound-clutch stagger must delay release 0.10..=0.16s, got {delay_s}"
+        );
+
+        // 2) Instant CNS / non-stagger death drops weapon immediately (delay_s == 0.0).
+        let mut alive2 = entry(1, NpcPosture::Standing);
+        alive2.npc_id = 12;
+        alive2.weapon_visual_id = NPC_WEAPON_VISUAL_M4A1;
+        send(&mut world, alive2);
+        actors.sync(&world, 0.016, |_| true);
+
+        let mut dead_cns = entry(2, NpcPosture::DeadIntact);
+        dead_cns.npc_id = 12;
+        dead_cns.weapon_visual_id = 0;
+        dead_cns.fall = Some(NpcFall {
+            generation: 1,
+            age_ms: 0,
+            stagger: None,
+        });
+        send(&mut world, dead_cns);
+        actors.sync(&world, 0.016, |_| true);
+        let (wid2, _, _, _, delay2, _) = actors
+            .live
+            .get_mut(&12)
+            .unwrap()
+            .pending_weapon_drop
+            .take()
+            .expect("CNS death must queue dropped weapon");
+        assert_eq!(wid2, "m4a1_block2");
+        assert_eq!(delay2, 0.0);
     }
 }

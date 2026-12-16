@@ -18,7 +18,7 @@ struct Key {
 #[derive(Clone, Copy)]
 enum Effect {
     Cue(BodyZone, u8),
-    Kick(Vec3),
+    Kick(Vec3, Option<BodyZone>),
 }
 
 #[derive(Clone, Copy)]
@@ -86,9 +86,27 @@ impl Fallen {
         }
         match hit.effect {
             Effect::Cue(zone, side) if !self.cover.protects(zone) => {
-                self.body.twitch(super::solver::zone(zone), side)
+                let local_hit = super::joint_pos_for_zone(&self.body, zone);
+                let dir = (local_hit - self.body.contact(super::solver::zone(zone), side))
+                    .normalize_or(Vec3::Z);
+                self.body.twitch(super::solver::zone(zone), side);
+                self.body.hit_joint_impulse(local_hit, dir * 1.4, true);
             }
-            Effect::Kick(v) => self.body.kick(v),
+            Effect::Kick(v, Some(zone)) => {
+                if v.length() >= 4.5 {
+                    self.body.kick_blast(v);
+                } else {
+                    let local_hit = super::joint_pos_for_zone(&self.body, zone);
+                    self.body.hit_joint_impulse(local_hit, v, true);
+                }
+            }
+            Effect::Kick(v, None) => {
+                if v.length() >= 4.5 {
+                    self.body.kick_blast(v);
+                } else {
+                    self.body.kick(v);
+                }
+            }
             _ => {}
         }
     }
@@ -134,7 +152,15 @@ impl Bodies {
             if f.blend_left > 0. {
                 let t = (dt / f.blend_left).clamp(0., 1.);
                 let next = f.origin.lerp(f.root_target, f64::from(t));
-                f.body.carry_root((next - f.origin).as_vec3());
+                let delta = (next - f.origin).as_vec3();
+                if f.body.variant().is_some() {
+                    f.body.carry_root(delta);
+                    if delta.y.abs() > 1e-4 {
+                        f.body.shift_origin(Vec3::new(0.0, delta.y, 0.0));
+                    }
+                } else if delta.length_squared() > 1e-8 {
+                    f.body.shift_origin(delta);
+                }
                 f.origin = next;
                 f.blend_left = (f.blend_left - dt).max(0.);
             }
@@ -181,6 +207,8 @@ impl Bodies {
                     destroyed_zones_mask: REMOVED,
                     impulse: [0.; 3],
                     event_seq: b.event_seq,
+                    mutilation_mask: 0,
+                    hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
                 });
                 return;
             }
@@ -190,7 +218,12 @@ impl Bodies {
                 if f.owner == key.owner && b.age_ms > f.root_ms {
                     f.root_target = super::DVec3::from_array(rag.pos);
                     f.root_ms = b.age_ms;
+                    let old_y = f.origin.y;
                     f.origin.y = super::follow_height(f.origin.y, f.root_target.y);
+                    let dy = (f.origin.y - old_y) as f32;
+                    if dy.abs() > 1e-4 {
+                        f.body.shift_origin(Vec3::new(0.0, dy, 0.0));
+                    }
                     f.blend_left = 0.05;
                 }
                 return;
@@ -331,23 +364,33 @@ impl Bodies {
             return;
         }
         let is_crushed = u.posture == NpcPosture::DeadCrushed;
-        let mask_bits = u.destroyed_zones_mask & 0x7F;
+        let mask_bits = (u.destroyed_zones_mask & 0x7F)
+            | (sector0_protocol::messages::sync_destroyed_mask_from_mutilation(
+                0,
+                u.mutilation_mask,
+            ) & 0x7F);
+        let hit_zone = BodyZone::try_from(u.hit_zone).ok();
         if let Some(f) = self.list.iter_mut().find(|f| f.key() == key) {
             let new_bits = mask_bits & !f.destroyed_mask;
+            let (escalated_bits, newly_crushed_zone) =
+                super::merge_mutilation_mask(&mut f.mutilation_mask, u.mutilation_mask);
             let newly_crushed = is_crushed && !f.crushed;
             f.destroyed_mask |= mask_bits;
             f.crushed |= is_crushed;
-            if new_bits != 0 || newly_crushed {
-                let gore_pos = if new_bits == 0x01 {
-                    f.origin + f.body.palette()[0].w_axis.truncate().as_dvec3()
-                } else {
-                    f.origin + f.body.chest().as_dvec3()
-                };
+            let effective_bits = new_bits | escalated_bits;
+            if effective_bits != 0 || newly_crushed {
+                let crush_burst = f.crushed
+                    && (newly_crushed
+                        || newly_crushed_zone
+                        || (is_crushed && u.mutilation_mask == 0));
+                let pal = f.body.palette();
+                let gore_pos =
+                    super::gore_origin_for_mask(f.origin, Some(&pal), effective_bits, crush_burst);
                 self.gore_bursts.push((
                     gore_pos,
                     Vec3::from_array(u.impulse),
-                    new_bits,
-                    newly_crushed,
+                    effective_bits,
+                    crush_burst,
                     f.id ^ u32::from(u.event_seq),
                 ));
             }
@@ -358,7 +401,7 @@ impl Bodies {
             self.impulse(Impulse {
                 key,
                 seq: u.event_seq,
-                effect: Effect::Kick(Vec3::from_array(u.impulse)),
+                effect: Effect::Kick(Vec3::from_array(u.impulse), hit_zone),
             });
         }
     }
@@ -435,6 +478,8 @@ mod tests {
                 },
                 yaw: 0.,
                 cover: Cover::default(),
+                weapon_id: String::new(),
+                vel: Vec3::ZERO,
             });
         }
         bodies.spawn_ready(&mut Sector0VfxPool::default());
@@ -714,5 +759,109 @@ mod tests {
         ] {
             assert!(receive(&events).pending.is_empty());
         }
+    }
+
+    #[test]
+    fn repeated_tank_crush_escalates_mutilation_and_triggers_crushed_gore_on_second_pass() {
+        use sector0_protocol::messages::{
+            CORPSE_HIT_ZONE_UNKNOWN, MUTILATION_STAGE_CRUSHED, set_mutilation_stage,
+        };
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = receive(&[rag(1.), update(41, 1, 1., false)]);
+        let _ = draw(&mut bodies, "skin:crush_test");
+
+        // Pass 1: track rolls over legs only.
+        let mut legs_mut = set_mutilation_stage(0, BodyZone::LeftLeg, MUTILATION_STAGE_CRUSHED);
+        legs_mut = set_mutilation_stage(legs_mut, BodyZone::RightLeg, MUTILATION_STAGE_CRUSHED);
+        bodies.receive(
+            &ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+                corpse_id: 41,
+                owner_entity_id: 7,
+                posture: NpcPosture::DeadCrushed,
+                destroyed_zones_mask: 0x60,
+                impulse: [3.2, 0.0, 0.0],
+                event_seq: 2,
+                mutilation_mask: legs_mut,
+                hit_zone: CORPSE_HIT_ZONE_UNKNOWN,
+            }),
+            &world,
+        );
+        assert_eq!(bodies.gore_bursts.len(), 1);
+        assert!(bodies.gore_bursts[0].3, "pass 1 must emit crushed gore");
+        assert_eq!(bodies.gore_bursts[0].2, 0x60);
+
+        // Pass 2: track advances over thorax on an already-crushed player corpse.
+        let torso_mut = set_mutilation_stage(legs_mut, BodyZone::Thorax, MUTILATION_STAGE_CRUSHED);
+        bodies.receive(
+            &ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+                corpse_id: 41,
+                owner_entity_id: 7,
+                posture: NpcPosture::DeadCrushed,
+                destroyed_zones_mask: 0x62,
+                impulse: [3.4, 0.0, 0.0],
+                event_seq: 3,
+                mutilation_mask: torso_mut,
+                hit_zone: BodyZone::Thorax as u8,
+            }),
+            &world,
+        );
+        assert_eq!(bodies.gore_bursts.len(), 2);
+        assert!(
+            bodies.gore_bursts[1].3,
+            "second tank crush pass on already-crushed corpse must keep crushed=true"
+        );
+        assert_eq!(bodies.gore_bursts[1].2, 0x02);
+
+        let mut draws = Vec::new();
+        bodies.extract(None, &mut draws);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].mutilation_mask, torso_mut);
+        assert!(draws[0].skin.key.ends_with(&format!(":d62:m{torso_mut:04x}:c")));
+    }
+
+    #[test]
+    fn post_mortem_update_0x48_propagates_mutilation_mask_and_drives_localized_hit_zone_jolt() {
+        use sector0_protocol::messages::{MUTILATION_STAGE_PARTIAL, set_mutilation_stage};
+        let world = Sector0ClientWorldState::default();
+        let mut bodies = receive(&[rag(0.), update(55, 1, 0., false)]);
+        let _ = draw(&mut bodies, "skin:hit_zone");
+        for _ in 0..400 {
+            bodies.list[0].body.advance(0.01, |_| Some(0.));
+        }
+        let head_before = bodies.list[0].body.joints()[2];
+        let foot_before = bodies.list[0].body.joints()[11];
+
+        let partial_head = set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_PARTIAL);
+        bodies.receive(
+            &ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+                corpse_id: 55,
+                owner_entity_id: 7,
+                posture: NpcPosture::DeadTornOpen,
+                destroyed_zones_mask: 0,
+                impulse: [2.8, 0.0, 0.0],
+                event_seq: 2,
+                mutilation_mask: partial_head,
+                hit_zone: BodyZone::Head as u8,
+            }),
+            &world,
+        );
+        assert_eq!(bodies.list[0].mutilation_mask, partial_head);
+        assert_eq!(bodies.gore_bursts.len(), 1);
+        assert!(!bodies.gore_bursts[0].3);
+
+        for _ in 0..6 {
+            bodies.list[0].body.advance(0.01, |_| Some(0.));
+        }
+        let head_disp = (bodies.list[0].body.joints()[2] - head_before).length();
+        let foot_disp = (bodies.list[0].body.joints()[11] - foot_before).length();
+        assert!(
+            head_disp > foot_disp * 1.5 && head_disp > 0.01,
+            "localized head hit_zone must displace head ({head_disp}) much more than foot ({foot_disp})"
+        );
+
+        let mut draws = Vec::new();
+        bodies.extract(None, &mut draws);
+        assert_eq!(draws[0].mutilation_mask, partial_head);
+        assert!(draws[0].skin.key.ends_with(&format!(":d00:m{partial_head:04x}")));
     }
 }

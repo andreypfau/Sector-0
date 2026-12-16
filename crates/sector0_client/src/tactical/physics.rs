@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use bevy::prelude::*;
 use glam::{DVec3, Quat, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
@@ -11,7 +13,10 @@ use sector0_protocol::ServerMessage;
 
 use crate::audio::PlaySoundRequest;
 use crate::infantry::catalog::ClientWeaponCatalog;
-use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
+use crate::protocol_bridge::{
+    ClientActiveGrenade, Sector0ClientWorldState, Sector0ServerEvent, SmokeCarveQueue,
+    SmokeCarveRayEvent, SmokeCarveSphereEvent,
+};
 use crate::render::config::Sector0RenderConfig;
 use crate::render::decal_pass::Sector0DecalStore;
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
@@ -23,7 +28,17 @@ use crate::vehicle::control::VehicleControlState;
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
 pub const MAX_SHELL_CASINGS: usize = 256;
 pub const MAX_CLIENT_BULLETS: usize = 128;
+pub const GRENADE_RADIUS_M: f64 = 0.06;
 const MAX_ACOUSTIC_DELAY_S: f32 = 3.0;
+const GRENADE_GRAVITY_MPS2: f32 = 9.81;
+const GRENADE_FLOOR_SETTLE_VY_MPS: f32 = 0.55;
+const GRENADE_ROLL_STOP_SPEED_MPS: f32 = 0.12;
+const GRENADE_VISUAL_OFFSET_DECAY_RATE: f32 = 18.0;
+const GRENADE_VISUAL_OFFSET_SNAP_EPS: f64 = 1e-4;
+const LOCAL_1P_SHELL_PRUNE_S: f64 = 1.0;
+const LOCAL_1P_SHELL_SEQ_WINDOW_S: f64 = 0.8;
+const LOCAL_1P_SHELL_UNSEQ_WINDOW_S: f64 = 0.12;
+const MAX_LOCAL_1P_SHELL_ENTRIES: usize = 32;
 
 /// Emitted once when a tracked bullet or shell passes close to the listener's head.
 #[derive(Message, Clone, Copy, Debug)]
@@ -179,6 +194,8 @@ pub struct PendingCasing {
 pub struct SecondaryPhysicsState {
     casing_sequence: u32,
     casing_rng: u32,
+    carve_seed_seq: u32,
+    local_1p_shells: VecDeque<(u32, f64)>,
     pub casings: Vec<ShellCasing>,
     pub pending_casings: Vec<PendingCasing>,
     pub bullets: Vec<ClientBullet>,
@@ -195,6 +212,64 @@ pub struct SecondaryPhysicsState {
 }
 
 impl SecondaryPhysicsState {
+    fn next_carve_seed(&mut self) -> f32 {
+        self.carve_seed_seq = self.carve_seed_seq.wrapping_add(1);
+        hash_carve_seed(self.carve_seed_seq)
+    }
+
+    fn prune_local_1p_shells(&mut self, now_s: f64) {
+        while self
+            .local_1p_shells
+            .front()
+            .is_some_and(|&(_, t)| now_s < t || (now_s - t) > LOCAL_1P_SHELL_PRUNE_S)
+        {
+            self.local_1p_shells.pop_front();
+        }
+    }
+
+    /// Records a locally spawned 1P brass shell so the echoing server `WeaponShotBroadcast`
+    /// does not spawn a duplicate casing for the same shot.
+    pub fn record_local_1p_shell(&mut self, shot_seq: u32, now_s: f64) {
+        if !now_s.is_finite() {
+            return;
+        }
+        self.prune_local_1p_shells(now_s);
+        if self.local_1p_shells.len() >= MAX_LOCAL_1P_SHELL_ENTRIES {
+            self.local_1p_shells.pop_front();
+        }
+        self.local_1p_shells.push_back((shot_seq, now_s));
+    }
+
+    /// Consumes a matching recorded 1P shell entry when a local `WeaponShotBroadcast` arrives.
+    /// Sequenced shots match within `0.8 s`; unsequenced (`shot_seq == 0`) shots match within `0.12 s`.
+    pub fn consume_local_1p_shell(&mut self, expected_shot_seq: u32, now_s: f64) -> bool {
+        if !now_s.is_finite() {
+            return false;
+        }
+        self.prune_local_1p_shells(now_s);
+        if expected_shot_seq != 0
+            && let Some(idx) = self.local_1p_shells.iter().position(|&(seq, t)| {
+                seq == expected_shot_seq && (now_s - t) <= LOCAL_1P_SHELL_SEQ_WINDOW_S
+            })
+        {
+            self.local_1p_shells.remove(idx);
+            return true;
+        }
+        if let Some(idx) = self.local_1p_shells.iter().position(|&(seq, t)| {
+            let age = now_s - t;
+            if seq != 0 {
+                age <= LOCAL_1P_SHELL_SEQ_WINDOW_S
+                    && (expected_shot_seq == 0 || expected_shot_seq.wrapping_sub(seq) <= 16)
+            } else {
+                age <= LOCAL_1P_SHELL_UNSEQ_WINDOW_S
+            }
+        }) {
+            self.local_1p_shells.remove(idx);
+            return true;
+        }
+        false
+    }
+
     fn next_casing_u01(&mut self) -> f32 {
         let mut x = if self.casing_rng == 0 {
             0x9E37_79B9
@@ -244,13 +319,11 @@ impl SecondaryPhysicsState {
         self.bullets.push(bullet);
     }
 
-    pub fn terminate_or_penetrate_bullet(
-        &mut self,
-        hit: DVec3,
-        exit: Option<DVec3>,
-        material_class: u8,
-    ) {
-        let Some((idx, _)) = self
+    fn find_matching_bullet_idx(&self, hit: DVec3) -> Option<usize> {
+        if !hit.is_finite() {
+            return None;
+        }
+        if let Some((idx, _)) = self
             .bullets
             .iter()
             .enumerate()
@@ -259,7 +332,35 @@ impl SecondaryPhysicsState {
                 (d2 <= 8.5 * 8.5).then_some((i, d2))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
-        else {
+        {
+            return Some(idx);
+        }
+        // Fallback for fast same-tick or sub-tick impacts where `hit` lies ahead of `b.pos`
+        // along the bullet's velocity ray (up to ~1.3 server ticks = 0.065 s of travel).
+        self.bullets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let spd = b.vel.length();
+                if !spd.is_finite() || spd < 15.0 {
+                    return None;
+                }
+                let forward_end = b.pos + b.vel.as_dvec3() * 0.065;
+                let (q, d2) = closest_point_on_segment(hit, b.pos, forward_end);
+                let along = (q - b.pos).dot(b.vel.as_dvec3());
+                (along >= 0.0 && d2 <= 2.0 * 2.0).then_some((i, d2))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    pub fn terminate_or_penetrate_bullet(
+        &mut self,
+        hit: DVec3,
+        exit: Option<DVec3>,
+        material_class: u8,
+    ) {
+        let Some(idx) = self.find_matching_bullet_idx(hit) else {
             return;
         };
         if let Some(exit_pos) = exit.filter(|p| p.is_finite()) {
@@ -595,8 +696,792 @@ fn default_caliber_mm(weapon_kind: u8) -> f32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn hash_carve_seed(seq: u32) -> f32 {
+    let mut x = seq.wrapping_mul(0x9E37_79B9) ^ 0x85EB_CA6B;
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    (x & 0x00FF_FFFF) as f32 / 16_777_216.0
+}
+
+/// Maps projectile caliber (`mm`) and rocket-motor flag to `(radius_m, max_age_s, flash_strength)`.
+#[must_use]
+pub(crate) fn smoke_carve_ray_params(caliber_mm: f32, is_rocket: bool) -> (f32, f32, f32) {
+    let cal = if caliber_mm.is_finite() {
+        caliber_mm.max(0.0)
+    } else {
+        5.56
+    };
+    if is_rocket || cal >= 25.0 {
+        let t = ((cal - 30.0) / 120.0).clamp(0.0, 1.0);
+        let radius_m = if is_rocket {
+            (1.25 + 0.15 * t).clamp(1.15, 1.40)
+        } else {
+            (1.15 + 0.25 * t).clamp(1.15, 1.40)
+        };
+        (radius_m, 2.0, 1.0)
+    } else if cal >= 15.0 {
+        // 12-gauge buckshot / slug (~18.5 mm).
+        (0.90, 1.85, 0.85)
+    } else if (8.2..=8.8).contains(&cal) || cal >= 11.5 {
+        // .338 Lapua (8.6 mm), .50 AE / .50 BMG / 14.5 mm.
+        (0.85, 1.95, 0.90)
+    } else if cal > 8.8 {
+        // 9x19 / .45 ACP pistol calibers.
+        (0.55, 1.35, 0.45)
+    } else {
+        // 5.45 / 5.56 / 7.62 intermediate and full-power rifle rounds.
+        (0.68, 1.65, 0.70)
+    }
+}
+
+/// Maps blast wave `(source_kind, tnt_eq_kg)` to `(radius_m, max_age_s)` for smoke blowout spheres.
+#[must_use]
+pub(crate) fn smoke_carve_blast_params(source_kind: u8, tnt_eq_kg: f32) -> (f32, f32) {
+    if source_kind == 5 {
+        return (3.8, 2.8);
+    }
+    let tnt = if tnt_eq_kg.is_finite() {
+        tnt_eq_kg.max(0.05)
+    } else {
+        0.2
+    };
+    let t = ((tnt.ln() - 0.2_f32.ln()) / (20.0_f32.ln() - 0.2_f32.ln())).clamp(0.0, 1.0);
+    let radius_m = if tnt >= 2.0 {
+        (5.0 + 0.5 * ((tnt - 2.0) / 18.0).clamp(0.0, 1.0)).clamp(5.0, 5.5)
+    } else {
+        (3.8 + 1.2 * ((tnt - 0.2) / 1.8).clamp(0.0, 1.0)).clamp(3.8, 5.0)
+    };
+    let max_age_s = (2.8 + 1.7 * t).clamp(2.8, 4.5);
+    (radius_m, max_age_s)
+}
+
+fn clip_pending_smoke_rays_at_impact(queue: &mut SmokeCarveQueue, hit: DVec3) {
+    let h = hit.as_vec3();
+    for ray in queue.rays.iter_mut().rev().take(16) {
+        let p0 = Vec3::from_array(ray.p0);
+        let p1 = Vec3::from_array(ray.p1);
+        let seg = p1 - p0;
+        let len2 = seg.length_squared();
+        if len2 <= 1e-4 {
+            continue;
+        }
+        let t = (h - p0).dot(seg) / len2;
+        if (0.0..1.0).contains(&t) {
+            let proj = p0 + seg * t;
+            if proj.distance_squared(h) <= 0.75 * 0.75 {
+                ray.p1 = h.to_array();
+            }
+        }
+    }
+}
+
+fn emit_or_clip_bullet_smoke_carve_at_hit(
+    phys: &mut SecondaryPhysicsState,
+    carve: &mut SmokeCarveQueue,
+    hit: DVec3,
+) {
+    if let Some(idx) = phys.find_matching_bullet_idx(hit) {
+        let b = &phys.bullets[idx];
+        let is_secondary_pellet = b.caliber_mm >= 18.0 && b.flyby_emitted && b.age_s <= 0.15;
+        let same_tick_unstepped = b.pos.distance_squared(b.prev_pos) < 1e-6;
+        let ahead_of_pos =
+            (hit - b.pos).dot(b.vel.as_dvec3()) > 0.0 && b.pos.distance_squared(hit) >= 0.04;
+        if !is_secondary_pellet && (same_tick_unstepped || ahead_of_pos) {
+            let (radius_m, max_age_s, flash_strength) =
+                smoke_carve_ray_params(b.caliber_mm, false);
+            let p0 = b.pos;
+            let seed = phys.next_carve_seed();
+            carve.push_ray(SmokeCarveRayEvent {
+                p0: [p0.x as f32, p0.y as f32, p0.z as f32],
+                p1: [hit.x as f32, hit.y as f32, hit.z as f32],
+                radius_m,
+                max_age_s,
+                flash_strength,
+                seed,
+            });
+            return;
+        }
+    }
+    clip_pending_smoke_rays_at_impact(carve, hit);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GrenadeSurfaceMaterial {
+    floor_restitution: f32,
+    wall_restitution: f32,
+    floor_friction: f32,
+    wall_friction: f32,
+    roll_drag: f32,
+}
+
+impl GrenadeSurfaceMaterial {
+    const HARD: Self = Self {
+        floor_restitution: 0.38,
+        wall_restitution: 0.54,
+        floor_friction: 0.20,
+        wall_friction: 0.10,
+        roll_drag: 0.8,
+    };
+
+    const MEDIUM: Self = Self {
+        floor_restitution: 0.28,
+        wall_restitution: 0.42,
+        floor_friction: 0.30,
+        wall_friction: 0.16,
+        roll_drag: 1.4,
+    };
+
+    const SOFT: Self = Self {
+        floor_restitution: 0.18,
+        wall_restitution: 0.28,
+        floor_friction: 0.42,
+        wall_friction: 0.24,
+        roll_drag: 2.4,
+    };
+
+    fn restitution_for(self, is_wall: bool) -> f32 {
+        if is_wall {
+            self.wall_restitution
+        } else {
+            self.floor_restitution
+        }
+    }
+
+    fn friction_for(self, is_wall: bool) -> f32 {
+        if is_wall {
+            self.wall_friction
+        } else {
+            self.floor_friction
+        }
+    }
+
+    fn from_block_name(name: &str) -> Self {
+        if matches!(
+            name,
+            "dirt"
+                | "grass_block"
+                | "coarse_dirt"
+                | "podzol"
+                | "rooted_dirt"
+                | "mud"
+                | "mycelium"
+                | "sand"
+                | "red_sand"
+                | "snow"
+                | "snow_block"
+                | "moss_block"
+                | "farmland"
+                | "hay_block"
+        ) || name.contains("leaves")
+            || name.contains("wool")
+            || name.contains("carpet")
+        {
+            Self::SOFT
+        } else if matches!(name, "gravel" | "clay" | "soul_sand" | "soul_soil")
+            || name.contains("planks")
+            || name.contains("log")
+            || name.contains("wood")
+            || name.contains("oak")
+            || name.contains("spruce")
+            || name.contains("birch")
+            || name.contains("jungle")
+            || name.contains("acacia")
+            || name.contains("cherry")
+            || name.contains("mangrove")
+            || name.contains("bamboo")
+        {
+            Self::MEDIUM
+        } else {
+            Self::HARD
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ClientBounceHit {
+    dist: f64,
+    normal: Vec3,
+    material: GrenadeSurfaceMaterial,
+}
+
+fn ray_aabb_hit_with_normal(
+    origin: DVec3,
+    dir: DVec3,
+    bmin: DVec3,
+    bmax: DVec3,
+    max_dist: f64,
+) -> Option<(f64, Vec3)> {
+    if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist < 0.0 {
+        return None;
+    }
+    let mut tmin = 0.0_f64;
+    let mut tmax = max_dist;
+    let mut hit_normal: Option<Vec3> = None;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let lo = bmin[axis];
+        let hi = bmax[axis];
+        if d.abs() < 1e-12 {
+            if o < lo || o > hi {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (lo - o) * inv;
+        let mut t2 = (hi - o) * inv;
+        let mut n = Vec3::ZERO;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+            n[axis] = 1.0;
+        } else {
+            n[axis] = -1.0;
+        }
+        if t1 > tmin {
+            tmin = t1;
+            hit_normal = Some(n);
+        }
+        tmax = tmax.min(t2);
+        if tmin > tmax {
+            return None;
+        }
+    }
+    let normal = hit_normal.unwrap_or_else(|| {
+        // Origin starts inside or on the boundary of an expanded AABB (e.g. concave corner):
+        // return the signed axis normal with minimum penetration exit distance.
+        let mut best_dist = f64::INFINITY;
+        let mut best_dot = f64::INFINITY;
+        let mut best_normal = Vec3::X;
+        for axis in 0..3 {
+            let candidates = [
+                ((origin[axis] - bmin[axis]).max(0.0), -1.0_f32),
+                ((bmax[axis] - origin[axis]).max(0.0), 1.0_f32),
+            ];
+            for (exit_dist, sign) in candidates {
+                let mut n = Vec3::ZERO;
+                n[axis] = sign;
+                let dot = f64::from(sign) * dir[axis];
+                if exit_dist + 1e-9 < best_dist
+                    || ((exit_dist - best_dist).abs() <= 1e-9 && dot < best_dot)
+                {
+                    best_dist = exit_dist;
+                    best_dot = dot;
+                    best_normal = n;
+                }
+            }
+        }
+        best_normal
+    });
+    Some((tmin, normal))
+}
+
+fn is_grenade_passthrough_block(name: &str) -> bool {
+    name.contains("glass")
+        || name.contains("leaves")
+        || name.contains("bush")
+        || name.contains("vine")
+}
+
+/// 3D Amanatides-Woo DDA ray clip against solid non-pass-through voxel collision shapes.
+fn clip_ray_to_solid_voxel(
+    cols: &ColumnStore,
+    blks: &Blocks,
+    origin: DVec3,
+    end: DVec3,
+) -> Option<DVec3> {
+    let delta = end - origin;
+    let max_dist = delta.length();
+    if !origin.is_finite() || !end.is_finite() || max_dist <= 1e-5 {
+        return None;
+    }
+    let dir = delta / max_dist;
+    let mut ix = origin.x.floor() as i32;
+    let mut iy = origin.y.floor() as i32;
+    let mut iz = origin.z.floor() as i32;
+
+    let step_x = if dir.x > 0.0 {
+        1
+    } else if dir.x < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_y = if dir.y > 0.0 {
+        1
+    } else if dir.y < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_z = if dir.z > 0.0 {
+        1
+    } else if dir.z < 0.0 {
+        -1
+    } else {
+        0
+    };
+
+    let t_delta_x = if dir.x.abs() > 1e-12 {
+        (1.0 / dir.x).abs()
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_y = if dir.y.abs() > 1e-12 {
+        (1.0 / dir.y).abs()
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_z = if dir.z.abs() > 1e-12 {
+        (1.0 / dir.z).abs()
+    } else {
+        f64::INFINITY
+    };
+
+    let mut t_max_x = if step_x > 0 {
+        (f64::from(ix + 1) - origin.x) / dir.x
+    } else if step_x < 0 {
+        (f64::from(ix) - origin.x) / dir.x
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        (f64::from(iy + 1) - origin.y) / dir.y
+    } else if step_y < 0 {
+        (f64::from(iy) - origin.y) / dir.y
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_z = if step_z > 0 {
+        (f64::from(iz + 1) - origin.z) / dir.z
+    } else if step_z < 0 {
+        (f64::from(iz) - origin.z) / dir.z
+    } else {
+        f64::INFINITY
+    };
+
+    let mut traveled = 0.0_f64;
+    for _ in 0..96 {
+        if let Ok(sid) = cols.block(BlockPos::new(ix, iy, iz)) {
+            let state = blks.0.state(sid);
+            if !state.flags.contains(BlockStateFlags::IS_AIR) && state.fluid.is_none() {
+                let shapes = blks.0.shape(state.collision_shape);
+                if !shapes.is_empty() {
+                    let name = blks.0.owner(sid).map_or("", |o| o.identifier.as_str());
+                    if !is_grenade_passthrough_block(name) {
+                        let cell = DVec3::new(f64::from(ix), f64::from(iy), f64::from(iz));
+                        let mut cell_best: Option<f64> = None;
+                        for shape in shapes {
+                            let bmin =
+                                cell + DVec3::from_array(shape.min.to_array().map(f64::from));
+                            let bmax =
+                                cell + DVec3::from_array(shape.max.to_array().map(f64::from));
+                            if let Some((t, _)) =
+                                ray_aabb_hit_with_normal(origin, dir, bmin, bmax, max_dist)
+                                && cell_best.is_none_or(|bt| t < bt)
+                            {
+                                cell_best = Some(t);
+                            }
+                        }
+                        if let Some(t) = cell_best {
+                            return Some(origin + dir * t);
+                        }
+                    }
+                }
+            }
+        }
+        if traveled >= max_dist {
+            break;
+        }
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            traveled = t_max_x;
+            ix += step_x;
+            t_max_x += t_delta_x;
+        } else if t_max_y <= t_max_z {
+            traveled = t_max_y;
+            iy += step_y;
+            t_max_y += t_delta_y;
+        } else {
+            traveled = t_max_z;
+            iz += step_z;
+            t_max_z += t_delta_z;
+        }
+        if traveled > max_dist {
+            break;
+        }
+    }
+    None
+}
+
+fn compute_grenade_bounce_velocity(
+    vel: Vec3,
+    normal: Vec3,
+    restitution: f32,
+    friction: f32,
+    bounce_count: u8,
+    grenade_id: u32,
+) -> Vec3 {
+    if !vel.is_finite() {
+        return Vec3::ZERO;
+    }
+    if !normal.is_finite() || normal.length_squared() <= 1e-8 {
+        return vel;
+    }
+    let v_n = vel.dot(normal);
+    if v_n >= 0.0 {
+        return vel;
+    }
+    let impact_vn = -v_n;
+    let v_t = vel - normal * v_n;
+    let is_wall = normal.y.abs() < 0.5;
+    let steep_ratio = (impact_vn / vel.length().max(0.1)).clamp(0.0, 1.0);
+
+    let (eff_restitution, eff_friction) = if is_wall {
+        let repeat_decay = (1.0 - 0.09 * f32::from(bounce_count.min(4))).clamp(0.65, 1.0);
+        let low_speed_damp = (impact_vn / 1.8).clamp(0.50, 1.0);
+        let eff_r = (restitution * repeat_decay * low_speed_damp).clamp(0.06, 0.60);
+        let eff_f = (friction + 0.06 * steep_ratio).clamp(0.06, 0.65);
+        (eff_r, eff_f)
+    } else {
+        let repeat_decay = (1.0 - 0.18 * f32::from(bounce_count.min(4))).clamp(0.32, 1.0);
+        let low_speed_damp = (impact_vn / 2.2).clamp(0.35, 1.0);
+        let eff_r = (restitution * repeat_decay * low_speed_damp).clamp(0.04, 0.42);
+        let eff_f = (friction + 0.12 * steep_ratio).clamp(0.12, 0.85);
+        (eff_r, eff_f)
+    };
+    let mut out = v_t * (1.0 - eff_friction) - normal * (eff_restitution * v_n);
+
+    let h = grenade_id
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(u32::from(bounce_count).wrapping_mul(0x85EB_CA6B));
+    let jitter_a = (((h & 0xFF) as f32) / 127.5) - 1.0;
+    let jitter_b = ((((h >> 8) & 0xFF) as f32) / 127.5) - 1.0;
+    let ref_axis = if normal.y.abs() > 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let t1 = normal.cross(ref_axis).normalize_or_zero();
+    let t2 = normal.cross(t1).normalize_or_zero();
+    let scatter_mag = (impact_vn * 0.055).min(0.45);
+    out += (t1 * jitter_a + t2 * jitter_b) * scatter_mag;
+    if out.is_finite() { out } else { Vec3::ZERO }
+}
+
+fn step_grenade_rolling_velocity(vel: Vec3, mat: GrenadeSurfaceMaterial, dt: f32) -> Vec3 {
+    if !vel.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let prev_horiz = vel.x.hypot(vel.z);
+    if prev_horiz <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let exp_damp = (-mat.roll_drag * dt).exp();
+    let vx = vel.x * exp_damp;
+    let vz = vel.z * exp_damp;
+    let horiz_spd = vx.hypot(vz);
+    let coulomb_decel = (1.1 + mat.floor_friction * 2.2) * dt;
+    if horiz_spd <= coulomb_decel || horiz_spd <= GRENADE_ROLL_STOP_SPEED_MPS {
+        return Vec3::ZERO;
+    }
+    let scale = (horiz_spd - coulomb_decel) / horiz_spd;
+    Vec3::new(vx * scale, 0.0, vz * scale)
+}
+
+trait ClientGrenadeWorld {
+    fn is_water(&self, pos: DVec3) -> bool;
+    fn sweep_surface(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<ClientBounceHit>;
+}
+
+struct LiveClientGrenadeWorld<'a> {
+    cols_blks: Option<(&'a ColumnStore, &'a Blocks)>,
+}
+
+impl LiveClientGrenadeWorld<'_> {
+    fn sweep_chunk(
+        cols: &ColumnStore,
+        blks: &Blocks,
+        origin: DVec3,
+        dir: DVec3,
+        max_dist: f64,
+    ) -> Option<ClientBounceHit> {
+        let end = origin + dir * max_dist;
+        let pad = GRENADE_RADIUS_M + 0.05;
+        let min_x = (origin.x.min(end.x) - pad).floor() as i32;
+        let max_x = (origin.x.max(end.x) + pad).floor() as i32;
+        let min_y = (origin.y.min(end.y) - pad).floor() as i32;
+        let max_y = (origin.y.max(end.y) + pad).floor() as i32;
+        let min_z = (origin.z.min(end.z) - pad).floor() as i32;
+        let max_z = (origin.z.max(end.z) + pad).floor() as i32;
+        let r = DVec3::splat(GRENADE_RADIUS_M);
+        let mut best: Option<ClientBounceHit> = None;
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                for x in min_x..=max_x {
+                    let Ok(sid) = cols.block(BlockPos::new(x, y, z)) else {
+                        continue;
+                    };
+                    let state = blks.0.state(sid);
+                    let shapes = blks.0.shape(state.collision_shape);
+                    if shapes.is_empty() {
+                        continue;
+                    }
+                    let full_name = blks.0.owner(sid).map_or("", |o| o.identifier.as_str());
+                    if is_grenade_passthrough_block(full_name) {
+                        continue;
+                    }
+                    let cell = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+                    let mut cell_hit: Option<(f64, Vec3)> = None;
+                    for shape in shapes {
+                        let bmin =
+                            cell + DVec3::from_array(shape.min.to_array().map(f64::from)) - r;
+                        let bmax =
+                            cell + DVec3::from_array(shape.max.to_array().map(f64::from)) + r;
+                        if let Some((t, n)) =
+                            ray_aabb_hit_with_normal(origin, dir, bmin, bmax, max_dist)
+                            && cell_hit.is_none_or(|(bt, _)| t < bt)
+                        {
+                            cell_hit = Some((t, n));
+                        }
+                    }
+                    if let Some((t, n)) = cell_hit
+                        && best.as_ref().is_none_or(|b| t < b.dist)
+                    {
+                        let path = blks.0.owner(sid).map_or("", |o| o.identifier.path());
+                        best = Some(ClientBounceHit {
+                            dist: t,
+                            normal: n,
+                            material: GrenadeSurfaceMaterial::from_block_name(path),
+                        });
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+impl ClientGrenadeWorld for LiveClientGrenadeWorld<'_> {
+    fn is_water(&self, pos: DVec3) -> bool {
+        let Some((cols, blks)) = self.cols_blks else {
+            return false;
+        };
+        let bp = BlockPos::new(
+            pos.x.floor() as i32,
+            pos.y.floor() as i32,
+            pos.z.floor() as i32,
+        );
+        let Ok(sid) = cols.block(bp) else {
+            return false;
+        };
+        let full_name = blks.0.owner(sid).map_or("", |o| o.identifier.as_str());
+        full_name.contains("water")
+            || full_name.contains("bubble_column")
+            || (blks.0.state(sid).fluid.is_some() && !full_name.contains("lava"))
+    }
+
+    fn sweep_surface(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<ClientBounceHit> {
+        let (cols, blks) = self.cols_blks?;
+        let end = origin + dir * max_dist;
+        let pad = GRENADE_RADIUS_M + 0.05;
+        let dx = i64::from((origin.x.max(end.x) + pad).floor() as i32)
+            .saturating_sub(i64::from((origin.x.min(end.x) - pad).floor() as i32))
+            .saturating_add(1);
+        let dy = i64::from((origin.y.max(end.y) + pad).floor() as i32)
+            .saturating_sub(i64::from((origin.y.min(end.y) - pad).floor() as i32))
+            .saturating_add(1);
+        let dz = i64::from((origin.z.max(end.z) + pad).floor() as i32)
+            .saturating_sub(i64::from((origin.z.min(end.z) - pad).floor() as i32))
+            .saturating_add(1);
+        let volume = dx.saturating_mul(dy).saturating_mul(dz);
+        if volume <= 256 {
+            return Self::sweep_chunk(cols, blks, origin, dir, max_dist);
+        }
+        // Subdivide long high-velocity sweeps into narrow chunks so traversal stays bounded.
+        let chunks = ((max_dist / 1.5).ceil() as usize).clamp(2, 8);
+        let step = max_dist / (chunks as f64);
+        for i in 0..chunks {
+            let start_t = step * (i as f64);
+            let sub_origin = origin + dir * start_t;
+            if let Some(mut hit) = Self::sweep_chunk(cols, blks, sub_origin, dir, step) {
+                hit.dist += start_t;
+                return Some(hit);
+            }
+        }
+        None
+    }
+}
+
+/// Steps one client-predicted grenade using swept sub-voxel AABB collision, surface material
+/// restitution/friction, glass passthrough, water drag, rolling spin, and `visual_offset` decay.
+fn step_client_grenade_core(
+    g: &mut ClientActiveGrenade,
+    dt: f32,
+    world: &impl ClientGrenadeWorld,
+) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let mut pos = DVec3::from_array(g.pos);
+    let mut vel = Vec3::from_array(g.vel);
+    if !pos.is_finite() || !vel.is_finite() {
+        return;
+    }
+
+    // Smoothly converge any bounce reconciliation offset every frame (even at rest).
+    let decay = f64::from((-GRENADE_VISUAL_OFFSET_DECAY_RATE * dt).exp());
+    let mut vo = DVec3::from_array(g.visual_offset) * decay;
+    if !vo.is_finite() || vo.length() < GRENADE_VISUAL_OFFSET_SNAP_EPS {
+        vo = DVec3::ZERO;
+    }
+    g.visual_offset = vo.to_array();
+
+    // Water immersion: entry impulse damping + continuous hydrodynamic drag and reduced gravity.
+    let water_now = world.is_water(pos);
+    if water_now && !g.in_water {
+        g.in_water = true;
+        vel *= 0.36;
+        vel.y = vel.y.max(-2.6);
+    } else if !water_now {
+        g.in_water = false;
+    }
+
+    let mut support_normal_for_roll: Option<Vec3> = None;
+    if g.resting {
+        let support_hit = world
+            .sweep_surface(pos, DVec3::NEG_Y, 0.08)
+            .filter(|h| h.normal.y > 0.5);
+        if let Some(support) = support_hit {
+            support_normal_for_roll = Some(support.normal);
+            vel = step_grenade_rolling_velocity(vel, support.material, dt);
+        } else {
+            g.resting = false;
+        }
+    }
+
+    let base_drag = if g.drag_coeff.is_finite() && g.drag_coeff > 0.0 {
+        g.drag_coeff
+    } else {
+        0.0048
+    };
+    let eff_drag = if g.in_water {
+        base_drag.max(5.8)
+    } else {
+        base_drag
+    };
+    let eff_grav = if g.in_water {
+        3.2_f32
+    } else {
+        GRENADE_GRAVITY_MPS2
+    };
+
+    if !g.resting || vel.length_squared() > 1e-8 {
+        let mut rem_dt = dt;
+        for _ in 0..3 {
+            if rem_dt <= 1e-5 {
+                break;
+            }
+            let speed = vel.length();
+            let drag_rate = (eff_drag * speed) / (1.0 + eff_drag * speed * rem_dt);
+            let drag = -drag_rate * vel;
+            let accel = if g.resting {
+                drag
+            } else {
+                drag + Vec3::new(0.0, -eff_grav, 0.0)
+            };
+
+            let avg_vel = vel + accel * (0.5 * rem_dt);
+            let seg = avg_vel * rem_dt;
+            let seg_len = f64::from(seg.length());
+            if seg_len <= 1e-6 || !seg_len.is_finite() {
+                vel += accel * rem_dt;
+                break;
+            }
+            let seg_dir = seg.as_dvec3() / seg_len;
+
+            let Some(hit) = world.sweep_surface(pos, seg_dir, seg_len) else {
+                pos += seg.as_dvec3();
+                vel += accel * rem_dt;
+                break;
+            };
+
+            let travel = hit.dist.max(0.0);
+            let frac = (travel / seg_len).clamp(0.0, 1.0) as f32;
+            pos += seg_dir * travel + hit.normal.as_dvec3() * 0.002;
+            vel += accel * (rem_dt * frac);
+
+            let v_n = vel.dot(hit.normal);
+            if v_n < 0.0 {
+                let is_wall = hit.normal.y.abs() < 0.5;
+                let restitution = hit.material.restitution_for(is_wall);
+                let friction = hit.material.friction_for(is_wall);
+                vel = compute_grenade_bounce_velocity(
+                    vel,
+                    hit.normal,
+                    restitution,
+                    friction,
+                    g.bounce_count,
+                    g.msg.grenade_entity_id,
+                );
+                g.bounce_count = g.bounce_count.saturating_add(1);
+
+                let settled_now =
+                    hit.normal.y > 0.7 && vel.y.abs() < GRENADE_FLOOR_SETTLE_VY_MPS;
+                if settled_now {
+                    g.resting = true;
+                    vel.y = 0.0;
+                    support_normal_for_roll = Some(hit.normal);
+                    if vel.x.hypot(vel.z) <= GRENADE_ROLL_STOP_SPEED_MPS {
+                        vel = Vec3::ZERO;
+                    }
+                    break;
+                } else if g.resting {
+                    if vel.y > GRENADE_FLOOR_SETTLE_VY_MPS {
+                        g.resting = false;
+                    } else {
+                        vel.y = 0.0;
+                    }
+                }
+            }
+            rem_dt *= (1.0 - frac).max(0.0);
+        }
+    }
+
+    if g.resting {
+        let normal = support_normal_for_roll.unwrap_or(Vec3::Y);
+        let speed = vel.length();
+        if speed > 1e-3 {
+            let axis = normal.cross(vel).normalize_or_zero();
+            if axis.length_squared() > 1e-6 {
+                g.roll_axis = axis.to_array();
+            }
+            let d_angle = speed * dt / (GRENADE_RADIUS_M as f32);
+            g.roll_angle_rad += d_angle;
+            g.pitch_rad += d_angle;
+            if vel.x.abs() + vel.z.abs() > GRENADE_ROLL_STOP_SPEED_MPS {
+                g.yaw_rad = vel.x.atan2(vel.z);
+            }
+        }
+        let target_roll = std::f32::consts::FRAC_PI_2;
+        g.roll_rad += (target_roll - g.roll_rad) * (1.0 - (-10.0 * dt).exp());
+    } else {
+        let spin = (vel.length() * 1.15).clamp(2.0, 14.0);
+        g.pitch_rad += spin * dt;
+        g.roll_rad += spin * 0.65 * dt;
+        g.roll_angle_rad += spin * dt;
+        if vel.x.abs() + vel.z.abs() > 0.25 {
+            g.yaw_rad = vel.x.atan2(vel.z);
+        }
+    }
+
+    g.pos = pos.to_array();
+    g.vel = vel.to_array();
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn handle_secondary_physics_events(
+    time: Res<Time>,
     mut events: MessageReader<Sector0ServerEvent>,
     sockets: Option<Res<crate::render::geo_gbuffer::FxSockets>>,
     catalog: Option<Res<ClientWeaponCatalog>>,
@@ -609,9 +1494,12 @@ pub(crate) fn handle_secondary_physics_events(
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut phys: ResMut<SecondaryPhysicsState>,
     mut flyby_events: MessageWriter<BulletFlybyEvent>,
-    mut vfx: ResMut<Sector0VfxPool>,
-    mut decals: ResMut<Sector0DecalStore>,
-    mut lights: ResMut<Sector0DynamicLights>,
+    (mut vfx, mut decals, mut lights, mut smoke_carve): (
+        ResMut<Sector0VfxPool>,
+        ResMut<Sector0DecalStore>,
+        ResMut<Sector0DynamicLights>,
+        Option<ResMut<SmokeCarveQueue>>,
+    ),
 ) {
     let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
     let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
@@ -627,92 +1515,101 @@ pub(crate) fn handle_secondary_physics_events(
                     let muzzle = DVec3::from_array(shot.muzzle_world);
                     let vel = Vec3::from_array(shot.velocity);
                     let fwd = vel.normalize_or(Vec3::NEG_Z);
-                    let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
-                    let right = fwd.cross(up_ref).normalize_or(Vec3::X);
-                    let up = right.cross(fwd).normalize_or(Vec3::Y);
-                    let eject_origin = sockets.as_deref().and_then(|s| s.get(shot)).map_or_else(
-                        || muzzle + (right * 0.18 + fwd * 0.28 - up * 0.24).as_dvec3(),
-                        |fx| fx.casing,
-                    );
-                    let kind = CasingKind::from_weapon_kind(shot.weapon_kind);
-                    // Per-shot ejection jitter varies arc height & lateral throw so drop timings
-                    // scatter organically (~150-240 ms spread) instead of hitting at identical intervals.
-                    let jr = phys.next_casing_signed();
-                    let ju = phys.next_casing_signed();
-                    let jf = phys.next_casing_signed();
-                    let eject_vel = match kind {
-                        CasingKind::Rifle545 => {
-                            right * (2.05 + jr * 0.65)
-                                + up * (1.35 + ju * 0.58)
-                                + fwd * (0.95 + jf * 0.42)
-                        }
-                        CasingKind::Rifle762 => {
-                            right * (2.25 + jr * 0.70)
-                                + up * (1.50 + ju * 0.62)
-                                + fwd * (1.15 + jf * 0.45)
-                        }
-                        CasingKind::Sniper338 => {
-                            right * (1.65 + jr * 0.50)
-                                + up * (1.15 + ju * 0.48)
-                                + fwd * (0.35 + jf * 0.28)
-                        }
-                        CasingKind::Pistol9mm => {
-                            right * (1.80 + jr * 0.55)
-                                + up * (1.75 + ju * 0.65)
-                                - fwd * (0.35 - jf * 0.30)
-                        }
-                        CasingKind::Pistol50Ae => {
-                            right * (2.15 + jr * 0.60)
-                                + up * (1.95 + ju * 0.68)
-                                - fwd * (0.50 - jf * 0.32)
-                        }
-                        CasingKind::Shotgun12g => {
-                            right * (1.95 + jr * 0.58)
-                                + up * (1.35 + ju * 0.52)
-                                - fwd * (0.45 - jf * 0.30)
-                        }
-                        _ => {
-                            right * (2.35 + jr * 0.65)
-                                + up * (1.45 + ju * 0.58)
-                                + fwd * (0.70 + jf * 0.38)
-                        }
+                    let is_local_shooter = local_player_id == Some(shot.shooter_entity_id);
+                    let skip_local_1p_casing = if is_local_shooter {
+                        let local_shot_seq = inf.as_deref().map_or(0, |i| i.shot_seq);
+                        phys.consume_local_1p_shell(local_shot_seq, time.elapsed_secs_f64())
+                    } else {
+                        false
                     };
-                    let smoke_vel = right * 0.55 + up * 0.38 + fwd * 0.12;
-                    if kind == CasingKind::Sniper338 {
-                        // Bolt-action (.338 AWM): eject brass casing when the bolt cycles back (~0.22s recoil + 0.34s bolt_back).
-                        if phys.pending_casings.len() < 16 {
-                            phys.pending_casings.push(PendingCasing {
-                                shooter_entity_id: shot.shooter_entity_id,
-                                pos: eject_origin,
-                                vel: eject_vel,
-                                smoke_vel,
-                                kind,
-                                suppressed: shot.suppressed,
-                                remaining_s: 0.56,
+                    if !skip_local_1p_casing {
+                        let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+                        let right = fwd.cross(up_ref).normalize_or(Vec3::X);
+                        let up = right.cross(fwd).normalize_or(Vec3::Y);
+                        let eject_origin = sockets.as_deref().and_then(|s| s.get(shot)).map_or_else(
+                            || muzzle + (right * 0.18 + fwd * 0.28 - up * 0.24).as_dvec3(),
+                            |fx| fx.casing,
+                        );
+                        let kind = CasingKind::from_weapon_kind(shot.weapon_kind);
+                        // Per-shot ejection jitter varies arc height & lateral throw so drop timings
+                        // scatter organically (~150-240 ms spread) instead of hitting at identical intervals.
+                        let jr = phys.next_casing_signed();
+                        let ju = phys.next_casing_signed();
+                        let jf = phys.next_casing_signed();
+                        let eject_vel = match kind {
+                            CasingKind::Rifle545 => {
+                                right * (2.05 + jr * 0.65)
+                                    + up * (1.35 + ju * 0.58)
+                                    + fwd * (0.95 + jf * 0.42)
+                            }
+                            CasingKind::Rifle762 => {
+                                right * (2.25 + jr * 0.70)
+                                    + up * (1.50 + ju * 0.62)
+                                    + fwd * (1.15 + jf * 0.45)
+                            }
+                            CasingKind::Sniper338 => {
+                                right * (1.65 + jr * 0.50)
+                                    + up * (1.15 + ju * 0.48)
+                                    + fwd * (0.35 + jf * 0.28)
+                            }
+                            CasingKind::Pistol9mm => {
+                                right * (1.80 + jr * 0.55)
+                                    + up * (1.75 + ju * 0.65)
+                                    - fwd * (0.35 - jf * 0.30)
+                            }
+                            CasingKind::Pistol50Ae => {
+                                right * (2.15 + jr * 0.60)
+                                    + up * (1.95 + ju * 0.68)
+                                    - fwd * (0.50 - jf * 0.32)
+                            }
+                            CasingKind::Shotgun12g => {
+                                right * (1.95 + jr * 0.58)
+                                    + up * (1.35 + ju * 0.52)
+                                    - fwd * (0.45 - jf * 0.30)
+                            }
+                            _ => {
+                                right * (2.35 + jr * 0.65)
+                                    + up * (1.45 + ju * 0.58)
+                                    + fwd * (0.70 + jf * 0.38)
+                            }
+                        };
+                        let smoke_vel = right * 0.55 + up * 0.38 + fwd * 0.12;
+                        if kind == CasingKind::Sniper338 {
+                            // Bolt-action (.338 AWM): eject brass casing when the bolt cycles back (~0.22s recoil + 0.34s bolt_back).
+                            if phys.pending_casings.len() < 16 {
+                                phys.pending_casings.push(PendingCasing {
+                                    shooter_entity_id: shot.shooter_entity_id,
+                                    pos: eject_origin,
+                                    vel: eject_vel,
+                                    smoke_vel,
+                                    kind,
+                                    suppressed: shot.suppressed,
+                                    remaining_s: 0.56,
+                                });
+                            }
+                        } else {
+                            phys.spawn_casing(eject_origin, eject_vel, kind);
+                            // Subtle chamber gas puff out of the ejection port on every cycled shot.
+                            vfx.push(Particle {
+                                pos_world: [eject_origin.x, eject_origin.y, eject_origin.z],
+                                vel: smoke_vel.to_array(),
+                                size: if kind == CasingKind::Pistol50Ae {
+                                    0.058
+                                } else {
+                                    0.042
+                                },
+                                grow_rate: 0.22,
+                                color_hdr: [0.46, 0.46, 0.44],
+                                alpha: if shot.suppressed { 0.42 } else { 0.30 },
+                                kind: ParticleKind::Smoke,
+                                rot_rad: jr * 6.0,
+                                gravity: -0.25,
+                                drag: 3.4,
+                                age: 0.0,
+                                lifetime: 0.26,
+                                soft_fade: 0.15,
                             });
                         }
-                    } else {
-                        phys.spawn_casing(eject_origin, eject_vel, kind);
-                        // Subtle chamber gas puff out of the ejection port on every cycled shot.
-                        vfx.push(Particle {
-                            pos_world: [eject_origin.x, eject_origin.y, eject_origin.z],
-                            vel: smoke_vel.to_array(),
-                            size: if kind == CasingKind::Pistol50Ae {
-                                0.058
-                            } else {
-                                0.042
-                            },
-                            grow_rate: 0.22,
-                            color_hdr: [0.46, 0.46, 0.44],
-                            alpha: if shot.suppressed { 0.42 } else { 0.30 },
-                            kind: ParticleKind::Smoke,
-                            rot_rad: jr * 6.0,
-                            gravity: -0.25,
-                            drag: 3.4,
-                            age: 0.0,
-                            lifetime: 0.26,
-                            soft_fade: 0.15,
-                        });
                     }
 
                     // Spawn client-side tracked bullet(s) for pixel tracers & supersonic/subsonic flyby cues.
@@ -844,6 +1741,9 @@ pub(crate) fn handle_secondary_physics_events(
                         }
                         flyby_events.write(fb);
                     }
+                    if let Some(carve) = smoke_carve.as_deref_mut() {
+                        emit_or_clip_bullet_smoke_carve_at_hit(&mut phys, carve, hit);
+                    }
                     let exit = imp
                         .penetrated
                         .then_some(imp.exit_pos)
@@ -860,11 +1760,22 @@ pub(crate) fn handle_secondary_physics_events(
                 if bounce.pos.iter().all(|v| v.is_finite())
                     && bounce.new_vel.iter().all(|v| v.is_finite())
                 {
+                    let hit = DVec3::from_array(bounce.pos);
+                    if let Some(carve) = smoke_carve.as_deref_mut() {
+                        emit_or_clip_bullet_smoke_carve_at_hit(&mut phys, carve, hit);
+                    }
                     phys.redirect_bullet_ricochet(
-                        DVec3::from_array(bounce.pos),
+                        hit,
                         Vec3::from_array(bounce.new_vel),
                         0,
                     );
+                }
+            }
+            ServerMessage::ProjectileImpact(imp) => {
+                if imp.pos.iter().all(|v| v.is_finite())
+                    && let Some(carve) = smoke_carve.as_deref_mut()
+                {
+                    clip_pending_smoke_rays_at_impact(carve, DVec3::from_array(imp.pos));
                 }
             }
             ServerMessage::ProjectileSpawn(proj) if proj.caliber_mm >= 145.0 => {
@@ -878,6 +1789,20 @@ pub(crate) fn handle_secondary_physics_events(
             }
             ServerMessage::BlastWaveEvent(bw) => {
                 if bw.origin.iter().all(|v| v.is_finite()) && bw.tnt_eq_kg.is_finite() {
+                    if matches!(bw.source_kind, 0 | 4 | 5)
+                        && let Some(carve) = smoke_carve.as_deref_mut()
+                    {
+                        let (radius_m, max_age_s) =
+                            smoke_carve_blast_params(bw.source_kind, bw.tnt_eq_kg);
+                        let seed = phys.next_carve_seed();
+                        carve.push_sphere(SmokeCarveSphereEvent {
+                            center: [bw.origin[0] as f32, bw.origin[1] as f32, bw.origin[2] as f32],
+                            radius_m,
+                            max_age_s,
+                            flash_glow: 1.0,
+                            seed,
+                        });
+                    }
                     let origin = DVec3::from_array(bw.origin);
                     let dist = listener.distance(origin) as f32;
                     let delay = compute_acoustic_delay_s(dist);
@@ -958,6 +1883,21 @@ pub(crate) fn handle_secondary_physics_events(
                     }
                 }
             }
+            ServerMessage::GrenadeEvent(g) if g.event_kind == 4 => {
+                if g.pos.iter().all(|v| v.is_finite())
+                    && !g.grenade_id.to_ascii_lowercase().contains("smoke")
+                    && let Some(carve) = smoke_carve.as_deref_mut()
+                {
+                    let seed = phys.next_carve_seed();
+                    carve.push_sphere(SmokeCarveSphereEvent {
+                        center: [g.pos[0] as f32, g.pos[1] as f32, g.pos[2] as f32],
+                        radius_m: 3.8,
+                        max_age_s: 2.8,
+                        flash_glow: 1.0,
+                        seed,
+                    });
+                }
+            }
             ServerMessage::BackblastEvent(bb) => {
                 if bb.origin.iter().all(|v| v.is_finite()) {
                     vfx.spawn_explosion(bb.origin, 2.2, Some(&mut lights), None);
@@ -1016,8 +1956,11 @@ pub fn step_secondary_physics(
     mut uav: ResMut<UavControlState>,
     mut phys: ResMut<SecondaryPhysicsState>,
     mut render_cfg: ResMut<Sector0RenderConfig>,
-    mut vfx: ResMut<Sector0VfxPool>,
-    mut lights: ResMut<Sector0DynamicLights>,
+    (mut vfx, mut lights, mut smoke_carve): (
+        ResMut<Sector0VfxPool>,
+        ResMut<Sector0DynamicLights>,
+        Option<ResMut<SmokeCarveQueue>>,
+    ),
     (
         mut sound_requests,
         mut spatial_sounds,
@@ -1043,111 +1986,13 @@ pub fn step_secondary_physics(
     let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
     let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
 
-    // 0b. Step live thrown grenades every frame with voxel collision, quadratic drag,
-    // rolling friction & continuous centroid spin (matches server grenade_plugin kinematics).
-    let voxel_solid = |p: DVec3| -> bool {
-        columns
-            .as_deref()
-            .zip(blocks.as_deref())
-            .is_some_and(|(cols, blks)| {
-                let bp = BlockPos::new(
-                    p.x.floor() as i32,
-                    p.y.floor() as i32,
-                    p.z.floor() as i32,
-                );
-                let Ok(st) = cols.block(bp) else {
-                    return false;
-                };
-                if blks.0.shape(blks.0.state(st).collision_shape).is_empty() {
-                    return false;
-                }
-                let name = blks.0.owner(st).map_or("", |o| o.identifier.as_str());
-                !name.contains("leaves") && !name.contains("bush") && !name.contains("vine")
-            })
+    // 0b. Step live thrown grenades every frame with swept sub-voxel AABB collision, surface
+    // material bounce/rolling physics, glass passthrough, water drag & visual_offset decay.
+    let grenade_world = LiveClientGrenadeWorld {
+        cols_blks: columns.as_deref().zip(blocks.as_deref()),
     };
-    const GREN_R: f64 = 0.055;
     for g in world_state.active_grenades.values_mut() {
-        let mut pos = DVec3::from_array(g.pos);
-        let mut vel = Vec3::from_array(g.vel);
-        if !pos.is_finite() || !vel.is_finite() {
-            continue;
-        }
-        if g.resting {
-            let has_floor = voxel_solid(pos - DVec3::Y * (GREN_R + 0.04));
-            if has_floor {
-                vel.y = 0.0;
-                let hspd = vel.x.hypot(vel.z);
-                let decel = 3.2 * dt;
-                if hspd <= decel || hspd <= 0.08 {
-                    vel = Vec3::ZERO;
-                } else {
-                    let s = (hspd - decel) / hspd;
-                    vel.x *= s;
-                    vel.z *= s;
-                    let next = pos + DVec3::new(f64::from(vel.x * dt), 0.0, f64::from(vel.z * dt));
-                    if !voxel_solid(next) {
-                        pos = next;
-                    } else {
-                        vel.x *= -0.35;
-                        vel.z *= -0.35;
-                    }
-                    g.pitch_rad += hspd * dt / 0.055;
-                }
-                let target_roll = std::f32::consts::FRAC_PI_2;
-                g.roll_rad += (target_roll - g.roll_rad) * (1.0 - (-10.0 * dt).exp());
-            } else {
-                g.resting = false;
-            }
-        }
-        if !g.resting {
-            let spd = vel.length();
-            let drag = -0.0048 * spd * vel;
-            let accel = drag + Vec3::new(0.0, -9.81, 0.0);
-            let next_vel = vel + accel * dt;
-            let avg_vel = (vel + next_vel) * 0.5;
-            let mut next_pos = pos + avg_vel.as_dvec3() * f64::from(dt);
-            // Resolve floor/wall collisions cleanly on axis probes so grenades never sink under floors.
-            if avg_vel.y < 0.0 && voxel_solid(next_pos - DVec3::Y * GREN_R) {
-                let floor_y = (next_pos.y - GREN_R).floor() + 1.0 + GREN_R;
-                next_pos.y = floor_y;
-                vel = next_vel;
-                if vel.y.abs() * 0.28 < 0.85 {
-                    vel.y = 0.0;
-                    vel.x *= 0.72;
-                    vel.z *= 0.72;
-                    g.resting = true;
-                } else {
-                    vel.y = -vel.y * 0.28;
-                    vel.x *= 0.72;
-                    vel.z *= 0.72;
-                }
-            } else if voxel_solid(next_pos) {
-                vel = next_vel;
-                if voxel_solid(DVec3::new(next_pos.x, pos.y, pos.z)) {
-                    vel.x = -vel.x * 0.30;
-                    next_pos.x = pos.x;
-                }
-                if voxel_solid(DVec3::new(pos.x, pos.y, next_pos.z)) {
-                    vel.z = -vel.z * 0.30;
-                    next_pos.z = pos.z;
-                }
-                if voxel_solid(DVec3::new(pos.x, next_pos.y, pos.z)) {
-                    vel.y = -vel.y * 0.28;
-                    next_pos.y = pos.y;
-                }
-            } else {
-                vel = next_vel;
-            }
-            pos = next_pos;
-            let spin = (vel.length() * 1.15).clamp(2.0, 14.0);
-            g.pitch_rad += spin * dt;
-            g.roll_rad += spin * 0.65 * dt;
-            if vel.x.abs() + vel.z.abs() > 0.25 {
-                g.yaw_rad = vel.x.atan2(vel.z);
-            }
-        }
-        g.pos = pos.to_array();
-        g.vel = vel.to_array();
+        step_client_grenade_core(g, dt, &grenade_world);
     }
 
     // 0. Release delayed bolt-action casings on bolt_back extraction timing.
@@ -1334,8 +2179,10 @@ pub fn step_secondary_physics(
         }
     }
 
-    // 1b. Step client-side small-arms bullets (ballistic arc + ricochet glow + flyby cue).
+    // 1b. Step client-side small-arms bullets (ballistic arc + ricochet glow + flyby cue + smoke carving).
     let mut pending_flybys: Vec<BulletFlybyEvent> = Vec::new();
+    let mut bullet_carve_rays: Vec<SmokeCarveRayEvent> = Vec::new();
+    let mut seed_cursor = phys.carve_seed_seq;
     phys.bullets.retain_mut(|b| {
         b.age_s += dt;
         if b.age_s > 2.6 || b.dist_traveled_m > 550.0 {
@@ -1354,10 +2201,16 @@ pub fn step_secondary_physics(
         b.pos += step_vec.as_dvec3();
         b.dist_traveled_m += step_vec.length();
 
+        let wall_hit = columns
+            .as_deref()
+            .zip(blocks.as_deref())
+            .and_then(|(cols, blks)| clip_ray_to_solid_voxel(cols, blks, b.prev_pos, b.pos));
+        let seg_end = wall_hit.unwrap_or(b.pos);
+
         // Emit one flyby event when another shooter's round whips near the listener's head.
         let is_own = local_player_id.is_some_and(|id| id == b.shooter_entity_id);
         if !is_own && !b.flyby_emitted && b.dist_traveled_m > 1.0 {
-            let (closest_pt, dist2) = closest_point_on_segment(listener, b.prev_pos, b.pos);
+            let (closest_pt, dist2) = closest_point_on_segment(listener, b.prev_pos, seg_end);
             let max_r = if b.supersonic { 9.5 } else { 4.8 };
             if dist2 < f64::from(max_r * max_r) {
                 b.flyby_emitted = true;
@@ -1370,24 +2223,36 @@ pub fn step_secondary_physics(
             }
         }
 
+        // Feed GPU smoke-carve tunnel clipped at solid wall impact.
+        let is_secondary_pellet = b.caliber_mm >= 18.0 && b.flyby_emitted && b.age_s <= 0.15;
+        if !is_secondary_pellet && b.prev_pos.distance_squared(seg_end) >= 0.04 {
+            let (radius_m, max_age_s, flash_strength) =
+                smoke_carve_ray_params(b.caliber_mm, false);
+            seed_cursor = seed_cursor.wrapping_add(1);
+            bullet_carve_rays.push(SmokeCarveRayEvent {
+                p0: [b.prev_pos.x as f32, b.prev_pos.y as f32, b.prev_pos.z as f32],
+                p1: [seg_end.x as f32, seg_end.y as f32, seg_end.z as f32],
+                radius_m,
+                max_age_s,
+                flash_strength,
+                seed: hash_carve_seed(seed_cursor),
+            });
+        }
+
         // Cull if the predicted bullet enters solid terrain (impact packet may lag by 1 tick).
-        if b.age_s > 0.035
-            && let Some((cols, blks)) = columns.as_deref().zip(blocks.as_deref())
+        if let Some(wh) = wall_hit
+            && (b.age_s > 0.035 || b.prev_pos.distance_squared(wh) >= 0.25)
         {
-            let bp = BlockPos::new(
-                b.pos.x.floor() as i32,
-                b.pos.y.floor() as i32,
-                b.pos.z.floor() as i32,
-            );
-            if cols.block(bp).is_ok_and(|id| {
-                let f = blks.state(id).flags;
-                !f.contains(BlockStateFlags::IS_AIR) && f.contains(BlockStateFlags::IS_SOLID_RENDER)
-            }) {
-                return false;
-            }
+            return false;
         }
         true
     });
+    phys.carve_seed_seq = seed_cursor;
+    if let Some(carve) = smoke_carve.as_deref_mut() {
+        for ray in bullet_carve_rays {
+            carve.push_ray(ray);
+        }
+    }
     let enclosed =
         is_enclosed_vehicle_seat(&vehicle_ctrl, &world_state, vehicle_catalog.as_deref());
     for ev in pending_flybys {
@@ -1541,6 +2406,29 @@ pub fn step_secondary_physics(
         proj.age_s += dt;
         let prev_p = DVec3::from_array(proj.prev_pos);
         let ppos = DVec3::from_array(proj.pos);
+        if dt > 0.0
+            && let Some(carve) = smoke_carve.as_deref_mut()
+        {
+            let seg_end = columns
+                .as_deref()
+                .zip(blocks.as_deref())
+                .and_then(|(cols, blks)| clip_ray_to_solid_voxel(cols, blks, prev_p, ppos))
+                .unwrap_or(ppos);
+            if prev_p.distance_squared(seg_end) >= 0.04 {
+                let is_rocket = proj.motor_burn_s > 0.0;
+                let (radius_m, max_age_s, flash_strength) =
+                    smoke_carve_ray_params(proj.caliber_mm, is_rocket);
+                let seed = phys.next_carve_seed();
+                carve.push_ray(SmokeCarveRayEvent {
+                    p0: [prev_p.x as f32, prev_p.y as f32, prev_p.z as f32],
+                    p1: [seg_end.x as f32, seg_end.y as f32, seg_end.z as f32],
+                    radius_m,
+                    max_age_s,
+                    flash_strength,
+                    seed,
+                });
+            }
+        }
         let (closest_pt, dist2) = closest_point_on_segment(listener, prev_p, ppos);
         let dist = dist2.sqrt() as f32;
         let speed = Vec3::from_array(proj.vel).length();
@@ -1800,5 +2688,412 @@ mod tests {
             false,
         );
         assert_eq!(st.delayed_ballistics.len(), before);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockVoxel {
+        Solid(GrenadeSurfaceMaterial),
+        Glass,
+        Water,
+    }
+
+    struct MockGrenadeWorld {
+        blocks: std::collections::HashMap<[i32; 3], MockVoxel>,
+    }
+
+    impl ClientGrenadeWorld for MockGrenadeWorld {
+        fn is_water(&self, pos: DVec3) -> bool {
+            let key = [
+                pos.x.floor() as i32,
+                pos.y.floor() as i32,
+                pos.z.floor() as i32,
+            ];
+            matches!(self.blocks.get(&key), Some(MockVoxel::Water))
+        }
+
+        fn sweep_surface(
+            &self,
+            origin: DVec3,
+            dir: DVec3,
+            max_dist: f64,
+        ) -> Option<ClientBounceHit> {
+            let r = DVec3::splat(GRENADE_RADIUS_M);
+            let mut best: Option<ClientBounceHit> = None;
+            for (&[x, y, z], &kind) in &self.blocks {
+                let MockVoxel::Solid(mat) = kind else {
+                    // Glass & water are non-solid to swept grenade collision.
+                    continue;
+                };
+                let cell = DVec3::new(f64::from(x), f64::from(y), f64::from(z));
+                let bmin = cell - r;
+                let bmax = cell + DVec3::ONE + r;
+                if let Some((t, n)) = ray_aabb_hit_with_normal(origin, dir, bmin, bmax, max_dist)
+                    && best.as_ref().is_none_or(|b| t < b.dist)
+                {
+                    best = Some(ClientBounceHit {
+                        dist: t,
+                        normal: n,
+                        material: mat,
+                    });
+                }
+            }
+            best
+        }
+    }
+
+    fn mk_test_grenade(id: u32, grenade_id: &str, pos: [f64; 3], vel: [f32; 3]) -> ClientActiveGrenade {
+        ClientActiveGrenade::from_msg(
+            sector0_protocol::messages::GrenadeEventMsg {
+                grenade_entity_id: id,
+                thrower_entity_id: 1,
+                grenade_id: grenade_id.to_owned(),
+                event_kind: 2,
+                pos,
+                vel,
+                normal: [0.0, 1.0, 0.0],
+                remaining_fuze_s: 3.5,
+            },
+            0,
+            false,
+        )
+    }
+
+    #[test]
+    fn grenade_swept_aabb_rebounds_horizontally_off_vertical_wall_without_roof_teleport() {
+        let mut blocks = std::collections::HashMap::new();
+        for z in 0..=8 {
+            blocks.insert([0, 0, z], MockVoxel::Solid(GrenadeSurfaceMaterial::HARD));
+        }
+        // Vertical 3-block-tall stone wall at z = 5.
+        for y in 1..=3 {
+            blocks.insert([0, y, 5], MockVoxel::Solid(GrenadeSurfaceMaterial::HARD));
+        }
+        let world = MockGrenadeWorld { blocks };
+
+        // Negative vel.y used to trigger the whole-block floor snap onto the wall roof (y + 1.0).
+        let mut g = mk_test_grenade(11, "m67_frag_grenade", [0.5, 1.5, 4.6], [0.0, -1.5, 12.0]);
+        step_client_grenade_core(&mut g, 0.05, &world);
+
+        assert!(
+            g.vel[2] < -4.0,
+            "expected horizontal Z rebound off vertical wall, got vel={:?}",
+            g.vel
+        );
+        assert!(
+            g.pos[2] < 5.0 - GRENADE_RADIUS_M + 0.01,
+            "grenade must not penetrate wall face, pos={:?}",
+            g.pos
+        );
+        assert!(
+            g.pos[1] < 1.6,
+            "grenade must NEVER teleport onto wall roof, pos={:?}",
+            g.pos
+        );
+        assert!(!g.resting);
+
+        // Floor rolling advances roll_angle_rad around normal.cross(vel) and decelerates to rest.
+        let mut roll_g = mk_test_grenade(12, "m67_frag_grenade", [0.5, 1.062, 1.0], [0.0, 0.0, 3.0]);
+        roll_g.resting = true;
+        step_client_grenade_core(&mut roll_g, 0.05, &world);
+        assert!(roll_g.resting);
+        assert!((roll_g.roll_axis[0] - 1.0).abs() < 1e-4);
+        assert!(roll_g.roll_axis[1].abs() < 1e-4);
+        assert!(roll_g.roll_axis[2].abs() < 1e-4);
+        assert!(roll_g.roll_angle_rad > 1.5);
+        for _ in 0..80 {
+            step_client_grenade_core(&mut roll_g, 0.05, &world);
+        }
+        assert_eq!(roll_g.vel, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn grenade_passes_through_glass_and_slows_in_water() {
+        let mut blocks = std::collections::HashMap::new();
+        blocks.insert([0, 1, 3], MockVoxel::Glass);
+        for z in 5..=9 {
+            blocks.insert([0, 1, z], MockVoxel::Water);
+            blocks.insert([0, 0, z], MockVoxel::Water);
+        }
+        let world = MockGrenadeWorld { blocks };
+
+        let mut g = mk_test_grenade(21, "f1_frag_grenade", [0.5, 1.5, 2.6], [0.0, 0.0, 14.0]);
+        // Pass straight through the glass voxel at z = 3 without bouncing back.
+        for _ in 0..3 {
+            step_client_grenade_core(&mut g, 0.04, &world);
+        }
+        assert!(g.pos[2] > 4.0, "expected pass through glass, pos={:?}", g.pos);
+        assert!(g.vel[2] > 10.0, "glass must not rebound grenade, vel={:?}", g.vel);
+
+        // Enter water at z = 5 and verify strong hydrodynamic drag slows the grenade sharply.
+        for _ in 0..8 {
+            step_client_grenade_core(&mut g, 0.05, &world);
+        }
+        assert!(g.in_water, "expected water immersion at pos={:?}", g.pos);
+        let speed_in_water = Vec3::from_array(g.vel).length();
+        assert!(
+            speed_in_water < 2.5,
+            "expected strong water drag slowing grenade, got speed={speed_in_water}"
+        );
+    }
+
+    #[test]
+    fn grenade_visual_offset_clamps_and_decays_exponentially() {
+        let world = MockGrenadeWorld {
+            blocks: std::collections::HashMap::new(),
+        };
+        let mut g = mk_test_grenade(31, "m67_frag_grenade", [0.0, 10.0, 5.0], [0.0, 0.0, 6.0]);
+        // Apply bounce with 2.0 m divergence -> visual_offset clamped to 0.6 m.
+        g.apply_bounce(
+            sector0_protocol::messages::GrenadeEventMsg {
+                grenade_entity_id: 31,
+                thrower_entity_id: 1,
+                grenade_id: "m67_frag_grenade".to_owned(),
+                event_kind: 3,
+                pos: [0.0, 10.0, 3.0],
+                vel: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                remaining_fuze_s: 3.0,
+            },
+            100,
+        );
+        assert!((DVec3::from_array(g.visual_offset).length() - 0.6).abs() < 1e-6);
+
+        let dt = 0.05_f32;
+        step_client_grenade_core(&mut g, dt, &world);
+        let expected = 0.6 * f64::from((-18.0_f32 * dt).exp());
+        let actual = DVec3::from_array(g.visual_offset).length();
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "expected exp(-18*dt) decay {expected}, got {actual}"
+        );
+
+        // After enough frames, visual_offset snaps cleanly to exact zero (< 1e-4).
+        for _ in 0..20 {
+            step_client_grenade_core(&mut g, 0.05, &world);
+        }
+        assert_eq!(g.visual_offset, [0.0, 0.0, 0.0]);
+    }
+
+    fn build_secondary_physics_test_app(local_player_id: i32) -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Sector0ClientWorldState>()
+            .init_resource::<VehicleControlState>()
+            .init_resource::<UavControlState>()
+            .init_resource::<SecondaryPhysicsState>()
+            .init_resource::<Sector0RenderConfig>()
+            .init_resource::<Sector0VfxPool>()
+            .init_resource::<Sector0DecalStore>()
+            .init_resource::<Sector0DynamicLights>()
+            .init_resource::<SmokeCarveQueue>()
+            .add_message::<Sector0ServerEvent>()
+            .add_message::<BulletFlybyEvent>()
+            .add_message::<PlaySoundRequest>()
+            .add_message::<crate::audio::SpatialSound>()
+            .add_systems(
+                Update,
+                (handle_secondary_physics_events, step_secondary_physics).chain(),
+            );
+        app.world_mut().spawn((
+            JoinedGame {
+                player_id: local_player_id,
+                dimensions: vec![],
+            },
+            Player,
+            PhysicsTransform::default(),
+        ));
+        app
+    }
+
+    #[test]
+    fn smoke_carve_queue_receives_clipped_bullet_ray_projectile_ray_and_blast_spheres() {
+        let mut app = build_secondary_physics_test_app(7);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(20));
+
+        // 1. Same-tick shot + wall impact at z=15: ray must be clipped at z=15, never past wall.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::WeaponShotBroadcast(
+                sector0_protocol::messages::WeaponShotBroadcastMsg {
+                    shooter_entity_id: 99,
+                    weapon_kind: 0, // 5.45mm -> 0.68 m
+                    muzzle_kind: 0,
+                    ammo_id: 0,
+                    suppressed: false,
+                    muzzle_world: [0.0, 2.0, 0.0],
+                    velocity: [0.0, 0.0, 880.0],
+                    enclosure_q: 0,
+                },
+            ),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::WeaponBulletImpact(
+                sector0_protocol::messages::WeaponBulletImpactMsg {
+                    pos: [0.0, 2.0, 15.0],
+                    normal: [0.0, 0.0, -1.0],
+                    material_class: 5,
+                    ammo_id: 0,
+                    penetrated: false,
+                    exit_pos: None,
+                    break_block: false,
+                },
+            ),
+        });
+
+        // 2. Blast wave (HE-125, 3.8 kg TNT) and grenade detonation at distinct positions.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::BlastWaveEvent(
+                sector0_protocol::messages::BlastWaveEventMsg {
+                    origin: [20.0, 2.0, 10.0],
+                    tnt_eq_kg: 3.8,
+                    dir: [0.0, 1.0, 0.0],
+                    directivity: 0.0,
+                    source_kind: 0,
+                    max_radius_m: 80.0,
+                    emitted_tick: 1,
+                },
+            ),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::GrenadeEvent(
+                sector0_protocol::messages::GrenadeEventMsg {
+                    grenade_entity_id: 55,
+                    thrower_entity_id: 7,
+                    grenade_id: "m67_frag_grenade".to_owned(),
+                    event_kind: 4,
+                    pos: [-10.0, 1.5, 4.0],
+                    vel: [0.0; 3],
+                    normal: [0.0, 1.0, 0.0],
+                    remaining_fuze_s: 0.0,
+                },
+            ),
+        });
+
+        // 3. Stepping 125mm tank shell projectile emits 1.15..1.40 m smoke-carve ray.
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .projectiles
+            .insert(
+                404,
+                crate::protocol_bridge::ClientProjectileRecord {
+                    projectile_id: 404,
+                    owner_vehicle_id: 1,
+                    caliber_mm: 125.0,
+                    drag_coeff: 0.0002,
+                    motor_burn_s: 0.0,
+                    motor_accel_mps2: 0.0,
+                    guidance_mode: 0,
+                    max_age_s: 6.5,
+                    pos: [5.0, 3.0, 0.0],
+                    prev_pos: [5.0, 3.0, 0.0],
+                    vel: [0.0, 0.0, 900.0],
+                    flight_phase: 0,
+                    crack_played: false,
+                    whistle_played: false,
+                    flyby_played: false,
+                    age_s: 0.0,
+                },
+            );
+
+        app.update();
+
+        let phys = app.world().resource::<SecondaryPhysicsState>();
+        assert!(phys.bullets.is_empty(), "impacted bullet should be terminated");
+
+        let queue = app.world().resource::<SmokeCarveQueue>();
+        assert_eq!(queue.rays.len(), 2, "expected bullet ray + tank shell ray");
+        let bullet_ray = queue.rays[0];
+        assert_eq!(bullet_ray.p0, [0.0, 2.0, 0.0]);
+        assert_eq!(bullet_ray.p1, [0.0, 2.0, 15.0]);
+        assert!((bullet_ray.radius_m - 0.68).abs() < 1e-4);
+
+        let shell_ray = queue.rays[1];
+        assert!((1.15..=1.40).contains(&shell_ray.radius_m));
+        assert!((shell_ray.max_age_s - 2.0).abs() < 1e-4);
+        assert!(shell_ray.p1[2] > shell_ray.p0[2] + 5.0);
+
+        assert_eq!(queue.spheres.len(), 2);
+        let he_sphere = queue.spheres[0];
+        assert!((5.0..=5.5).contains(&he_sphere.radius_m));
+        assert!((2.8..=4.5).contains(&he_sphere.max_age_s));
+        assert!((he_sphere.flash_glow - 1.0).abs() < 1e-6);
+
+        let gren_sphere = queue.spheres[1];
+        assert!((gren_sphere.radius_m - 3.8).abs() < 1e-6);
+        assert!((gren_sphere.flash_glow - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn record_local_1p_shell_deduplicates_local_broadcast_but_keeps_remote_casings() {
+        // Direct window & pruning unit checks.
+        let mut st = SecondaryPhysicsState::default();
+        st.record_local_1p_shell(5, 10.0);
+        assert!(st.consume_local_1p_shell(5, 10.75));
+        assert!(!st.consume_local_1p_shell(5, 10.76));
+
+        st.record_local_1p_shell(6, 10.0);
+        assert!(!st.consume_local_1p_shell(6, 10.85)); // expired past 0.8 s
+
+        st.record_local_1p_shell(0, 10.0);
+        assert!(st.consume_local_1p_shell(0, 10.10)); // unsequenced within 0.12 s
+        st.record_local_1p_shell(0, 10.0);
+        assert!(!st.consume_local_1p_shell(0, 10.15)); // unsequenced past 0.12 s
+
+        // System integration: local shooter broadcast is deduplicated while remote shooter spawns brass.
+        let mut app = build_secondary_physics_test_app(42);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(50));
+        let now_s = app.world().resource::<Time>().elapsed_secs_f64();
+        app.world_mut()
+            .resource_mut::<SecondaryPhysicsState>()
+            .record_local_1p_shell(11, now_s);
+
+        // Local player's echoed WeaponShotBroadcast -> skip brass casing, still track bullet.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::WeaponShotBroadcast(
+                sector0_protocol::messages::WeaponShotBroadcastMsg {
+                    shooter_entity_id: 42,
+                    weapon_kind: 1,
+                    muzzle_kind: 0,
+                    ammo_id: 0,
+                    suppressed: false,
+                    muzzle_world: [0.0, 2.0, 0.0],
+                    velocity: [0.0, 0.0, 860.0],
+                    enclosure_q: 0,
+                },
+            ),
+        });
+        // Remote shooter's WeaponShotBroadcast -> MUST spawn brass casing.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::WeaponShotBroadcast(
+                sector0_protocol::messages::WeaponShotBroadcastMsg {
+                    shooter_entity_id: 99,
+                    weapon_kind: 1,
+                    muzzle_kind: 0,
+                    ammo_id: 0,
+                    suppressed: false,
+                    muzzle_world: [4.0, 2.0, 0.0],
+                    velocity: [0.0, 0.0, 860.0],
+                    enclosure_q: 0,
+                },
+            ),
+        });
+
+        app.update();
+
+        let phys = app.world().resource::<SecondaryPhysicsState>();
+        assert_eq!(
+            phys.casings.len(),
+            1,
+            "local 1P shot must be deduplicated while remote shooter spawns 1 casing"
+        );
+        assert!(
+            (phys.casings[0].pos.x - 4.0).abs() < 1.0,
+            "remaining casing must belong to remote shooter at x=4, got {:?}",
+            phys.casings[0].pos
+        );
+        assert_eq!(phys.bullets.len(), 2, "both shots must still track bullets");
     }
 }

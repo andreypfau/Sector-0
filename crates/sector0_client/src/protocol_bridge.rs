@@ -1336,41 +1336,213 @@ impl MedicalStop {
     }
 }
 
-/// Client-side tracked in-flight or resting thrown grenade with continuous voxel-aware ballistic
-/// stepping between authoritative server spawn/bounce events (never snaps spin or sinks under floors).
+/// Maximum queued bullet/projectile smoke-carve ray events before dropping oldest.
+pub const MAX_SMOKE_CARVE_RAYS: usize = 128;
+/// Maximum queued explosion smoke-carve sphere events before dropping oldest.
+pub const MAX_SMOKE_CARVE_SPHERES: usize = 32;
+/// Maximum smooth convergence offset applied on authoritative grenade bounce correction (m).
+pub const MAX_GRENADE_VISUAL_OFFSET_M: f64 = 0.6;
+
+/// World-space bullet/projectile segment that carves a temporary tunnel through smoke clouds.
+#[derive(Debug, Clone, Copy)]
+pub struct SmokeCarveRayEvent {
+    pub p0: [f32; 3],
+    pub p1: [f32; 3],
+    pub radius_m: f32,
+    pub max_age_s: f32,
+    pub flash_strength: f32,
+    pub seed: f32,
+}
+
+/// World-space detonation sphere that blows out smoke clouds with an inner blast glow.
+#[derive(Debug, Clone, Copy)]
+pub struct SmokeCarveSphereEvent {
+    pub center: [f32; 3],
+    pub radius_m: f32,
+    pub max_age_s: f32,
+    pub flash_glow: f32,
+    pub seed: f32,
+}
+
+/// Main-world queue bridging gameplay ballistics/explosions into GPU volumetric smoke carving.
+#[derive(Resource, Default, Debug)]
+pub struct SmokeCarveQueue {
+    pub rays: Vec<SmokeCarveRayEvent>,
+    pub spheres: Vec<SmokeCarveSphereEvent>,
+}
+
+impl SmokeCarveQueue {
+    pub fn push_ray(&mut self, ev: SmokeCarveRayEvent) {
+        if !ev.p0.iter().all(|v| v.is_finite())
+            || !ev.p1.iter().all(|v| v.is_finite())
+            || !ev.radius_m.is_finite()
+            || ev.radius_m <= 0.0
+            || !ev.max_age_s.is_finite()
+            || ev.max_age_s <= 0.0
+            || !ev.flash_strength.is_finite()
+            || !ev.seed.is_finite()
+        {
+            return;
+        }
+        let seg_len_sq = (ev.p1[0] - ev.p0[0]).powi(2)
+            + (ev.p1[1] - ev.p0[1]).powi(2)
+            + (ev.p1[2] - ev.p0[2]).powi(2);
+        if seg_len_sq < 1e-4 {
+            return;
+        }
+        if self.rays.len() >= MAX_SMOKE_CARVE_RAYS {
+            let overflow = self.rays.len() + 1 - MAX_SMOKE_CARVE_RAYS;
+            self.rays.drain(..overflow);
+        }
+        self.rays.push(ev);
+    }
+
+    pub fn push_sphere(&mut self, ev: SmokeCarveSphereEvent) {
+        if !ev.center.iter().all(|v| v.is_finite())
+            || !ev.radius_m.is_finite()
+            || ev.radius_m <= 0.0
+            || !ev.max_age_s.is_finite()
+            || ev.max_age_s <= 0.0
+            || !ev.flash_glow.is_finite()
+            || !ev.seed.is_finite()
+        {
+            return;
+        }
+        // Merge coincident same-frame detonations (e.g. GrenadeEvent(4) + BlastWaveEvent).
+        if let Some(existing) = self.spheres.iter_mut().rev().take(4).find(|s| {
+            let dx = s.center[0] - ev.center[0];
+            let dy = s.center[1] - ev.center[1];
+            let dz = s.center[2] - ev.center[2];
+            dx * dx + dy * dy + dz * dz < 0.25 * 0.25
+        }) {
+            existing.radius_m = existing.radius_m.max(ev.radius_m);
+            existing.max_age_s = existing.max_age_s.max(ev.max_age_s);
+            existing.flash_glow = existing.flash_glow.max(ev.flash_glow);
+            return;
+        }
+        if self.spheres.len() >= MAX_SMOKE_CARVE_SPHERES {
+            let overflow = self.spheres.len() + 1 - MAX_SMOKE_CARVE_SPHERES;
+            self.spheres.drain(..overflow);
+        }
+        self.spheres.push(ev);
+    }
+}
+
+/// Returns quadratic air-drag coefficient matching server `assets/ordnance/*.ordnance.json`
+/// and `grenade_plugin.rs` (`RDG2_SMOKE_SPEC_FALLBACK`).
+#[must_use]
+pub fn grenade_drag_coeff_for_id(grenade_id: &str) -> f32 {
+    let lower = grenade_id.to_ascii_lowercase();
+    if lower.contains("rdg2") || lower.contains("smoke") {
+        0.0052
+    } else if lower.contains("f1") {
+        0.0050
+    } else if lower.contains("vog") {
+        0.0045
+    } else if lower.contains("hedp") {
+        0.0042
+    } else {
+        0.0048
+    }
+}
+
+/// Client-side tracked in-flight or resting thrown grenade with continuous swept sub-voxel
+/// stepping between authoritative server spawn/bounce events (zero bounce snap or wall teleport).
 #[derive(Debug, Clone)]
 pub struct ClientActiveGrenade {
     pub msg: GrenadeEventMsg,
     pub updated_ns: i64,
     pub pos: [f64; 3],
     pub vel: [f32; 3],
+    pub visual_offset: [f64; 3],
     pub yaw_rad: f32,
     pub pitch_rad: f32,
     pub roll_rad: f32,
+    pub roll_axis: [f32; 3],
+    pub roll_angle_rad: f32,
+    pub drag_coeff: f32,
+    pub bounce_count: u8,
+    pub in_water: bool,
     pub resting: bool,
 }
 
 impl ClientActiveGrenade {
-    pub fn from_msg(msg: GrenadeEventMsg, now_ns: i64, resting: bool) -> Self {
-        let yaw = if msg.vel[0].abs() + msg.vel[2].abs() > 0.05 {
-            msg.vel[0].atan2(msg.vel[2])
+    pub fn from_msg(mut msg: GrenadeEventMsg, now_ns: i64, resting: bool) -> Self {
+        let pos = sanitize_dvec3(msg.pos, [0.0; 3]);
+        let vel = sanitize_vec3(msg.vel);
+        msg.pos = pos;
+        msg.vel = vel;
+        msg.normal = sanitize_vec3(msg.normal);
+        let yaw = if vel[0].abs() + vel[2].abs() > 0.05 {
+            vel[0].atan2(vel[2])
         } else {
             0.0
         };
+        let drag_coeff = grenade_drag_coeff_for_id(&msg.grenade_id);
         Self {
-            pos: msg.pos,
-            vel: msg.vel,
+            pos,
+            vel,
+            visual_offset: [0.0; 3],
             yaw_rad: yaw,
             pitch_rad: 0.0,
             roll_rad: if resting { std::f32::consts::FRAC_PI_2 } else { 0.0 },
+            roll_axis: [1.0, 0.0, 0.0],
+            roll_angle_rad: 0.0,
+            drag_coeff,
+            bounce_count: 0,
+            in_water: false,
             msg,
             updated_ns: now_ns,
             resting,
         }
     }
 
+    /// Reconciles an authoritative server `BOUNCE` event while absorbing positional correction
+    /// into `visual_offset` (clamped `<= 0.6 m`) so the rendered grenade never teleports on impact.
+    pub fn apply_bounce(&mut self, mut msg: GrenadeEventMsg, now_ns: i64) {
+        let new_pos = sanitize_dvec3(msg.pos, self.pos);
+        let new_vel = sanitize_vec3(msg.vel);
+        let normal = sanitize_vec3(msg.normal);
+        msg.pos = new_pos;
+        msg.vel = new_vel;
+        msg.normal = normal;
+
+        let old_render_pos =
+            DVec3::from_array(self.pos) + DVec3::from_array(self.visual_offset);
+        let mut delta = old_render_pos - DVec3::from_array(new_pos);
+        let delta_len = delta.length();
+        if !delta.is_finite() {
+            delta = DVec3::ZERO;
+        } else if delta_len > MAX_GRENADE_VISUAL_OFFSET_M {
+            delta *= MAX_GRENADE_VISUAL_OFFSET_M / delta_len;
+        }
+
+        let v = Vec3::from_array(new_vel);
+        let resting = v.length_squared() < 0.01 || (normal[1] > 0.7 && v.y.abs() < 0.08);
+        self.drag_coeff = grenade_drag_coeff_for_id(&msg.grenade_id);
+        self.msg = msg;
+        self.pos = new_pos;
+        self.vel = new_vel;
+        self.visual_offset = delta.to_array();
+        self.updated_ns = now_ns;
+        self.resting = resting;
+        self.bounce_count = self.bounce_count.saturating_add(1);
+        if v.x.abs() + v.z.abs() > 0.2 {
+            self.yaw_rad = v.x.atan2(v.z);
+        }
+    }
+
     pub fn predicted_pose(&self, _now_ns: i64) -> ([f64; 3], f32, f32, f32) {
-        (self.pos, self.yaw_rad, self.pitch_rad, self.roll_rad)
+        (
+            [
+                self.pos[0] + self.visual_offset[0],
+                self.pos[1] + self.visual_offset[1],
+                self.pos[2] + self.visual_offset[2],
+            ],
+            self.yaw_rad,
+            self.pitch_rad,
+            self.roll_rad,
+        )
     }
 }
 
@@ -1929,22 +2101,17 @@ impl Sector0ClientWorldState {
                     self.active_grenades.remove(&g.grenade_entity_id);
                 } else if (g.event_kind == 2 || g.event_kind == 3) && g.grenade_entity_id != 0 {
                     // Only track real in-world thrown/bouncing grenades (never pin-pull/cook hand events with id==0!).
-                    let v = glam::Vec3::from_array(g.vel);
-                    // Server marks floor-rolling grenades resting (`vel.y == 0`) even while rolling horizontally.
-                    let resting = g.event_kind == 3 && g.normal[1] > 0.7 && v.y.abs() < 0.08;
                     let now = monotonic_now_ns();
                     if let Some(existing) = self.active_grenades.get_mut(&g.grenade_entity_id)
                         && g.event_kind == 3
                     {
-                        existing.msg = g.clone();
-                        existing.pos = g.pos;
-                        existing.vel = g.vel;
-                        existing.updated_ns = now;
-                        existing.resting = resting;
-                        if v.x.abs() + v.z.abs() > 0.2 {
-                            existing.yaw_rad = v.x.atan2(v.z);
-                        }
+                        existing.apply_bounce(g.clone(), now);
                     } else {
+                        let v = glam::Vec3::from_array(sanitize_vec3(g.vel));
+                        let normal = sanitize_vec3(g.normal);
+                        let resting = g.event_kind == 3
+                            && (v.length_squared() < 0.01
+                                || (normal[1] > 0.7 && v.y.abs() < 0.08));
                         self.active_grenades.insert(
                             g.grenade_entity_id,
                             ClientActiveGrenade::from_msg(g.clone(), now, resting),
@@ -2118,6 +2285,7 @@ pub struct Sector0ProtocolPlugin;
 impl Plugin for Sector0ProtocolPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Sector0ClientWorldState>()
+            .init_resource::<SmokeCarveQueue>()
             .add_message::<Sector0ServerEvent>()
             .add_observer(on_clientbound_custom_payload)
             .add_observer(on_clientbound_login_reset_world)
@@ -2139,8 +2307,13 @@ fn on_clientbound_login_reset_world(
     event: On<Received<ClientboundLogin>>,
     mut commands: Commands,
     mut world_state: ResMut<Sector0ClientWorldState>,
+    mut smoke_carve: Option<ResMut<SmokeCarveQueue>>,
 ) {
     world_state.clear_session();
+    if let Some(q) = smoke_carve.as_deref_mut() {
+        q.rays.clear();
+        q.spheres.clear();
+    }
     if let Some(pkt) = event.packet() {
         world_state.npc_dimension = pkt.player_spawn_info.dimension.as_str().to_owned();
         let generation = world_state.environment.begin();
@@ -2173,9 +2346,14 @@ fn on_respawn_npc_dimension(
 fn reset_world_on_connection_ended(
     mut ended: MessageReader<ConnectionEnded>,
     mut world_state: ResMut<Sector0ClientWorldState>,
+    mut smoke_carve: Option<ResMut<SmokeCarveQueue>>,
 ) {
     if ended.read().next().is_some() {
         world_state.clear_session();
+        if let Some(q) = smoke_carve.as_deref_mut() {
+            q.rays.clear();
+            q.spheres.clear();
+        }
     }
 }
 
@@ -2812,5 +2990,106 @@ mod tests {
         assert!((rec.smooth_left_wheel_offsets()[0] - 0.6).abs() < 0.05);
         let q = rec.smooth_hull_quat();
         assert!(q.is_normalized());
+    }
+
+    #[test]
+    fn grenade_bounce_visual_offset_preserves_render_pos_and_clamps_to_06m() {
+        let mut ws = Sector0ClientWorldState::default();
+        let mk_grenade = |kind: u8, grenade_id: &str, pos: [f64; 3], vel: [f32; 3], normal: [f32; 3]| {
+            ServerMessage::GrenadeEvent(GrenadeEventMsg {
+                grenade_entity_id: 77,
+                thrower_entity_id: 1,
+                grenade_id: grenade_id.to_owned(),
+                event_kind: kind,
+                pos,
+                vel,
+                normal,
+                remaining_fuze_s: 3.5,
+            })
+        };
+
+        ws.apply_server_message(&mk_grenade(
+            2,
+            "m67_frag_grenade",
+            [10.0, 65.0, 5.0],
+            [0.0, -1.0, 12.0],
+            [0.0, 1.0, 0.0],
+        ));
+        let g = ws.active_grenades.get(&77).expect("grenade tracked");
+        assert_eq!(g.visual_offset, [0.0; 3]);
+        assert_eq!(g.roll_axis, [1.0, 0.0, 0.0]);
+        assert_eq!(g.roll_angle_rad, 0.0);
+        assert!((g.drag_coeff - 0.0048).abs() < 1e-6);
+        assert!(!g.resting);
+
+        // Small server bounce correction (0.35 m): render pos stays continuous without snap.
+        ws.apply_server_message(&mk_grenade(
+            3,
+            "m67_frag_grenade",
+            [10.0, 65.0, 4.65],
+            [0.0, -0.8, -6.5],
+            [0.0, 0.0, -1.0],
+        ));
+        let g = ws.active_grenades.get(&77).expect("grenade after bounce");
+        assert!((g.visual_offset[2] - 0.35).abs() < 1e-6);
+        let (render_pos, _, _, _) = g.predicted_pose(0);
+        assert!((render_pos[2] - 5.0).abs() < 1e-6);
+        assert!(!g.resting);
+
+        // Large correction (2.5 m) clamps visual_offset length to <= 0.6 m, and near-zero vel sets resting.
+        ws.apply_server_message(&mk_grenade(
+            3,
+            "rdg2_smoke_grenade",
+            [10.0, 65.0, 2.5],
+            [0.02, 0.0, 0.01],
+            [0.0, 1.0, 0.0],
+        ));
+        let g = ws.active_grenades.get(&77).expect("grenade after large bounce");
+        let off_len = DVec3::from_array(g.visual_offset).length();
+        assert!((off_len - MAX_GRENADE_VISUAL_OFFSET_M).abs() < 1e-6);
+        assert!(g.resting);
+        assert!((g.drag_coeff - 0.0052).abs() < 1e-6);
+        assert!((grenade_drag_coeff_for_id("f1_frag_grenade") - 0.0050).abs() < 1e-6);
+    }
+
+    #[test]
+    fn smoke_carve_queue_enforces_caps_and_merges_coincident_spheres() {
+        let mut q = SmokeCarveQueue::default();
+        for i in 0..(MAX_SMOKE_CARVE_RAYS + 20) {
+            q.push_ray(SmokeCarveRayEvent {
+                p0: [i as f32, 1.0, 0.0],
+                p1: [i as f32, 1.0, 10.0],
+                radius_m: 0.68,
+                max_age_s: 1.6,
+                flash_strength: 0.7,
+                seed: i as f32,
+            });
+        }
+        assert_eq!(q.rays.len(), MAX_SMOKE_CARVE_RAYS);
+        assert_eq!(q.rays[0].p0[0], 20.0);
+
+        for i in 0..(MAX_SMOKE_CARVE_SPHERES + 10) {
+            q.push_sphere(SmokeCarveSphereEvent {
+                center: [i as f32 * 5.0, 2.0, 0.0],
+                radius_m: 3.8,
+                max_age_s: 2.8,
+                flash_glow: 1.0,
+                seed: i as f32,
+            });
+        }
+        assert_eq!(q.spheres.len(), MAX_SMOKE_CARVE_SPHERES);
+        assert_eq!(q.spheres[0].center[0], 50.0);
+
+        // Coincident detonation sphere merges without consuming a second slot.
+        let last_center = q.spheres.last().expect("last sphere").center;
+        q.push_sphere(SmokeCarveSphereEvent {
+            center: [last_center[0] + 0.05, last_center[1], last_center[2]],
+            radius_m: 5.2,
+            max_age_s: 4.0,
+            flash_glow: 1.0,
+            seed: 99.0,
+        });
+        assert_eq!(q.spheres.len(), MAX_SMOKE_CARVE_SPHERES);
+        assert!((q.spheres.last().expect("merged").radius_m - 5.2).abs() < 1e-6);
     }
 }

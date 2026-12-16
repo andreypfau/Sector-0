@@ -1,10 +1,12 @@
 //! A body owns a frozen copy of the peer's skin. The network entity may
 //! respawn or leave while the original body is still in view.
+pub(super) mod dropped_weapon;
 mod landing;
 pub(super) mod npc;
 mod sequence;
 mod solver;
 mod temporary;
+pub(crate) use dropped_weapon::{DroppedWeaponDraw, DroppedWeapons};
 pub(super) use temporary::Stumble;
 #[cfg(test)]
 pub(super) fn starting_palette(p: Pose) -> super::avatar::Palette {
@@ -20,6 +22,7 @@ use super::{
 use crate::protocol_bridge::Sector0ServerEvent;
 use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
 use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use glam::{DVec3, IVec3, Vec3};
 use mcrs_minecraft_block::definition::Blocks;
@@ -28,14 +31,34 @@ use mcrs_minecraft_network::client::ConnectionEnded;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_protocol::messages::{
-    BodyZone, CorpseRagdollMsg, DismembermentKind, LifeStateKind, NpcPosture, PlayerFallCueMsg,
-    ServerMessage,
+    BodyZone, CorpseRagdollMsg, DismembermentKind, LifeStateKind, MUTILATION_STAGE_CRUSHED,
+    NpcPosture, PlayerFallCueMsg, ServerMessage, mutilation_stage,
+    sync_destroyed_mask_from_mutilation,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use terrain::surface;
 
 const LIMIT: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleBloodSoakEvent {
+    pub crush_pos: glam::DVec3,
+    pub lateral_dir: glam::Vec3,
+    pub distance_m: f32,
+}
+
+#[derive(Resource, Default, Debug)]
+pub struct VehicleBloodSoakQueue(pub Vec<VehicleBloodSoakEvent>);
+
+#[derive(SystemParam)]
+pub(super) struct FallEffects<'w> {
+    pub(super) decals: ResMut<'w, Sector0DecalStore>,
+    pub(super) vfx: ResMut<'w, Sector0VfxPool>,
+    pub(super) sounds: MessageWriter<'w, crate::audio::SpatialSound>,
+    pub(super) dropped_weapons: Option<ResMut<'w, DroppedWeapons>>,
+    pub(super) blood_soak: Option<ResMut<'w, VehicleBloodSoakQueue>>,
+}
 
 #[derive(Default, Copy, Clone)]
 struct Cover {
@@ -134,13 +157,18 @@ struct Fallen {
     pool: Pool,
     splatter: Option<DVec3>,
     destroyed_mask: u8,
+    mutilation_mask: u16,
     crushed: bool,
+    impact_foley_until: f32,
+    arterial_accum: f32,
 }
 struct Snapshot {
     pose: Pose,
     skin: Skin,
     yaw: f32,
     cover: Cover,
+    weapon_id: String,
+    vel: Vec3,
 }
 struct Pending {
     rag: CorpseRagdollMsg,
@@ -158,6 +186,7 @@ pub(crate) struct Bodies {
     list: VecDeque<Fallen>,
     sequence: sequence::Sequence,
     gore_bursts: Vec<(DVec3, Vec3, u8, bool, u32)>,
+    weapon_drops: Vec<(String, DVec3, Vec3, f32, f32, u32)>,
 }
 
 pub(super) fn dead(world: &Sector0ClientWorldState, eid: u32) -> bool {
@@ -229,8 +258,9 @@ impl Bodies {
             let center = f.origin + f.body.chest().as_dvec3();
             let (block, sky) = sample_voxel_light(columns, center.to_array());
             let mut skin = f.skin.clone();
-            if f.destroyed_mask != 0 {
-                skin.key.push_str(&format!(":d{:02x}", f.destroyed_mask));
+            if f.destroyed_mask != 0 || f.mutilation_mask != 0 || f.crushed {
+                skin.key
+                    .push_str(&format!(":d{:02x}:m{:04x}", f.destroyed_mask, f.mutilation_mask));
             }
             if f.crushed {
                 skin.key.push_str(":c");
@@ -249,6 +279,7 @@ impl Bodies {
                 light: [block, sky],
                 length: 0.,
                 destroyed_mask: f.destroyed_mask,
+                mutilation_mask: f.mutilation_mask,
                 crushed: f.crushed,
             });
         }
@@ -314,6 +345,8 @@ impl Bodies {
                 mut skin,
                 yaw,
                 cover,
+                weapon_id,
+                vel,
             }) = pending.snapshot.take()
             else {
                 self.pending.push_back(pending);
@@ -341,8 +374,8 @@ impl Bodies {
                 .and_then(|b| b.stagger)
                 .map(u32::from)
                 .or_else(|| reaction(pending.cue, pose, id));
-            let mut body =
-                solver::start(pose, skin.slim, yaw, pattern, Vec3::from_array(c.impulse));
+            let impulse = Vec3::from_array(c.impulse);
+            let mut body = solver::start(pose, skin.slim, yaw, pattern, impulse);
             if c.binding.is_some() {
                 body.follow_server_root(false);
             }
@@ -352,23 +385,51 @@ impl Bodies {
                 drops(vfx, point, id);
                 point
             });
-            let mut destroyed_mask = c.binding.map_or(0, |b| b.destroyed_mask & 0x7F);
+            let mutilation_mask = c.binding.map_or(0, |b| b.mutilation_mask);
+            let mut destroyed_mask = (c.binding.map_or(0, |b| b.destroyed_mask)
+                | sync_destroyed_mask_from_mutilation(0, mutilation_mask))
+                & 0x7F;
             if let Some(z) = c.destroyed_zone {
                 destroyed_mask |= 1u8 << (z as u8);
             }
             let crushed = c.dismemberment == DismembermentKind::Crushed;
             let obliterated = c.dismemberment == DismembermentKind::FullBlastScatter;
-            if age < 0.6 && (destroyed_mask != 0 || crushed || obliterated) {
-                let burst_mask = if obliterated {
-                    destroyed_mask | 0x80
+            let intact = c.dismemberment == DismembermentKind::IntactRagdoll
+                && destroyed_mask == 0
+                && mutilation_mask == 0;
+            let is_cns_headshot = pending.cue.is_some_and(|cue| cue.zone == BodyZone::Head);
+            if intact
+                && age < 0.6
+                && (pattern.is_some() || (!is_cns_headshot && impulse.length() < 4.5))
+            {
+                body.enable_agonal_twitches(id.wrapping_mul(0x9e37_79b9) ^ seq);
+            }
+            if age < 0.6 && !weapon_id.is_empty() {
+                let right = glam::Quat::from_rotation_y(yaw) * Vec3::X;
+                let hand_local = body.joints()[5];
+                let hand_pos = if hand_local.is_finite() {
+                    origin + hand_local.as_dvec3()
                 } else {
-                    destroyed_mask
+                    origin + (Vec3::Y * 1.1 + right * 0.25).as_dvec3()
                 };
+                let drop_vel = vel * 0.65 + right * 0.9 + Vec3::Y * 0.7;
+                let seed = id ^ seq;
+                let delay_s = weapon_drop_delay(body.variant(), seed);
+                self.weapon_drops
+                    .push((weapon_id, hand_pos, drop_vel, yaw, delay_s, seed));
+            }
+            let active_mutilation = mutilation_active_zone_bits(mutilation_mask);
+            if age < 0.6 && (destroyed_mask != 0 || active_mutilation != 0 || crushed || obliterated)
+            {
+                let mut burst_mask = destroyed_mask | active_mutilation;
+                if obliterated {
+                    burst_mask |= 0x80;
+                }
                 let pal = body.palette();
                 let gore_pos = gore_origin_for_mask(origin, Some(&pal), burst_mask, crushed);
                 self.gore_bursts.push((
                     gore_pos,
-                    Vec3::from_array(c.impulse),
+                    impulse,
                     burst_mask,
                     crushed,
                     id ^ seq,
@@ -398,7 +459,10 @@ impl Bodies {
                 },
                 splatter,
                 destroyed_mask,
+                mutilation_mask,
                 crushed,
+                impact_foley_until: 0.,
+                arterial_accum: 0.,
             };
             self.sequence.replay(&mut fallen);
             if self.list.len() >= LIMIT {
@@ -434,13 +498,14 @@ pub(super) fn step(
     )>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
-    mut decals: ResMut<Sector0DecalStore>,
-    mut vfx: ResMut<Sector0VfxPool>,
-    mut sounds: MessageWriter<crate::audio::FallSound>,
+    mut fx: FallEffects,
 ) {
     if ended.read().count() > 0 {
         *bodies = Bodies::default();
-        decals.decals.retain(|d| d.kind != DecalKind::BloodDecal);
+        fx.decals.decals.retain(|d| d.kind != DecalKind::BloodDecal);
+        if let Some(soak) = fx.blood_soak.as_deref_mut() {
+            soak.0.clear();
+        }
         events.clear();
         return;
     }
@@ -466,14 +531,37 @@ pub(super) fn step(
             continue;
         }
         let c = &pending.rag;
+        let fresh = c.binding.is_none_or(|b| b.age_ms < 600);
+        let remote_weapon = if fresh {
+            world
+                .remote_weapon_visuals
+                .get(&c.entity_id)
+                .map(|v| v.weapon_id.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
         if c.binding.is_none_or(|b| b.age_ms == 0)
             && let Some((pose, yaw, skin)) = local.fall_pose(c.entity_id)
         {
+            let weapon_id = remote_weapon
+                .or_else(|| {
+                    world
+                        .local_weapon
+                        .as_ref()
+                        .map(|w| w.weapon_id.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_default();
             pending.snapshot = Some(Snapshot {
                 cover: Cover::capture(&world, c.entity_id),
                 skin,
                 pose,
                 yaw,
+                weapon_id,
+                vel: Vec3::ZERO,
             });
             continue;
         }
@@ -496,14 +584,28 @@ pub(super) fn step(
             Some(1) => pose.crouch = 1.,
             _ => {}
         }
+        let vel = peer.map_or(Vec3::ZERO, |p| {
+            let cur = DVec3::from_array(p.0.frame_position(1.0).to_array());
+            let prev = DVec3::from_array(p.0.frame_position(0.0).to_array());
+            ((cur - prev).as_vec3() * 20.0).clamp_length_max(7.5)
+        });
         pending.snapshot = Some(Snapshot {
             cover: Cover::capture(&world, c.entity_id),
             skin,
             pose,
             yaw,
+            weapon_id: remote_weapon.unwrap_or_default(),
+            vel,
         });
     }
-    bodies.spawn_ready(&mut vfx);
+    bodies.spawn_ready(&mut fx.vfx);
+    if let Some(dropped) = fx.dropped_weapons.as_deref_mut() {
+        for (weapon_id, pos, vel, yaw, delay_s, seed) in bodies.weapon_drops.drain(..) {
+            dropped.spawn(&weapon_id, pos, vel, yaw, delay_s, seed);
+        }
+    } else {
+        bodies.weapon_drops.clear();
+    }
     // Clear hit-wound stains when a player respawns or heals completely.
     bodies.wounds.retain(|id, _| {
         if dead(&world, *id) {
@@ -519,7 +621,17 @@ pub(super) fn step(
     });
     let terrain = columns.as_deref().zip(blocks.as_deref());
     for (gore_pos, dir, mask, crushed, seed) in bodies.gore_bursts.drain(..) {
-        spawn_dismemberment_gore(&mut vfx, &mut decals, terrain, gore_pos, dir, mask, crushed, seed);
+        spawn_dismemberment_gore(
+            &mut fx.vfx,
+            &mut fx.decals,
+            terrain,
+            gore_pos,
+            dir,
+            mask,
+            crushed,
+            seed,
+            fx.blood_soak.as_deref_mut(),
+        );
     }
     let mut solids = Vec::new();
     for f in &mut bodies.list {
@@ -557,9 +669,32 @@ pub(super) fn step(
             terrain::collect(cols, blocks, at, f.body.bounds(dt), &mut solids);
             let before = f.body.landing_points();
             f.body.advance_on(dt, &solids);
-            if let Some(hit) = f.landing.detect(cols, blocks, at, &mut f.body, before, dt) {
-                sounds.write(hit.emit(f.id, &mut vfx));
-            }
+            let has_helmet = f.cover.head
+                && (f.destroyed_mask & 0x01) == 0
+                && mutilation_stage(f.mutilation_mask, BodyZone::Head) == 0;
+            emit_body_impact_foley(
+                cols,
+                blocks,
+                at,
+                &mut f.body,
+                &mut f.landing,
+                &mut f.impact_foley_until,
+                before,
+                dt,
+                f.id,
+                has_helmet,
+                &mut fx.vfx,
+                &mut fx.sounds,
+            );
+            tick_throat_arterial_spray(
+                &mut fx.vfx,
+                at,
+                &f.body,
+                f.initial_variant,
+                &mut f.arterial_accum,
+                dt,
+                f.id ^ f.seq,
+            );
         }
         if f.body.age > 0.46
             && let Some(point) = f.splatter.take()
@@ -577,7 +712,7 @@ pub(super) fn step(
                     let r = 0.057 + 0.021 * (i % 3) as f32;
                     mark.half_extents = [r, 0.06, r * 1.35];
                     mark.alpha = 0.78;
-                    decals.push(mark);
+                    fx.decals.push(mark);
                 }
             }
         }
@@ -594,7 +729,7 @@ pub(super) fn step(
                 landing = Some((at.with_y(top), b));
             }
         }
-        f.pool.tick(&mut decals, f.id, dt, landing);
+        f.pool.tick(&mut fx.decals, f.id, dt, landing);
     }
     bodies.list.retain(|f| f.body.chest().y > -256.);
 }
@@ -724,6 +859,246 @@ pub(super) fn gore_origin_for_mask(
     pos + DVec3::Y * fallback_y
 }
 
+pub(super) fn weapon_drop_delay(variant: Option<usize>, seed: u32) -> f32 {
+    match variant {
+        Some(0 | 1 | 2 | 4 | 7 | 8 | 9 | 11 | 13) => {
+            0.10 + ((seed.wrapping_mul(37)) % 7) as f32 * 0.01
+        }
+        _ => 0.0,
+    }
+}
+
+pub(super) fn joint_pos_for_zone(body: &solver::Body, zone: BodyZone) -> Vec3 {
+    let j = body.joints();
+    match zone {
+        BodyZone::Head => j[2],
+        BodyZone::Thorax => j[1].lerp(j[0], 0.26),
+        BodyZone::Stomach => j[1].lerp(j[0], 0.75),
+        BodyZone::RightArm => j[4],
+        BodyZone::LeftArm => j[7],
+        BodyZone::RightLeg => j[10],
+        BodyZone::LeftLeg => j[13],
+    }
+}
+
+pub(super) fn mutilation_active_zone_bits(mask: u16) -> u8 {
+    let mut bits = 0u8;
+    for zone_idx in 0..7u8 {
+        if ((mask >> (zone_idx * 2)) & 0b11) != 0 {
+            bits |= 1u8 << zone_idx;
+        }
+    }
+    bits
+}
+
+/// Monotonically merges per-zone 2-bit mutilation stages and preserves non-zero quadrant bits,
+/// returning `(escalated_zone_bits, newly_crushed_zone)`.
+pub(super) fn merge_mutilation_mask(current: &mut u16, incoming: u16) -> (u8, bool) {
+    let mut escalated_bits = 0u8;
+    let mut newly_crushed_zone = false;
+    let mut next = *current & 0x3FFF;
+    for zone_idx in 0..7u8 {
+        let shift = zone_idx * 2;
+        let cur_stage = ((*current >> shift) & 0b11) as u8;
+        let inc_stage = ((incoming >> shift) & 0b11) as u8;
+        if inc_stage > cur_stage {
+            escalated_bits |= 1u8 << zone_idx;
+            if inc_stage == MUTILATION_STAGE_CRUSHED {
+                newly_crushed_zone = true;
+            }
+            next = (next & !(0b11u16 << shift)) | (u16::from(inc_stage) << shift);
+        }
+    }
+    let inc_quad = incoming & 0xC000;
+    let cur_quad = *current & 0xC000;
+    *current = next | if inc_quad != 0 { inc_quad } else { cur_quad };
+    (escalated_bits, newly_crushed_zone)
+}
+
+pub(super) fn tick_throat_arterial_spray(
+    vfx: &mut Sector0VfxPool,
+    origin: DVec3,
+    body: &solver::Body,
+    variant: Option<usize>,
+    accum: &mut f32,
+    dt: f32,
+    seed: u32,
+) {
+    if variant != Some(11) || body.age >= 1.1 || !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    *accum += dt.min(0.1);
+    const PULSE_INTERVAL_S: f32 = 0.055;
+    if *accum < PULSE_INTERVAL_S {
+        return;
+    }
+    *accum -= PULSE_INTERVAL_S;
+    let j = body.joints();
+    let neck_world = origin + j[1].as_dvec3();
+    if !neck_world.is_finite() {
+        return;
+    }
+    let up = (j[1] - j[0]).normalize_or(Vec3::Y);
+    let right = (j[3] - j[6]).normalize_or(Vec3::X);
+    let forward = up.cross(right).normalize_or(Vec3::NEG_Z);
+    let pulse = 0.55 + 0.45 * (body.age * 16.0).sin().max(0.0);
+    let mut rng = seed
+        .wrapping_mul(0x9e37_79b9)
+        .wrapping_add((body.age * 1000.0) as u32);
+    let mut next_f32 = || -> f32 {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((rng >> 8) as f32) * (1.0 / 16_777_216.0)
+    };
+    for _ in 0..4 {
+        let vel = forward * (1.1 + 1.5 * pulse + next_f32() * 0.7)
+            + right * ((next_f32() - 0.5) * 0.9)
+            + Vec3::Y * (0.50 + 0.85 * pulse + next_f32() * 0.4);
+        vfx.push(Particle {
+            pos_world: neck_world.to_array(),
+            vel: vel.to_array(),
+            size: 0.018 + 0.012 * next_f32(),
+            grow_rate: -0.014,
+            color_hdr: [0.42, 0.008, 0.012],
+            alpha: 0.96,
+            kind: ParticleKind::VoxelClod,
+            rot_rad: next_f32() * std::f32::consts::TAU,
+            gravity: 9.81,
+            drag: 0.48,
+            age: 0.0,
+            lifetime: 0.26 + 0.18 * next_f32(),
+            soft_fade: 0.04,
+        });
+    }
+}
+
+fn probe_impact_surface_clip(
+    cols: &ColumnStore,
+    blocks: &Blocks,
+    world_pos: DVec3,
+) -> (&'static str, bool) {
+    if landing::wet(cols, blocks, world_pos + DVec3::Y * 0.02)
+        || landing::wet(cols, blocks, world_pos - DVec3::Y * 0.08)
+    {
+        return ("player/feedback/fall_water.ogg", true);
+    }
+    let v = (world_pos - DVec3::Y * 0.04).floor().as_ivec3();
+    let name = cols
+        .block(BlockPos::new(v.x, v.y, v.z))
+        .ok()
+        .and_then(|id| blocks.owner(id))
+        .map_or("", |b| b.identifier.path());
+    let clip = if [
+        "dirt",
+        "grass_block",
+        "sand",
+        "gravel",
+        "mud",
+        "soil",
+        "clay",
+        "podzol",
+        "path",
+        "snow",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+        && !name.contains("sandstone")
+    {
+        "player/feedback/fall_earth.ogg"
+    } else if ["iron", "copper", "anvil", "metal", "steel", "gold_block"]
+        .iter()
+        .any(|s| name.contains(s))
+    {
+        "player/feedback/fall_metal.ogg"
+    } else if [
+        "planks", "wood", "log", "oak", "spruce", "birch", "acacia", "cherry", "mangrove",
+        "bamboo", "jungle", "warped", "crimson", "pale_oak",
+    ]
+    .iter()
+    .any(|s| name.contains(s))
+    {
+        "player/feedback/fall_wood.ogg"
+    } else {
+        "player/feedback/fall_stone.ogg"
+    };
+    (clip, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_body_impact_foley(
+    cols: &ColumnStore,
+    blocks: &Blocks,
+    origin: DVec3,
+    body: &mut solver::Body,
+    landing: &mut landing::Landing,
+    impact_foley_until: &mut f32,
+    before: [Vec3; 5],
+    dt: f32,
+    id: u32,
+    has_helmet: bool,
+    vfx: &mut Sector0VfxPool,
+    sounds: &mut MessageWriter<crate::audio::SpatialSound>,
+) {
+    let raw_impact = body.impact;
+    let landing_hit = landing.detect(cols, blocks, origin, body, before, dt);
+    let consumed_impact = body.impact.take().or(raw_impact);
+    let rate = 0.94 + 0.018 * ((id % 7) as f32);
+
+    if let Some(hit) = landing_hit {
+        let base_sound = hit.emit(id, vfx);
+        let is_water = base_sound.clip == "player/feedback/fall_water.ogg";
+        let at = base_sound.pos;
+        sounds.write(base_sound);
+        *impact_foley_until = body.age + 0.85;
+        if !is_water {
+            let speed = consumed_impact.map_or(2.0, |(_, s)| s);
+            if speed >= 1.4 {
+                let scale = ((speed - 1.0) / 3.5).clamp(0.2, 1.0);
+                let (gear_clip, gain) = if has_helmet && speed >= 2.2 {
+                    ("player/helmet_bump.ogg", 0.22 + 0.18 * scale)
+                } else {
+                    ("player/prone_drop.ogg", 0.18 + 0.16 * scale)
+                };
+                sounds.write(crate::audio::SpatialSound {
+                    npc_fall: None,
+                    clip: gear_clip,
+                    pos: at,
+                    gain,
+                    rate,
+                });
+            }
+        }
+    } else if let Some((local_pos, speed)) = consumed_impact
+        && speed >= 1.4
+        && body.age >= *impact_foley_until
+    {
+        let world_pos = origin + local_pos.as_dvec3();
+        let (clip, is_water) = probe_impact_surface_clip(cols, blocks, world_pos);
+        let scale = (speed / 4.0).clamp(0.28, 1.0);
+        sounds.write(crate::audio::SpatialSound {
+            npc_fall: None,
+            clip,
+            pos: world_pos,
+            gain: 0.40 + 0.46 * scale,
+            rate,
+        });
+        if !is_water {
+            let (gear_clip, gain) = if has_helmet && speed >= 2.2 {
+                ("player/helmet_bump.ogg", 0.22 + 0.18 * scale)
+            } else {
+                ("player/prone_drop.ogg", 0.18 + 0.16 * scale)
+            };
+            sounds.write(crate::audio::SpatialSound {
+                npc_fall: None,
+                clip: gear_clip,
+                pos: world_pos,
+                gain,
+                rate: rate + 0.03,
+            });
+        }
+        *impact_foley_until = body.age + 0.85;
+    }
+}
+
 pub(super) fn spawn_dismemberment_gore(
     vfx: &mut Sector0VfxPool,
     decals: &mut Sector0DecalStore,
@@ -733,6 +1108,7 @@ pub(super) fn spawn_dismemberment_gore(
     newly_mask: u8,
     crushed: bool,
     seed: u32,
+    blood_soak: Option<&mut VehicleBloodSoakQueue>,
 ) {
     if (newly_mask == 0 && !crushed) || !origin.is_finite() {
         return;
@@ -758,19 +1134,33 @@ pub(super) fn spawn_dismemberment_gore(
     let obliterated = (newly_mask & 0x80) != 0;
 
     if crushed {
-        // Dark-crimson blood mist squelched laterally out from under tank tracks.
-        for i in 0..8 {
-            let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
-            let lat_spd = 1.4 + next_f32() * 1.8;
+        if let Some(queue) = blood_soak {
+            let hash_01 = next_f32();
+            queue.0.push(VehicleBloodSoakEvent {
+                crush_pos: origin,
+                lateral_dir: lateral_axis,
+                distance_m: 10.0 + hash_01 * 2.0,
+            });
+        }
+        // Dark-crimson arterial mist squelched 90% outward past the outer edge of the track.
+        for i in 0..10 {
+            let outward = i < 9;
+            let side = if outward { 1.0f32 } else { -1.0f32 };
+            let lat_spd = if outward {
+                2.5 + next_f32() * 2.4
+            } else {
+                1.0 + next_f32() * 1.1
+            };
             let fwd_spd = (next_f32() - 0.5) * 1.6;
             let vel = lateral_axis * (side * lat_spd)
                 + forward_axis * fwd_spd
-                + Vec3::Y * (0.25 + next_f32() * 0.70);
+                + Vec3::Y * (0.35 + next_f32() * 0.85);
+            let edge_off = if outward { 0.34 } else { -0.16 };
             vfx.push(Particle {
                 pos_world: [
-                    origin.x + f64::from(lateral_axis.x * side * 0.22),
+                    origin.x + f64::from(lateral_axis.x * edge_off),
                     origin.y + 0.10,
-                    origin.z + f64::from(lateral_axis.z * side * 0.22),
+                    origin.z + f64::from(lateral_axis.z * edge_off),
                 ],
                 vel: vel.to_array(),
                 size: 0.24 + next_f32() * 0.22,
@@ -786,12 +1176,22 @@ pub(super) fn spawn_dismemberment_gore(
                 soft_fade: 0.14,
             });
         }
-        // 22 meat/tissue/bone chunks ejected strongly from both sides of the treads (2.2..5.5 m/s).
-        for i in 0..22 {
-            let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
-            let lat_spd = 2.2 + next_f32() * 3.3;
-            let fwd_spd = (next_f32() - 0.5) * 2.4;
-            let up_spd = 0.65 + next_f32() * 1.85;
+        // 26 ribs/organs/tissue/bone gibs: 85% (22/26) ejected strictly outward past outer track
+        // edge (2.5..6.2 m/s, low arc vy = 0.6..2.2 m/s).
+        for i in 0..26 {
+            let outward = i < 22;
+            let side = if outward { 1.0f32 } else { -1.0f32 };
+            let lat_spd = if outward {
+                2.5 + next_f32() * 3.7
+            } else {
+                1.2 + next_f32() * 1.6
+            };
+            let fwd_spd = (next_f32() - 0.5) * 2.2;
+            let up_spd = if outward {
+                0.6 + next_f32() * 1.6
+            } else {
+                0.4 + next_f32() * 0.9
+            };
             let vel = lateral_axis * (side * lat_spd)
                 + forward_axis * fwd_spd
                 + Vec3::Y * up_spd;
@@ -799,13 +1199,14 @@ pub(super) fn spawn_dismemberment_gore(
                 0 => [0.28, 0.020, 0.024], // dark crimson organ
                 1 => [0.64, 0.24, 0.26],   // pink tissue
                 2 => [0.46, 0.08, 0.10],   // muscle chunk
-                _ => [0.84, 0.78, 0.68],   // crushed bone shard
+                _ => [0.84, 0.78, 0.68],   // crushed rib/bone shard
             };
+            let edge_off = if outward { 0.36 } else { -0.14 };
             vfx.push(Particle {
                 pos_world: [
-                    origin.x + f64::from(lateral_axis.x * side * 0.18),
+                    origin.x + f64::from(lateral_axis.x * edge_off),
                     origin.y + 0.08,
-                    origin.z + f64::from(lateral_axis.z * side * 0.18),
+                    origin.z + f64::from(lateral_axis.z * edge_off),
                 ],
                 vel: vel.to_array(),
                 size: 0.045 + next_f32() * 0.050,
@@ -821,20 +1222,30 @@ pub(super) fn spawn_dismemberment_gore(
                 soft_fade: 0.06,
             });
         }
-        // 30 high-velocity arterial droplets spraying out from under the treads.
-        for i in 0..30 {
-            let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
-            let lat_spd = 2.2 + next_f32() * 3.3;
-            let fwd_spd = (next_f32() - 0.5) * 2.6;
-            let up_spd = 0.45 + next_f32() * 1.90;
+        // 34 high-velocity arterial droplets: 29/34 (~85%) spraying outward past the track edge.
+        for i in 0..34 {
+            let outward = i < 29;
+            let side = if outward { 1.0f32 } else { -1.0f32 };
+            let lat_spd = if outward {
+                2.5 + next_f32() * 3.7
+            } else {
+                1.2 + next_f32() * 1.5
+            };
+            let fwd_spd = (next_f32() - 0.5) * 2.4;
+            let up_spd = if outward {
+                0.6 + next_f32() * 1.6
+            } else {
+                0.35 + next_f32() * 0.85
+            };
             let vel = lateral_axis * (side * lat_spd)
                 + forward_axis * fwd_spd
                 + Vec3::Y * up_spd;
+            let edge_off = if outward { 0.32 } else { -0.14 };
             vfx.push(Particle {
                 pos_world: [
-                    origin.x + f64::from(lateral_axis.x * side * 0.16),
+                    origin.x + f64::from(lateral_axis.x * edge_off),
                     origin.y + 0.06,
-                    origin.z + f64::from(lateral_axis.z * side * 0.16),
+                    origin.z + f64::from(lateral_axis.z * edge_off),
                 ],
                 vel: vel.to_array(),
                 size: 0.026 + next_f32() * 0.024,
@@ -850,22 +1261,32 @@ pub(super) fn spawn_dismemberment_gore(
                 soft_fade: 0.04,
             });
         }
-        // If head also popped under the track, eject visible brain/skull shards laterally.
+        // If head also popped under the track, eject 9/10 skull/brain shards strictly outward.
         if head_pop {
-            for i in 0..8 {
-                let side = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
-                let lat_spd = 2.6 + next_f32() * 3.1;
+            for i in 0..10 {
+                let outward = i < 9;
+                let side = if outward { 1.0f32 } else { -1.0f32 };
+                let lat_spd = if outward {
+                    2.8 + next_f32() * 3.4
+                } else {
+                    1.2 + next_f32() * 1.4
+                };
                 let fwd_spd = (next_f32() - 0.5) * 2.0;
                 let vel = lateral_axis * (side * lat_spd)
                     + forward_axis * fwd_spd
-                    + Vec3::Y * (0.75 + next_f32() * 1.65);
+                    + Vec3::Y * (0.7 + next_f32() * 1.5);
                 let col = if i % 3 == 0 {
                     [0.88, 0.82, 0.72] // ivory skull shard
                 } else {
                     [0.72, 0.43, 0.46] // brain tissue
                 };
+                let edge_off = if outward { 0.34 } else { -0.12 };
                 vfx.push(Particle {
-                    pos_world: [origin.x, origin.y + 0.10, origin.z],
+                    pos_world: [
+                        origin.x + f64::from(lateral_axis.x * edge_off),
+                        origin.y + 0.10,
+                        origin.z + f64::from(lateral_axis.z * edge_off),
+                    ],
                     vel: vel.to_array(),
                     size: 0.036 + next_f32() * 0.030,
                     grow_rate: -0.007,
@@ -1069,8 +1490,8 @@ pub(super) fn spawn_dismemberment_gore(
                 }
             }
             for i in 0..6 {
-                let side = if i % 3 == 0 { -1.0f64 } else { 1.0f64 };
-                let lat = 0.55 + f64::from(next_f32()) * 1.00;
+                let side = if i < 5 { 1.0f64 } else { -1.0f64 };
+                let lat = 0.55 + f64::from(next_f32()) * 1.40;
                 let fwd = (f64::from(next_f32()) - 0.5) * 1.2;
                 let at = origin
                     + DVec3::new(f64::from(lateral_axis.x), 0.0, f64::from(lateral_axis.z))
@@ -1218,7 +1639,10 @@ mod tests {
             pool: Pool::Done,
             splatter: None,
             destroyed_mask: 0,
+            mutilation_mask: 0,
             crushed: false,
+            impact_foley_until: 0.,
+            arterial_accum: 0.,
         });
         for (corpse_id, zone, seq) in [
             (44, BodyZone::RightArm, 3),
@@ -1324,5 +1748,45 @@ mod tests {
         assert!(clean.pixels.iter().all(|v| *v == 255));
         assert_ne!(dead.pixels[4 * (64 * 23 + 24)], 255);
         assert_eq!(dead.pixels[4 * (64 * 23 + 36)], 255);
+    }
+
+    #[test]
+    fn tank_crush_ejects_85_percent_gibs_outward_and_queues_vehicle_blood_soak() {
+        let mut vfx = Sector0VfxPool::default();
+        let mut decals = Sector0DecalStore::default();
+        let mut soak = VehicleBloodSoakQueue::default();
+        let origin = DVec3::new(10.0, 4.0, -6.0);
+        let lateral = Vec3::new(1.0, 0.0, 0.0);
+        spawn_dismemberment_gore(
+            &mut vfx,
+            &mut decals,
+            None,
+            origin,
+            lateral * 3.5,
+            0x06,
+            true,
+            19,
+            Some(&mut soak),
+        );
+        let clods: Vec<_> = vfx
+            .particles
+            .iter()
+            .filter(|p| matches!(p.kind, ParticleKind::VoxelClod))
+            .collect();
+        assert_eq!(clods.len(), 60);
+        let outward_clods: Vec<_> = clods.iter().filter(|p| p.vel[0] >= 2.5).collect();
+        assert_eq!(
+            outward_clods.len(),
+            51,
+            "expected exactly 85% (51/60) of crush VoxelClod gibs ejected outward >= 2.5 m/s"
+        );
+        assert!(outward_clods.iter().all(|p| {
+            p.vel[0] <= 6.21 && p.vel[1] >= 0.59 && p.vel[1] <= 2.21 && p.pos_world[0] > origin.x
+        }));
+        assert_eq!(soak.0.len(), 1);
+        let ev = soak.0[0];
+        assert_eq!(ev.crush_pos, origin);
+        assert!((ev.lateral_dir - lateral).length() < 1e-4);
+        assert!((10.0..=12.0).contains(&ev.distance_m));
     }
 }
