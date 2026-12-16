@@ -1994,6 +1994,18 @@ pub(crate) fn apply_explosion_jammer_damage(
     }
 }
 
+fn vehicle_mg_corpse_impulse(seg_dir: glam::DVec3, safe_cal: f32) -> glam::Vec3 {
+    let horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
+    let kb_scale = if safe_cal >= 20.0 {
+        2.6
+    } else if safe_cal >= 12.0 {
+        2.0
+    } else {
+        1.3
+    };
+    (horiz * kb_scale).clamp_length_max(2.8)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn step_projectiles(
     dimension: Single<Entity, With<Dimension>>,
@@ -3363,19 +3375,14 @@ pub fn step_projectiles(
                         false,
                         quadrant,
                     );
-                    let horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32)
-                        .normalize_or_zero();
-                    let kb_scale = if safe_cal >= 20.0 {
-                        4.2
-                    } else if safe_cal >= 12.0 {
-                        2.6
+                    let twitch = vehicle_mg_corpse_impulse(seg_dir, safe_cal);
+                    let base_vel = if npc.vel.is_finite() {
+                        npc.vel.with_y(0.0)
                     } else {
-                        1.5
+                        glam::Vec3::ZERO
                     };
-                    let twitch =
-                        (horiz * kb_scale + glam::Vec3::Y * (kb_scale * 0.22)).clamp_length_max(5.5);
                     npc.impulse = twitch;
-                    npc.vel = (npc.vel * 0.35 + twitch).clamp_length_max(5.5);
+                    npc.vel = (base_vel * 0.20 + twitch * 0.35).clamp_length_max(1.2);
                     npc.bump_event();
                     broadcast_sector0(
                         &mut packets,
@@ -3698,18 +3705,7 @@ pub fn step_projectiles(
                         } else {
                             42.0
                         };
-                        let horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32)
-                            .normalize_or_zero();
-                        let kb_scale = if safe_cal >= 20.0 {
-                            4.2
-                        } else if safe_cal >= 12.0 {
-                            2.6
-                        } else {
-                            1.5
-                        };
-                        let imp = (horiz * kb_scale + glam::Vec3::Y * (kb_scale * 0.22))
-                            .clamp_length_max(5.5)
-                            .to_array();
+                        let imp = vehicle_mg_corpse_impulse(seg_dir, safe_cal).to_array();
                         let quadrant = ((proj.seed ^ u64::from(corpse.event_seq)) & 0b11) as u8;
                         if let Some(upd) = apply_corpse_ballistic_damage(
                             &mut corpse,
@@ -4871,5 +4867,18 @@ mod tests {
             npc.medical.total_hp() < 440.0,
             "spatial-indexed NPC must be hit by shrapnel"
         );
+    }
+
+    #[test]
+    fn vehicle_mg_corpse_impulse_stays_horizontal_and_bounded() {
+        let steep_dir = glam::DVec3::new(0.6, 0.8, 0.0).normalize();
+        for cal in [7.62_f32, 12.7, 20.0, 25.0] {
+            let imp = vehicle_mg_corpse_impulse(steep_dir, cal);
+            assert_eq!(imp.y, 0.0, "dead-corpse vehicle MG impulse must have zero Y");
+            assert!(
+                imp.length() > 0.5 && imp.length() <= 2.8 + 1e-4,
+                "dead-corpse vehicle MG impulse for {cal}mm must be in (0.5, 2.8], got {imp:?}"
+            );
+        }
     }
 }

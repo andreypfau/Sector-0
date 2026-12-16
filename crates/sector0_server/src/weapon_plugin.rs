@@ -73,8 +73,8 @@ use sector0_protocol::messages::{
     RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY,
     RELOAD_PHASE_IDLE, RELOAD_PHASE_TACTICAL, STAMINA_FLAG_ARM_EXHAUSTED,
     STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY, STAMINA_FLAG_LEG_EXHAUSTED,
-    ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_FRACTURE,
-    WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
+    ServerMessage, TACTICAL_FLAG_LEAN_MASK, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
+    VOCAL_PAIN_FRACTURE, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
     WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg, WeaponObstructionSyncMsg,
     WeaponShotBroadcastMsg, WeaponStateSyncMsg, pack_body_action_cycle,
     pack_reload_state,
@@ -153,6 +153,8 @@ const MAX_BULLET_SUBSTEPS_PER_TICK: usize = 4;
 const TANK_HEAVY_ARMOR_MIN_RHA_MM: f32 = 12.0;
 const ENCLOSURE_PROBE_DIST_M: f64 = 8.0;
 const TACTICAL_FLAG_NVG_BIT: u8 = 1 << 3;
+const TACTICAL_FLAG_CLIENT_MASK: u8 = TACTICAL_FLAG_NVG_BIT | TACTICAL_FLAG_LEAN_MASK;
+pub(crate) const NPC_VS_PLAYER_DAMAGE_MULT: f32 = 0.70;
 const LEVEL_EVENT_BLOCK_BREAK: i32 = 2001;
 const LEVEL_EVENT_FENCE_GATE_OPEN: i32 = 1008;
 const DOOR_SOUND_BROADCAST_RANGE_M: f64 = 48.0;
@@ -1828,6 +1830,10 @@ pub(crate) fn compute_ballistic_knockback(
     let pellet_n = f32::from(ammo.pellet_count.max(1));
     if pellet_n > 1.0 {
         let energy_j = 0.5 * (mass_g * 1e-3) * speed * speed;
+        if mode == BallisticKnockbackMode::DeadCorpse {
+            let per_pellet_h = (energy_j / 650.0).clamp(0.10, 0.35);
+            return (per_pellet_h, 0.0);
+        }
         let per_pellet_h = (energy_j / 220.0).clamp(0.25, 1.35);
         let per_pellet_v = (energy_j / 950.0).clamp(0.04, 0.30);
         return (per_pellet_h, per_pellet_v);
@@ -1845,9 +1851,9 @@ pub(crate) fn compute_ballistic_knockback(
             (horiz, vert)
         }
         BallisticKnockbackMode::DeadCorpse => {
-            let horiz = (1.3 + mom * 0.34).clamp(1.8, 6.8);
-            let vert = (0.35 + (mom - 5.0).max(0.0) * 0.12).clamp(0.35, 1.45);
-            (horiz, vert)
+            // Strictly < 4.5 m/s with zero vertical lift so bullets never trigger `kick_blast`.
+            let horiz = (0.55 + mom * 0.14).clamp(0.75, 2.6);
+            (horiz, 0.0)
         }
         BallisticKnockbackMode::NonLethal => {
             let horiz = (1.4 + mom * 0.22).clamp(1.8, 3.6);
@@ -2446,7 +2452,7 @@ fn build_visual_sync_msg(
     match state {
         Some(w) => {
             let tactical_flags = (w.tactical_mode.wire_tag() & 0x07)
-                | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+                | (runtime.last_tactical_flags & TACTICAL_FLAG_CLIENT_MASK);
             PlayerWeaponVisualSyncMsg {
                 entity_id,
                 weapon_id: w.weapon_id.clone(),
@@ -3763,7 +3769,7 @@ fn handle_weapon_action_request(
                     modes[(cur + 1) % modes.len()]
                 };
                 runtime.last_tactical_flags = (weapon.tactical_mode.wire_tag() & 0x07)
-                    | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+                    | (runtime.last_tactical_flags & TACTICAL_FLAG_CLIENT_MASK);
                 if let Some(table_ref) = table
                     && let Some(stack) =
                         build_weapon_stack_catalog(&weapon, nonce, catalog, table_ref)
@@ -4284,7 +4290,7 @@ fn handle_weapon_attach_swap_request(
     }
 
     runtime.last_tactical_flags = (weapon.tactical_mode.wire_tag() & 0x07)
-        | (runtime.last_tactical_flags & TACTICAL_FLAG_NVG_BIT);
+        | (runtime.last_tactical_flags & TACTICAL_FLAG_CLIENT_MASK);
     runtime.start_body_action(BODY_ACTION_CUSTOMIZE, 0.85);
     send_sector0_to_player(
         packets,
@@ -4889,7 +4895,7 @@ fn handle_player_stance_request(
     let Some(target) = PlayerStance::from_wire_tag(req.target_stance) else {
         return;
     };
-    let Ok((_, _, _, mut tf, tp_state, med, posture, occ, _, _, _, mut stance)) =
+    let Ok((_, _, _, mut tf, tp_state, med, posture, occ, _, _, mut runtime, mut stance)) =
         players.get_mut(sender_entity)
     else {
         return;
@@ -4963,6 +4969,10 @@ fn handle_player_stance_request(
         StanceTransitionOutcome::BlockedLowCeiling { .. } | StanceTransitionOutcome::Unchanged => 0,
     };
 
+    if stance.controller.current == PlayerStance::Prone {
+        runtime.last_tactical_flags &= !TACTICAL_FLAG_LEAN_MASK;
+    }
+
     stance.last_broadcast_stance = stance.controller.current;
     stance.last_broadcast_crawling = stance.controller.crawling;
 
@@ -4992,7 +5002,7 @@ fn handle_weapon_obstruction_sync(
     peer_positions: &[(PlayerSession, DVec3)],
     packets: &mut MessageWriter<OutboundPlayerPacket>,
 ) {
-    let Ok((_, _, _, tf, _, _, _, _, slots, selected, mut runtime, _)) =
+    let Ok((_, _, _, tf, _, med, _, _, slots, selected, mut runtime, stance)) =
         players.get_mut(sender_entity)
     else {
         return;
@@ -5008,10 +5018,16 @@ fn handle_weapon_obstruction_sync(
     let auth_tac_mode = held_weapon
         .as_ref()
         .map_or(0, |w| w.tactical_mode.wire_tag() & 0x07);
-    let nvg_bit = req.tactical_flags & TACTICAL_FLAG_NVG_BIT;
+    let mut client_bits = req.tactical_flags & TACTICAL_FLAG_CLIENT_MASK;
+    if held_weapon.is_none()
+        || stance.controller.current == PlayerStance::Prone
+        || med.0.life_state != LifeState::Alive
+    {
+        client_bits &= !TACTICAL_FLAG_LEAN_MASK;
+    }
     runtime.last_obstruction_q = req.obstruction_q;
     runtime.last_ads_01_q = req.ads_01_q;
-    runtime.last_tactical_flags = auth_tac_mode | nvg_bit;
+    runtime.last_tactical_flags = auth_tac_mode | client_bits;
 
     let actor_pos = DVec3::new(tf.translation.x, tf.translation.y, tf.translation.z);
     let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
@@ -6429,6 +6445,14 @@ pub(crate) fn tick_weapon_runtimes(
                 None
             }
         });
+        let lean_forbidden = held_weapon.is_none()
+            || stance.controller.current == PlayerStance::Prone
+            || med.0.life_state != LifeState::Alive;
+        let lean_cleared =
+            lean_forbidden && (runtime.last_tactical_flags & TACTICAL_FLAG_LEAN_MASK) != 0;
+        if lean_cleared {
+            runtime.last_tactical_flags &= !TACTICAL_FLAG_LEAN_MASK;
+        }
         let held_id = held_weapon
             .as_ref()
             .map_or("", |(w, _)| w.weapon_id.as_str());
@@ -6461,6 +6485,20 @@ pub(crate) fn tick_weapon_runtimes(
                     &ServerMessage::WeaponStateSync(build_empty_weapon_state_sync_msg(REJECT_NONE)),
                 );
             }
+            let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
+                net_id,
+                held_weapon.as_ref().map(|(w, _)| w),
+                &runtime,
+            ));
+            broadcast_within_range(
+                &mut packets,
+                actor_pos,
+                VISUAL_BROADCAST_RANGE_M,
+                &peer_positions,
+                &vis,
+            );
+            runtime.last_visual_broadcast_tick = clock.tick;
+        } else if lean_cleared {
             let vis = ServerMessage::PlayerWeaponVisualSync(build_visual_sync_msg(
                 net_id,
                 held_weapon.as_ref().map(|(w, _)| w),
@@ -7444,7 +7482,7 @@ pub(crate) fn step_small_arms_bullets(
                             seg_dir.as_vec3().to_array(),
                         )
                     });
-                    let ball_input = to_medical_hit_input(
+                    let mut ball_input = to_medical_hit_input(
                         &bullet.state,
                         ammo,
                         anat.zone,
@@ -7452,6 +7490,11 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_u,
                         anat.surface_v,
                     );
+                    if npc_src.is_some() {
+                        ball_input.flesh_damage *= NPC_VS_PLAYER_DAMAGE_MULT;
+                        ball_input.armor_damage *= NPC_VS_PLAYER_DAMAGE_MULT;
+                        ball_input.fracture_chance *= NPC_VS_PLAYER_DAMAGE_MULT;
+                    }
                     let rng_u01 = next_unit_f32(&mut bullet.seed);
                     let rng_ric = next_unit_f32(&mut bullet.seed);
                     let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
@@ -7739,15 +7782,16 @@ pub(crate) fn step_small_arms_bullets(
                             1.0
                         };
                         entry.accum_impulse += (horiz * kb_h + Vec3::Y * kb_v) * ric_scale;
-                        let (max_len, vel_base_scale) = if entry.killed_this_tick {
-                            (8.8, 1.0)
+                        if entry.killed_this_tick {
+                            let total_imp = entry.accum_impulse.clamp_length_max(8.8);
+                            npc.impulse = total_imp;
+                            npc.vel = (entry.base_vel + total_imp).clamp_length_max(8.8);
                         } else {
-                            (7.2, 0.35)
-                        };
-                        let total_imp = entry.accum_impulse.clamp_length_max(max_len);
-                        npc.impulse = total_imp;
-                        npc.vel =
-                            (entry.base_vel * vel_base_scale + total_imp).clamp_length_max(max_len);
+                            let total_imp = entry.accum_impulse.with_y(0.0).clamp_length_max(2.8);
+                            npc.impulse = total_imp;
+                            npc.vel = (entry.base_vel.with_y(0.0) * 0.20 + total_imp * 0.35)
+                                .clamp_length_max(1.2);
+                        }
                         // Never let a post-mortem hit invent a fresh upright stagger on a corpse
                         // that already died without an active fall record.
                         if npc.fall.is_none() {
@@ -11814,7 +11858,7 @@ mod tests {
             slug_after.impulse
         );
 
-        // 4) Point-blank 8-pellet 12g_buck on already-dead corpse kicks/slides corpse (>= 5.0 m/s).
+        // 4) Point-blank 8-pellet 12g_buck on already-dead corpse imparts bounded horizontal jolt (no launch).
         let mut dead_corpse = RagdollNpc::new(904, DVec3::new(30.0, 0.0, 0.0), 0.0);
         dead_corpse.medical.life_state = LifeState::Dead;
         dead_corpse.posture = NpcPosture::DeadIntact;
@@ -11844,9 +11888,16 @@ mod tests {
             .unwrap();
         let corpse_after = app.world().get::<RagdollNpc>(corpse_ent).unwrap();
         assert!(
-            corpse_after.impulse.length() >= 5.0 && corpse_after.impulse.length() <= 7.21,
-            "point-blank 12g_buck on dead corpse must kick corpse >= 5.0 m/s, got {:?}",
+            corpse_after.impulse.length() >= 1.2
+                && corpse_after.impulse.length() <= 2.81
+                && corpse_after.impulse.y.abs() < 1e-5,
+            "point-blank 12g_buck on dead corpse must impart bounded horizontal impulse (1.2..=2.8 m/s, vy=0), got {:?}",
             corpse_after.impulse
+        );
+        assert!(
+            corpse_after.vel.y.abs() < 1e-5 && corpse_after.vel.length() <= 1.21,
+            "dead corpse hit must keep grounded horizontal root velocity (vy=0, len<=1.2 m/s), got {:?}",
+            corpse_after.vel
         );
     }
 
@@ -12817,5 +12868,374 @@ mod tests {
         assert_eq!(rt.drawn_nonces.len(), MAX_DRAWN_NONCES);
         assert!(!rt.drawn_nonces.contains(&1));
         assert!(rt.drawn_nonces.contains(&200));
+    }
+
+    #[test]
+    fn tactical_lean_relays_with_nvg_and_clears_when_unarmed_prone_or_downed() {
+        use sector0_protocol::messages::{pack_tactical_lean, unpack_tactical_lean};
+
+        let (mut app, player, session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+
+        // Equip AK-12 in slot 0 so player has an active weapon.
+        app.world_mut()
+            .run_system_once(
+                move |mut commands: Commands,
+                      players: Query<Option<&PlayerGameMode>>,
+                      table: Res<ItemTable>,
+                      eq_src: Res<EquipmentRequestSource>| {
+                    let gm = players.get(player).expect("player");
+                    let ak12 = WeaponInstanceState::from_catalog_default(
+                        &catalog,
+                        ITEM_ID_AK12_2023,
+                        Some(AMMO_ID_545_PP),
+                    )
+                    .expect("ak12");
+                    let stack = build_weapon_stack(&ak12, next_item_nonce(), &table).unwrap();
+                    assert!(replace_slot_stack(
+                        player,
+                        0,
+                        Some((stack, 1)),
+                        gm,
+                        true,
+                        false,
+                        Some(eq_src.0),
+                        &mut commands,
+                    ));
+                },
+            )
+            .unwrap();
+        app.update();
+        let _ = decode_outbound_sector0(&mut app);
+
+        let send_obs = |app: &mut App, tactical_flags: u8| -> PlayerWeaponVisualSyncMsg {
+            app.world_mut()
+                .resource_mut::<Messages<Sector0ClientPacket>>()
+                .write(Sector0ClientPacket {
+                    entity: player,
+                    session,
+                    message: ClientMessage::WeaponObstructionSync(WeaponObstructionSyncMsg {
+                        obstruction_q: 0,
+                        ads_01_q: 128,
+                        tactical_flags,
+                    }),
+                });
+            app.world_mut()
+                .run_system_cached(process_weapon_client_packets)
+                .unwrap();
+            decode_outbound_sector0(app)
+                .into_iter()
+                .rev()
+                .find_map(|m| match m {
+                    ServerMessage::PlayerWeaponVisualSync(v) => Some(v),
+                    _ => None,
+                })
+                .expect("WeaponObstructionSync must broadcast PlayerWeaponVisualSync")
+        };
+
+        // 1) Standing + holding weapon: relays NVG bit + signed lean nibble intact.
+        let lean_right = pack_tactical_lean(1.0);
+        let vis_stand = send_obs(&mut app, TACTICAL_FLAG_NVG_BIT | lean_right);
+        assert_eq!(vis_stand.tactical_flags & TACTICAL_FLAG_NVG_BIT, TACTICAL_FLAG_NVG_BIT);
+        assert!((unpack_tactical_lean(vis_stand.tactical_flags) - 1.0).abs() < 1e-5);
+
+        // 2) Entering Prone clears stored lean bits and strips incoming lean while keeping NVG bit.
+        app.world_mut()
+            .resource_mut::<Messages<Sector0ClientPacket>>()
+            .write(Sector0ClientPacket {
+                entity: player,
+                session,
+                message: ClientMessage::PlayerStanceRequest(PlayerStanceRequestMsg {
+                    target_stance: PlayerStance::Prone.wire_tag(),
+                    from_sprint: false,
+                }),
+            });
+        app.world_mut()
+            .run_system_cached(process_weapon_client_packets)
+            .unwrap();
+        let _ = decode_outbound_sector0(&mut app);
+        let rt_prone = app.world().get::<PlayerWeaponRuntime>(player).unwrap();
+        assert_eq!(rt_prone.last_tactical_flags & TACTICAL_FLAG_LEAN_MASK, 0);
+        assert_eq!(rt_prone.last_tactical_flags & TACTICAL_FLAG_NVG_BIT, TACTICAL_FLAG_NVG_BIT);
+        let vis_prone = send_obs(&mut app, TACTICAL_FLAG_NVG_BIT | lean_right);
+        assert_eq!(vis_prone.tactical_flags & TACTICAL_FLAG_NVG_BIT, TACTICAL_FLAG_NVG_BIT);
+        assert_eq!(vis_prone.tactical_flags & TACTICAL_FLAG_LEAN_MASK, 0);
+
+        // 3) Standing + Downed clears lean bits while keeping NVG bit (both on packet and tick).
+        app.world_mut()
+            .get_mut::<PlayerStanceServerState>(player)
+            .unwrap()
+            .controller
+            .current = PlayerStance::Standing;
+        let _ = send_obs(&mut app, TACTICAL_FLAG_NVG_BIT | pack_tactical_lean(-1.0));
+        app.world_mut()
+            .get_mut::<PlayerMedical>(player)
+            .unwrap()
+            .0
+            .life_state = LifeState::Downed { bleedout_s: 30.0 };
+        app.world_mut()
+            .run_system_cached(tick_weapon_runtimes)
+            .unwrap();
+        let rt_downed = app.world().get::<PlayerWeaponRuntime>(player).unwrap();
+        assert_eq!(rt_downed.last_tactical_flags & TACTICAL_FLAG_LEAN_MASK, 0);
+        assert_eq!(rt_downed.last_tactical_flags & TACTICAL_FLAG_NVG_BIT, TACTICAL_FLAG_NVG_BIT);
+        let vis_downed = send_obs(&mut app, TACTICAL_FLAG_NVG_BIT | lean_right);
+        assert_eq!(vis_downed.tactical_flags & TACTICAL_FLAG_LEAN_MASK, 0);
+        assert_eq!(vis_downed.tactical_flags & TACTICAL_FLAG_NVG_BIT, TACTICAL_FLAG_NVG_BIT);
+
+        // 4) Alive + unarmed (empty hotbar slot 1) clears lean bits while keeping NVG bit.
+        app.world_mut()
+            .get_mut::<PlayerMedical>(player)
+            .unwrap()
+            .0
+            .life_state = LifeState::Alive;
+        app.world_mut().get_mut::<Selected>(player).unwrap().0 = 1;
+        let vis_unarmed = send_obs(&mut app, TACTICAL_FLAG_NVG_BIT | lean_right);
+        assert_eq!(vis_unarmed.tactical_flags & TACTICAL_FLAG_LEAN_MASK, 0);
+        assert_eq!(vis_unarmed.tactical_flags & TACTICAL_FLAG_NVG_BIT, TACTICAL_FLAG_NVG_BIT);
+    }
+
+    #[test]
+    fn npc_vs_player_damage_mult_scales_damage_wear_and_fracture_preserving_pen_and_npc_targets() {
+        use sector0_medical::ArmorZonePlate;
+
+        let (mut app, player, _session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).expect("545_pp");
+        let other_shooter = app.world_mut().spawn_empty().id();
+        let enemy_npc = app
+            .world_mut()
+            .spawn(RagdollNpc::new(951, DVec3::new(0.5, 0.0, 6.0), std::f32::consts::PI))
+            .id();
+
+        let fire_at_player = |app: &mut App, from_npc: bool| -> PlayerMedicalDamageEvent {
+            let bullet = ActiveSmallArmsBullet {
+                shooter: if from_npc { enemy_npc } else { other_shooter },
+                shooter_session: PlayerSession(u64::MAX),
+                shooter_net_id: if from_npc { 951 } else { 99 },
+                state: BulletFlightState::spawn(
+                    DVec3::new(0.5, 1.20, 3.0),
+                    DVec3::NEG_Z,
+                    ammo_pp,
+                    1.0,
+                ),
+                seed: 7101,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            };
+            if from_npc {
+                app.world_mut().spawn((
+                    bullet,
+                    NpcBulletSource {
+                        npc_entity: enemy_npc,
+                        team_id: crate::intel_plugin::TEAM_ENEMY,
+                    },
+                ));
+            } else {
+                app.world_mut().spawn(bullet);
+            }
+            app.world_mut()
+                .run_system_cached(step_small_arms_bullets)
+                .unwrap();
+            let evs: Vec<PlayerMedicalDamageEvent> = app
+                .world_mut()
+                .resource_mut::<Messages<PlayerMedicalDamageEvent>>()
+                .drain()
+                .collect();
+            evs.into_iter()
+                .find(|e| e.player == player)
+                .expect("bullet must hit Survival player")
+        };
+
+        // 1) Unarmored player: NPC bullet deals 0.70x flesh damage and 0.70x fracture chance.
+        let p_unarmored = fire_at_player(&mut app, false);
+        let n_unarmored = fire_at_player(&mut app, true);
+        assert!(
+            (n_unarmored.damage - p_unarmored.damage * NPC_VS_PLAYER_DAMAGE_MULT).abs() < 1e-3,
+            "unarmored NPC damage must be 0.70x player damage: p={}, n={}",
+            p_unarmored.damage,
+            n_unarmored.damage
+        );
+        let p_frac = p_unarmored.ballistic_wound.unwrap().fracture_chance;
+        let n_frac = n_unarmored.ballistic_wound.unwrap().fracture_chance;
+        assert!(
+            (n_frac - p_frac * NPC_VS_PLAYER_DAMAGE_MULT).abs() < 1e-4,
+            "NPC fracture_chance must be 0.70x: p={p_frac}, n={n_frac}"
+        );
+
+        // 2) Class 3 UHMWPE (stop 32 < 5.45 PP pen 36): BOTH penetrate; NPC deals 0.70x damage & wear.
+        let equip_plate = |app: &mut App, gear_id: &str| -> f32 {
+            let plate = ArmorZonePlate::from_gear_id(gear_id, None).unwrap();
+            let start_dur = plate.durability;
+            let mut armor = app.world_mut().get_mut::<PlayerArmorLoadout>(player).unwrap();
+            armor.0.front_plate = Some(plate);
+            armor.0.back_plate = Some(plate);
+            start_dur
+        };
+        let plate_wear = |app: &App, start_dur: f32| -> f32 {
+            let armor = app.world().get::<PlayerArmorLoadout>(player).unwrap();
+            let f_wear = start_dur - armor.0.front_plate.as_ref().unwrap().durability;
+            let b_wear = start_dur - armor.0.back_plate.as_ref().unwrap().durability;
+            f_wear.max(b_wear)
+        };
+
+        let c3_start = equip_plate(&mut app, "plate_uhmwpe_3");
+        let p_c3 = fire_at_player(&mut app, false);
+        let p_c3_wear = plate_wear(&app, c3_start);
+        let c3_start_n = equip_plate(&mut app, "plate_uhmwpe_3");
+        let n_c3 = fire_at_player(&mut app, true);
+        let n_c3_wear = plate_wear(&app, c3_start_n);
+        assert_eq!(p_c3.cause, DamageCause::Ballistic);
+        assert_eq!(n_c3.cause, DamageCause::Ballistic, "NPC pen_power must remain 1.0x");
+        assert!((n_c3.damage - p_c3.damage * NPC_VS_PLAYER_DAMAGE_MULT).abs() < 1e-3);
+        assert!((n_c3_wear - p_c3_wear * NPC_VS_PLAYER_DAMAGE_MULT).abs() < 1e-3);
+
+        // 3) Class 4 Ceramic (stop 44.5 > 5.45 PP pen 36): BOTH stopped; NPC blunt damage & wear 0.70x.
+        let c4_start = equip_plate(&mut app, "plate_ceramic_4");
+        let p_c4 = fire_at_player(&mut app, false);
+        let p_c4_wear = plate_wear(&app, c4_start);
+        let c4_start_n = equip_plate(&mut app, "plate_ceramic_4");
+        let n_c4 = fire_at_player(&mut app, true);
+        let n_c4_wear = plate_wear(&app, c4_start_n);
+        assert_eq!(p_c4.cause, DamageCause::BluntImpact);
+        assert_eq!(n_c4.cause, DamageCause::BluntImpact);
+        assert!((n_c4.damage - p_c4.damage * NPC_VS_PLAYER_DAMAGE_MULT).abs() < 1e-3);
+        assert!((n_c4_wear - p_c4_wear * NPC_VS_PLAYER_DAMAGE_MULT).abs() < 1e-3);
+
+        // 4) Player->NPC and NPC->NPC damage remain 1.0x (unaffected by NPC_VS_PLAYER_DAMAGE_MULT).
+        let mut target_p = RagdollNpc::new(952, DVec3::new(15.0, 0.0, 0.0), 0.0);
+        target_p.team_id = crate::intel_plugin::TEAM_ENEMY;
+        let hp_before = target_p.medical.total_hp();
+        let ent_p = app.world_mut().spawn(target_p).id();
+
+        let mut target_n = RagdollNpc::new(953, DVec3::new(25.0, 0.0, 0.0), 0.0);
+        target_n.team_id = TEAM_FRIENDLY;
+        let ent_n = app.world_mut().spawn(target_n).id();
+
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter: other_shooter,
+            shooter_session: PlayerSession(u64::MAX),
+            shooter_net_id: 99,
+            state: BulletFlightState::spawn(DVec3::new(15.0, 1.20, 3.0), DVec3::NEG_Z, ammo_pp, 1.0),
+            seed: 7102,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut().spawn((
+            ActiveSmallArmsBullet {
+                shooter: enemy_npc,
+                shooter_session: PlayerSession(u64::MAX),
+                shooter_net_id: 951,
+                state: BulletFlightState::spawn(DVec3::new(25.0, 1.20, 3.0), DVec3::NEG_Z, ammo_pp, 1.0),
+                seed: 7102,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            },
+            NpcBulletSource {
+                npc_entity: enemy_npc,
+                team_id: crate::intel_plugin::TEAM_ENEMY,
+            },
+        ));
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let dmg_p_to_npc = hp_before - app.world().get::<RagdollNpc>(ent_p).unwrap().medical.total_hp();
+        let dmg_n_to_npc = hp_before - app.world().get::<RagdollNpc>(ent_n).unwrap().medical.total_hp();
+        assert!(dmg_p_to_npc > 30.0);
+        assert!(
+            (dmg_p_to_npc - dmg_n_to_npc).abs() < 1e-3,
+            "NPC->NPC must match Player->NPC 1.0x damage: p={dmg_p_to_npc}, n={dmg_n_to_npc}"
+        );
+    }
+
+    #[test]
+    fn dead_corpse_single_bullet_and_buckshot_stay_bounded_and_grounded() {
+        let (mut app, shooter, shooter_session) = setup_inventory_test_app();
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).expect("545_pp");
+        let ammo_338 = catalog.ammo(9).expect("338_ap");
+        let ammo_buck = catalog.ammo(16).expect("12g_buck");
+        let ammo_slug = catalog.ammo(17).expect("12g_slug");
+
+        // 1) Pure knockback curve bounds for DeadCorpse.
+        for ammo in [ammo_pp, ammo_slug, ammo_338] {
+            let (h, v) = compute_ballistic_knockback(
+                ammo,
+                ammo.muzzle_velocity_mps,
+                BodyZone::Thorax,
+                BallisticKnockbackMode::DeadCorpse,
+            );
+            assert_eq!(v, 0.0, "dead-corpse single bullet must have zero vertical impulse");
+            assert!(
+                (0.75..=2.6).contains(&h) && h < 4.5,
+                "dead-corpse single bullet {} horiz must be in [0.75, 2.6], got {h}",
+                ammo.id
+            );
+        }
+        let (buck_h, buck_v) = compute_ballistic_knockback(
+            ammo_buck,
+            ammo_buck.muzzle_velocity_mps,
+            BodyZone::Thorax,
+            BallisticKnockbackMode::DeadCorpse,
+        );
+        assert_eq!(buck_v, 0.0, "dead-corpse buckshot pellet must have zero vertical impulse");
+        assert!(
+            (0.10..=0.35).contains(&buck_h),
+            "dead-corpse buckshot per-pellet horiz must be in [0.10, 0.35], got {buck_h}"
+        );
+
+        // 2) Heavy single-bullet (.338 AP) hit on dead corpse keeps vy=0 and bounded grounded vel.
+        let mut dead = RagdollNpc::new(960, DVec3::new(12.0, 0.0, 0.0), 0.0);
+        dead.medical.life_state = LifeState::Dead;
+        dead.posture = NpcPosture::DeadIntact;
+        dead.lean_dir_rad = 0.0;
+        dead.vel = Vec3::new(0.5, 1.5, 0.0);
+        let dead_ent = app.world_mut().spawn(dead).id();
+
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: player_network_id(shooter_session) as u32,
+            state: BulletFlightState::spawn(DVec3::new(12.0, 0.22, -2.0), DVec3::Z, ammo_338, 1.0),
+            seed: 7201,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let after = app.world().get::<RagdollNpc>(dead_ent).unwrap();
+        assert!(
+            after.impulse.y.abs() < 1e-5
+                && after.impulse.length() >= 0.75
+                && after.impulse.length() <= 2.8 + 1e-4,
+            "single-bullet dead corpse impulse must be horizontal and <= 2.8 m/s, got {:?}",
+            after.impulse
+        );
+        assert!(
+            after.vel.y.abs() < 1e-5 && after.vel.length() <= 1.2 + 1e-4,
+            "single-bullet dead corpse root vel must stay grounded (vy=0, len<=1.2), got {:?}",
+            after.vel
+        );
     }
 }

@@ -70,15 +70,36 @@ fn decoration(seed: u64) -> u32 {
     ((x ^ (x >> 31)) >> 32) as u32
 }
 
+const BLAST_SMOKE_CLOUD_ID_BIT: u32 = 0x8000_0000;
+const BLAST_SMOKE_BURST_IMMUNE_TICKS: u16 = 2;
+const REPLENISHED_BLAST_SMOKE_MAX_AGE_TICKS: u16 = 20;
+
+fn is_blast_smoke_cloud(cloud_id: u32, vehicle_id: u32) -> bool {
+    (cloud_id & BLAST_SMOKE_CLOUD_ID_BIT) != 0 && vehicle_id == 0
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct EnvironmentClock {
     tick: u32,
     revision: u32,
     ages: HashMap<u32, u16>,
     fields: HashMap<u32, Volume>,
+    burst_immune_ticks: HashMap<u32, u8>,
 }
 
 impl EnvironmentClock {
+    /// Refreshes an existing explosion smoke cloud merged with a new overlapping detonation:
+    /// clears prior carved holes, caps age so opacity/underglow refresh without shrinking,
+    /// grants brief immunity to the replenishing detonation's own `Ripple::Burst`, and bumps revision.
+    pub(crate) fn replenish_blast_cloud(&mut self, cloud_id: u32) {
+        self.fields.remove(&cloud_id);
+        if let Some(age) = self.ages.get_mut(&cloud_id) {
+            *age = (*age).min(REPLENISHED_BLAST_SMOKE_MAX_AGE_TICKS);
+        }
+        self.burst_immune_ticks
+            .insert(cloud_id, BLAST_SMOKE_BURST_IMMUNE_TICKS as u8);
+        self.revision = self.revision.wrapping_add(1);
+    }
     /// Integrates optical depth along `[from, to]` against active 8×8×8 smoke volumes
     /// using the authoritative 8×8×8 density mask and thermal flag shared with the client renderer.
     pub(crate) fn smoke_optical_depth(
@@ -215,23 +236,43 @@ impl EnvironmentClock {
         preview: bool,
     ) {
         self.fields.retain(|id, _| self.ages.contains_key(id));
+        self.burst_immune_ticks
+            .retain(|id, rem| self.ages.contains_key(id) && *rem > 0);
         let mut changed = false;
         for c in raw.0.iter().take(MAX_ENVIRONMENT_CLOUDS) {
             let Some(&age) = self.ages.get(&c.cloud_id) else {
                 continue;
             };
-            let v = self
-                .fields
-                .entry(c.cloud_id)
-                .or_insert_with(|| Volume::new(c.center));
+            let mut freshly_created = false;
+            let v = self.fields.entry(c.cloud_id).or_insert_with(|| {
+                freshly_created = true;
+                Volume::new(c.center)
+            });
             changed |= v.recover();
             // Phase the small neighbourhood queries so a whole group does not
             // keep refreshing on the same tick.
-            if age == 1 || self.tick.wrapping_add(c.cloud_id).is_multiple_of(6) {
+            if freshly_created || age == 1 || self.tick.wrapping_add(c.cloud_id).is_multiple_of(6) {
                 changed |= v.terrain(c.center, c.radius_m, &mut solid);
             }
+            // Do not let an explosion's own BlastWaveNotification erase its freshly spawned
+            // or just-replenished blast-smoke lobes while keeping older/grenade clouds clearable.
+            let burst_immune = is_blast_smoke_cloud(c.cloud_id, c.vehicle_id)
+                && (age <= BLAST_SMOKE_BURST_IMMUNE_TICKS
+                    || self.burst_immune_ticks.contains_key(&c.cloud_id));
             for &ripple in ripples {
+                if burst_immune && matches!(ripple, Ripple::Burst(_)) {
+                    continue;
+                }
                 changed |= v.imprint(c.center, c.radius_m, ripple);
+            }
+            if let std::collections::hash_map::Entry::Occupied(mut e) =
+                self.burst_immune_ticks.entry(c.cloud_id)
+            {
+                let rem = e.get_mut();
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    e.remove();
+                }
             }
             #[cfg(debug_assertions)]
             if preview {
@@ -494,5 +535,107 @@ mod tests {
         assert_ne!(value, 123);
         assert_ne!(value, decoration((1 << 48) + 123));
         assert_ne!(value, decoration(122));
+    }
+
+    #[test]
+    fn young_blast_smoke_ignores_own_burst_while_older_and_grenade_smoke_are_cleared() {
+        let mut clock = EnvironmentClock::default();
+        let mut raw = SmokeClouds::default();
+        let p = DVec3::new(10.0, 64.0, -5.0);
+        let blast_id = BLAST_SMOKE_CLOUD_ID_BIT | 0x42;
+        raw.0.push(SmokeCloudEntry {
+            cloud_id: blast_id,
+            vehicle_id: 0,
+            center: p,
+            velocity: Vec3::ZERO,
+            radius_m: 8.5,
+            remaining_s: 20.0,
+            blocks_thermal: false,
+        });
+        raw.0.push(SmokeCloudEntry {
+            cloud_id: 42,
+            vehicle_id: 0,
+            center: p,
+            velocity: Vec3::ZERO,
+            radius_m: 5.5,
+            remaining_s: 15.0,
+            blocks_thermal: true,
+        });
+
+        // Tick 1 (age == 1): same-tick explosion Ripple::Burst must NOT erase its own blast smoke,
+        // while a tactical smoke grenade at the same spot IS blown apart immediately.
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        let snap1 = clock.snapshot(&raw, 1, 0);
+        assert_eq!(snap1.clouds[0].age_ticks, 1);
+        assert!(
+            snap1.clouds[0].density.is_none(),
+            "fresh blast smoke (age=1) must not be erased by its own Ripple::Burst"
+        );
+        assert!(
+            snap1.clouds[1].density.is_some(),
+            "grenade smoke must still be cleared by a nearby Ripple::Burst"
+        );
+
+        // Tick 2 (age == 2): still protected from spawn-window burst ripple.
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        let snap2 = clock.snapshot(&raw, 1, 0);
+        assert_eq!(snap2.clouds[0].age_ticks, 2);
+        assert!(
+            snap2.clouds[0].density.is_none(),
+            "young blast smoke (age=2) must not be erased by Ripple::Burst"
+        );
+
+        // Tick 3 (age == 3): older blast smoke IS rippled/cleared by subsequent nearby blasts.
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        let snap3 = clock.snapshot(&raw, 1, 0);
+        assert_eq!(snap3.clouds[0].age_ticks, 3);
+        let cleared_grid = snap3.clouds[0]
+            .density
+            .as_deref()
+            .expect("older blast smoke (age>2) must be cleared by subsequent Ripple::Burst");
+        assert!(
+            cleared_grid.iter().any(|&v| v < 64),
+            "burst ripple should carve low-density cells in older blast smoke"
+        );
+
+        // Replenishing an aged/carved blast cloud clears old holes, refreshes age, and protects it
+        // from the replenishing detonation's own Ripple::Burst for 2 ticks before normal carving resumes.
+        for _ in 0..50 {
+            clock.advance(&raw);
+        }
+        assert_eq!(clock.snapshot(&raw, 1, 0).clouds[0].age_ticks, 53);
+        let rev_before = clock.revision;
+        clock.replenish_blast_cloud(blast_id);
+        assert_ne!(clock.revision, rev_before);
+
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        let snap_rep = clock.snapshot(&raw, 1, 0);
+        assert!(
+            snap_rep.clouds[0].density.is_none(),
+            "replenished blast cloud must restore density and ignore the replenishing Ripple::Burst"
+        );
+        assert_eq!(
+            snap_rep.clouds[0].age_ticks,
+            REPLENISHED_BLAST_SMOKE_MAX_AGE_TICKS + 1
+        );
+        assert_eq!(
+            sector0_protocol::codec::environment::decode(&encode(&snap_rep).unwrap()).unwrap(),
+            snap_rep
+        );
+
+        // Second immunity tick still protects; third tick resumes normal Ripple::Burst clearing.
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        assert!(clock.snapshot(&raw, 1, 0).clouds[0].density.is_none());
+        clock.advance(&raw);
+        clock.refresh(&raw, |_| false, &[Ripple::Burst(p)], false);
+        assert!(
+            clock.snapshot(&raw, 1, 0).clouds[0].density.is_some(),
+            "blast cloud must become clearable again after replenish immunity expires"
+        );
     }
 }

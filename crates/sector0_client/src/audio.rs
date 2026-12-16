@@ -582,7 +582,7 @@ fn spatial_max_range_m(clip: &str) -> f32 {
         GRENADE_MECHANISM_MAX_RANGE_M
     } else if matches!(
         clip,
-        "uav/rato_launch.ogg" | "uav/shahed_dive_scream.ogg" | "uav/lancet_dive_whine.ogg"
+        "uav/shahed_dive_scream.ogg" | "uav/lancet_dive_whine.ogg"
     ) {
         150.0
     } else if clip == "uav/catapult_launch.ogg" {
@@ -1213,6 +1213,7 @@ impl AudioVolumeMix {
             || p.starts_with("mlrs/himars_launch")
             || p.starts_with("mlrs/impact_")
             || p.starts_with("mlrs/rocket_flyby")
+            || p.starts_with("uav/rato_launch")
             || p.starts_with("ballistics/")
         {
             self.weapons
@@ -2127,13 +2128,15 @@ impl Plugin for Sector0AudioPlugin {
                 })
                 .ok()
         });
-        // Pre-warm shotgun 1P clips at startup so the first shotgun blast never stalls on Vorbis decode.
+        // Pre-warm latency-sensitive 1P weapon and UAV launch clips so first playback never stalls on Vorbis decode.
         let mut initial_cache = PcmClipCache::new(MAX_CACHED_PCM_FRAMES);
         for prewarm in [
             "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
             "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
             "weapon/tarkov_art09/m3_sil_1p.ogg",
             "weapon/svds_draw.ogg",
+            "uav/rato_launch.ogg",
+            "uav/catapult_launch.ogg",
         ] {
             let p = resolve_sound_path(&self.sounds_root, prewarm);
             if p.is_file()
@@ -3250,21 +3253,31 @@ fn trigger_server_sounds(
             ServerMessage::UavSpawn(spawn) => {
                 // Only play launch propulsion cues for catapult/RATO launchers; quad ground placement stays silent
                 // (connect beep fires exclusively on live camera connection in `tactical/uav.rs`).
-                let path = match spawn.spec_id.as_str() {
-                    "shahed_136" => Some("uav/rato_launch.ogg"),
-                    "lancet_3" => Some("uav/catapult_launch.ogg"),
-                    _ => None,
-                };
-                if let Some(p) = path
-                    && spawn.pos.iter().all(|v| v.is_finite())
-                {
-                    spatial.write(SpatialSound {
-                        npc_fall: None,
-                        clip: Cow::Borrowed(p),
-                        pos: glam::DVec3::from_array(spawn.pos),
-                        gain: if spawn.spec_id == "shahed_136" { 1.0 } else { 0.92 },
-                        rate: 1.0,
-                    });
+                if spawn.pos.iter().all(|v| v.is_finite()) {
+                    match spawn.spec_id.as_str() {
+                        "shahed_136" => {
+                            // Route RATO booster roar via weapons/ballistics (~350 m) instead of fast-attenuating SpatialSound.
+                            emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                                clip: "uav/rato_launch.ogg",
+                                pos: glam::DVec3::from_array(spawn.pos),
+                                max_range_m: 350.0,
+                                base_gain: 1.25,
+                                rate: 1.0,
+                                enclosure_01: 0.0,
+                                is_local: false,
+                            });
+                        }
+                        "lancet_3" => {
+                            spatial.write(SpatialSound {
+                                npc_fall: None,
+                                clip: Cow::Borrowed("uav/catapult_launch.ogg"),
+                                pos: glam::DVec3::from_array(spawn.pos),
+                                gain: 0.92,
+                                rate: 1.0,
+                            });
+                        }
+                        _ => {}
+                    }
                 }
             }
             ServerMessage::UavStateBatch(batch) => {
@@ -5019,6 +5032,7 @@ mod tests {
             "abrams/impact_pen.ogg",
             "artillery/impact_heavy.ogg",
             "mlrs/himars_launch.ogg",
+            "uav/rato_launch.ogg",
             "ballistics/supersonic_crack.ogg",
         ] {
             assert!((mix.for_clip(clip) - mix.weapons).abs() < 1e-5, "{clip}");
@@ -5069,6 +5083,8 @@ mod tests {
             "weapon/tarkov_ak_shot_1p_1.ogg",
             "weapon/tarkov_ak_draw.ogg",
             "player/prone_drop.ogg",
+            "uav/rato_launch.ogg",
+            "uav/catapult_launch.ogg",
         ] {
             let clip = StaticSoundData::from_file(root.join(rel))
                 .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
@@ -5089,7 +5105,11 @@ mod tests {
                 clip.sample_rate,
                 clip.duration().as_secs_f64()
             );
-            if rel.contains("shotgun_shot") || rel.contains("m3_sil_1p") {
+            if rel.contains("shotgun_shot")
+                || rel.contains("m3_sil_1p")
+                || rel == "uav/rato_launch.ogg"
+                || rel == "uav/catapult_launch.ogg"
+            {
                 assert!(
                     onset_ms < 20.0,
                     "{rel} must have crisp onset (<20 ms), got {onset_ms:.1} ms"
@@ -5580,12 +5600,13 @@ mod tests {
         assert!(!ew_beep.step(true, false, 0.65, 5.0));
         assert!(ew_beep.step(false, false, 0.0, 5.5));
 
-        // Verify UavSpawn, UavDropProjectile, EwJammer destroyed, UavStateBatch dive -> 3D SpatialSound,
-        // and MedicalHoldSync + FPE decrement trigger expected cues.
+        // Verify UavSpawn (Shahed RATO -> BallisticSound ~350 m, Lancet catapult -> 3D SpatialSound),
+        // UavDropProjectile, EwJammer destroyed, UavStateBatch dive, and MedicalHoldSync + FPE cues.
         let mut app = App::new();
         app.add_message::<Sector0ServerEvent>()
             .add_message::<PlaySoundRequest>()
             .add_message::<SpatialSound>()
+            .add_message::<ballistics::BallisticSound>()
             .add_message::<InterfaceCue>()
             .add_message::<ConnectionEnded>()
             .init_resource::<Time>()
@@ -5626,6 +5647,26 @@ mod tests {
             .insert(55, crate::protocol_bridge::ClientUavRecord::from(&shahed_spawn));
         app.world_mut().write_message(Sector0ServerEvent {
             message: ServerMessage::UavSpawn(shahed_spawn),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::UavSpawn(UavSpawnMsg {
+                uav_id: 56,
+                owner_launcher_id: 2,
+                owner_entity_id: 9,
+                team_id: 1,
+                spec_id: "lancet_3".to_owned(),
+                payload_id: String::new(),
+                flags: 0,
+                pos: [25.0, 12.0, 0.0],
+                vel: [0.0; 3],
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                terminal_mode: 0,
+                orbit_radius_m: 100.0,
+                waypoints: Vec::new(),
+                target_pos: [0.0; 3],
+            }),
         });
         app.world_mut().write_message(Sector0ServerEvent {
             message: ServerMessage::UavDropProjectile(UavDropProjectileMsg {
@@ -5769,6 +5810,11 @@ mod tests {
             .drain()
             .map(|s| s.clip.into_owned())
             .collect();
+        let ballistic_events: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<ballistics::BallisticSound>>()
+            .drain()
+            .collect();
         let ui_cues: Vec<_> = app
             .world_mut()
             .resource_mut::<Messages<InterfaceCue>>()
@@ -5777,7 +5823,16 @@ mod tests {
             .collect();
 
         assert!(dry.is_empty(), "world events must NOT emit 2D PlaySoundRequest: {dry:?}");
-        assert!(spatial_clips.contains(&"uav/rato_launch.ogg".to_owned()), "{spatial_clips:?}");
+        assert!(
+            ballistic_events
+                .iter()
+                .any(|b| b.clip == "uav/rato_launch.ogg" && (b.max_range_m - 350.0).abs() < 1e-3),
+            "shahed RATO launch must route through BallisticSound (~350 m): {ballistic_events:?}"
+        );
+        assert!(
+            spatial_clips.contains(&"uav/catapult_launch.ogg".to_owned()),
+            "{spatial_clips:?}"
+        );
         assert!(spatial_clips.contains(&"uav/drop_servo_click.ogg".to_owned()), "{spatial_clips:?}");
         assert!(spatial_clips.contains(&"ew/destroyed_sparks.ogg".to_owned()), "{spatial_clips:?}");
         assert!(

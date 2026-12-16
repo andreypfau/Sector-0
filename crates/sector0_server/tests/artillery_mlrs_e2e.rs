@@ -98,7 +98,7 @@ use sector0_server::map_atlas::TILE_RAW_BYTES;
 use sector0_server::proving_ground::{
     GROUND_SURFACE_Y, ProvingGroundState, SUPPLY_PAD_POS, SupplyZones, TARGET_ABRAMS_SPAWN,
 };
-use sector0_server::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleIndex};
+use sector0_server::vehicle_plugin::{SmokeClouds, Vehicle, VehicleCatalog, VehicleIndex};
 
 const OPERATOR_UUID: Uuid = Uuid::from_u128(0x000A_11CE_0001);
 
@@ -1408,7 +1408,7 @@ fn manual_spotting_cooldown_tactical_snapshot_and_map_tile_crater_invalidation()
     let operator = server.join_player_facing(
         OPERATOR_UUID,
         "Operator",
-        DVec3::new(0.0, ground_y, 18.0),
+        DVec3::new(-8.0, ground_y, -32.0),
         180.0,
         0.0,
     );
@@ -1996,6 +1996,7 @@ fn artillery_lrf_drag_aware_solver_hits_400_800_1100m_on_c2_and_c3() {
             ];
 
             for initial_charge in [1_u8, 2_u8] {
+                server.dim_world().resource_mut::<SmokeClouds>().0.clear();
                 server.vehicle_mut(spg_id, |v| {
                     v.chassis.pos = spg_origin;
                     v.chassis.yaw_rad = 0.0;

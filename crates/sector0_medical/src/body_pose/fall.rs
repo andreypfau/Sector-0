@@ -579,9 +579,9 @@ impl Body {
     }
 
     /// Projects a local hit point onto the nearest of the 15 Verlet joints and
-    /// applies a localized finishing-shot jolt (1.6x hit joint, 0.85x immediate
-    /// skeleton neighbors, 0.10x distant joints, plus +0.45 Y pop-lift and a
-    /// 120 ms `jolt_grace` velocity-clamp window).
+    /// applies a localized finishing-shot jolt (1.15x hit joint, 0.45x immediate
+    /// skeleton neighbors, 0.04x distant joints, bounded to 2.6 m/s with grounded
+    /// micro-kick +0.18/+0.06 Y and a 110 ms `jolt_grace` velocity-clamp window).
     pub fn hit_joint_impulse(&mut self, local_hit: Vec3, impulse: Vec3, interrupt_stagger: bool) {
         if !local_hit.is_finite() || !impulse.is_finite() {
             return;
@@ -607,26 +607,19 @@ impl Body {
                 hit_idx = i;
             }
         }
-        let imp = impulse.clamp_length_max(4.5);
-        let neighbors = JOINT_NEIGHBORS[hit_idx];
         let grounded = self.supports != 0;
+        let mut imp = impulse.clamp_length_max(2.6);
+        if grounded {
+            imp.y = 0.;
+        }
+        let neighbors = JOINT_NEIGHBORS[hit_idx];
         for (i, last) in self.last.iter_mut().enumerate() {
             let dv = if i == hit_idx {
-                let base = if grounded && imp.y < 0. {
-                    Vec3::new(imp.x * 1.6, 0., imp.z * 1.6)
-                } else {
-                    imp * 1.6
-                };
-                base + Vec3::Y * 0.45
+                imp * 1.15 + Vec3::Y * 0.18
             } else if neighbors.contains(&i) {
-                let base = if grounded && imp.y < 0. {
-                    Vec3::new(imp.x * 0.85, 0., imp.z * 0.85)
-                } else {
-                    imp * 0.85
-                };
-                base + Vec3::Y * 0.45
+                imp * 0.45 + Vec3::Y * 0.06
             } else {
-                imp * 0.10
+                imp * 0.04
             };
             *last -= dv * DT;
         }
@@ -634,7 +627,7 @@ impl Body {
             self.last[10] += Vec3::Y * (0.85 * DT);
             self.last[13] += Vec3::Y * (0.85 * DT);
         }
-        self.jolt_grace = 0.12;
+        self.jolt_grace = 0.11;
         self.agonal = None;
         self.wake();
     }
@@ -1934,12 +1927,12 @@ impl Body {
             && self.supports.count_ones() >= 3)
             || (pelvis_contact && has_slump && self.supports.count_ones() >= 2);
         let max_contact_step = if self.jolt_grace > 0. {
-            4.5 * DT
+            2.6 * DT
         } else {
             2. * DT
         };
         let max_contact_up = if self.jolt_grace > 0. {
-            2.5 * DT
+            0.85 * DT
         } else {
             0.5 * DT
         };
@@ -3075,12 +3068,12 @@ mod tests {
             max_ankle_move = max_ankle_move.max(b.joints()[14].distance(before[14]));
         }
         assert!(
-            peak_head_y > before[2].y + 0.008,
-            "hit joint should pop vertically off floor: before={}, peak={peak_head_y}",
+            peak_head_y <= before[2].y + 0.16,
+            "grounded hit joint must stay bounded without launching: before={}, peak={peak_head_y}",
             before[2].y
         );
         assert!(
-            max_head_move > 0.035 && max_head_move > max_ankle_move * 1.8,
+            max_head_move > 0.015 && max_head_move < 0.18 && max_head_move > max_ankle_move * 1.8,
             "target joint must move significantly more than distant joint: head={max_head_move}, ankle={max_ankle_move}"
         );
 
@@ -3098,6 +3091,43 @@ mod tests {
             runner.variant(),
             None,
             "interrupt_stagger=true must immediately transition into Verlet"
+        );
+    }
+
+    #[test]
+    fn hit_joint_impulse_grounded_corpse_stays_bounded_without_bounce() {
+        let floor = [Solid::new(Vec3::new(-6., -1., -6.), Vec3::new(6., 0., 6.))];
+        let mut b = Body::new(Pose::default(), false, 0., Some(1), Vec3::ZERO);
+        for _ in 0..450 {
+            b.advance_on(DT, &floor);
+        }
+        assert!(b.settled());
+        assert_ne!(b.supports, 0);
+        let before = b.joints();
+
+        // Oversized impulse with strong upward Y must clamp to 2.6 and zero vertical input when grounded.
+        b.hit_joint_impulse(before[2], Vec3::new(9.0, 6.0, 0.0), true);
+        assert!(!b.settled());
+        assert!((b.jolt_grace - 0.11).abs() < 1e-6);
+        let mut max_head_dy = 0.0_f32;
+        let mut max_pelvis_dy = 0.0_f32;
+        let mut max_head_move = 0.0_f32;
+        let mut max_ankle_move = 0.0_f32;
+        for _ in 0..20 {
+            b.advance_on(DT, &floor);
+            let j = b.joints();
+            max_head_dy = max_head_dy.max(j[2].y - before[2].y);
+            max_pelvis_dy = max_pelvis_dy.max(j[0].y - before[0].y);
+            max_head_move = max_head_move.max(j[2].distance(before[2]));
+            max_ankle_move = max_ankle_move.max(j[14].distance(before[14]));
+        }
+        assert!(
+            max_pelvis_dy < 0.05 && max_head_dy < 0.12,
+            "grounded corpse must not bounce/launch on hit: pelvis_dy={max_pelvis_dy}, head_dy={max_head_dy}"
+        );
+        assert!(
+            max_head_move > 0.015 && max_head_move < 0.16 && max_head_move > max_ankle_move * 1.8,
+            "localized hit joint jolt must stay bounded and dominate distant joints: head={max_head_move}, ankle={max_ankle_move}"
         );
     }
 }

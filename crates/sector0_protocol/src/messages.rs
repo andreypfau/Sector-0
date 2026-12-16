@@ -1902,13 +1902,33 @@ pub struct PlayerStanceRequestMsg {
     pub from_sprint: bool,
 }
 
-/// Client weapon wall-obstruction, ADS progress, and tactical/NVG flag sync (`0x35`).
+/// Client weapon wall-obstruction, ADS progress, and tactical/NVG/lean flag sync (`0x35`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WeaponObstructionSyncMsg {
     pub obstruction_q: u8,
     pub ads_01_q: u8,
-    /// Bits `0..2` = tactical mode, bit `3` = `infantry_nvg_active`.
+    /// Bits `0..=2` = tactical mode, bit `3` = `infantry_nvg_active`, bits `4..=7` = signed 4-bit Q/E lean nibble.
     pub tactical_flags: u8,
+}
+
+/// High nibble (`bits 4..=7`) of `tactical_flags` carrying a signed 4-bit Q/E lean value (`-7..=+7`).
+pub const TACTICAL_FLAG_LEAN_MASK: u8 = 0xF0;
+
+/// Packs a normalized Q/E lean value (`-1.0..=+1.0`) into bits `4..=7` of `tactical_flags`
+/// as a 4-bit signed nibble (`-7..=+7`), mapping `0.0 -> 0x00` for 100% wire compatibility.
+pub fn pack_tactical_lean(lean_01: f32) -> u8 {
+    let clamped = if lean_01.is_finite() {
+        lean_01.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let n = (clamped * 7.0).round() as i8;
+    (n as u8) << 4
+}
+
+/// Unpacks the 4-bit signed Q/E lean nibble from bits `4..=7` of `tactical_flags` into `[-1.0, 1.0]`.
+pub fn unpack_tactical_lean(flags: u8) -> f32 {
+    (((flags as i8) >> 4) as f32 / 7.0).clamp(-1.0, 1.0)
 }
 
 /// Packed wire reload state constants for `WeaponStateSyncMsg.reload_state` (`0x30`).
@@ -2305,4 +2325,58 @@ pub struct ArmorImpactEventMsg {
     pub material: u8,
     pub pos: [f64; 3],
     pub normal: [f32; 3],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TACTICAL_FLAG_LEAN_MASK, pack_tactical_lean, unpack_tactical_lean};
+
+    #[test]
+    fn tactical_lean_pack_unpack_roundtrip_and_bit_isolation() {
+        assert_eq!(pack_tactical_lean(0.0), 0x00);
+        assert_eq!(unpack_tactical_lean(0x00), 0.0);
+        assert_eq!(pack_tactical_lean(f32::NAN), 0x00);
+        assert_eq!(pack_tactical_lean(f32::INFINITY), 0x00);
+        assert_eq!(pack_tactical_lean(-2.5), pack_tactical_lean(-1.0));
+        assert_eq!(pack_tactical_lean(2.5), pack_tactical_lean(1.0));
+
+        for (input, tol) in [
+            (-1.0_f32, 1e-6_f32),
+            (-0.5, 0.08),
+            (0.0, 1e-6),
+            (0.5, 0.08),
+            (1.0, 1e-6),
+        ] {
+            let packed = pack_tactical_lean(input);
+            assert_eq!(
+                packed & !TACTICAL_FLAG_LEAN_MASK,
+                0,
+                "packed lean must not touch lower bits 0..=3 for input {input}"
+            );
+            let unpacked = unpack_tactical_lean(packed);
+            assert!(
+                (unpacked - input).abs() <= tol,
+                "lean roundtrip mismatch for {input}: packed={packed:#04x}, unpacked={unpacked}"
+            );
+
+            for low in 0u8..=0x0F {
+                let combined = low | packed;
+                assert_eq!(
+                    combined & 0x0F,
+                    low,
+                    "lean must not corrupt lower bits {low:#04x}"
+                );
+                assert_eq!(
+                    unpack_tactical_lean(combined),
+                    unpacked,
+                    "lower bits {low:#04x} must not corrupt lean for input {input}"
+                );
+            }
+        }
+
+        // Raw -8 nibble (0x80..=0x8F) clamps cleanly to -1.0.
+        for low in 0u8..=0x0F {
+            assert_eq!(unpack_tactical_lean(0x80 | low), -1.0);
+        }
+    }
 }

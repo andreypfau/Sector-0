@@ -7,8 +7,8 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_engine_world::world::storage::view::DimensionView;
-use mcrs_minecraft_volume::BlockVolume;
-use mcrs_voxel::{BlockPos, BlockStateId};
+use mcrs_minecraft_volume::{BlockVolume, SectionBlocks, Volume};
+use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
 use sector0_protocol::limits::{MAX_MAP_TILE_BYTES, MAX_MAP_TILE_REQUESTS};
 use sector0_protocol::messages::{MapTileChunkMsg, MapTilesRequestMsg};
 
@@ -27,8 +27,15 @@ pub const TILE_RAW_BYTES: usize =
 /// Default block stride per cell (`1` m/cell for `64 × 64` m tiles; `2` for `128 × 128` m tiles).
 pub const DEFAULT_STEP_BLOCKS: u8 = 1;
 
-/// Default flat ground surface elevation on the proving ground (`GROUND_SURFACE_Y = -60`).
+/// Fallback flat ground surface elevation when a column has no loaded terrain (`GROUND_SURFACE_Y = -60`).
 pub const DEFAULT_GROUND_Y: i16 = -60;
+
+/// Full standard Minecraft Overworld vertical scan bounds (`y ∈ [-64, 319]`).
+pub const DEFAULT_SCAN_MIN_Y: i32 = -64;
+pub const DEFAULT_SCAN_MAX_Y: i32 = 319;
+
+/// Per-tick cap on cold/dirty satellite tile builds so large bursts never stall server ticks.
+pub const MAX_TILE_BUILDS_PER_TICK: usize = 4;
 
 /// Maximum valid `step_blocks` matching Java `SatelliteTileCache`.
 const MAX_STEP_BLOCKS: u8 = 16;
@@ -283,14 +290,30 @@ impl MapSurfaceAtlas {
     pub fn handle_tiles_request<F>(
         &mut self,
         req: &MapTilesRequestMsg,
-        mut sample_column: F,
+        sample_column: F,
     ) -> Vec<MapTileChunkMsg>
+    where
+        F: FnMut(i32, i32) -> SurfaceCell,
+    {
+        self.handle_tiles_request_budgeted(req, MAX_MAP_TILE_REQUESTS, sample_column)
+            .0
+    }
+
+    /// Processes a client `MapTilesRequestMsg` (`0x0B`) while capping cold/dirty tile builds to
+    /// `max_builds`, returning `(chunks, tiles_built)`. Clean cached tiles never consume budget.
+    pub fn handle_tiles_request_budgeted<F>(
+        &mut self,
+        req: &MapTilesRequestMsg,
+        max_builds: usize,
+        mut sample_column: F,
+    ) -> (Vec<MapTileChunkMsg>, usize)
     where
         F: FnMut(i32, i32) -> SurfaceCell,
     {
         let cap = req.tiles.len().min(MAX_MAP_TILE_REQUESTS);
         let mut out = Vec::with_capacity(cap);
         let mut seen = Vec::with_capacity(cap);
+        let mut built = 0_usize;
 
         for entry in req.tiles.iter().take(MAX_MAP_TILE_REQUESTS) {
             if !self.tile_in_bounds(entry.tile_x, entry.tile_z) {
@@ -302,14 +325,27 @@ impl MapSurfaceAtlas {
             }
             seen.push(key);
 
-            if self.tiles.get(&key).is_some_and(|cached| {
-                !cached.dirty && entry.known_revision != 0 && cached.revision == entry.known_revision
-            }) {
+            let cached_state = self
+                .tiles
+                .get(&key)
+                .map(|cached| (!cached.dirty, cached.revision));
+            let cached_clean = matches!(cached_state, Some((true, _)));
+            if let Some((true, revision)) = cached_state
+                && entry.known_revision != 0
+                && revision == entry.known_revision
+            {
                 let seq = self.next_access_seq();
                 if let Some(cached) = self.tiles.get_mut(&key) {
                     cached.last_used_seq = seq;
                 }
                 continue;
+            }
+
+            if !cached_clean {
+                if built >= max_builds {
+                    continue;
+                }
+                built += 1;
             }
 
             if let Some(chunk) =
@@ -318,7 +354,7 @@ impl MapSurfaceAtlas {
                 out.push(chunk);
             }
         }
-        out
+        (out, built)
     }
 }
 
@@ -463,45 +499,138 @@ pub fn flat_ground_cell(ground_y: i16) -> SurfaceCell {
     }
 }
 
+fn classify_surface_block(
+    block_name: &str,
+    is_solid: bool,
+    by: i32,
+    crater_ref_y: i16,
+) -> Option<SurfaceCell> {
+    let name = strip_block_namespace(block_name);
+    if matches!(name, "air" | "void_air" | "cave_air") {
+        return None;
+    }
+    let is_liquid = matches!(name, "water" | "lava");
+    if !is_solid && !is_liquid {
+        return None;
+    }
+    let (top_rgb, side_rgb, mut surface_flags) = classify_block_visual(name);
+    // Report top surface elevation (`by + 1`) so flat grass at `by = -61` aligns seamlessly
+    // with `GROUND_SURFACE_Y = -60` and unloaded `flat_ground_cell(-60)`.
+    let top_y = by
+        .saturating_add(1)
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    if top_y < crater_ref_y && matches!(name, "dirt" | "coarse_dirt" | "bedrock" | "mud") {
+        surface_flags |= SURFACE_FLAG_CRATER_SCORCH;
+    }
+    Some(SurfaceCell {
+        top_y,
+        top_rgb,
+        side_rgb,
+        surface_flags,
+    })
+}
+
+#[cfg(test)]
 fn sample_column_with<'a, F>(ground_y: i16, mut lookup: F) -> SurfaceCell
 where
     F: FnMut(i32) -> Option<(&'a str, bool)>,
 {
-    let max_y = i32::from(ground_y).saturating_add(40);
-    let min_y = i32::from(ground_y).saturating_sub(10);
+    let min_y = DEFAULT_SCAN_MIN_Y.min(i32::from(ground_y).saturating_sub(10));
+    let max_y = DEFAULT_SCAN_MAX_Y.max(i32::from(ground_y).saturating_add(40));
     for by in (min_y..=max_y).rev() {
         let Some((block_name, is_solid)) = lookup(by) else {
             continue;
         };
-        let name = strip_block_namespace(block_name);
-        if matches!(name, "air" | "void_air" | "cave_air") {
-            continue;
+        if let Some(cell) = classify_surface_block(block_name, is_solid, by, ground_y) {
+            return cell;
         }
-        let is_liquid = matches!(name, "water" | "lava");
-        if !is_solid && !is_liquid {
-            continue;
-        }
-        let (top_rgb, side_rgb, mut surface_flags) = classify_block_visual(name);
-        // Report top surface elevation (`by + 1`) so flat grass at `by = -61` aligns seamlessly
-        // with `GROUND_SURFACE_Y = -60` and unloaded `flat_ground_cell(-60)`.
-        let top_y = by
-            .saturating_add(1)
-            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        if top_y < ground_y && matches!(name, "dirt" | "coarse_dirt" | "bedrock" | "mud") {
-            surface_flags |= SURFACE_FLAG_CRATER_SCORCH;
-        }
-        return SurfaceCell {
-            top_y,
-            top_rgb,
-            side_rgb,
-            surface_flags,
-        };
     }
     flat_ground_cell(ground_y)
 }
 
-/// Scans `[ground_y - 10 ..= ground_y + 40]` top-down for the highest solid/liquid MCRS block,
-/// falling back to `flat_ground_cell(ground_y)` if the chunk is unloaded or purely air.
+fn resolve_mcrs_block<'a>(blocks: &'a Blocks, state_id: BlockStateId) -> Option<(&'a str, bool)> {
+    if state_id == BlockStateId::AIR {
+        return None;
+    }
+    let block_name = blocks
+        .0
+        .owner(state_id)
+        .map_or("stone", |entry| entry.identifier.path());
+    let state = blocks.0.state(state_id);
+    let is_solid = !blocks.0.shape(state.collision_shape).is_empty();
+    Some((block_name, is_solid))
+}
+
+/// Scans a loaded column top-down across the dimension's full section height range for the highest
+/// solid or liquid MCRS block, skipping uniform-air sections in O(1).
+/// Returns `None` if the column is unloaded or contains only air/non-solid blocks.
+pub fn sample_mcrs_column_opt(
+    view: &DimensionView<'_>,
+    blocks: &Blocks,
+    wx: i32,
+    wz: i32,
+    crater_ref_y: i16,
+) -> Option<SurfaceCell> {
+    let (min_sy, max_sy) = if let Some(layout) = view.column_layout() {
+        if layout.sections == 0 {
+            return None;
+        }
+        let max_sy = layout
+            .min_section_y
+            .saturating_add(i32::try_from(layout.sections).unwrap_or(i32::MAX))
+            .saturating_sub(1);
+        (layout.min_section_y, max_sy)
+    } else {
+        let bounds = view.bounds();
+        if bounds.min.y > bounds.max.y {
+            return None;
+        }
+        (
+            bounds.min.y >> SectionPos::BITS,
+            bounds.max.y >> SectionPos::BITS,
+        )
+    };
+
+    let sx = wx >> SectionPos::BITS;
+    let sz = wz >> SectionPos::BITS;
+    let lx = (wx & SectionPos::MASK as i32) as u8;
+    let lz = (wz & SectionPos::MASK as i32) as u8;
+
+    for sy in (min_sy..=max_sy).rev() {
+        let Ok(section) = view.section(SectionPos::new(sx, sy, sz)) else {
+            continue;
+        };
+        let base_y = sy << SectionPos::BITS;
+        if let Some(uniform_id) = section.uniform() {
+            if let Some((block_name, is_solid)) = resolve_mcrs_block(blocks, uniform_id)
+                && let Some(cell) = classify_surface_block(
+                    block_name,
+                    is_solid,
+                    base_y + (SectionPos::SIZE as i32 - 1),
+                    crater_ref_y,
+                )
+            {
+                return Some(cell);
+            }
+            continue;
+        }
+        for ly in (0..SectionPos::SIZE as u8).rev() {
+            let state_id = section.get(LocalPos::new(lx, ly, lz));
+            let Some((block_name, is_solid)) = resolve_mcrs_block(blocks, state_id) else {
+                continue;
+            };
+            if let Some(cell) =
+                classify_surface_block(block_name, is_solid, base_y + i32::from(ly), crater_ref_y)
+            {
+                return Some(cell);
+            }
+        }
+    }
+    None
+}
+
+/// Scans the dimension's full section height range top-down for the highest solid/liquid MCRS
+/// block, falling back to `flat_ground_cell(ground_y)` if the chunk is unloaded or purely air.
 pub fn sample_mcrs_column(
     view: &DimensionView<'_>,
     blocks: &Blocks,
@@ -509,19 +638,8 @@ pub fn sample_mcrs_column(
     wz: i32,
     ground_y: i16,
 ) -> SurfaceCell {
-    sample_column_with(ground_y, |by| {
-        let state_id = view.block(BlockPos::new(wx, by, wz)).ok()?;
-        if state_id == BlockStateId::AIR {
-            return None;
-        }
-        let block_name = blocks
-            .0
-            .owner(state_id)
-            .map_or("stone", |entry| entry.identifier.path());
-        let state = blocks.0.state(state_id);
-        let is_solid = !blocks.0.shape(state.collision_shape).is_empty();
-        Some((block_name, is_solid))
-    })
+    sample_mcrs_column_opt(view, blocks, wx, wz, ground_y)
+        .unwrap_or_else(|| flat_ground_cell(ground_y))
 }
 
 /// Registers the dimension-scoped `MapSurfaceAtlas` resource.
@@ -1020,5 +1138,219 @@ mod tests {
                 .get_or_build_tile(3, 0, |_, _| panic!("(3,0) must still be cached"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn sample_column_scans_elevated_terrain_above_zero_instead_of_clamping_to_minus_19() {
+        // Real world column (e.g. novodonbass) with underground stone down to -64 and grass at y = 63.
+        let grass_y64 = sample_column_with(DEFAULT_GROUND_Y, |by| match by {
+            64 => Some(("short_grass", false)),
+            63 => Some(("grass_block", true)),
+            -64..=62 => Some(("stone", true)),
+            _ => None,
+        });
+        assert_eq!(grass_y64.top_y, 64);
+        assert_eq!(grass_y64.top_rgb, classify_block_visual("grass_block").0);
+        assert_eq!(grass_y64.surface_flags, SURFACE_FLAG_NONE);
+
+        // Low elevated road at y = 11 over stone -> reports top_y = 12 with ROAD flag.
+        let road_y12 = sample_column_with(DEFAULT_GROUND_Y, |by| match by {
+            11 => Some(("gray_concrete", true)),
+            -64..=10 => Some(("stone", true)),
+            _ => None,
+        });
+        assert_eq!(road_y12.top_y, 12);
+        assert_eq!(road_y12.surface_flags, SURFACE_FLAG_ROAD_OR_CONCRETE);
+
+        // Tall building roof at y = 148 -> reports top_y = 149 with brick color.
+        let roof = sample_column_with(DEFAULT_GROUND_Y, |by| match by {
+            148 => Some(("bricks", true)),
+            -64..=147 => Some(("stone", true)),
+            _ => None,
+        });
+        assert_eq!(roof.top_y, 149);
+        assert_eq!(roof.top_rgb, classify_block_visual("bricks").0);
+    }
+
+    #[test]
+    fn sample_mcrs_column_scans_real_dimension_sections_for_elevated_and_flat_worlds() {
+        use bevy_ecs::system::SystemState;
+        use bevy_ecs::world::World;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let dirt = blocks.default_state("minecraft:dirt").unwrap();
+        let grass = blocks.default_state("minecraft:grass_block").unwrap();
+        let bedrock = blocks.default_state("minecraft:bedrock").unwrap();
+        let water = blocks.default_state("minecraft:water").unwrap();
+
+        let mut world = World::new();
+        let mut index = SectionIndex::new();
+        let mut land = |spos: SectionPos, states: SectionStates| {
+            let entity = world.spawn_empty().id();
+            index.insert(spos, entity);
+            index.land(spos, entity, ChunkBlocks::new(states), None, false);
+        };
+
+        // 1) Elevated novodonbass-like chunk (0, *, 0): stone at y=-32..-17 (sy=-2) and y=48..63 (sy=3),
+        //    grass at (4, 64, 8), water at (6, 65, 8), air sky above (sy=5).
+        land(SectionPos::new(0, -2, 0), SectionStates::homogeneous(stone));
+        land(SectionPos::new(0, 3, 0), SectionStates::homogeneous(stone));
+        let mut s4 = SectionStates::homogeneous(BlockStateId::AIR);
+        s4.set(LocalPos::new(4, 0, 8), grass);
+        s4.set(LocalPos::new(6, 1, 8), water);
+        land(SectionPos::new(0, 4, 0), s4);
+        land(
+            SectionPos::new(0, 5, 0),
+            SectionStates::homogeneous(BlockStateId::AIR),
+        );
+
+        // 2) Low elevated terrain at y = 11 -> top_y = 12 in chunk (1, 0, 1).
+        let mut s_low = SectionStates::homogeneous(BlockStateId::AIR);
+        s_low.set(LocalPos::new(4, 11, 4), grass);
+        land(SectionPos::new(1, 0, 1), s_low);
+
+        // 3) Flat proving-ground column at negative coords (-5, *, -3) and crater at (-5, *, -4)
+        //    in section (-1, -4, -1) where base_y = -64, lx = 11, lz = 13 / 12.
+        let mut s_flat = SectionStates::homogeneous(BlockStateId::AIR);
+        s_flat.set(LocalPos::new(11, 0, 13), bedrock);
+        s_flat.set(LocalPos::new(11, 1, 13), dirt);
+        s_flat.set(LocalPos::new(11, 2, 13), dirt);
+        s_flat.set(LocalPos::new(11, 3, 13), grass);
+        s_flat.set(LocalPos::new(11, 0, 12), bedrock);
+        s_flat.set(LocalPos::new(11, 2, 12), dirt);
+        land(SectionPos::new(-1, -4, -1), s_flat);
+
+        let dim = world
+            .spawn((index, DimensionTypeConfig::new(-64, 384)))
+            .id();
+        let mut state: SystemState<WorldView> = SystemState::new(&mut world);
+        let world_view = state.get_mut(&mut world).expect("valid WorldView");
+        let view = world_view.get(dim).expect("dimension view");
+
+        // Elevated grass at (4, 64, 8) -> top_y = 65 (NOT underground stone at -19!).
+        let elev_grass = sample_mcrs_column_opt(&view, blocks, 4, 8, DEFAULT_GROUND_Y)
+            .expect("elevated grass column must resolve");
+        assert_eq!(elev_grass.top_y, 65);
+        assert_eq!(elev_grass.top_rgb, classify_block_visual("grass_block").0);
+
+        // Uniform solid stone section top at (0, 63, 0) -> top_y = 64 via uniform fast-path.
+        let uniform_stone = sample_mcrs_column_opt(&view, blocks, 0, 0, DEFAULT_GROUND_Y)
+            .expect("uniform stone section must resolve");
+        assert_eq!(uniform_stone.top_y, 64);
+        assert_eq!(uniform_stone.top_rgb, classify_block_visual("stone").0);
+
+        // Elevated water at (6, 65, 8) -> top_y = 66 with WATER flag.
+        let elev_water = sample_mcrs_column_opt(&view, blocks, 6, 8, DEFAULT_GROUND_Y)
+            .expect("elevated water column must resolve");
+        assert_eq!(elev_water.top_y, 66);
+        assert_eq!(elev_water.surface_flags, SURFACE_FLAG_WATER);
+
+        // Low elevated grass at (20, 11, 20) -> top_y = 12.
+        let low_grass = sample_mcrs_column_opt(&view, blocks, 20, 20, DEFAULT_GROUND_Y)
+            .expect("y=12 grass column must resolve");
+        assert_eq!(low_grass.top_y, 12);
+        assert_eq!(low_grass.top_rgb, classify_block_visual("grass_block").0);
+
+        // Flat proving-ground grass at (-5, -61, -3) -> top_y = -60 matching flat_ground_cell.
+        let flat_grass = sample_mcrs_column_opt(&view, blocks, -5, -3, DEFAULT_GROUND_Y)
+            .expect("proving ground column must resolve");
+        assert_eq!(flat_grass, flat_ground_cell(DEFAULT_GROUND_Y));
+
+        // Flat proving-ground crater exposing dirt at (-5, -62, -4) -> top_y = -61 + CRATER_SCORCH.
+        let flat_crater = sample_mcrs_column_opt(&view, blocks, -5, -4, DEFAULT_GROUND_Y)
+            .expect("proving ground crater column must resolve");
+        assert_eq!(flat_crater.top_y, -61);
+        assert_ne!(flat_crater.surface_flags & SURFACE_FLAG_CRATER_SCORCH, 0);
+
+        // Unloaded column returns None from _opt and respects caller fallback height in sample_mcrs_column.
+        assert!(sample_mcrs_column_opt(&view, blocks, 500, 500, DEFAULT_GROUND_Y).is_none());
+        assert_eq!(
+            sample_mcrs_column(&view, blocks, 500, 500, 64),
+            flat_ground_cell(64)
+        );
+    }
+
+    #[test]
+    fn handle_tiles_request_budgeted_caps_cold_builds_without_blocking_cached_hits() {
+        let mut atlas = MapSurfaceAtlas::new(2, DEFAULT_GROUND_Y);
+        assert!(
+            atlas
+                .get_or_build_tile(0, 0, |_, _| flat_ground_cell(64))
+                .is_some()
+        );
+        assert!(
+            atlas
+                .get_or_build_tile(5, 0, |_, _| flat_ground_cell(64))
+                .is_some()
+        );
+
+        let req = MapTilesRequestMsg {
+            tiles: vec![
+                MapTileRequestEntry {
+                    tile_x: 0,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 1,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 2,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 3,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 4,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 5,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+            ],
+        };
+
+        let (batch1, built1) = atlas.handle_tiles_request_budgeted(&req, 2, |_, _| flat_ground_cell(64));
+        assert_eq!(built1, 2);
+        let coords1: Vec<(i32, i32)> = batch1.iter().map(|c| (c.tile_x, c.tile_z)).collect();
+        assert_eq!(coords1, vec![(0, 0), (1, 0), (2, 0), (5, 0)]);
+        assert!(atlas.tile_revision(3, 0).is_none());
+        assert!(atlas.tile_revision(4, 0).is_none());
+
+        // Subsequent tick builds the two deferred tiles.
+        let req2 = MapTilesRequestMsg {
+            tiles: vec![
+                MapTileRequestEntry {
+                    tile_x: 3,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+                MapTileRequestEntry {
+                    tile_x: 4,
+                    tile_z: 0,
+                    known_revision: 0,
+                },
+            ],
+        };
+        let (batch2, built2) = atlas.handle_tiles_request_budgeted(&req2, 2, |_, _| flat_ground_cell(64));
+        assert_eq!(built2, 2);
+        assert_eq!(batch2.len(), 2);
+        assert_eq!(atlas.tile_revision(3, 0), Some(1));
+        assert_eq!(atlas.tile_revision(4, 0), Some(1));
     }
 }

@@ -89,6 +89,9 @@ pub const DEFAULT_FUEL_FIRE_DPS: f32 = 14.0;
 pub const DEFAULT_FUEL_FIRE_RADIUS_M: f32 = 1.65;
 const FUEL_FIRE_TICK_DT_S: f32 = 0.05;
 const MAX_SERVER_BLAST_SMOKE_CLOUDS: usize = 32;
+const BLAST_SMOKE_CLOUD_ID_BIT: u32 = 0x8000_0000;
+const MAX_MERGED_BLAST_SMOKE_RADIUS_M: f32 = 15.0;
+const MAX_MERGED_BLAST_SMOKE_DURATION_S: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FuelFirePatch {
@@ -890,6 +893,7 @@ pub(crate) struct ExplosionAuxParams<'w, 's> {
     seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
     fuel_fires: ResMut<'w, ActiveFuelFirePatches>,
     smoke_clouds: Option<ResMut<'w, crate::vehicle_plugin::SmokeClouds>>,
+    env_clock: Option<ResMut<'w, crate::net_bridge::environment::EnvironmentClock>>,
     door_integrity: Option<ResMut<'w, crate::interact_plugin::DoorIntegrityMap>>,
     acoustic_bus: Option<ResMut<'w, AiAcousticBus>>,
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
@@ -924,6 +928,10 @@ fn nearest_corpse_blast_zone(
         .map_or(BodyZone::Thorax, |(zone, _)| zone)
 }
 
+fn is_blast_smoke_entry(c: &crate::vehicle_plugin::SmokeCloudEntry) -> bool {
+    c.vehicle_id == 0 && (c.cloud_id & BLAST_SMOKE_CLOUD_ID_BIT) != 0
+}
+
 fn build_blast_smoke_lobes(
     center: glam::DVec3,
     blast_power: f32,
@@ -942,7 +950,7 @@ fn build_blast_smoke_lobes(
             ^ (center.x.to_bits() as u32).wrapping_mul(31)
             ^ (center.z.to_bits() as u32).wrapping_mul(131)
             ^ idx.wrapping_mul(0x45D9_F3B);
-        0x8000_0000_u32 | (mix & 0x7FFF_FFFF)
+        BLAST_SMOKE_CLOUD_ID_BIT | (mix & 0x7FFF_FFFF)
     };
 
     if tnt < 5.0 {
@@ -977,12 +985,47 @@ fn build_blast_smoke_lobes(
         return lobes;
     }
 
-    // Large detonations (Shahed 45 kg, Lancet, artillery, tank ammo cookoff):
-    // 4-5 overlapping voxel smoke lobes (2 dust-skirt + 1 dark stem + 1-2 mushroom cap).
-    let scale = ((tnt.ln() - 5.0_f32.ln()) / (45.0_f32.ln() - 5.0_f32.ln())).clamp(0.0, 1.0);
     let base_angle = explosion_hash_unit(seed, 201) * std::f64::consts::TAU;
     let dir_x = base_angle.cos();
     let dir_z = base_angle.sin();
+
+    // Medium-heavy ordnance (e.g. 6.4 kg BM-21 Grad rockets, 152 mm HE):
+    // 2 larger composite lobes (wide dust-skirt base + tall rising plume/cap) so rapid
+    // multi-rocket salvos stay expressive without saturating the 32-cloud cap.
+    if tnt < 10.0 {
+        let s = ((tnt - 5.0) / 5.0).clamp(0.0, 1.0);
+        let base_off = 1.2 + 0.6 * f64::from(s);
+        let base_r = (8.2 + 1.6 * s).clamp(8.2, 9.8);
+        let base_rem = (19.0 + 4.0 * s).clamp(19.0, 23.0);
+        let plume_off = 1.0 + 0.5 * f64::from(s);
+        let plume_y = 7.6 + 1.6 * f64::from(s);
+        let plume_r = (8.8 + 2.0 * s).clamp(8.8, 10.8);
+        let plume_rem = (21.0 + 4.0 * s).clamp(21.0, 25.0);
+        return vec![
+            crate::vehicle_plugin::SmokeCloudEntry {
+                cloud_id: lobe_id(0),
+                vehicle_id: 0,
+                center: center + glam::DVec3::new(dir_x * base_off, 2.8, dir_z * base_off),
+                velocity: glam::Vec3::new(0.0, 0.35, 0.0),
+                radius_m: base_r,
+                remaining_s: base_rem,
+                blocks_thermal: false,
+            },
+            crate::vehicle_plugin::SmokeCloudEntry {
+                cloud_id: lobe_id(1),
+                vehicle_id: 0,
+                center: center + glam::DVec3::new(-dir_x * plume_off, plume_y, -dir_z * plume_off),
+                velocity: glam::Vec3::new(0.0, 0.90, 0.0),
+                radius_m: plume_r,
+                remaining_s: plume_rem,
+                blocks_thermal: false,
+            },
+        ];
+    }
+
+    // Large detonations (155 mm HE, 23 kg HIMARS GMLRS, 45 kg Shahed, tank ammo cookoff):
+    // 4-5 overlapping voxel smoke lobes (2 dust-skirt + 1 dark stem + 1-2 mushroom cap).
+    let scale = ((tnt.ln() - 5.0_f32.ln()) / (45.0_f32.ln() - 5.0_f32.ln())).clamp(0.0, 1.0);
     let perp_x = -dir_z;
     let perp_z = dir_x;
 
@@ -1054,25 +1097,79 @@ fn build_blast_smoke_lobes(
 
 fn push_blast_smoke_lobes(
     clouds: &mut crate::vehicle_plugin::SmokeClouds,
+    mut env_clock: Option<&mut crate::net_bridge::environment::EnvironmentClock>,
     lobes: Vec<crate::vehicle_plugin::SmokeCloudEntry>,
 ) -> Vec<SmokeCloudMsg> {
     let mut emitted = Vec::with_capacity(lobes.len());
+    // Only merge into pre-existing blast clouds from earlier detonations so sibling lobes
+    // from the same explosion keep their multi-tier vertical structure.
+    let mut pre_existing_len = clouds.0.len();
+    let mut merged_ids: Vec<u32> = Vec::with_capacity(lobes.len());
+
     for mut entry in lobes {
+        let merge_idx = clouds
+            .0
+            .iter()
+            .take(pre_existing_len)
+            .enumerate()
+            .filter(|(_, c)| {
+                is_blast_smoke_entry(c)
+                    && !merged_ids.contains(&c.cloud_id)
+                    && c.center.is_finite()
+                    && entry.center.is_finite()
+                    && {
+                        let sum_r = f64::from(c.radius_m + entry.radius_m);
+                        c.center.distance_squared(entry.center) <= sum_r * sum_r
+                    }
+            })
+            .min_by(|(_, a), (_, b)| {
+                a.center
+                    .distance_squared(entry.center)
+                    .total_cmp(&b.center.distance_squared(entry.center))
+            })
+            .map(|(i, _)| i);
+        if let Some(existing) = merge_idx.and_then(|idx| clouds.0.get_mut(idx)) {
+            let r_max = existing.radius_m.max(entry.radius_m);
+            let r_min = existing.radius_m.min(entry.radius_m);
+            let center_blend = (f64::from(entry.radius_m)
+                / f64::from((existing.radius_m + entry.radius_m).max(1e-3))
+                * 0.5)
+                .clamp(0.1, 0.35);
+            existing.center = existing.center.lerp(entry.center, center_blend);
+            existing.radius_m = (r_max.powi(3) + 0.5 * r_min.powi(3))
+                .cbrt()
+                .min(MAX_MERGED_BLAST_SMOKE_RADIUS_M.max(r_max));
+            existing.remaining_s = (existing.remaining_s + entry.remaining_s * 0.25)
+                .max(entry.remaining_s)
+                .min(MAX_MERGED_BLAST_SMOKE_DURATION_S);
+            existing.velocity = existing.velocity.lerp(entry.velocity, 0.5);
+            let merged_id = existing.cloud_id;
+            merged_ids.push(merged_id);
+            if let Some(clock) = env_clock.as_deref_mut() {
+                clock.replenish_blast_cloud(merged_id);
+            }
+            continue;
+        }
+
         if clouds.0.len() >= MAX_SERVER_BLAST_SMOKE_CLOUDS {
             let evict_idx = clouds
                 .0
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| c.vehicle_id == 0 && (c.cloud_id & 0x8000_0000) != 0)
+                .filter(|(_, c)| is_blast_smoke_entry(c))
                 .min_by(|(_, a), (_, b)| a.remaining_s.total_cmp(&b.remaining_s))
                 .map(|(i, _)| i);
             let Some(idx) = evict_idx else {
                 break;
             };
             clouds.0.remove(idx);
+            if idx < pre_existing_len {
+                pre_existing_len -= 1;
+            }
         }
         while clouds.0.iter().any(|c| c.cloud_id == entry.cloud_id) {
-            entry.cloud_id = 0x8000_0000_u32 | (entry.cloud_id.wrapping_add(1) & 0x7FFF_FFFF);
+            entry.cloud_id =
+                BLAST_SMOKE_CLOUD_ID_BIT | (entry.cloud_id.wrapping_add(1) & 0x7FFF_FFFF);
         }
         emitted.push(SmokeCloudMsg {
             cloud_id: entry.cloud_id,
@@ -1766,7 +1863,7 @@ pub(crate) fn process_explosions(
                 smoke_tnt,
                 req.seed,
             );
-            for msg in push_blast_smoke_lobes(clouds, lobes) {
+            for msg in push_blast_smoke_lobes(clouds, aux.env_clock.as_deref_mut(), lobes) {
                 broadcast_sector0(
                     &mut packets,
                     sessions.iter().copied(),
@@ -2382,12 +2479,12 @@ mod tests {
         ]);
         for i in 0..8_u64 {
             let lobes = build_blast_smoke_lobes(
-                center + glam::DVec3::new(i as f64 * 5.0, 0.0, 0.0),
+                center + glam::DVec3::new(i as f64 * 45.0, 0.0, 0.0),
                 14.5,
                 Some(45.0),
                 100 + i,
             );
-            let msgs = push_blast_smoke_lobes(&mut clouds, lobes);
+            let msgs = push_blast_smoke_lobes(&mut clouds, None, lobes);
             assert_eq!(msgs.len(), 5);
         }
         assert_eq!(clouds.0.len(), MAX_SERVER_BLAST_SMOKE_CLOUDS);
@@ -2401,13 +2498,14 @@ mod tests {
     }
 
     #[test]
-    fn mlrs_smoke_tnt_kg_sizes_grad_four_lobes_and_himars_five_lobes() {
+    fn mlrs_smoke_tnt_kg_sizes_grad_two_lobes_and_himars_five_lobes() {
         let center = glam::DVec3::new(12.0, 64.0, -18.0);
         let req_default = ExplosionRequest::default();
         assert_eq!(req_default.smoke_tnt_kg, None);
         assert_eq!(req_default.tnt_eq_kg_override, None);
 
-        // BM-21 Grad (6.4 kg TNT, blast_power = 8.84): 4 lobes (2 skirt + 1 stem + 1 cap).
+        // BM-21 Grad (6.4 kg TNT, blast_power = 8.84): 2 larger expressive composite lobes
+        // (wide dust-skirt base + tall rising plume/cap).
         let grad_req = ExplosionRequest {
             center,
             blast_power: 8.84,
@@ -2419,8 +2517,22 @@ mod tests {
             .smoke_tnt_kg
             .filter(|w| w.is_finite() && *w > 0.0)
             .or(grad_req.tnt_eq_kg_override);
-        let grad_lobes = build_blast_smoke_lobes(center, grad_req.blast_power, grad_tnt, grad_req.seed);
-        assert_eq!(grad_lobes.len(), 4, "6.4 kg Grad rocket must emit 4 heavy blast-smoke lobes");
+        let grad_lobes =
+            build_blast_smoke_lobes(center, grad_req.blast_power, grad_tnt, grad_req.seed);
+        assert_eq!(
+            grad_lobes.len(),
+            2,
+            "6.4 kg Grad rocket must emit 2 larger composite blast-smoke lobes"
+        );
+        for lobe in &grad_lobes {
+            assert_ne!(lobe.cloud_id & BLAST_SMOKE_CLOUD_ID_BIT, 0);
+            assert_eq!(lobe.vehicle_id, 0);
+            assert!(!lobe.blocks_thermal);
+        }
+        assert!(grad_lobes[0].radius_m >= 8.2 && grad_lobes[0].radius_m <= 9.8);
+        assert!(grad_lobes[1].radius_m >= 8.8 && grad_lobes[1].radius_m <= 10.8);
+        assert!(grad_lobes[1].center.y > grad_lobes[0].center.y + 4.0);
+        assert!(grad_lobes[1].velocity.y > grad_lobes[0].velocity.y);
 
         // M142 HIMARS GMLRS (23.0 kg TNT, blast_power = 11.96): 5 lobes (2 skirt + 1 stem + 2 caps).
         let himars_req = ExplosionRequest {
@@ -2441,6 +2553,89 @@ mod tests {
             5,
             "23.0 kg HIMARS GMLRS must emit 5 blast-smoke lobes with dual mushroom caps"
         );
+    }
+
+    #[test]
+    fn grad_salvo_overlapping_detonations_merge_and_replenish_clouds() {
+        let center = glam::DVec3::new(0.0, 64.0, 0.0);
+        let mut clouds = crate::vehicle_plugin::SmokeClouds(vec![
+            crate::vehicle_plugin::SmokeCloudEntry {
+                cloud_id: 7,
+                vehicle_id: 0,
+                center,
+                velocity: glam::Vec3::ZERO,
+                radius_m: 6.0,
+                remaining_s: 12.0,
+                blocks_thermal: true,
+            },
+        ]);
+        let mut env_clock = crate::net_bridge::environment::EnvironmentClock::default();
+
+        // First Grad rocket spawns 2 distinct composite lobes without merging its own siblings.
+        let lobes1 = build_blast_smoke_lobes(center, 8.84, Some(6.4), 1);
+        let msgs1 = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), lobes1);
+        assert_eq!(msgs1.len(), 2);
+        assert_eq!(clouds.0.len(), 3);
+
+        // Simulate aging before a second overlapping Grad rocket lands 6 m away.
+        let init_centers = [clouds.0[1].center, clouds.0[2].center];
+        let init_radii = [clouds.0[1].radius_m, clouds.0[2].radius_m];
+        clouds.0[1].remaining_s = 4.0;
+        clouds.0[2].remaining_s = 4.0;
+
+        let lobes2 =
+            build_blast_smoke_lobes(center + glam::DVec3::new(6.0, 0.0, 0.0), 8.84, Some(6.4), 2);
+        let msgs2 = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), lobes2);
+        assert!(
+            msgs2.is_empty(),
+            "overlapping Grad detonation must merge into existing blast clouds"
+        );
+        assert_eq!(clouds.0.len(), 3);
+        for idx in 0..2 {
+            let c = &clouds.0[idx + 1];
+            assert!(c.radius_m > init_radii[idx], "merged cloud must expand");
+            assert!(c.radius_m <= MAX_MERGED_BLAST_SMOKE_RADIUS_M);
+            assert!(c.remaining_s >= 19.0, "merged cloud must replenish lifetime");
+            assert!(
+                c.center.x > init_centers[idx].x,
+                "merged cloud center must blend slightly toward the new blast"
+            );
+        }
+        // Non-blast tactical smoke grenade must never be merged or altered by blast merging.
+        assert_eq!(clouds.0[0].cloud_id, 7);
+        assert!((clouds.0[0].radius_m - 6.0).abs() < 1e-5);
+        assert!((clouds.0[0].remaining_s - 12.0).abs() < 1e-5);
+        assert_eq!(clouds.0[0].center, center);
+
+        // Full 20-rocket Grad salvo across a 20 m x 15 m target zone stays far below the 32-cloud cap.
+        for i in 2..20_u64 {
+            let dx = ((i % 5) as f64 - 2.0) * 5.0;
+            let dz = ((i / 5) as f64 - 1.5) * 5.0;
+            let lobes = build_blast_smoke_lobes(
+                center + glam::DVec3::new(dx, 0.0, dz),
+                8.84,
+                Some(6.4),
+                10 + i,
+            );
+            let _ = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), lobes);
+        }
+        let blast_count = clouds.0.iter().filter(|c| is_blast_smoke_entry(c)).count();
+        assert!(
+            blast_count < MAX_SERVER_BLAST_SMOKE_CLOUDS && blast_count <= 12,
+            "20-rocket Grad salvo must merge overlapping clouds instead of saturating 32 cap (got {blast_count})"
+        );
+        for c in clouds.0.iter().filter(|c| is_blast_smoke_entry(c)) {
+            assert!(c.radius_m <= MAX_MERGED_BLAST_SMOKE_RADIUS_M);
+            assert!(c.remaining_s <= MAX_MERGED_BLAST_SMOKE_DURATION_S);
+        }
+
+        // A distant detonation outside r1 + r2 still spawns 2 fresh lobes normally.
+        let before_far = clouds.0.len();
+        let far_lobes =
+            build_blast_smoke_lobes(center + glam::DVec3::new(60.0, 0.0, 0.0), 8.84, Some(6.4), 99);
+        let far_msgs = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), far_lobes);
+        assert_eq!(far_msgs.len(), 2);
+        assert_eq!(clouds.0.len(), before_far + 2);
     }
 
     #[test]

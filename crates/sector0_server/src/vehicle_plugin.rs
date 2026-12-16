@@ -102,13 +102,15 @@ use crate::intel_plugin::{
     TacticalIntelState, UNIT_KIND_EW_JAMMER, UNIT_KIND_INFANTRY, UNIT_KIND_LOITERING_UAV,
     UNIT_KIND_MBT, UNIT_KIND_RECON_UAV,
 };
-use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
+use crate::map_atlas::{
+    MAX_TILE_BUILDS_PER_TICK, MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column_opt,
+};
 use crate::medical_plugin::{
     LastVerticalVelocity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{RagdollNpc, TrackBand};
-use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
+use crate::proving_ground::SupplyZones;
 use crate::uav_plugin::{
     EW_JAMMER_SPOT_ID_BASE, UAV_SPOT_ID_BASE, UavCameraStreamActive, UavCatalog, UavRegistry,
 };
@@ -143,7 +145,7 @@ const NPC_SPOT_ID_BASE: u32 = 1_000_000;
 const INDIRECT_ALIGN_TOL_RAD: f32 = 0.5_f32.to_radians();
 const INDIRECT_AIM_LIVE_WINDOW_S: f32 = 1.5;
 const INDIRECT_BLOOM_PUSH_INTERVAL_S: f32 = 0.10;
-const INDIRECT_BLOOM_PUSH_DELTA: f32 = 0.04;
+const INDIRECT_BLOOM_PUSH_DELTA: f32 = 0.015;
 const TURRET_SLEW_BLOOM_EPS_RAD: f32 = 0.002;
 const AIM_ERR_BLOOM_PER_DEG: f32 = 0.035;
 const CAB_HAZARD_VOICE_COOLDOWN_S: f32 = 2.0;
@@ -162,7 +164,7 @@ const MAP_TILES_REFILL_PER_TICK: f32 = 0.1;
 const LRF_PING_BUCKET_CAPACITY: f32 = 2.0;
 const LRF_PING_REFILL_PER_TICK: f32 = 0.2;
 const INDIRECT_AIM_BUCKET_CAPACITY: f32 = 3.0;
-const INDIRECT_AIM_REFILL_PER_TICK: f32 = 1.0 / 3.0;
+const INDIRECT_AIM_REFILL_PER_TICK: f32 = 0.75;
 const VEHICLE_STATE_SYNC_RANGE_M: f64 = 320.0;
 
 type TurretEnvelopeLocal = (glam::Vec3, glam::Vec3, glam::Vec3);
@@ -3299,6 +3301,32 @@ fn crew_sessions_of(v: &Vehicle, players: &VehiclePlayerQuery<'_, '_>) -> Vec<Pl
         .collect()
 }
 
+fn resolve_map_tile_fallback_y(
+    view: Option<&DimensionView<'_>>,
+    blocks: Option<&Blocks>,
+    player_pos: DVec3,
+    default_ground_y: i16,
+) -> i16 {
+    if let (Some(dim_view), Some(blocks_ref)) = (view, blocks)
+        && player_pos.x.is_finite()
+        && player_pos.z.is_finite()
+    {
+        let px = player_pos.x.floor() as i32;
+        let pz = player_pos.z.floor() as i32;
+        if let Some(cell) = sample_mcrs_column_opt(dim_view, blocks_ref, px, pz, default_ground_y) {
+            return cell.top_y;
+        }
+    }
+    if player_pos.y.is_finite() {
+        player_pos
+            .y
+            .floor()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+    } else {
+        default_ground_y
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_vehicle_client_packets(
     dimension: Single<Entity, With<Dimension>>,
@@ -3325,6 +3353,7 @@ pub(crate) fn process_vehicle_client_packets(
         .collect();
     let view = world.get(*dimension);
     let mut seat_acted_players: HashSet<Entity> = HashSet::new();
+    let mut tile_builds_remaining = MAX_TILE_BUILDS_PER_TICK;
 
     for pkt in reader.read() {
         match &pkt.message {
@@ -4267,7 +4296,7 @@ pub(crate) fn process_vehicle_client_packets(
                 }
             }
             sector0_protocol::ClientMessage::MapTilesRequest(msg) => {
-                let Ok((_, owner, _, _, _, _)) = players.get(pkt.entity) else {
+                let Ok((_, owner, player_tf, _, _, _)) = players.get(pkt.entity) else {
                     continue;
                 };
                 if !rate_limits.allow_map_tiles(pkt.entity, now_tick) {
@@ -4275,21 +4304,28 @@ pub(crate) fn process_vehicle_client_packets(
                 }
                 let requester_session = owner.0;
                 if let Some(atlas) = aux.map_atlas.as_deref_mut() {
-                    let chunks = atlas.handle_tiles_request(msg, |wx, wz| {
-                        if let (Some(dim_view), Some(blocks_ref)) =
-                            (view.as_ref(), blocks.as_deref())
-                        {
-                            sample_mcrs_column(
-                                dim_view,
-                                blocks_ref,
-                                wx,
-                                wz,
-                                GROUND_SURFACE_Y as i16,
-                            )
-                        } else {
-                            flat_ground_cell(GROUND_SURFACE_Y as i16)
-                        }
-                    });
+                    let crater_ref_y = atlas.default_ground_y();
+                    let fallback_y = resolve_map_tile_fallback_y(
+                        view.as_ref(),
+                        blocks.as_deref(),
+                        player_tf.translation,
+                        crater_ref_y,
+                    );
+                    let (chunks, built) = atlas.handle_tiles_request_budgeted(
+                        msg,
+                        tile_builds_remaining,
+                        |wx, wz| {
+                            if let (Some(dim_view), Some(blocks_ref)) =
+                                (view.as_ref(), blocks.as_deref())
+                            {
+                                sample_mcrs_column_opt(dim_view, blocks_ref, wx, wz, crater_ref_y)
+                                    .unwrap_or_else(|| flat_ground_cell(fallback_y))
+                            } else {
+                                flat_ground_cell(fallback_y)
+                            }
+                        },
+                    );
+                    tile_builds_remaining = tile_builds_remaining.saturating_sub(built);
                     for chunk in chunks {
                         send_sector0_to_player(
                             &mut packets,
@@ -10360,12 +10396,51 @@ mod tests {
         assert!(!rl.allow_lrf_ping(p, 5));
         assert!(rl.allow_lrf_ping(p, 6));
 
-        // IndirectAimRequest: allows burst of 3, rejects 4th immediately, refills after 3 ticks (150 ms).
+        // IndirectAimRequest: allows burst of 3, rejects 4th immediately, refills at 0.75/tick (15 Hz).
         for _ in 0..3 {
             assert!(rl.allow_indirect_aim(p, 1));
         }
         assert!(!rl.allow_indirect_aim(p, 1));
-        assert!(!rl.allow_indirect_aim(p, 3));
-        assert!(rl.allow_indirect_aim(p, 4));
+        assert!(!rl.allow_indirect_aim(p, 2));
+        assert!(rl.allow_indirect_aim(p, 3));
+
+        // Sustained 10 Hz (every 2 ticks) must pass continuously with zero drops.
+        for step in 1..=10 {
+            assert!(
+                rl.allow_indirect_aim(p, 3 + step * 2),
+                "10 Hz IndirectAimRequest must not be rate-limited"
+            );
+        }
+
+        // Sustained 20 Hz spam from empty bucket is capped to 15 packets / 20 ticks (15 Hz).
+        let p2 = world.spawn_empty().id();
+        for _ in 0..3 {
+            assert!(rl.allow_indirect_aim(p2, 1));
+        }
+        assert!(!rl.allow_indirect_aim(p2, 1));
+        let mut allowed_in_1s = 0_u32;
+        for tick in 2..=21 {
+            if rl.allow_indirect_aim(p2, tick) {
+                allowed_in_1s += 1;
+            }
+        }
+        assert_eq!(allowed_in_1s, 15);
+
+        // Smooth bloom re-push delta threshold (0.015 vs previous jerky 0.04).
+        assert!((INDIRECT_BLOOM_PUSH_DELTA - 0.015).abs() < 1e-6);
+
+        // Map-tile unloaded fallback tracks player elevation when world chunks are unloaded.
+        assert_eq!(
+            resolve_map_tile_fallback_y(None, None, DVec3::new(10.0, 64.4, -20.0), -60),
+            64
+        );
+        assert_eq!(
+            resolve_map_tile_fallback_y(None, None, DVec3::new(0.0, -60.0, 0.0), -60),
+            -60
+        );
+        assert_eq!(
+            resolve_map_tile_fallback_y(None, None, DVec3::new(0.0, f64::NAN, 0.0), -60),
+            -60
+        );
     }
 }
