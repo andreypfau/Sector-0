@@ -195,6 +195,7 @@ fn project_vehicle_hit_decals(
                 alpha: 0.88,
                 seed: (hit.caliber_mm * 0.13) % 7.0,
                 support_block: None,
+                support_state: None,
             });
         }
     }

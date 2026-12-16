@@ -3,7 +3,7 @@ use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::view::ViewTarget;
-use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
+use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
 use bytemuck::{Pod, Zeroable};
 use mcrs_minecraft_render::{FrameView, WorldPass, sky::ExtractedSky};
 use sector0_protocol::{
@@ -13,38 +13,163 @@ use sector0_protocol::{
 use std::sync::Arc;
 use wgpu::{self as w, util::DeviceExt};
 
+use crate::protocol_bridge::{SmokeCarveQueue, SmokeCarveRayEvent, SmokeCarveSphereEvent};
+
 use super::{
-    config::Sector0RenderConfig, depth_copy::Sector0DepthCopy, hdr_lighting::Sector0HdrTarget,
+    config::Sector0RenderConfig,
+    depth_copy::Sector0DepthCopy,
+    hdr_lighting::Sector0HdrTarget,
+    light_cluster::{DynamicLightInput, Sector0DynamicLights},
     vfx_pass::Sector0VfxPool,
 };
 
 const LIMIT: usize = sector0_protocol::limits::MAX_ENVIRONMENT_CLOUDS;
+pub const MAX_CARVE_RAYS: usize = 64;
+pub const MAX_CARVE_SPHERES: usize = 16;
+const MAX_SMOKE_LIGHTS: usize = 16;
+
 const SHADER: &str = include_str!("../shaders/smoke.wgsl");
 const COMPOSITE_SHADER: &str = r#"
-@group(0) @binding(0) var smoke_tex: texture_2d<f32>;
-@group(0) @binding(1) var smoke_smp: sampler;
-
-struct VsOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+struct CompScene {
+    inverse: mat4x4<f32>,
+    eye: vec4<f32>,
 }
 
+@group(0) @binding(0) var smoke_tex: texture_2d<f32>;
+@group(0) @binding(1) var smoke_occl_tex: texture_2d<f32>;
+@group(0) @binding(2) var depth_tex: texture_depth_2d;
+@group(0) @binding(3) var<uniform> u: CompScene;
+
 @vertex
-fn vs(@builtin(vertex_index) n: u32) -> VsOut {
+fn vs(@builtin(vertex_index) n: u32) -> @builtin(position) vec4<f32> {
     let v = vec2<f32>(f32((n << 1u) & 2u), f32(n & 2u));
-    var out: VsOut;
-    out.pos = vec4<f32>(v * 2.0 - 1.0, 0.0, 1.0);
-    out.uv = vec2<f32>(v.x, 1.0 - v.y);
-    return out;
+    return vec4<f32>(v * 2.0 - 1.0, 0.0, 1.0);
 }
 
 @fragment
-fn fs(in: VsOut) -> @location(0) vec4<f32> {
-    let c = textureSampleLevel(smoke_tex, smoke_smp, in.uv, 0.0);
-    if c.a < 0.002 { discard; }
-    return c;
+fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
+    let full_dims = vec2<i32>(textureDimensions(depth_tex));
+    let full_f = max(vec2<f32>(full_dims), vec2<f32>(1.0));
+    let full_px = clamp(vec2<i32>(floor(pixel.xy)), vec2<i32>(0), full_dims - vec2<i32>(1));
+    let full_z = textureLoad(depth_tex, full_px, 0);
+    let uv = pixel.xy / full_f;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let h = u.inverse * vec4<f32>(ndc, max(full_z, 0.00001), 1.0);
+    let ray = h.xyz / h.w - u.eye.xyz;
+    let full_depth_m = select(min(length(ray), 10000.0), 10000.0, full_z <= 0.000001);
+
+    let half_dims = vec2<i32>(textureDimensions(smoke_tex));
+    let hmax = half_dims - vec2<i32>(1);
+    let half_f = uv * vec2<f32>(half_dims) - vec2<f32>(0.5);
+    let h0 = vec2<i32>(floor(half_f));
+    let f = clamp(half_f - vec2<f32>(h0), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    let p00 = clamp(h0 + vec2<i32>(0, 0), vec2<i32>(0), hmax);
+    let p10 = clamp(h0 + vec2<i32>(1, 0), vec2<i32>(0), hmax);
+    let p01 = clamp(h0 + vec2<i32>(0, 1), vec2<i32>(0), hmax);
+    let p11 = clamp(h0 + vec2<i32>(1, 1), vec2<i32>(0), hmax);
+
+    let c00 = textureLoad(smoke_tex, p00, 0);
+    let c10 = textureLoad(smoke_tex, p10, 0);
+    let c01 = textureLoad(smoke_tex, p01, 0);
+    let c11 = textureLoad(smoke_tex, p11, 0);
+
+    let d00 = textureLoad(smoke_occl_tex, p00, 0).a;
+    let d10 = textureLoad(smoke_occl_tex, p10, 0).a;
+    let d01 = textureLoad(smoke_occl_tex, p01, 0).a;
+    let d11 = textureLoad(smoke_occl_tex, p11, 0).a;
+
+    // Depth-aware nearest selection across the 4 half-res neighbors keeps razor-crisp edges
+    // against foreground weapons, soldiers, and walls with zero halo or bleed-through.
+    let d_scale = 1.0 / max(0.15, full_depth_m * 0.02);
+    let f10 = f - vec2<f32>(1.0, 0.0);
+    let f01 = f - vec2<f32>(0.0, 1.0);
+    let f11 = f - vec2<f32>(1.0, 1.0);
+    let k00 = abs(full_depth_m - d00) * d_scale + dot(f, f) * 0.01;
+    let k10 = abs(full_depth_m - d10) * d_scale + dot(f10, f10) * 0.01;
+    let k01 = abs(full_depth_m - d01) * d_scale + dot(f01, f01) * 0.01;
+    let k11 = abs(full_depth_m - d11) * d_scale + dot(f11, f11) * 0.01;
+
+    var best_c = c00;
+    var best_k = k00;
+    if k10 < best_k { best_k = k10; best_c = c10; }
+    if k01 < best_k { best_k = k01; best_c = c01; }
+    if k11 < best_k { best_c = c11; }
+
+    if best_c.a < 0.002 { discard; }
+    return best_c;
 }
 "#;
+
+/// Render-world 3D smoke occlusion MRT output (`Rgba16Float`: `front_t_m`, `transmittance`,
+/// `rear_t_m`, `half_depth_m`) consumed by downstream VFX and ambient particle passes.
+#[derive(Resource)]
+pub struct SmokeOcclusionTarget {
+    pub view: wgpu::TextureView,
+    pub sampler: wgpu::Sampler,
+    pub size: UVec2,
+    pub has_active_smoke: bool,
+}
+
+#[derive(Resource)]
+struct FallbackSmokeOcclusion {
+    _tex: w::Texture,
+    view: w::TextureView,
+    sampler: w::Sampler,
+}
+
+impl FallbackSmokeOcclusion {
+    fn create(device: &w::Device, queue: &w::Queue) -> Self {
+        let tex = device.create_texture(&w::TextureDescriptor {
+            label: Some("smoke occlusion 1x1 fallback"),
+            size: w::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba16Float,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let far = super::vfx_pass::rain::f32_to_f16_bits(10_000.0).to_le_bytes();
+        let one = super::vfx_pass::rain::f32_to_f16_bits(1.0).to_le_bytes();
+        let clear_px = [far[0], far[1], one[0], one[1], far[0], far[1], far[0], far[1]];
+        queue.write_texture(
+            w::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: w::Origin3d::ZERO,
+                aspect: w::TextureAspect::All,
+            },
+            &clear_px,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            w::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&w::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&w::SamplerDescriptor {
+            label: Some("smoke occlusion nearest"),
+            mag_filter: w::FilterMode::Nearest,
+            min_filter: w::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            _tex: tex,
+            view,
+            sampler,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ActiveSmokeCloud {
@@ -116,6 +241,17 @@ impl ActiveSmokeCloud {
         (self.event.cloud_id, self.age, world.to_array())
     }
 
+    /// Returns `(world_center, live_radius_m, fade_weight_01)` matching the volumetric shader's
+    /// growth and fade-in/fade-out curves.
+    #[must_use]
+    pub(crate) fn volume_bounds(&self) -> ([f64; 3], f32, f32) {
+        let (_, _, center) = self.sample();
+        let remaining = (self.event.duration_s - self.age).max(0.0);
+        let weight = (self.age * 3.0).clamp(0.0, 1.0) * (remaining * 1.6).clamp(0.0, 1.0);
+        let radius = self.event.radius_m * (0.35 + 0.65 * (1.0 - (-1.6 * self.age.max(0.0)).exp()));
+        (center, radius, weight)
+    }
+
     pub(super) fn advance(&mut self, dt: f32) -> bool {
         self.age += dt.max(0.);
         self.age < self.event.duration_s
@@ -154,11 +290,67 @@ fn travel(t: f32) -> f32 {
     0.05 * ((1. - speed) / (1. - damping) + ticks.fract() * speed)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveCarveRay {
+    p0: [f32; 3],
+    p1: [f32; 3],
+    radius_m: f32,
+    age_s: f32,
+    max_age_s: f32,
+    flash_strength: f32,
+    seed: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveCarveSphere {
+    center: [f32; 3],
+    radius_m: f32,
+    age_s: f32,
+    max_age_s: f32,
+    flash_glow: f32,
+    seed: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SmokeCarveRayGpu {
+    pub p0_radius: [f32; 4],
+    pub p1_age: [f32; 4],
+    /// `[max_age_s, flash_strength, seed, flags]`
+    pub meta: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct SmokeCarveSphereGpu {
+    pub center_radius: [f32; 4],
+    /// `[age_s, max_age_s, flash_glow, seed]`
+    pub timing: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SmokeCarveUniform {
+    rays: [SmokeCarveRayGpu; MAX_CARVE_RAYS],
+    spheres: [SmokeCarveSphereGpu; MAX_CARVE_SPHERES],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Layer {
     sphere: [f32; 4],
     shape: [f32; 4],
+    ray_mask_lo: u32,
+    ray_mask_hi: u32,
+    sphere_mask: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SmokeLightGpu {
+    pos_radius: [f32; 4],
+    color_intensity: [f32; 4],
 }
 
 #[repr(C)]
@@ -171,17 +363,228 @@ struct Uniform {
     sun_col: [f32; 4],
     fog_col: [f32; 4],
     viewport: [f32; 4],
+    counts: [u32; 4],
     clouds: [Layer; LIMIT],
+    lights: [SmokeLightGpu; MAX_SMOKE_LIGHTS],
 }
 
 #[derive(Resource, Default)]
 struct Frame {
     clouds: Vec<ActiveSmokeCloud>,
     mask: Vec<u8>,
+    carve_rays: Vec<ActiveCarveRay>,
+    carve_spheres: Vec<ActiveCarveSphere>,
+    lights: Vec<DynamicLightInput>,
     wind_time: f64,
     rain_level: f32,
     blizzard_haze: f32,
     cfg: Sector0RenderConfig,
+}
+
+fn step_active_carves(
+    rays: &mut Vec<ActiveCarveRay>,
+    spheres: &mut Vec<ActiveCarveSphere>,
+    dt: f32,
+) {
+    let dt = if dt.is_finite() && dt > 0.0 {
+        dt.min(0.25)
+    } else {
+        0.0
+    };
+    rays.retain_mut(|r| {
+        r.age_s += dt;
+        r.age_s.is_finite() && r.max_age_s.is_finite() && r.age_s < r.max_age_s
+    });
+    spheres.retain_mut(|s| {
+        s.age_s += dt;
+        s.age_s.is_finite() && s.max_age_s.is_finite() && s.age_s < s.max_age_s
+    });
+}
+
+fn push_active_carve_ray(rays: &mut Vec<ActiveCarveRay>, ev: SmokeCarveRayEvent) {
+    if !ev.p0.iter().all(|v| v.is_finite())
+        || !ev.p1.iter().all(|v| v.is_finite())
+        || !ev.radius_m.is_finite()
+        || ev.radius_m <= 0.0
+        || !ev.max_age_s.is_finite()
+        || ev.max_age_s <= 0.0
+        || !ev.flash_strength.is_finite()
+        || !ev.seed.is_finite()
+    {
+        return;
+    }
+    let seg_len_sq = (ev.p1[0] - ev.p0[0]).powi(2)
+        + (ev.p1[1] - ev.p0[1]).powi(2)
+        + (ev.p1[2] - ev.p0[2]).powi(2);
+    if seg_len_sq < 1e-4 {
+        return;
+    }
+    if rays.len() >= MAX_CARVE_RAYS {
+        let evict_idx = rays
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| (a.age_s / a.max_age_s).total_cmp(&(b.age_s / b.max_age_s)))
+            .map_or(0, |(idx, _)| idx);
+        rays.remove(evict_idx);
+    }
+    rays.push(ActiveCarveRay {
+        p0: ev.p0,
+        p1: ev.p1,
+        radius_m: ev.radius_m.min(3.5),
+        age_s: 0.0,
+        max_age_s: ev.max_age_s.min(6.0),
+        flash_strength: ev.flash_strength.clamp(0.0, 2.5),
+        seed: ev.seed,
+    });
+}
+
+fn push_active_carve_sphere(spheres: &mut Vec<ActiveCarveSphere>, ev: SmokeCarveSphereEvent) {
+    if !ev.center.iter().all(|v| v.is_finite())
+        || !ev.radius_m.is_finite()
+        || ev.radius_m <= 0.0
+        || !ev.max_age_s.is_finite()
+        || ev.max_age_s <= 0.0
+        || !ev.flash_glow.is_finite()
+        || !ev.seed.is_finite()
+    {
+        return;
+    }
+    if spheres.len() >= MAX_CARVE_SPHERES {
+        let evict_idx = spheres
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| (a.age_s / a.max_age_s).total_cmp(&(b.age_s / b.max_age_s)))
+            .map_or(0, |(idx, _)| idx);
+        spheres.remove(evict_idx);
+    }
+    spheres.push(ActiveCarveSphere {
+        center: ev.center,
+        radius_m: ev.radius_m.min(12.0),
+        age_s: 0.0,
+        max_age_s: ev.max_age_s.min(8.0),
+        flash_glow: ev.flash_glow.clamp(0.0, 3.0),
+        seed: ev.seed,
+    });
+}
+
+#[inline]
+fn dist_sq_point_segment(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-8 {
+        return (p - a).length_squared();
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length_squared()
+}
+
+/// Computes `(ray_mask_lo, ray_mask_hi, sphere_mask)` for a single cloud bounding sphere against
+/// active relative-space GPU carve rays and spheres (`r + r_cut * 1.8` inclusive margin).
+fn compute_cloud_carve_masks(
+    cloud_center: Vec3,
+    cloud_radius: f32,
+    rays: &[SmokeCarveRayGpu],
+    ray_count: usize,
+    spheres: &[SmokeCarveSphereGpu],
+    sphere_count: usize,
+) -> (u32, u32, u32) {
+    let mut ray_mask_lo = 0u32;
+    let mut ray_mask_hi = 0u32;
+    let mut sphere_mask = 0u32;
+
+    for (ri, r) in rays.iter().take(ray_count.min(MAX_CARVE_RAYS)).enumerate() {
+        let p0 = Vec3::new(r.p0_radius[0], r.p0_radius[1], r.p0_radius[2]);
+        let p1 = Vec3::new(r.p1_age[0], r.p1_age[1], r.p1_age[2]);
+        let r_cut = r.p0_radius[3].max(0.0);
+        let inflate = cloud_radius + r_cut * 1.8;
+        if dist_sq_point_segment(cloud_center, p0, p1) <= inflate * inflate {
+            if ri < 32 {
+                ray_mask_lo |= 1u32 << ri;
+            } else {
+                ray_mask_hi |= 1u32 << (ri - 32);
+            }
+        }
+    }
+
+    for (si, s) in spheres
+        .iter()
+        .take(sphere_count.min(MAX_CARVE_SPHERES))
+        .enumerate()
+    {
+        let center = Vec3::new(s.center_radius[0], s.center_radius[1], s.center_radius[2]);
+        let r_cut = s.center_radius[3].max(0.0);
+        let inflate = cloud_radius + r_cut * 1.8;
+        if (cloud_center - center).length_squared() <= inflate * inflate {
+            sphere_mask |= 1u32 << si;
+        }
+    }
+
+    (ray_mask_lo, ray_mask_hi, sphere_mask)
+}
+
+/// Selects the top-16 nearest bright dynamic lights that intersect at least one active smoke cloud.
+fn select_top_smoke_lights(
+    lights: &[DynamicLightInput],
+    origin: bevy::math::DVec3,
+    clouds: &[Layer],
+    cloud_count: usize,
+) -> ([SmokeLightGpu; MAX_SMOKE_LIGHTS], usize) {
+    let mut out = [SmokeLightGpu::zeroed(); MAX_SMOKE_LIGHTS];
+    if lights.is_empty() || cloud_count == 0 {
+        return (out, 0);
+    }
+    let active_clouds = &clouds[..cloud_count.min(clouds.len())];
+    let mut candidates: Vec<(f32, SmokeLightGpu)> = Vec::new();
+
+    for l in lights {
+        if !l.is_finite() || l.intensity <= 0.01 || l.radius <= 0.2 {
+            continue;
+        }
+        let pos_rel = (bevy::math::DVec3::from_array(l.pos_world) - origin).as_vec3();
+        if !pos_rel.is_finite() {
+            continue;
+        }
+        let mut best_dist_sq = f32::INFINITY;
+        let mut hits_any = false;
+        for c in active_clouds {
+            let cc = Vec3::new(c.sphere[0], c.sphere[1], c.sphere[2]);
+            let cr = c.sphere[3];
+            let d2 = (pos_rel - cc).length_squared();
+            let reach = cr + l.radius;
+            if d2 <= reach * reach {
+                hits_any = true;
+                best_dist_sq = best_dist_sq.min(d2);
+            }
+        }
+        if !hits_any {
+            continue;
+        }
+        let intensity = if l.is_spotlight() {
+            l.intensity * 0.45
+        } else {
+            l.intensity
+        };
+        let score = intensity / (best_dist_sq + 1.0);
+        candidates.push((
+            score,
+            SmokeLightGpu {
+                pos_radius: [pos_rel.x, pos_rel.y, pos_rel.z, l.radius.min(48.0)],
+                color_intensity: [
+                    l.color_hdr[0].clamp(0.0, 8.0),
+                    l.color_hdr[1].clamp(0.0, 8.0),
+                    l.color_hdr[2].clamp(0.0, 8.0),
+                    intensity.min(16.0),
+                ],
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let n = candidates.len().min(MAX_SMOKE_LIGHTS);
+    for (dst, (_, gpu)) in out.iter_mut().zip(candidates.into_iter().take(n)) {
+        *dst = gpu;
+    }
+    (out, n)
 }
 
 // Same +X/+Z travelling gust as the canopy. Reduce coordinates and time
@@ -202,18 +605,60 @@ impl Plugin for SmokePlugin {
             .init_resource::<Frame>()
             .add_systems(ExtractSchedule, extract)
             .add_systems(
+                Render,
+                ensure_smoke_occlusion_target.in_set(RenderSystems::PrepareResources),
+            )
+            .add_systems(
                 Core3d,
                 draw.in_set(Core3dSystems::MainPass)
                     .after(WorldPass::Forward)
                     .after(super::hdr_lighting::run_hdr_lighting)
                     .after(super::water_pass::run_water_pass)
+                    .after(super::glass_pass::run_glass_pass)
                     .after(super::geo_gbuffer::draw_geo_forward_off)
-                    .before(super::vfx_pass::run_vfx_pass),
+                    .before(super::vfx_pass::run_vfx_pass)
+                    .before(super::ambient_particles::run_ambient_particles),
             );
     }
 }
 
-fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
+fn ensure_smoke_occlusion_target(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    fallback: Option<Res<FallbackSmokeOcclusion>>,
+    occl: Option<Res<SmokeOcclusionTarget>>,
+) {
+    if fallback.is_some() && occl.is_some() {
+        return;
+    }
+    let fb = FallbackSmokeOcclusion::create(device.wgpu_device(), &queue);
+    if occl.is_none() {
+        commands.insert_resource(SmokeOcclusionTarget {
+            view: fb.view.clone(),
+            sampler: fb.sampler.clone(),
+            size: UVec2::ONE,
+            has_active_smoke: false,
+        });
+    }
+    if fallback.is_none() {
+        commands.insert_resource(fb);
+    }
+}
+
+fn extract(mut main: ResMut<MainWorld>, mut frame: ResMut<Frame>) {
+    let dt = main.get_resource::<Time>().map_or(0.0, Time::delta_secs);
+    let frame = &mut *frame;
+    step_active_carves(&mut frame.carve_rays, &mut frame.carve_spheres, dt);
+    if let Some(mut queue) = main.get_resource_mut::<SmokeCarveQueue>() {
+        for ev in queue.rays.drain(..) {
+            push_active_carve_ray(&mut frame.carve_rays, ev);
+        }
+        for ev in queue.spheres.drain(..) {
+            push_active_carve_sphere(&mut frame.carve_spheres, ev);
+        }
+    }
+
     frame.wind_time = super::wind::clock(&main);
     frame.mask.clear();
     frame.clouds.clear();
@@ -222,6 +667,33 @@ fn extract(main: Res<MainWorld>, mut frame: ResMut<Frame>) {
         for cloud in pool.smoke_clouds.iter().take(LIMIT) {
             cloud.append_mask(&mut frame.mask);
         }
+    }
+    frame.lights.clear();
+    if let Some(lights) = main.get_resource::<Sector0DynamicLights>() {
+        frame.lights.extend(
+            lights
+                .transient_lights
+                .iter()
+                .filter(|l| l.is_finite())
+                .cloned(),
+        );
+        frame
+            .lights
+            .extend(lights.test_lights.iter().filter(|l| l.is_finite()).cloned());
+        if let Some(fl) = lights
+            .infantry_flashlight
+            .as_ref()
+            .filter(|l| l.is_finite())
+        {
+            frame.lights.push(fl.clone());
+        }
+        frame.lights.extend(
+            lights
+                .remote_flashlights
+                .iter()
+                .filter(|l| l.is_finite())
+                .cloned(),
+        );
     }
     if let Some(cfg) = main.get_resource::<Sector0RenderConfig>() {
         frame.cfg = *cfg;
@@ -240,19 +712,26 @@ struct Pipeline {
     pipeline: w::RenderPipeline,
     composite_pipeline: w::RenderPipeline,
     buffer: w::Buffer,
+    carve_buffer: w::Buffer,
     volume: w::Texture,
     grid: w::TextureView,
     sampler: w::Sampler,
     half_size: UVec2,
     half_tex: w::Texture,
     half_view: w::TextureView,
+    occl_tex: w::Texture,
+    occl_view: w::TextureView,
     uploaded: Vec<u8>,
 }
 
 impl Pipeline {
-    fn create_half_target(device: &w::Device, half_size: UVec2) -> (w::Texture, w::TextureView) {
+    fn create_half_target(
+        device: &w::Device,
+        half_size: UVec2,
+        label: &'static str,
+    ) -> (w::Texture, w::TextureView) {
         let tex = device.create_texture(&w::TextureDescriptor {
-            label: Some("smoke half-res target"),
+            label: Some(label),
             size: w::Extent3d {
                 width: half_size.x.max(1),
                 height: half_size.y.max(1),
@@ -271,10 +750,14 @@ impl Pipeline {
 
     fn ensure_half_target(&mut self, device: &w::Device, half_size: UVec2) {
         if self.half_size != half_size {
-            let (tex, view) = Self::create_half_target(device, half_size);
+            let (tex, view) = Self::create_half_target(device, half_size, "smoke half-res target");
+            let (occl_tex, occl_view) =
+                Self::create_half_target(device, half_size, "smoke half-res occlusion");
             self.half_size = half_size;
             self.half_tex = tex;
             self.half_view = view;
+            self.occl_tex = occl_tex;
+            self.occl_view = occl_view;
         }
     }
 
@@ -290,6 +773,11 @@ impl Pipeline {
         let buffer = device.create_buffer_init(&w::util::BufferInitDescriptor {
             label: Some("clouds"),
             contents: bytemuck::bytes_of(&Uniform::zeroed()),
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        });
+        let carve_buffer = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("smoke carve data"),
+            contents: bytemuck::bytes_of(&SmokeCarveUniform::zeroed()),
             usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         });
         let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -311,11 +799,18 @@ impl Pipeline {
                 module: &shader,
                 entry_point: Some("fs"),
                 compilation_options: default(),
-                targets: &[Some(w::ColorTargetState {
-                    format: w::TextureFormat::Rgba16Float,
-                    blend: None,
-                    write_mask: w::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(w::ColorTargetState {
+                        format: w::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: w::ColorWrites::ALL,
+                    }),
+                    Some(w::ColorTargetState {
+                        format: w::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: w::ColorWrites::ALL,
+                    }),
+                ],
             }),
             multiview_mask: None,
             cache: None,
@@ -380,25 +875,47 @@ impl Pipeline {
             min_filter: w::FilterMode::Linear,
             ..Default::default()
         });
-        let (half_tex, half_view) = Self::create_half_target(device, half_size);
+        let (half_tex, half_view) =
+            Self::create_half_target(device, half_size, "smoke half-res target");
+        let (occl_tex, occl_view) =
+            Self::create_half_target(device, half_size, "smoke half-res occlusion");
         Self {
             format,
             pipeline,
             composite_pipeline,
             buffer,
+            carve_buffer,
             volume,
             grid,
             sampler,
             half_size,
             half_tex,
             half_view,
+            occl_tex,
+            occl_view,
             uploaded: Vec::new(),
         }
     }
 }
 
+fn reset_occlusion_to_fallback(
+    occl_target: &mut Option<ResMut<SmokeOcclusionTarget>>,
+    fallback: Option<&FallbackSmokeOcclusion>,
+) {
+    if let (Some(occl), Some(fb)) = (occl_target.as_deref_mut(), fallback) {
+        if occl.has_active_smoke || occl.size != UVec2::ONE {
+            occl.view = fb.view.clone();
+            occl.size = UVec2::ONE;
+            occl.has_active_smoke = false;
+        }
+    } else if let Some(occl) = occl_target.as_deref_mut() {
+        occl.has_active_smoke = false;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
+    mut commands: Commands,
     view: ViewQuery<&ViewTarget>,
     frame: Res<Frame>,
     camera: Option<Res<FrameView>>,
@@ -408,22 +925,57 @@ fn draw(
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     mut state: Local<Option<Pipeline>>,
+    fallback: Option<Res<FallbackSmokeOcclusion>>,
+    mut occl_target: Option<ResMut<SmokeOcclusionTarget>>,
     times: Option<Res<super::gpu_timers::GpuSamples>>,
     mut clock: Local<super::gpu_timers::PassClock>,
     mut ctx: RenderContext,
 ) {
     if frame.clouds.is_empty() {
+        reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
         return;
     }
     let (Some(camera), Some(depth)) = (camera, depth) else {
+        reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
         return;
     };
     let inverse = camera.clip_from_relative.inverse();
     if !inverse.is_finite() {
+        reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
         return;
     }
     let eye = camera.camera_offset;
     let origin = (camera.camera_section * 16).as_dvec3();
+
+    // Build relative-space CS2 GPU carve buffer (rays + spheres).
+    let mut carve_u = SmokeCarveUniform::zeroed();
+    let mut ray_count = 0usize;
+    for r in frame.carve_rays.iter().take(MAX_CARVE_RAYS) {
+        let p0 = (bevy::math::DVec3::from_array(r.p0.map(f64::from)) - origin).as_vec3();
+        let p1 = (bevy::math::DVec3::from_array(r.p1.map(f64::from)) - origin).as_vec3();
+        if !p0.is_finite() || !p1.is_finite() {
+            continue;
+        }
+        carve_u.rays[ray_count] = SmokeCarveRayGpu {
+            p0_radius: [p0.x, p0.y, p0.z, r.radius_m],
+            p1_age: [p1.x, p1.y, p1.z, r.age_s],
+            meta: [r.max_age_s, r.flash_strength, r.seed, 0.0],
+        };
+        ray_count += 1;
+    }
+    let mut sphere_count = 0usize;
+    for s in frame.carve_spheres.iter().take(MAX_CARVE_SPHERES) {
+        let c = (bevy::math::DVec3::from_array(s.center.map(f64::from)) - origin).as_vec3();
+        if !c.is_finite() {
+            continue;
+        }
+        carve_u.spheres[sphere_count] = SmokeCarveSphereGpu {
+            center_radius: [c.x, c.y, c.z, s.radius_m],
+            timing: [s.age_s, s.max_age_s, s.flash_glow, s.seed],
+        };
+        sphere_count += 1;
+    }
+
     let mut u = Uniform::zeroed();
     u.inverse = inverse.to_cols_array_2d();
     let wind = gust_origin(camera.camera_section * 16, frame.wind_time);
@@ -433,7 +985,11 @@ fn draw(
     });
     let thermal = frame.cfg.optics.is_flir();
     let use_hdr = frame.cfg.resolve().use_hdr_pipeline;
-    let mut count = 0;
+
+    // Sort clouds front-to-back from camera so volumetric transmittance and front_t_m are exact
+    // when multi-cluster plumes overlap, while keeping each cloud's original 3D density slot index.
+    let mut ordered: Vec<(f32, usize, Vec3, f32, &ActiveSmokeCloud)> =
+        Vec::with_capacity(frame.clouds.len().min(LIMIT));
     for (index, c) in frame.clouds.iter().take(LIMIT).enumerate() {
         let m = &c.event;
         let center = (bevy::math::DVec3::from_array(m.center) - origin).as_vec3()
@@ -441,12 +997,28 @@ fn draw(
         if !center.is_finite() {
             continue;
         }
+        let radius = m.radius_m * (0.35 + 0.65 * (1. - (-1.6 * c.age).exp()));
+        let near_dist = (center - eye).length() - radius;
+        ordered.push((near_dist, index, center, radius, c));
+    }
+    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut count = 0;
+    for (_, orig_index, center, radius, c) in ordered {
+        let m = &c.event;
         let remaining = m.duration_s - c.age;
         let weight = (c.age * 3.).min(1.) * (remaining * 1.6).clamp(0., 1.);
-        let radius = m.radius_m * (0.35 + 0.65 * (1. - (-1.6 * c.age).exp()));
         let Some(dst) = u.clouds.get_mut(count) else {
             break;
         };
+        let (ray_mask_lo, ray_mask_hi, sphere_mask) = compute_cloud_carve_masks(
+            center,
+            radius,
+            &carve_u.rays,
+            ray_count,
+            &carve_u.spheres,
+            sphere_count,
+        );
         dst.sphere = center.extend(radius).to_array();
         let phase = (m.cloud_id.wrapping_mul(2654435761) >> 24) as f32;
         dst.shape = [
@@ -459,16 +1031,26 @@ fn draw(
             phase,
             c.age,
             if c.density.is_some() {
-                index as f32 + 1.
+                orig_index as f32 + 1.
             } else {
                 0.
             },
         ];
+        dst.ray_mask_lo = ray_mask_lo;
+        dst.ray_mask_hi = ray_mask_hi;
+        dst.sphere_mask = sphere_mask;
+        dst._pad = 0;
         count += 1;
     }
     if count == 0 {
+        reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
         return;
     }
+
+    let (smoke_lights, light_count) = select_top_smoke_lights(&frame.lights, origin, &u.clouds, count);
+    u.lights = smoke_lights;
+    u.counts = [ray_count as u32, sphere_count as u32, light_count as u32, 0];
+
     let detail = match frame.cfg.preset {
         super::config::Sector0ShaderPreset::High => 1.,
         super::config::Sector0ShaderPreset::Medium => 0.55,
@@ -483,9 +1065,9 @@ fn draw(
         });
     let rain_dim = 1.0 - 0.32 * frame.rain_level.clamp(0.0, 1.0);
     let base_tint = if use_hdr {
-        Vec3::new(0.68, 0.69, 0.70)
+        Vec3::new(0.74, 0.72, 0.68)
     } else {
-        Vec3::new(0.56, 0.57, 0.58)
+        Vec3::new(0.60, 0.59, 0.56)
     };
     let lit_col = base_tint * rain_dim;
     let fog_tint = Vec3::new(0.52, 0.56, 0.62) * (0.18 + 0.82 * day) * rain_dim;
@@ -493,9 +1075,11 @@ fn draw(
     u.sun_dir = [sun_v.x, sun_v.y, sun_v.z, (frame.wind_time % 3600.0) as f32];
     u.sun_col = [lit_col.x, lit_col.y, lit_col.z, (0.75 + 0.25 * day) * rain_dim];
     u.fog_col = [fog_tint.x, fog_tint.y, fog_tint.z, fog_density];
+
     let target = view.into_inner();
     let (attachment, format, full_size) = if use_hdr {
         let Some(hdr) = hdr.as_deref() else {
+            reset_occlusion_to_fallback(&mut occl_target, fallback.as_deref());
             return;
         };
         (
@@ -558,6 +1142,8 @@ fn draw(
         p.uploaded.clone_from(&frame.mask);
     }
     queue.write_buffer(&p.buffer, 0, bytemuck::bytes_of(&u));
+    queue.write_buffer(&p.carve_buffer, 0, bytemuck::bytes_of(&carve_u));
+
     let group = dev.create_bind_group(&w::BindGroupDescriptor {
         label: Some("cloud depth"),
         layout: &p.pipeline.get_bind_group_layout(0),
@@ -578,6 +1164,10 @@ fn draw(
                 binding: 3,
                 resource: w::BindingResource::Sampler(&p.sampler),
             },
+            w::BindGroupEntry {
+                binding: 4,
+                resource: p.carve_buffer.as_entire_binding(),
+            },
         ],
     });
     let sample = clock.start(times.as_deref(), dev, "cloud_volume");
@@ -586,15 +1176,31 @@ fn draw(
             .command_encoder()
             .begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("cloud volume half-res"),
-                color_attachments: &[Some(w::RenderPassColorAttachment {
-                    view: &p.half_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: w::LoadOp::Clear(w::Color::TRANSPARENT),
-                        store: w::StoreOp::Store,
-                    },
-                })],
+                color_attachments: &[
+                    Some(w::RenderPassColorAttachment {
+                        view: &p.half_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations {
+                            load: w::LoadOp::Clear(w::Color::TRANSPARENT),
+                            store: w::StoreOp::Store,
+                        },
+                    }),
+                    Some(w::RenderPassColorAttachment {
+                        view: &p.occl_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: w::Operations {
+                            load: w::LoadOp::Clear(w::Color {
+                                r: 10_000.0,
+                                g: 1.0,
+                                b: 10_000.0,
+                                a: 10_000.0,
+                            }),
+                            store: w::StoreOp::Store,
+                        },
+                    }),
+                ],
                 timestamp_writes: sample.as_ref().map(|s| s.writes()),
                 ..default()
             });
@@ -605,6 +1211,32 @@ fn draw(
     if let Some(s) = sample {
         s.finish(ctx.command_encoder(), queue.get_timestamp_period());
     }
+
+    // Publish live half-res smoke occlusion MRT view for downstream VFX & ambient particle passes.
+    if let Some(occl) = occl_target.as_deref_mut() {
+        occl.view = p.occl_view.clone();
+        occl.size = p.half_size;
+        occl.has_active_smoke = true;
+    } else {
+        let sampler = fallback.as_deref().map_or_else(
+            || {
+                dev.create_sampler(&w::SamplerDescriptor {
+                    label: Some("smoke occlusion nearest"),
+                    mag_filter: w::FilterMode::Nearest,
+                    min_filter: w::FilterMode::Nearest,
+                    ..Default::default()
+                })
+            },
+            |fb| fb.sampler.clone(),
+        );
+        commands.insert_resource(SmokeOcclusionTarget {
+            view: p.occl_view.clone(),
+            sampler,
+            size: p.half_size,
+            has_active_smoke: true,
+        });
+    }
+
     let comp_group = dev.create_bind_group(&w::BindGroupDescriptor {
         label: Some("smoke composite bg"),
         layout: &p.composite_pipeline.get_bind_group_layout(0),
@@ -615,7 +1247,15 @@ fn draw(
             },
             w::BindGroupEntry {
                 binding: 1,
-                resource: w::BindingResource::Sampler(&p.sampler),
+                resource: w::BindingResource::TextureView(&p.occl_view),
+            },
+            w::BindGroupEntry {
+                binding: 2,
+                resource: w::BindingResource::TextureView(&depth.view),
+            },
+            w::BindGroupEntry {
+                binding: 3,
+                resource: p.buffer.as_entire_binding(),
             },
         ],
     });
@@ -724,7 +1364,24 @@ mod tests {
             front::wgsl,
             valid::{Capabilities, ValidationFlags, Validator},
         };
-        assert_eq!(size_of::<Uniform>(), 160 + 32 * LIMIT);
+        assert_eq!(size_of::<Layer>(), 48);
+        assert_eq!(size_of::<Layer>() % 16, 0);
+        assert_eq!(size_of::<SmokeLightGpu>(), 32);
+        assert_eq!(size_of::<SmokeLightGpu>() % 16, 0);
+        assert_eq!(size_of::<SmokeCarveRayGpu>(), 48);
+        assert_eq!(size_of::<SmokeCarveRayGpu>() % 16, 0);
+        assert_eq!(size_of::<SmokeCarveSphereGpu>(), 32);
+        assert_eq!(size_of::<SmokeCarveSphereGpu>() % 16, 0);
+        assert_eq!(
+            size_of::<SmokeCarveUniform>(),
+            48 * MAX_CARVE_RAYS + 32 * MAX_CARVE_SPHERES
+        );
+        assert_eq!(size_of::<SmokeCarveUniform>() % 16, 0);
+        assert_eq!(
+            size_of::<Uniform>(),
+            176 + 48 * LIMIT + 32 * MAX_SMOKE_LIGHTS
+        );
+        assert_eq!(size_of::<Uniform>() % 16, 0);
         for src in [SHADER, COMPOSITE_SHADER] {
             let module =
                 wgsl::parse_str(src).unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
@@ -732,5 +1389,146 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{}", e.emit_to_string(src)));
         }
+    }
+
+    #[test]
+    fn cpu_bitmask_culling_sets_lo_hi_and_sphere_bits_precisely() {
+        let mut rays = [SmokeCarveRayGpu::zeroed(); MAX_CARVE_RAYS];
+        // Ray 0 passes straight through cloud center (10, 2, 0).
+        rays[0] = SmokeCarveRayGpu {
+            p0_radius: [0.0, 2.0, 0.0, 0.68],
+            p1_age: [20.0, 2.0, 0.0, 0.05],
+            meta: [1.6, 0.8, 1.0, 0.0],
+        };
+        // Ray 1 is far away and must NOT set bit 1.
+        rays[1] = SmokeCarveRayGpu {
+            p0_radius: [0.0, 2.0, 30.0, 0.68],
+            p1_age: [20.0, 2.0, 30.0, 0.05],
+            meta: [1.6, 0.8, 2.0, 0.0],
+        };
+        // Ray 35 grazes inside inflated margin r + r_cut * 1.8 = 4.0 + 1.8 = 5.8 m.
+        rays[35] = SmokeCarveRayGpu {
+            p0_radius: [10.0, 2.0, 5.4, 1.0],
+            p1_age: [12.0, 2.0, 5.4, 0.1],
+            meta: [1.8, 0.9, 3.0, 0.0],
+        };
+        let mut spheres = [SmokeCarveSphereGpu::zeroed(); MAX_CARVE_SPHERES];
+        // Sphere 2 overlaps cloud; sphere 3 misses.
+        spheres[2] = SmokeCarveSphereGpu {
+            center_radius: [12.0, 2.0, 1.0, 3.8],
+            timing: [0.1, 3.2, 1.0, 7.0],
+        };
+        spheres[3] = SmokeCarveSphereGpu {
+            center_radius: [40.0, 2.0, 0.0, 3.8],
+            timing: [0.1, 3.2, 1.0, 8.0],
+        };
+
+        let (lo, hi, sm) =
+            compute_cloud_carve_masks(Vec3::new(10.0, 2.0, 0.0), 4.0, &rays, 36, &spheres, 4);
+        assert_eq!(lo, 1u32 << 0);
+        assert_eq!(hi, 1u32 << (35 - 32));
+        assert_eq!(sm, 1u32 << 2);
+    }
+
+    #[test]
+    fn active_carves_step_expire_and_enforce_gpu_caps() {
+        let mut rays = Vec::new();
+        let mut spheres = Vec::new();
+
+        // Degenerate / non-finite events are ignored.
+        push_active_carve_ray(
+            &mut rays,
+            SmokeCarveRayEvent {
+                p0: [f32::NAN, 0.0, 0.0],
+                p1: [1.0, 0.0, 0.0],
+                radius_m: 0.68,
+                max_age_s: 1.5,
+                flash_strength: 0.8,
+                seed: 1.0,
+            },
+        );
+        assert!(rays.is_empty());
+
+        for i in 0..(MAX_CARVE_RAYS + 10) {
+            push_active_carve_ray(
+                &mut rays,
+                SmokeCarveRayEvent {
+                    p0: [i as f32, 1.0, 0.0],
+                    p1: [i as f32, 1.0, 10.0],
+                    radius_m: 0.68,
+                    max_age_s: 1.0,
+                    flash_strength: 0.7,
+                    seed: i as f32,
+                },
+            );
+        }
+        assert_eq!(rays.len(), MAX_CARVE_RAYS);
+
+        for i in 0..(MAX_CARVE_SPHERES + 5) {
+            push_active_carve_sphere(
+                &mut spheres,
+                SmokeCarveSphereEvent {
+                    center: [i as f32 * 4.0, 1.0, 0.0],
+                    radius_m: 4.0,
+                    max_age_s: 0.5,
+                    flash_glow: 1.0,
+                    seed: i as f32,
+                },
+            );
+        }
+        assert_eq!(spheres.len(), MAX_CARVE_SPHERES);
+
+        // Advance 0.6 s (in three 0.2 s frames): spheres (0.5 s) expire, rays (1.0 s) remain.
+        for _ in 0..3 {
+            step_active_carves(&mut rays, &mut spheres, 0.2);
+        }
+        assert!(spheres.is_empty());
+        assert_eq!(rays.len(), MAX_CARVE_RAYS);
+
+        // Advance another 0.5 s: all rays expire.
+        for _ in 0..3 {
+            step_active_carves(&mut rays, &mut spheres, 0.2);
+        }
+        assert!(rays.is_empty());
+    }
+
+    #[test]
+    fn select_top_smoke_lights_prioritizes_bright_nearby_lights_and_caps_at_16() {
+        let cloud = Layer {
+            sphere: [0.0, 2.0, 0.0, 5.0],
+            shape: [1.0, 0.0, 1.0, 0.0],
+            ray_mask_lo: 0,
+            ray_mask_hi: 0,
+            sphere_mask: 0,
+            _pad: 0,
+        };
+        let mut lights = Vec::new();
+        // 20 dim lights near the cloud, 1 bright muzzle flash right inside, and 1 far away.
+        for i in 0..20 {
+            lights.push(DynamicLightInput::point(
+                [1.0 + (i as f64) * 0.2, 2.0, 0.0],
+                12.0,
+                [1.0, 0.6, 0.2],
+                1.5,
+            ));
+        }
+        lights.push(DynamicLightInput::point(
+            [0.0, 2.0, 0.0],
+            14.0,
+            [1.0, 0.55, 0.15],
+            12.0,
+        ));
+        lights.push(DynamicLightInput::point(
+            [500.0, 2.0, 0.0],
+            10.0,
+            [1.0, 0.6, 0.2],
+            10.0,
+        ));
+
+        let (selected, count) =
+            select_top_smoke_lights(&lights, bevy::math::DVec3::ZERO, &[cloud], 1);
+        assert_eq!(count, MAX_SMOKE_LIGHTS);
+        assert!((selected[0].color_intensity[3] - 12.0).abs() < 1e-4);
+        assert!(selected[..count].iter().all(|l| l.pos_radius[0] < 100.0));
     }
 }

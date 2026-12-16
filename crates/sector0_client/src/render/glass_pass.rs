@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::{ExtractSchedule, MainWorld, RenderApp};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client_world::client_terrain_set::ClientTerrainSet;
 use mcrs_minecraft_client_world::column_change::ColumnChange;
@@ -16,16 +16,39 @@ use mcrs_minecraft_render::{CameraOrigin, DEPTH_COMPARE, FrameView, WorldPass};
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::{BlockPos, BlockStateId, ColumnPos};
 
-use crate::audio::PlaySoundRequest;
+use crate::audio::SpatialSound;
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::shadow_pass::compute_sky_light_dir;
-use crate::render::vfx_pass::{Particle, ParticleKind, Sector0VfxPool, run_vfx_pass};
+use crate::render::vfx_pass::{Sector0VfxPool, run_vfx_pass};
 use crate::render::water_pass::run_water_pass;
 
 const MAX_GLASS_VERTS: usize = 131_072;
+const GLASS_IMPULSE_TTL_S: f64 = 0.6;
+const MAX_RECENT_GLASS_IMPULSES: usize = 64;
+const GLASS_IMPACT_CLIP: &str = "weapon/impact_glass.ogg";
+const MAX_PENDING_GLASS_SOUNDS: usize = 64;
+const MAX_MULTI_PANE_STAGGER: u32 = 4;
+const MULTI_PANE_BURST_WINDOW_S: f32 = 0.12;
+
+#[derive(Debug, Clone, Copy)]
+pub struct GlassImpulseEntry {
+    pub block: BlockPos,
+    pub dir: [f32; 3],
+    pub speed_mps: f32,
+    pub caliber_scale: f32,
+    pub time_s: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingGlassSound {
+    pub delay_s: f32,
+    pub pos: DVec3,
+    pub gain: f32,
+    pub rate: f32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GlassStyle {
@@ -47,6 +70,7 @@ struct CachedGlassQuad {
     block_01: f32,
     kind: u8,
     is_pane: bool,
+    crack_code: u32,
 }
 
 #[repr(C)]
@@ -69,13 +93,135 @@ struct GlassUniforms {
 }
 
 #[derive(Resource, Default)]
-struct GlassColumnCache {
+pub struct GlassColumnCache {
     by_column: HashMap<ColumnPos, Vec<CachedGlassQuad>>,
     /// Tracks live glass blocks per column so ANY block break (`Reblocked -> AIR`) spawns shatter shards.
     glass_blocks: HashMap<BlockPos, [f32; 3]>,
     by_col_positions: HashMap<ColumnPos, Vec<BlockPos>>,
     dirty_columns: HashSet<ColumnPos>,
-    sound_cd_s: f32,
+    recent_glass_impulses: Vec<GlassImpulseEntry>,
+    cracked_blocks: HashMap<BlockPos, u32>,
+    pending_glass_sounds: Vec<PendingGlassSound>,
+    burst_window_s: f32,
+    burst_pane_count: u32,
+    shatter_seq: u32,
+}
+
+impl GlassColumnCache {
+    /// Records a directional ballistic impulse on a glass block, pruning entries older than `0.6 s`.
+    pub fn record_glass_impulse(
+        &mut self,
+        block: BlockPos,
+        dir: [f32; 3],
+        speed_mps: f32,
+        caliber_scale: f32,
+        time_s: f64,
+    ) {
+        if !time_s.is_finite() {
+            return;
+        }
+        self.prune_stale_impulses(time_s);
+        let v = Vec3::from_array(dir);
+        let norm_dir = if v.is_finite() && v.length_squared() > 1e-6 {
+            v.normalize().to_array()
+        } else {
+            [0.0, 0.25, 0.0]
+        };
+        let speed = if speed_mps.is_finite() {
+            speed_mps.clamp(0.5, 40.0)
+        } else {
+            7.5
+        };
+        let caliber = if caliber_scale.is_finite() {
+            caliber_scale.clamp(0.4, 3.0)
+        } else {
+            1.0
+        };
+        self.recent_glass_impulses.push(GlassImpulseEntry {
+            block,
+            dir: norm_dir,
+            speed_mps: speed,
+            caliber_scale: caliber,
+            time_s,
+        });
+        if self.recent_glass_impulses.len() > MAX_RECENT_GLASS_IMPULSES {
+            let excess = self.recent_glass_impulses.len() - MAX_RECENT_GLASS_IMPULSES;
+            self.recent_glass_impulses.drain(0..excess);
+        }
+    }
+
+    /// Marks a glass block as cracked (escalating web intensity on repeat hits) and flags its column dirty.
+    pub fn record_glass_crack(&mut self, block: BlockPos, seed: u32) {
+        let entry = self.cracked_blocks.entry(block).or_insert(0);
+        let prev_level = (*entry >> 7).min(3);
+        let next_level = (prev_level + 1).min(3);
+        let seed_7 = if prev_level > 0 {
+            (*entry & 0x7F).max(1)
+        } else {
+            ((seed ^ (seed >> 7) ^ (seed >> 14)) & 0x7F).max(1)
+        };
+        *entry = (next_level << 7) | seed_7;
+        mark_col_and_neighbors(&mut self.dirty_columns, block);
+    }
+
+    fn prune_stale_impulses(&mut self, now_s: f64) {
+        if !now_s.is_finite() {
+            return;
+        }
+        self.recent_glass_impulses
+            .retain(|e| (now_s - e.time_s) <= GLASS_IMPULSE_TTL_S && e.time_s <= now_s + 0.05);
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_glass_impulse(
+        &self,
+        block: BlockPos,
+        now_s: f64,
+    ) -> Option<GlassImpulseEntry> {
+        if !now_s.is_finite() {
+            return None;
+        }
+        let fresh = |e: &&GlassImpulseEntry| {
+            (now_s - e.time_s) <= GLASS_IMPULSE_TTL_S && e.time_s <= now_s + 0.05
+        };
+        if let Some(exact) = self
+            .recent_glass_impulses
+            .iter()
+            .rev()
+            .filter(fresh)
+            .find(|e| e.block == block)
+        {
+            return Some(*exact);
+        }
+        self.recent_glass_impulses
+            .iter()
+            .rev()
+            .filter(fresh)
+            .find(|e| {
+                (e.block.x - block.x).abs() <= 1
+                    && (e.block.y - block.y).abs() <= 1
+                    && (e.block.z - block.z).abs() <= 1
+            })
+            .copied()
+    }
+}
+
+fn mark_col_and_neighbors(dirty: &mut HashSet<ColumnPos>, pos: BlockPos) {
+    let cx = pos.x.div_euclid(16);
+    let cz = pos.z.div_euclid(16);
+    dirty.insert(ColumnPos::new(cx, cz));
+    let lx = pos.x.rem_euclid(16);
+    let lz = pos.z.rem_euclid(16);
+    if lx == 0 {
+        dirty.insert(ColumnPos::new(cx - 1, cz));
+    } else if lx == 15 {
+        dirty.insert(ColumnPos::new(cx + 1, cz));
+    }
+    if lz == 0 {
+        dirty.insert(ColumnPos::new(cx, cz - 1));
+    } else if lz == 15 {
+        dirty.insert(ColumnPos::new(cx, cz + 1));
+    }
 }
 
 #[derive(Resource, Default)]
@@ -197,79 +343,154 @@ fn classify_glass_state(blocks: &Blocks, id: BlockStateId) -> Option<GlassStyle>
     classify_glass_block_name(owner.identifier.path())
 }
 
-/// Spawns a full-block glass shatter shard burst (tinted by the broken glass color) + fine glass dust.
-pub(crate) fn spawn_glass_block_shatter(vfx: &mut Sector0VfxPool, pos: BlockPos, rgb: [f32; 3]) {
-    let cx = f64::from(pos.x) + 0.5;
-    let cy = f64::from(pos.y) + 0.5;
-    let cz = f64::from(pos.z) + 0.5;
-    for _ in 0..22 {
-        let ox = f64::from(vfx.rand_signed() * 0.42);
-        let oy = f64::from(vfx.rand_signed() * 0.42);
-        let oz = f64::from(vfx.rand_signed() * 0.42);
-        let shade = 0.82 + vfx.next_rand() * 0.36;
-        let vel = [
-            vfx.rand_signed() * 2.8,
-            0.8 + vfx.next_rand() * 2.6,
-            vfx.rand_signed() * 2.8,
-        ];
-        let size = 0.026 + vfx.next_rand() * 0.048;
-        let rot_rad = vfx.next_rand() * std::f32::consts::TAU;
-        let lifetime = 0.46 + vfx.next_rand() * 0.38;
-        let part = Particle {
-            pos_world: [cx + ox, cy + oy, cz + oz],
-            vel,
-            size,
-            grow_rate: 0.0,
-            color_hdr: [
-                (rgb[0] * shade).min(1.0),
-                (rgb[1] * shade).min(1.0),
-                (rgb[2] * shade).min(1.0),
-            ],
-            alpha: 0.88,
-            kind: ParticleKind::VoxelClod,
-            rot_rad,
-            gravity: 11.4,
-            drag: 0.45,
-            age: 0.0,
-            lifetime,
-            soft_fade: 0.08,
-        };
-        vfx.push(part);
+fn hash_u32_01(mut x: u32) -> f32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    (x as f32) * (1.0 / 4_294_967_296.0)
+}
+
+fn shatter_seed(pos: BlockPos, seq: u32) -> u32 {
+    let mut h = (pos.x as u32).wrapping_mul(0x9e37_79b1)
+        ^ (pos.y as u32).wrapping_mul(0x85eb_ca77)
+        ^ (pos.z as u32).wrapping_mul(0xc2b2_ae3d)
+        ^ seq.wrapping_mul(0x27d4_eb2f);
+    h ^= h >> 15;
+    h.max(1)
+}
+
+fn resolve_shatter_params(
+    pos: BlockPos,
+    impulse: Option<GlassImpulseEntry>,
+    seed: u32,
+) -> ([f64; 3], [f32; 3], f32, f32, usize) {
+    let origin = [
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    ];
+    let (dir, speed_mps, caliber_scale) = if let Some(imp) = impulse {
+        (imp.dir, imp.speed_mps, imp.caliber_scale)
+    } else {
+        let angle = hash_u32_01(seed) * std::f32::consts::TAU;
+        let d = Vec3::new(angle.cos(), 0.28, angle.sin()).normalize();
+        (d.to_array(), 4.5, 1.0)
+    };
+    let base = (32.0 + (caliber_scale.clamp(0.5, 2.5) - 0.5) * 5.0).round() as usize;
+    let jitter = (seed % 5) as usize;
+    let count = (base + jitter).clamp(30, 44);
+    (origin, dir, speed_mps, caliber_scale, count)
+}
+
+/// Spawns directional ballistic glass shards tinted by the broken glass color.
+pub(crate) fn spawn_glass_block_shatter(
+    vfx: &mut Sector0VfxPool,
+    pos: BlockPos,
+    rgb: [f32; 3],
+    impulse: Option<GlassImpulseEntry>,
+    seed: u32,
+) {
+    let (origin, dir, speed_mps, caliber_scale, count) = resolve_shatter_params(pos, impulse, seed);
+    vfx.spawn_glass_shards(origin, dir, speed_mps, caliber_scale, rgb, count, seed);
+}
+
+pub(crate) fn schedule_glass_shatter_cascade(
+    queue: &mut Vec<PendingGlassSound>,
+    pos: BlockPos,
+    pane_idx: u32,
+    seed: u32,
+) {
+    if pane_idx >= MAX_MULTI_PANE_STAGGER {
+        return;
     }
-    for _ in 0..4 {
-        let pos_world = [
-            cx + f64::from(vfx.rand_signed() * 0.25),
-            cy + f64::from(vfx.rand_signed() * 0.25),
-            cz + f64::from(vfx.rand_signed() * 0.25),
-        ];
-        let vel = [
-            vfx.rand_signed() * 0.9,
-            0.3 + vfx.next_rand() * 0.8,
-            vfx.rand_signed() * 0.9,
-        ];
-        let size = 0.12 + vfx.next_rand() * 0.06;
-        let rot_rad = vfx.next_rand() * std::f32::consts::TAU;
-        let lifetime = 0.44 + vfx.next_rand() * 0.20;
-        let part = Particle {
-            pos_world,
-            vel,
-            size,
-            grow_rate: 0.40,
-            color_hdr: [
-                (rgb[0] * 0.95 + 0.05).min(1.0),
-                (rgb[1] * 0.95 + 0.05).min(1.0),
-                (rgb[2] * 0.95 + 0.05).min(1.0),
-            ],
-            alpha: 0.32,
-            kind: ParticleKind::Smoke,
-            rot_rad,
-            gravity: 0.35,
-            drag: 2.5,
-            age: 0.0,
-            lifetime,
-            soft_fade: 0.55,
-        };
-        vfx.push(part);
+    let center = DVec3::new(
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    );
+    let base_delay = if pane_idx == 0 {
+        0.0
+    } else {
+        let slot = (pane_idx - 1) as f32;
+        0.020 + slot * 0.015 + hash_u32_01(seed.wrapping_add(pane_idx * 17)) * 0.015
+    };
+    let mut push_capped = |sound: PendingGlassSound| {
+        if queue.len() < MAX_PENDING_GLASS_SOUNDS {
+            queue.push(sound);
+        }
+    };
+    // 1) Main crisp shatter at t = 0.00 s (staggered 20-65 ms for multi-pane bursts up to 4 panes).
+    push_capped(PendingGlassSound {
+        delay_s: base_delay,
+        pos: center,
+        gain: 0.95,
+        rate: 0.92 + hash_u32_01(seed.wrapping_add(1)) * 0.14,
+    });
+    // 2) Bright crystalline scatter at t = 0.035..0.075 s.
+    let scat_ox = (hash_u32_01(seed.wrapping_add(2)) - 0.5) * 0.5;
+    let scat_oz = (hash_u32_01(seed.wrapping_add(3)) - 0.5) * 0.5;
+    push_capped(PendingGlassSound {
+        delay_s: base_delay + 0.035 + hash_u32_01(seed.wrapping_add(4)) * 0.040,
+        pos: DVec3::new(
+            center.x + f64::from(scat_ox),
+            center.y - 0.15,
+            center.z + f64::from(scat_oz),
+        ),
+        gain: 0.52,
+        rate: 1.28 + hash_u32_01(seed.wrapping_add(5)) * 0.20,
+    });
+    // 3) 2-4 soft high-pitched floor tinkles at t = 0.24..0.82 s.
+    let tinkle_count = if pane_idx >= 2 { 2 } else { 2 + (seed % 3) };
+    for i in 0..tinkle_count {
+        let salt = seed.wrapping_add(10 + i * 7);
+        let frac = ((i as f32) + hash_u32_01(salt) * 0.75) / (tinkle_count as f32);
+        let delay_s = base_delay + 0.24 + frac.clamp(0.0, 1.0) * (0.82 - 0.24);
+        let rate = 1.60 + hash_u32_01(salt.wrapping_add(1)) * 0.50;
+        let gain = 0.14 + hash_u32_01(salt.wrapping_add(2)) * 0.12;
+        let ox = (hash_u32_01(salt.wrapping_add(3)) - 0.5) * 1.4;
+        let oz = (hash_u32_01(salt.wrapping_add(4)) - 0.5) * 1.4;
+        push_capped(PendingGlassSound {
+            delay_s,
+            pos: DVec3::new(
+                center.x + f64::from(ox),
+                center.y - 0.65,
+                center.z + f64::from(oz),
+            ),
+            gain,
+            rate,
+        });
+    }
+}
+
+pub(crate) fn tick_pending_glass_sounds(queue: &mut [PendingGlassSound], dt: f32) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    for sound in queue {
+        sound.delay_s -= dt;
+    }
+}
+
+pub(crate) fn flush_ready_glass_sounds(
+    queue: &mut Vec<PendingGlassSound>,
+    mut emit: impl FnMut(SpatialSound),
+) {
+    let mut idx = 0;
+    while idx < queue.len() {
+        if queue[idx].delay_s <= 0.0 {
+            let s = queue.swap_remove(idx);
+            emit(SpatialSound {
+                npc_fall: None,
+                clip: GLASS_IMPACT_CLIP,
+                pos: s.pos,
+                gain: s.gain,
+                rate: s.rate,
+            });
+        } else {
+            idx += 1;
+        }
     }
 }
 
@@ -280,32 +501,28 @@ fn track_dirty_glass_and_shatter(
     blocks: Option<Res<Blocks>>,
     mut cache: ResMut<GlassColumnCache>,
     mut vfx: ResMut<Sector0VfxPool>,
-    mut sound_requests: MessageWriter<PlaySoundRequest>,
+    mut spatial_sounds: MessageWriter<SpatialSound>,
 ) {
-    cache.sound_cd_s = (cache.sound_cd_s - time.delta_secs()).max(0.0);
+    let dt = time.delta_secs();
+    let now_s = time.elapsed_secs_f64();
+    cache.burst_window_s = (cache.burst_window_s - dt).max(0.0);
+    if cache.burst_window_s <= 0.0 {
+        cache.burst_pane_count = 0;
+    }
+    tick_pending_glass_sounds(&mut cache.pending_glass_sounds, dt);
+    cache.prune_stale_impulses(now_s);
+
     if ended.read().next().is_some() {
         cache.by_column.clear();
         cache.glass_blocks.clear();
         cache.by_col_positions.clear();
         cache.dirty_columns.clear();
+        cache.recent_glass_impulses.clear();
+        cache.cracked_blocks.clear();
+        cache.pending_glass_sounds.clear();
+        cache.burst_window_s = 0.0;
+        cache.burst_pane_count = 0;
     }
-    let mark_col_and_neighbors = |dirty: &mut HashSet<ColumnPos>, pos: BlockPos| {
-        let cx = pos.x.div_euclid(16);
-        let cz = pos.z.div_euclid(16);
-        dirty.insert(ColumnPos::new(cx, cz));
-        let lx = pos.x.rem_euclid(16);
-        let lz = pos.z.rem_euclid(16);
-        if lx == 0 {
-            dirty.insert(ColumnPos::new(cx - 1, cz));
-        } else if lx == 15 {
-            dirty.insert(ColumnPos::new(cx + 1, cz));
-        }
-        if lz == 0 {
-            dirty.insert(ColumnPos::new(cx, cz - 1));
-        } else if lz == 15 {
-            dirty.insert(ColumnPos::new(cx, cz + 1));
-        }
-    };
     for ev in changes.read() {
         match ev {
             ColumnChange::Arrived(col, _) => {
@@ -324,8 +541,12 @@ fn track_dirty_glass_and_shatter(
                 if let Some(positions) = cache.by_col_positions.remove(col) {
                     for p in positions {
                         cache.glass_blocks.remove(&p);
+                        cache.cracked_blocks.remove(&p);
                     }
                 }
+                cache
+                    .cracked_blocks
+                    .retain(|p, _| p.x.div_euclid(16) != col.x || p.z.div_euclid(16) != col.z);
             }
             ColumnChange::Filled(sec) => {
                 cache.dirty_columns.insert(ColumnPos::new(sec.x, sec.z));
@@ -335,23 +556,42 @@ fn track_dirty_glass_and_shatter(
                 let is_now_air = blocks.as_deref().is_some_and(|b| {
                     b.0.state(*new_state).flags.contains(BlockStateFlags::IS_AIR)
                 });
-                if is_now_air
-                    && let Some(rgb) = cache.glass_blocks.remove(pos)
-                {
-                    spawn_glass_block_shatter(&mut vfx, *pos, rgb);
-                    if cache.sound_cd_s <= 0.0 {
-                        cache.sound_cd_s = 0.07;
-                        sound_requests.write(PlaySoundRequest {
-                            relative_path: "weapon/impact_glass.ogg".to_owned(),
-                        });
+                if is_now_air {
+                    cache.cracked_blocks.remove(pos);
+                    if let Some(rgb) = cache.glass_blocks.remove(pos) {
+                        let impulse = cache.lookup_glass_impulse(*pos, now_s);
+                        let seed = shatter_seed(*pos, cache.shatter_seq);
+                        cache.shatter_seq = cache.shatter_seq.wrapping_add(1);
+                        spawn_glass_block_shatter(&mut vfx, *pos, rgb, impulse, seed);
+                        if cache.burst_pane_count < MAX_MULTI_PANE_STAGGER {
+                            let pane_idx = cache.burst_pane_count;
+                            cache.burst_pane_count += 1;
+                            cache.burst_window_s = MULTI_PANE_BURST_WINDOW_S;
+                            schedule_glass_shatter_cascade(
+                                &mut cache.pending_glass_sounds,
+                                *pos,
+                                pane_idx,
+                                seed,
+                            );
+                        }
                     }
+                } else if blocks
+                    .as_deref()
+                    .is_some_and(|b| classify_glass_state(b, *new_state).is_none())
+                {
+                    cache.cracked_blocks.remove(pos);
                 }
             }
             _ => {}
         }
     }
+
+    flush_ready_glass_sounds(&mut cache.pending_glass_sounds, |s| {
+        spatial_sounds.write(s);
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_box_faces(
     out: &mut Vec<CachedGlassQuad>,
     wx: f32,
@@ -362,6 +602,7 @@ fn emit_box_faces(
     style: GlassStyle,
     sky_01: f32,
     block_01: f32,
+    crack_code: u32,
     cull_face: [bool; 6],
 ) {
     let x0 = wx + min.x;
@@ -422,6 +663,7 @@ fn emit_box_faces(
             block_01,
             kind: style.kind,
             is_pane: style.is_pane,
+            crack_code,
         });
     }
 }
@@ -504,6 +746,7 @@ fn rebuild_dirty_glass_columns(
                         }
                         let sky_01 = f32::from(best_sky) / 15.0;
                         let block_01 = f32::from(best_blk) / 15.0;
+                        let crack_code = cache.cracked_blocks.get(&bp).copied().unwrap_or(0);
 
                         if style.is_pane {
                             let shapes = blocks.0.shape(blocks.0.state(state_id).selection_shape);
@@ -530,6 +773,7 @@ fn rebuild_dirty_glass_columns(
                                     style,
                                     sky_01,
                                     block_01,
+                                    crack_code,
                                     cull,
                                 );
                             }
@@ -557,6 +801,7 @@ fn rebuild_dirty_glass_columns(
                                 style,
                                 sky_01,
                                 block_01,
+                                crack_code,
                                 cull,
                             );
                         }
@@ -691,7 +936,19 @@ fn create_glass_pipeline(device: &wgpu::Device) -> GlassGpuPipeline {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: Sector0HdrTarget::FORMAT,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    // Preserve Sector0HdrTarget.a (smoke transmittance).
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -759,6 +1016,7 @@ pub(crate) fn run_glass_pass(
             q.corners[0][1].to_bits(),
             q.corners[0][2].to_bits(),
             u32::from(q.kind),
+            q.crack_code,
         ] {
             h ^= u64::from(v);
             h = h.wrapping_mul(0x1000_0000_01b3);
@@ -778,11 +1036,12 @@ pub(crate) fn run_glass_pass(
                 break;
             }
             let color_alpha = [q.rgb[0], q.rgb[1], q.rgb[2], q.alpha];
+            let packed_w = ((q.crack_code & 0x1FF) << 1) | u32::from(q.is_pane);
             let light_kind = [
                 q.sky_01,
                 q.block_01,
                 f32::from(q.kind),
-                if q.is_pane { 1.0 } else { 0.0 },
+                packed_w as f32,
             ];
             let mk = |i: usize| GlassVertex {
                 pos_rel: [
@@ -898,6 +1157,7 @@ pub(crate) fn run_glass_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::vfx_pass::ParticleKind;
 
     #[test]
     fn classifies_clear_tinted_stained_glass_panes_and_ice() {
@@ -913,16 +1173,141 @@ mod tests {
     }
 
     #[test]
-    fn glass_block_shatter_spawns_tinted_shards_and_dust() {
+    fn glass_block_shatter_spawns_ballistic_glass_shards_without_voxel_clods() {
         let mut pool = Sector0VfxPool::default();
-        spawn_glass_block_shatter(&mut pool, BlockPos::new(1, 2, 3), [0.76, 0.87, 0.94]);
-        assert_eq!(pool.particles.len(), 26);
-        assert_eq!(
+        let imp = GlassImpulseEntry {
+            block: BlockPos::new(1, 2, 3),
+            dir: [0.0, 0.0, 1.0],
+            speed_mps: 9.5,
+            caliber_scale: 1.25,
+            time_s: 5.0,
+        };
+        let (origin, dir, speed, caliber, count) =
+            resolve_shatter_params(BlockPos::new(1, 2, 3), Some(imp), 19);
+        assert_eq!(origin, [1.5, 2.5, 3.5]);
+        assert_eq!(dir, [0.0, 0.0, 1.0]);
+        assert_eq!(speed, 9.5);
+        assert_eq!(caliber, 1.25);
+        assert!((30..=44).contains(&count));
+
+        spawn_glass_block_shatter(&mut pool, BlockPos::new(1, 2, 3), [0.76, 0.87, 0.94], Some(imp), 19);
+        assert!(pool.particles.len() >= count);
+        assert!(
             pool.particles
                 .iter()
-                .filter(|p| p.kind == ParticleKind::VoxelClod)
-                .count(),
-            22
+                .all(|p| p.kind != ParticleKind::VoxelClod),
+            "shatter must use ballistic GlassShard particles instead of opaque VoxelClod"
         );
+    }
+
+    #[test]
+    fn glass_impulse_records_looks_up_exact_adjacent_and_prunes_stale() {
+        let mut cache = GlassColumnCache::default();
+        let a = BlockPos::new(10, 64, 10);
+        let b = BlockPos::new(20, 64, 20);
+        cache.record_glass_impulse(a, [3.0, 0.0, 4.0], 11.0, 1.2, 1.0);
+        cache.record_glass_impulse(b, [0.0, 0.0, -1.0], 8.0, 0.9, 1.4);
+
+        let exact = cache.lookup_glass_impulse(a, 1.5).unwrap();
+        assert_eq!(exact.block, a);
+        assert!((exact.dir[0] - 0.6).abs() < 1e-4 && (exact.dir[2] - 0.8).abs() < 1e-4);
+
+        // Adjacent pane within 1 block inherits fresh blast/bullet impulse.
+        let adj = cache
+            .lookup_glass_impulse(BlockPos::new(11, 64, 10), 1.5)
+            .unwrap();
+        assert_eq!(adj.block, a);
+
+        // Distant block does not match.
+        assert!(cache.lookup_glass_impulse(BlockPos::new(15, 64, 10), 1.5).is_none());
+
+        // Newer impulse on same block wins; recording at t = 1.7 prunes t = 1.0 (> 0.6 s).
+        cache.record_glass_impulse(a, [0.0, 1.0, 0.0], 6.5, 1.0, 1.55);
+        assert_eq!(cache.lookup_glass_impulse(a, 1.6).unwrap().dir, [0.0, 1.0, 0.0]);
+
+        cache.record_glass_impulse(BlockPos::new(30, 64, 30), [1.0, 0.0, 0.0], 7.0, 1.0, 1.7);
+        assert!(
+            cache.recent_glass_impulses.iter().all(|e| e.time_s >= 1.1),
+            "entries older than 0.6 s must be pruned"
+        );
+        // Past 0.6 s TTL, lookup returns None.
+        assert!(cache.lookup_glass_impulse(a, 2.3).is_none());
+    }
+
+    #[test]
+    fn glass_crack_recording_stores_seed_escalates_and_marks_dirty_columns() {
+        let mut cache = GlassColumnCache::default();
+        // Border block (lx = 0, lz = 0 in column (1, 0)) marks its column and touching neighbors.
+        let bp = BlockPos::new(16, 64, 0);
+        cache.record_glass_crack(bp, 77);
+        let first = *cache.cracked_blocks.get(&bp).unwrap();
+        assert_eq!(first >> 7, 1);
+        assert!((first & 0x7F) > 0);
+        assert!(cache.dirty_columns.contains(&ColumnPos::new(1, 0)));
+        assert!(cache.dirty_columns.contains(&ColumnPos::new(0, 0)));
+        assert!(cache.dirty_columns.contains(&ColumnPos::new(1, -1)));
+
+        // Repeat crack escalates intensity while preserving the original fracture seed.
+        cache.dirty_columns.clear();
+        cache.record_glass_crack(bp, 999);
+        let second = *cache.cracked_blocks.get(&bp).unwrap();
+        assert_eq!(second >> 7, 2);
+        assert_eq!(second & 0x7F, first & 0x7F);
+        assert!(cache.dirty_columns.contains(&ColumnPos::new(1, 0)));
+    }
+
+    #[test]
+    fn glass_shatter_cascade_schedules_expected_delays_rates_gains_and_drains() {
+        let mut queue = Vec::new();
+        schedule_glass_shatter_cascade(&mut queue, BlockPos::new(4, 65, -2), 0, 42);
+        assert!((4..=6).contains(&queue.len()));
+
+        let main = queue[0];
+        assert_eq!(main.delay_s, 0.0);
+        assert!((main.gain - 0.95).abs() < 1e-5);
+        assert!((0.92..=1.06).contains(&main.rate));
+
+        let scatter = queue[1];
+        assert!((0.035..=0.075).contains(&scatter.delay_s));
+        assert!((scatter.gain - 0.52).abs() < 1e-5);
+        assert!((1.28..=1.48).contains(&scatter.rate));
+
+        let tinkles = &queue[2..];
+        assert!((2..=4).contains(&tinkles.len()));
+        for t in tinkles {
+            assert!((0.24..=0.82).contains(&t.delay_s));
+            assert!((0.14..=0.26).contains(&t.gain));
+            assert!((1.60..=2.10).contains(&t.rate));
+        }
+
+        // Multi-pane stagger caps at 4 panes total and staggers panes 1..=3 into 20-65 ms.
+        for pane_idx in 1..=4 {
+            let before = queue.len();
+            schedule_glass_shatter_cascade(
+                &mut queue,
+                BlockPos::new(4 + pane_idx as i32, 65, -2),
+                pane_idx,
+                42 + pane_idx,
+            );
+            if pane_idx < MAX_MULTI_PANE_STAGGER {
+                assert!(queue.len() > before);
+                assert!((0.020..=0.065).contains(&queue[before].delay_s));
+            } else {
+                assert_eq!(queue.len(), before);
+            }
+        }
+
+        // Stepping and flushing drains every scheduled sound cleanly as weapon/impact_glass.ogg.
+        let total = queue.len();
+        let mut emitted = Vec::new();
+        flush_ready_glass_sounds(&mut queue, |s| emitted.push(s));
+        assert_eq!(emitted.len(), 1, "pane 0 main shatter fires immediately");
+        for _ in 0..100 {
+            tick_pending_glass_sounds(&mut queue, 0.01);
+            flush_ready_glass_sounds(&mut queue, |s| emitted.push(s));
+        }
+        assert!(queue.is_empty());
+        assert_eq!(emitted.len(), total);
+        assert!(emitted.iter().all(|s| s.clip == GLASS_IMPACT_CLIP && s.npc_fall.is_none()));
     }
 }

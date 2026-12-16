@@ -3130,6 +3130,7 @@ pub fn handle_infantry_server_events(
                                     alpha: 0.90,
                                     seed,
                                     support_block: None,
+                                    support_state: None,
                                 });
                             }
                         }
@@ -3160,6 +3161,7 @@ pub fn handle_infantry_server_events(
                                         alpha: 0.84,
                                         seed,
                                         support_block: Some([bx, by, bz].into()),
+                                        support_state: None,
                                     });
                                     break;
                                 }
@@ -3351,6 +3353,7 @@ pub fn handle_infantry_server_events(
                             alpha: 0.85,
                             seed,
                             support_block: None,
+                            support_state: None,
                         });
                     }
                     for i in 0..10 {

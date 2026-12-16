@@ -2124,6 +2124,7 @@ fn process_qa_requests(
                                 alpha: 0.88,
                                 seed: 0.5,
                                 support_block: None,
+                                support_state: None,
                             });
                             for i in 0..5 {
                                 let a = (i as f32) * 1.8;

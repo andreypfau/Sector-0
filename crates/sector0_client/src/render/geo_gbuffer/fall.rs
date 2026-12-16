@@ -6,7 +6,7 @@ pub(super) mod npc;
 mod sequence;
 mod solver;
 mod temporary;
-pub(crate) use dropped_weapon::{DroppedWeaponDraw, DroppedWeapons};
+pub(crate) use dropped_weapon::DroppedWeapons;
 pub(super) use temporary::Stumble;
 #[cfg(test)]
 pub(super) fn starting_palette(p: Pose) -> super::avatar::Palette {
@@ -816,6 +816,7 @@ fn ground_mark(at: DVec3, b: IVec3, seed: f32) -> DecalEntry {
         alpha: 0.91,
         seed,
         support_block: Some(bevy::math::IVec3::from_array(b.to_array())),
+        support_state: None,
     }
 }
 

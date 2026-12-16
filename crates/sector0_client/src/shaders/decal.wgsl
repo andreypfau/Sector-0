@@ -9,7 +9,7 @@ struct DecalInstanceGpu {
     inv_model: mat4x4<f32>,
     // xyz = color tint (linear), w = alpha
     color_alpha: vec4<f32>,
-    // x = kind (0=track, 1=scorch, 2=bullet_hole, 3=blood, 4=armor_hit, 5=snow_footprint), y = seed, zw = reserved
+    // x = kind (0=track, 1=scorch, 2=bullet_hole, 3=blood, 4=armor_hit, 5=snow_footprint, 6=bloody_track), y = seed, zw = reserved
     info: vec4<f32>,
 };
 
@@ -141,6 +141,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let depth = mix(0.76, 1.0, sole * tread);
         mask = sole * depth;
         color = color * mix(0.85, 1.08, 1.0 - gy * 0.35);
+    } else if (kind == 6u) {
+        // BloodyTrackMark: 16x16 pixelated tank-track chevron/grouser cleats with jagged
+        // wet-to-dried blood smears concentrated along cleat ribs and outer edges.
+        let chev_y = q.y + abs(c.x) * 0.28;
+        let cleat_rib = step(0.42, fract(chev_y * 4.0));
+        let in_track = step(abs(c.x), 0.44);
+        let center_split = 1.0 - step(abs(c.x), 0.055) * 0.55;
+        let outer_edge = smoothstep(0.24, 0.44, abs(c.x)) * in_track;
+        let n1 = hash2(q * 16.0 + vec2<f32>(d.info.y * 3.7, 7.1));
+        let n2 = hash2(vec2<f32>(floor(duv.x * 16.0), floor(duv.y * 4.0)) + vec2<f32>(d.info.y * 1.9, 11.3));
+        let end_taper = 1.0 - smoothstep(0.38, 0.50, abs(c.y)) * (0.45 + 0.40 * n1);
+        let rib_blood = cleat_rib * in_track * center_split * (0.72 + 0.28 * n1);
+        let valley_smear = (1.0 - cleat_rib) * in_track * step(0.48, n2 * 0.7 + outer_edge * 0.55) * (0.38 + 0.34 * n1);
+        let edge_smear = step(0.32, abs(c.x)) * step(abs(c.x), 0.49) * step(0.42, n1 + cleat_rib * 0.35) * 0.85;
+        mask = clamp(max(max(rib_blood, valley_smear), edge_smear) * end_taper, 0.0, 1.0);
+        let clot_shade = mix(1.12, 0.68, cleat_rib * (0.55 + 0.45 * n1));
+        let smear_lift = mix(1.0, 1.24, outer_edge * (1.0 - cleat_rib * 0.4));
+        color = color * clot_shade * smear_lift;
     } else {
         // BloodDecal: pixelated organic splatter.
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y, 3.0));

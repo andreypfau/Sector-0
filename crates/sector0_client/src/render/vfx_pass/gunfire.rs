@@ -31,19 +31,34 @@ pub(crate) struct MuzzleFxSpec {
 
 #[must_use]
 pub(crate) fn weapon_kind_from_id(weapon_id: &str) -> u8 {
-    if weapon_id.contains("m4") {
+    if weapon_id.contains("m4")
+        || weapon_id.contains("s0_cinder")
+        || weapon_id.contains("s0_dune")
+        || weapon_id.contains("mk18")
+        || weapon_id.contains("xm7")
+    {
         1
     } else if weapon_id.contains("awm") {
         2
-    } else if weapon_id.contains("svds") || weapon_id.contains("svd") {
+    } else if weapon_id.contains("svds")
+        || weapon_id.contains("svd")
+        || weapon_id.contains("s0_ochre")
+        || weapon_id.contains("scar")
+    {
         3
     } else if weapon_id.contains("glock") {
         4
     } else if weapon_id.contains("deagle") {
         5
-    } else if weapon_id.contains("shotgun") {
+    } else if weapon_id.contains("shotgun")
+        || weapon_id.contains("s0_nocturne")
+        || weapon_id.contains("s0_taiga")
+        || weapon_id.contains("s0_rift")
+        || weapon_id.contains("s0_storm")
+    {
         6
     } else {
+        // ak12_2023, s0_slate, s0_ember (5.45x39) and default fallback.
         0
     }
 }
@@ -518,6 +533,39 @@ pub(crate) fn spawn_infantry_muzzle_vfx(
             spec.light_ttl_s,
         );
     }
+}
+
+/// Spawns muzzle VFX for a `WeaponShotBroadcast`, deduplicating against locally triggered
+/// 0 ms 1P muzzle VFX recorded via `Sector0VfxPool::record_local_1p_muzzle_vfx`.
+/// Remote shots are never suppressed. Returns `true` when muzzle VFX was emitted.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_weapon_shot_broadcast_muzzle_vfx(
+    pool: &mut Sector0VfxPool,
+    origin: [f64; 3],
+    dir_raw: [f32; 3],
+    weapon_kind: u8,
+    muzzle_kind: u8,
+    suppressed: bool,
+    is_local_shooter: bool,
+    is_local_first_person: bool,
+    local_shot_seq: u32,
+    now_s: f64,
+    lights: Option<&mut Sector0DynamicLights>,
+) -> bool {
+    if is_local_shooter && pool.consume_local_1p_muzzle_vfx(local_shot_seq, now_s) {
+        return false;
+    }
+    spawn_infantry_muzzle_vfx(
+        pool,
+        origin,
+        dir_raw,
+        weapon_kind,
+        muzzle_kind,
+        suppressed,
+        is_local_first_person,
+        lights,
+    );
+    true
 }
 
 /// Spawns surface-aware cannon ground overpressure dust/snow/water wave below a firing cannon barrel.
@@ -1194,5 +1242,104 @@ mod tests {
             classify_block_name_surface("iron_block", false, false, 0.0, 0.0, 0.0),
             ImpactSurface::Metal
         );
+    }
+
+    #[test]
+    fn weapon_kind_from_id_maps_all_s0_and_legacy_weapons() {
+        assert_eq!(weapon_kind_from_id("ak12_2023"), 0);
+        assert_eq!(weapon_kind_from_id("s0_slate"), 0);
+        assert_eq!(weapon_kind_from_id("s0_ember"), 0);
+
+        assert_eq!(weapon_kind_from_id("m4a1_block2"), 1);
+        assert_eq!(weapon_kind_from_id("s0_cinder"), 1);
+        assert_eq!(weapon_kind_from_id("s0_dune"), 1);
+
+        assert_eq!(weapon_kind_from_id("awm_338"), 2);
+
+        assert_eq!(weapon_kind_from_id("svds"), 3);
+        assert_eq!(weapon_kind_from_id("s0_ochre"), 3);
+
+        assert_eq!(weapon_kind_from_id("glock17"), 4);
+        assert_eq!(weapon_kind_from_id("deagle_50"), 5);
+
+        assert_eq!(weapon_kind_from_id("shotgun"), 6);
+        assert_eq!(weapon_kind_from_id("s0_nocturne"), 6);
+        assert_eq!(weapon_kind_from_id("s0_taiga"), 6);
+        assert_eq!(weapon_kind_from_id("s0_rift"), 6);
+        assert_eq!(weapon_kind_from_id("s0_storm"), 6);
+    }
+
+    #[test]
+    fn record_local_1p_muzzle_vfx_deduplicates_local_echo_without_suppressing_remote() {
+        let mut pool = Sector0VfxPool::default();
+        let mut lights = Sector0DynamicLights::default();
+
+        // Record a local 1P shot at t = 10.0 with shot_seq = 42.
+        pool.record_local_1p_muzzle_vfx(42, 10.0);
+
+        // A remote shooter's broadcast arriving right afterward must NOT be suppressed or consume local entry.
+        let remote_emitted = handle_weapon_shot_broadcast_muzzle_vfx(
+            &mut pool,
+            [5.0, 65.0, 5.0],
+            [0.0, 0.0, -1.0],
+            3,
+            0,
+            false,
+            false,
+            false,
+            42,
+            10.04,
+            Some(&mut lights),
+        );
+        assert!(remote_emitted, "remote shooter muzzle VFX must never be suppressed");
+        assert!(!pool.particles.is_empty());
+
+        // Now the local shooter's echoing broadcast arrives at t = 10.45 (within 0.8s seq window) -> deduplicated!
+        let before = pool.particles.len();
+        let local_emitted = handle_weapon_shot_broadcast_muzzle_vfx(
+            &mut pool,
+            [0.0, 65.0, 0.0],
+            [0.0, 0.0, -1.0],
+            3,
+            0,
+            false,
+            true,
+            true,
+            42,
+            10.45,
+            Some(&mut lights),
+        );
+        assert!(!local_emitted, "matching local 1P shot_seq within 0.8s must be deduplicated");
+        assert_eq!(pool.particles.len(), before);
+
+        // Unsequenced fallback matches within <= 0.12s, and expires after 0.12s.
+        pool.record_local_1p_muzzle_vfx(0, 20.0);
+        assert!(!handle_weapon_shot_broadcast_muzzle_vfx(
+            &mut pool,
+            [0.0, 65.0, 0.0],
+            [0.0, 0.0, -1.0],
+            1,
+            0,
+            false,
+            true,
+            true,
+            0,
+            20.10,
+            None,
+        ));
+        pool.record_local_1p_muzzle_vfx(0, 21.0);
+        assert!(handle_weapon_shot_broadcast_muzzle_vfx(
+            &mut pool,
+            [0.0, 65.0, 0.0],
+            [0.0, 0.0, -1.0],
+            1,
+            0,
+            false,
+            true,
+            true,
+            0,
+            21.20,
+            None,
+        ));
     }
 }

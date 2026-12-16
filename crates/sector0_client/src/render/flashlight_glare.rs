@@ -24,6 +24,8 @@ use crate::render::light_cluster::{
     vehicle_headlights_for_spec,
 };
 use crate::render::shadow_pass::day_clock_angle;
+use crate::render::smoke::ActiveSmokeCloud;
+use crate::render::vfx_pass::Sector0VfxPool;
 use crate::tactical::artillery::ArtilleryMapState;
 use crate::tactical::uav::UavControlState;
 use crate::vehicle::catalog::{VehicleSpecCatalog, find_seat};
@@ -32,6 +34,7 @@ use crate::vehicle::control::VehicleControlState;
 const FLASHLIGHT_MAX_RANGE_M: f32 = 28.0;
 const HEADLIGHT_MAX_RANGE_M: f32 = 42.0;
 const MAX_TOTAL_IRRADIANCE: f32 = 1.25;
+pub const SMOKE_GLARE_BLOCK_TAU: f32 = 0.85;
 
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
 pub struct FlashlightGlareState {
@@ -306,6 +309,69 @@ pub fn has_glare_voxel_los(
     true
 }
 
+/// Integrates volumetric smoke optical depth `tau` along `[eye, light_pos]` through active smoke
+/// clouds, respecting live growth radius, fade-in/fade-out weight, and opaque core profile.
+#[must_use]
+pub fn smoke_optical_depth_along_segment(
+    clouds: &[ActiveSmokeCloud],
+    eye: DVec3,
+    light_pos: DVec3,
+) -> f32 {
+    if clouds.is_empty() || !eye.is_finite() || !light_pos.is_finite() {
+        return 0.0;
+    }
+    let delta = light_pos - eye;
+    let seg_len = delta.length() as f32;
+    if !seg_len.is_finite() || seg_len <= 1e-4 {
+        return 0.0;
+    }
+    let dir = (delta / f64::from(seg_len)).as_vec3();
+    let mut tau = 0.0_f32;
+    for cloud in clouds {
+        let (center_arr, radius, weight) = cloud.volume_bounds();
+        if !radius.is_finite() || radius <= 0.05 || !weight.is_finite() || weight <= 0.005 {
+            continue;
+        }
+        let center = DVec3::from_array(center_arr);
+        if !center.is_finite() {
+            continue;
+        }
+        let to_c = (center - eye).as_vec3();
+        let mid = to_c.dot(dir);
+        let lateral_sq = (to_c - dir * mid).length_squared();
+        let r_sq = radius * radius;
+        if lateral_sq >= r_sq {
+            continue;
+        }
+        let half_chord = (r_sq - lateral_sq).sqrt();
+        let t0 = (mid - half_chord).max(0.0);
+        let t1 = (mid + half_chord).min(seg_len);
+        if t1 <= t0 {
+            continue;
+        }
+        let chord = t1 - t0;
+        let b = (lateral_sq.sqrt() / radius).clamp(0.0, 1.0);
+        let radial_profile = 1.0 - smoothstep(0.55, 1.0, b);
+        tau += weight * radial_profile * chord * 0.68;
+    }
+    tau
+}
+
+/// Converts integrated smoke optical depth `tau` into a glare transmission multiplier in `[0, 1]`,
+/// attenuating smoothly down to exact `0.0` once `tau >= 0.85`.
+#[inline]
+#[must_use]
+pub fn smoke_glare_transmission(tau: f32) -> f32 {
+    if !tau.is_finite() || tau <= 0.0 {
+        return 1.0;
+    }
+    if tau >= SMOKE_GLARE_BLOCK_TAU {
+        return 0.0;
+    }
+    let fade_to_zero = 1.0 - smoothstep(0.0, SMOKE_GLARE_BLOCK_TAU, tau);
+    ((-tau).exp() * fade_to_zero).clamp(0.0, 1.0)
+}
+
 /// Steps the asymmetric Tarkov flashlight blinding & adaptation state machine.
 pub fn step_glare_dynamics(
     state: &mut FlashlightGlareState,
@@ -503,6 +569,7 @@ fn is_inside_enclosed_armored_cab(
 fn step_flashlight_glare(
     time: Res<Time>,
     ctx: GlareWorldParams,
+    vfx_pool: Option<Res<Sector0VfxPool>>,
     mut tracker: Local<GlareRuntimeTracker>,
     mut state: ResMut<FlashlightGlareState>,
 ) {
@@ -577,6 +644,9 @@ fn step_flashlight_glare(
 
     let columns = ctx.columns.as_deref();
     let blocks = ctx.blocks.as_deref();
+    let smoke_clouds = vfx_pool
+        .as_deref()
+        .map_or(&[][..], |p| p.smoke_clouds.as_slice());
     let seated_vehicle_id = ctx.vehicle_ctrl.as_deref().and_then(|c| c.seated_vehicle_id);
 
     let mut total_irr = 0.0_f32;
@@ -594,21 +664,26 @@ fn step_flashlight_glare(
         if irr <= 0.0 {
             return;
         }
+        let light_pos = DVec3::from_array(light.pos_world);
         let clear = match (columns, blocks) {
-            (Some(cols), Some(blks)) => {
-                has_glare_voxel_los(cols, blks, DVec3::from_array(light.pos_world), cam_pos)
-            }
+            (Some(cols), Some(blks)) => has_glare_voxel_los(cols, blks, light_pos, cam_pos),
             _ => true,
         };
         if !clear {
             return;
         }
+        let smoke_tau = smoke_optical_depth_along_segment(smoke_clouds, cam_pos, light_pos);
+        let smoke_trans = smoke_glare_transmission(smoke_tau);
+        if smoke_trans <= 0.0 {
+            return;
+        }
+        let irr = irr * smoke_trans;
         any_los_clear = true;
         total_irr += irr;
         if irr > best_irr {
             best_irr = irr;
             best_pos = Some(light.pos_world);
-            best_dist = cam_pos.distance(DVec3::from_array(light.pos_world)) as f32;
+            best_dist = cam_pos.distance(light_pos) as f32;
             best_is_headlight = is_headlight || (light.color_hdr[0] > light.color_hdr[2] + 0.12);
         }
     };
@@ -947,5 +1022,63 @@ mod tests {
             evaluate_spotlight_irradiance(&hl, DVec3::new(0.0, 1.5, -13.0), cam_fwd, 42.0, true),
             0.0
         );
+    }
+
+    #[test]
+    fn dense_smoke_blocks_flashlight_glare_while_off_axis_and_distant_clouds_do_not() {
+        let make_cloud = |id: u32, center: [f64; 3], radius_m: f32, age_ticks: u16, duration_s: f32| {
+            ActiveSmokeCloud::from_snapshot(&sector0_protocol::EnvironmentCloud {
+                event: sector0_protocol::messages::SmokeCloudMsg {
+                    cloud_id: id,
+                    vehicle_id: 0,
+                    center,
+                    velocity: [0.0, 0.0, 0.0],
+                    radius_m,
+                    duration_s,
+                    blocks_thermal: true,
+                },
+                age_ticks,
+                density: None,
+            })
+        };
+
+        let eye = DVec3::new(0.0, 1.5, 0.0);
+        let light_pos = DVec3::new(0.0, 1.5, 10.0);
+
+        // Mature dense cloud squarely between eye and flashlight: tau >= 0.85 -> glare 0.0.
+        let blocking = [make_cloud(1, [0.0, 1.5, 5.0], 4.0, 40, 15.0)];
+        let tau_block = smoke_optical_depth_along_segment(&blocking, eye, light_pos);
+        assert!(
+            tau_block >= SMOKE_GLARE_BLOCK_TAU,
+            "expected tau >= 0.85 through dense smoke core, got {tau_block}"
+        );
+        assert_eq!(smoke_glare_transmission(tau_block), 0.0);
+
+        // Off-axis cloud outside its radius does not attenuate glare.
+        let off_axis = [make_cloud(2, [8.0, 1.5, 5.0], 4.0, 40, 15.0)];
+        let tau_off = smoke_optical_depth_along_segment(&off_axis, eye, light_pos);
+        assert_eq!(tau_off, 0.0);
+        assert_eq!(smoke_glare_transmission(tau_off), 1.0);
+
+        // Cloud behind the flashlight or behind the eye does not block segment [eye, light_pos].
+        let behind = [
+            make_cloud(3, [0.0, 1.5, 18.0], 4.0, 40, 15.0),
+            make_cloud(4, [0.0, 1.5, -6.0], 4.0, 40, 15.0),
+        ];
+        assert_eq!(smoke_optical_depth_along_segment(&behind, eye, light_pos), 0.0);
+
+        // Nearly dissipated smoke (low fade weight) yields partial smooth attenuation in (0, 1).
+        let fading = [make_cloud(5, [0.0, 1.5, 5.0], 3.0, 298, 15.0)];
+        let tau_fade = smoke_optical_depth_along_segment(&fading, eye, light_pos);
+        assert!(
+            tau_fade > 0.0 && tau_fade < SMOKE_GLARE_BLOCK_TAU,
+            "expected partial fading tau in (0, 0.85), got {tau_fade}"
+        );
+        let trans_fade = smoke_glare_transmission(tau_fade);
+        assert!(trans_fade > 0.0 && trans_fade < 1.0);
+
+        // Threshold boundary check at exactly 0.85.
+        assert_eq!(smoke_glare_transmission(SMOKE_GLARE_BLOCK_TAU), 0.0);
+        assert!(smoke_glare_transmission(SMOKE_GLARE_BLOCK_TAU - 0.05) > 0.0);
     }
 }

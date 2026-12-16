@@ -28,6 +28,8 @@ struct ShadowAtlasUniforms {
 @group(0) @binding(3) var roof_tex: texture_2d<f32>;
 @group(0) @binding(4) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(5) var shadow_cmp: sampler_comparison;
+@group(0) @binding(6) var smoke_occl_tex: texture_2d<f32>;
+@group(0) @binding(7) var smoke_occl_samp: sampler;
 
 const TAU: f32 = 6.28318530718;
 
@@ -465,24 +467,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
+    let vp = max(u.roof_vp.zw, vec2<f32>(1.0));
+    let screen_uv = clamp(in.clip_pos.xy / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+    let part_dist_m = length(in.world_rel - u.cam_pos_time.xyz);
+
     var soft = 1.0;
     if (scene_d > 0.000001) {
-        let vp = max(u.roof_vp.zw, vec2<f32>(1.0));
-        let suv = in.clip_pos.xy / vp;
-        let sndc = vec2<f32>(suv.x * 2.0 - 1.0, (1.0 - suv.y) * 2.0 - 1.0);
+        let sndc = vec2<f32>(screen_uv.x * 2.0 - 1.0, (1.0 - screen_uv.y) * 2.0 - 1.0);
         let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
         let w_sign = select(-1.0, 1.0, sp.w >= 0.0);
         let scene_rel = sp.xyz / (max(abs(sp.w), 1e-5) * w_sign);
         let scene_dist = length(scene_rel - u.cam_pos_time.xyz);
-        let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
-        let sep_m = scene_dist - part_dist;
+        let sep_m = scene_dist - part_dist_m;
         if (sep_m <= 0.0) {
             discard;
         }
         soft = smoothstep(0.0, max(in.misc.y, 0.25), sep_m);
     }
 
-    let alpha = clamp(shape * in.color_alpha.w * soft * (0.94 + 0.06 * in.misc.z), 0.0, 1.0);
+    // 3D occlusion behind volumetric smoke clouds (preserves particles in front or inside CS2 tunnels).
+    let occ = textureSampleLevel(smoke_occl_tex, smoke_occl_samp, screen_uv, 0.0);
+    let smoke_vis = select(
+        1.0,
+        mix(1.0, occ.g, smoothstep(occ.r, max(occ.b, occ.r + 0.35), part_dist_m)),
+        part_dist_m > occ.r,
+    );
+    if (in.layer == 2u && in.misc.x > 0.5) {
+        col = col * smoke_vis;
+    }
+
+    let alpha = clamp(shape * in.color_alpha.w * soft * (0.94 + 0.06 * in.misc.z) * smoke_vis, 0.0, 1.0);
     if (alpha < 0.012) {
         discard;
     }

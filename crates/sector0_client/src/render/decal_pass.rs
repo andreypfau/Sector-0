@@ -39,6 +39,7 @@ pub enum DecalKind {
     BloodDecal = 3,
     ArmorHitDecal = 4,
     SnowFootprint = 5,
+    BloodyTrackMark = 6,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +55,8 @@ pub struct DecalEntry {
     pub seed: f32,
     /// Optional supporting voxel block below a ground decal; pruned automatically if blasted away.
     pub support_block: Option<IVec3>,
+    /// Optional exact block-state id (e.g. doors); pruned immediately if the block toggles or breaks.
+    pub support_state: Option<u16>,
 }
 
 impl DecalEntry {
@@ -123,6 +126,7 @@ impl Sector0DecalStore {
             alpha: Self::opacity(age),
             seed,
             support_block: Some(support_block),
+            support_state: None,
         }
     }
 
@@ -260,15 +264,34 @@ impl Sector0DecalStore {
             alpha: 0.85,
             seed: (self.decals.len() as f32) * 0.37,
             support_block: Some(support),
+            support_state: None,
         });
     }
 
     /// Re-checks live voxel support so ground decals never float over craters or broken snow.
     pub fn prune_unsupported(&mut self, is_solid: impl Fn(IVec3) -> bool) {
+        self.prune_with_support(|b, _expected_state| is_solid(b));
+    }
+
+    /// Re-checks live voxel support and optional exact block-state ids (e.g. doors toggled open/closed).
+    /// `support_state_at(pos)` returns `Some(current_state_number)` while the voxel can support decals,
+    /// or `None` if it became air/unsupported.
+    pub fn prune_unsupported_states(&mut self, support_state_at: impl Fn(IVec3) -> Option<u16>) {
+        self.prune_with_support(|b, expected| {
+            let Some(current) = support_state_at(b) else {
+                return false;
+            };
+            expected.is_none_or(|exp| current == exp)
+        });
+    }
+
+    fn prune_with_support(&mut self, is_supported: impl Fn(IVec3, Option<u16>) -> bool) {
         let ages = &mut self.footprint_ages;
         let before = self.decals.len();
         self.decals.retain(|d| {
-            let keep = d.support_block.is_none_or(&is_solid);
+            let keep = d
+                .support_block
+                .is_none_or(|b| is_supported(b, d.support_state));
             if !keep && d.kind == DecalKind::SnowFootprint {
                 ages.remove(&Self::footprint_key(d));
             }
@@ -483,19 +506,20 @@ fn prune_decals_on_chunk_change(
         store.footprint_ages.clear();
         store.next_slot = 0;
     }
-    if changes.read().next().is_none() || store.decals.is_empty() {
+    if changes.read().count() == 0 || store.decals.is_empty() {
         return;
     }
     let (Some(columns), Some(blocks)) = (columns, blocks) else {
         return;
     };
-    store.prune_unsupported(|b| {
-        columns.block(BlockPos::new(b.x, b.y, b.z)).is_ok_and(|id| {
+    store.prune_unsupported_states(|b| {
+        columns.block(BlockPos::new(b.x, b.y, b.z)).ok().and_then(|id| {
             let flags = blocks.state(id).flags;
-            !flags.contains(BlockStateFlags::IS_AIR)
+            let supported = !flags.contains(BlockStateFlags::IS_AIR)
                 && (flags.contains(BlockStateFlags::IS_SOLID_RENDER)
                     || !blocks.shape(blocks.state(id).collision_shape).is_empty()
-                    || is_snowy_block(&blocks, id).0)
+                    || is_snowy_block(&blocks, id).0);
+            supported.then_some(id.number())
         })
     });
 }
@@ -689,7 +713,19 @@ fn create_decal_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> DecalGpu
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: Sector0HdrTarget::FORMAT,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    // Preserve Sector0HdrTarget.a (smoke transmittance).
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -946,6 +982,7 @@ mod tests {
             alpha: 0.8,
             seed: 0.5,
             support_block: None,
+            support_state: None,
         });
         store.push(DecalEntry {
             pos_world: [0.0, 0.0, 0.0],
@@ -957,7 +994,101 @@ mod tests {
             alpha: 0.8,
             seed: 0.5,
             support_block: None,
+            support_state: None,
         });
+        assert!(store.decals.is_empty());
+    }
+
+    #[test]
+    fn support_state_prunes_toggled_door_decals_and_keeps_unchanged_blocks() {
+        let mut store = Sector0DecalStore::default();
+        let door_block = IVec3::new(4, 64, 2);
+        let wall_block = IVec3::new(5, 64, 2);
+        let ground_block = IVec3::new(6, 63, 2);
+
+        store.push(DecalEntry {
+            pos_world: [4.5, 64.5, 2.05],
+            yaw_rad: 0.0,
+            normal: [0.0, 0.0, 1.0],
+            half_extents: [0.12, 0.08, 0.12],
+            kind: DecalKind::BulletHole,
+            color: [0.12, 0.08, 0.05],
+            alpha: 0.9,
+            seed: 1.0,
+            support_block: Some(door_block),
+            support_state: Some(120),
+        });
+        store.push(DecalEntry {
+            pos_world: [5.5, 64.5, 2.05],
+            yaw_rad: 0.0,
+            normal: [0.0, 0.0, 1.0],
+            half_extents: [0.12, 0.08, 0.12],
+            kind: DecalKind::BulletHole,
+            color: [0.08, 0.08, 0.08],
+            alpha: 0.9,
+            seed: 2.0,
+            support_block: Some(wall_block),
+            support_state: Some(77),
+        });
+        store.push(DecalEntry {
+            pos_world: [6.5, 64.0, 2.5],
+            yaw_rad: 0.0,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.4, 0.15, 0.4],
+            kind: DecalKind::BloodDecal,
+            color: [0.22, 0.01, 0.01],
+            alpha: 0.85,
+            seed: 3.0,
+            support_block: Some(ground_block),
+            support_state: None,
+        });
+
+        // Door state toggles (120 -> 121): door decal is pruned while wall (77) and ground (None) remain.
+        store.prune_unsupported_states(|b| {
+            if b == door_block {
+                Some(121)
+            } else if b == wall_block {
+                Some(77)
+            } else if b == ground_block {
+                Some(999)
+            } else {
+                None
+            }
+        });
+        assert_eq!(store.decals.len(), 2);
+        assert!(store.decals.iter().all(|d| d.support_block != Some(door_block)));
+        assert!(store.decals.iter().any(|d| d.support_block == Some(wall_block)));
+        assert!(store.decals.iter().any(|d| d.support_block == Some(ground_block)));
+
+        // Wall block breaks to air (None): wall decal is pruned while ground decal remains.
+        store.prune_unsupported_states(|b| (b == ground_block).then_some(999));
+        assert_eq!(store.decals.len(), 1);
+        assert_eq!(store.decals[0].support_block, Some(ground_block));
+    }
+
+    #[test]
+    fn bloody_track_mark_kind_encodes_and_pushes_cleanly() {
+        assert_eq!(DecalKind::BloodyTrackMark as u32, 6);
+        let mut store = Sector0DecalStore::default();
+        let ground = IVec3::new(12, 63, -4);
+        store.push(DecalEntry {
+            pos_world: [12.5, 64.02, -3.5],
+            yaw_rad: 0.75,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.34, 0.18, 0.30],
+            kind: DecalKind::BloodyTrackMark,
+            color: [0.24, 0.008, 0.011],
+            alpha: 0.92,
+            seed: 4.25,
+            support_block: Some(ground),
+            support_state: None,
+        });
+        assert_eq!(store.decals.len(), 1);
+        assert_eq!(store.decals[0].kind, DecalKind::BloodyTrackMark);
+        assert_eq!(store.decals[0].support_block, Some(ground));
+        assert_eq!(store.decals[0].support_state, None);
+
+        store.prune_unsupported_states(|b| (b != ground).then_some(1));
         assert!(store.decals.is_empty());
     }
 

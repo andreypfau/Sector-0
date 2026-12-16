@@ -120,10 +120,13 @@ pub(crate) struct AmbientParticlePipeline {
     uniform_buf: wgpu::Buffer,
     roof_tex: wgpu::Texture,
     roof_view: wgpu::TextureView,
+    _fallback_occl_tex: wgpu::Texture,
+    fallback_occl_view: wgpu::TextureView,
+    fallback_occl_samp: wgpu::Sampler,
 }
 
 impl AmbientParticlePipeline {
-    fn new(device: &wgpu::Device) -> Self {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sector0_ambient_particles_wgsl"),
             source: wgpu::ShaderSource::Wgsl(
@@ -190,6 +193,22 @@ impl AmbientParticlePipeline {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -221,7 +240,19 @@ impl AmbientParticlePipeline {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: Sector0HdrTarget::FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    // Preserve Sector0HdrTarget.a (smoke transmittance) so ambient motes/birds never punch holes in smoke.
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::Zero,
+                            dst_factor: wgpu::BlendFactor::One,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -252,12 +283,65 @@ impl AmbientParticlePipeline {
         });
         let roof_view = roof_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let fallback_occl_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sector0_ambient_fallback_smoke_occl"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let clear_occl: [u16; 4] = [
+            f32_to_f16_bits(1.0e4),
+            f32_to_f16_bits(1.0),
+            f32_to_f16_bits(1.0e4),
+            f32_to_f16_bits(1.0e4),
+        ];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &fallback_occl_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&clear_occl),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let fallback_occl_view =
+            fallback_occl_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_occl_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sector0_ambient_fallback_smoke_occl_samp"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
         Self {
             pipeline,
             bgl,
             uniform_buf,
             roof_tex,
             roof_view,
+            _fallback_occl_tex: fallback_occl_tex,
+            fallback_occl_view,
+            fallback_occl_samp,
         }
     }
 }
@@ -278,6 +362,8 @@ impl Plugin for Sector0AmbientParticlesPlugin {
                     .in_set(Core3dSystems::MainPass)
                     .after(WorldPass::Forward)
                     .after(super::hdr_lighting::run_hdr_lighting)
+                    // Ordered after `smoke::draw` via `smoke::SmokePlugin` (`.before(run_ambient_particles)`)
+                    // and transitively via `run_vfx_pass`.
                     .after(super::vfx_pass::run_vfx_pass)
                     .before(super::post_chain::run_post_chain)
                     .before(mcrs_minecraft_gui_render::draw_gui),
@@ -409,6 +495,7 @@ pub(crate) fn run_ambient_particles(
     sky: Option<Res<ExtractedSky>>,
     depth_copy: Option<Res<Sector0DepthCopy>>,
     hdr_target: Option<Res<Sector0HdrTarget>>,
+    smoke_occl: Option<Res<crate::render::smoke::SmokeOcclusionTarget>>,
     shadow_atlas: Option<Res<ShadowAtlasGpu>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -428,8 +515,9 @@ pub(crate) fn run_ambient_particles(
     }
 
     let wgpu_dev = device.wgpu_device();
+    let wgpu_queue: &wgpu::Queue = &queue;
     let Some(pipe) = pipe_opt else {
-        commands.insert_resource(AmbientParticlePipeline::new(wgpu_dev));
+        commands.insert_resource(AmbientParticlePipeline::new(wgpu_dev, wgpu_queue));
         return;
     };
 
@@ -562,6 +650,14 @@ pub(crate) fn run_ambient_particles(
         },
     );
 
+    let (smoke_occl_view, smoke_occl_samp) = smoke_occl
+        .as_deref()
+        .filter(|s| s.has_active_smoke)
+        .map_or(
+            (&pipe.fallback_occl_view, &pipe.fallback_occl_samp),
+            |s| (&s.view, &s.sampler),
+        );
+
     let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sector0_ambient_particles_bg"),
         layout: &pipe.bgl,
@@ -589,6 +685,14 @@ pub(crate) fn run_ambient_particles(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::Sampler(&shadow_atlas.cmp_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(smoke_occl_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(smoke_occl_samp),
             },
         ],
     });

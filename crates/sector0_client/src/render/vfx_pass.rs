@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 use bevy::core_pipeline::schedule::{Core3d, Core3dSystems};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::render::render_resource::PipelineCache;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
@@ -36,7 +37,7 @@ use sector0_weapons::VoxelMaterialClass;
 use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
 use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState};
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
-use crate::render::decal_pass::Sector0DecalStore;
+use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
 use crate::render::depth_copy::Sector0DepthCopy;
 use crate::render::hdr_lighting::{Sector0HdrTarget, run_hdr_lighting};
 use crate::render::light_cluster::{DynamicLightInput, Sector0DynamicLights};
@@ -50,6 +51,20 @@ pub(crate) mod rain;
 
 pub const MAX_PARTICLES: usize = 16_384;
 pub const MAX_BLOCK_CHIPS: usize = 2_048;
+
+const LOCAL_1P_MUZZLE_PRUNE_S: f64 = 1.0;
+const LOCAL_1P_MUZZLE_SEQ_WINDOW_S: f64 = 0.8;
+const LOCAL_1P_MUZZLE_UNSEQ_WINDOW_S: f64 = 0.12;
+const MAX_LOCAL_1P_MUZZLE_ENTRIES: usize = 32;
+const BLOODY_TRACK_STAMP_STEP_M: f32 = 0.42;
+const BLOODY_TRACK_SOAK_RADIUS_M: f64 = 5.5;
+const BLOODY_TRACK_CENTERLINE_HALF_M: f32 = 0.7;
+
+const PRESERVE_DST_ALPHA: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::Zero,
+    dst_factor: wgpu::BlendFactor::One,
+    operation: wgpu::BlendOperation::Add,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParticleKind {
@@ -65,6 +80,7 @@ pub enum ParticleKind {
     Ripple = 9,
     Snow = 10,
     Lightning = 11,
+    GlassShard = 12,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +192,270 @@ pub struct VehicleVfxTrack {
     pub fire_accum_s: f32,
     pub wheel_cursor: usize,
     pub mg_heat_01: f32,
+    pub left_blood_m: f32,
+    pub right_blood_m: f32,
+    pub left_blood_max_m: f32,
+    pub right_blood_max_m: f32,
+    pub last_left_stamp: Option<[f64; 3]>,
+    pub last_right_stamp: Option<[f64; 3]>,
+}
+
+impl VehicleVfxTrack {
+    /// Charges blood soak on the left track (`lat < -0.7`), right track (`lat > +0.7`),
+    /// or both tracks (`|lat| < 0.7`) for `distance_m` (clamped `8..=14 m`, nominal `10..12 m`).
+    pub fn soak_blood(&mut self, lateral_right_m: f32, distance_m: f32) {
+        let dist = if distance_m.is_finite() {
+            distance_m.clamp(8.0, 14.0)
+        } else {
+            11.0
+        };
+        let lat = if lateral_right_m.is_finite() {
+            lateral_right_m
+        } else {
+            0.0
+        };
+        if lat.abs() < BLOODY_TRACK_CENTERLINE_HALF_M {
+            self.left_blood_m = self.left_blood_m.max(dist);
+            self.left_blood_max_m = self.left_blood_max_m.max(self.left_blood_m);
+            self.right_blood_m = self.right_blood_m.max(dist);
+            self.right_blood_max_m = self.right_blood_max_m.max(self.right_blood_m);
+        } else if lat < 0.0 {
+            self.left_blood_m = self.left_blood_m.max(dist);
+            self.left_blood_max_m = self.left_blood_max_m.max(self.left_blood_m);
+        } else {
+            self.right_blood_m = self.right_blood_m.max(dist);
+            self.right_blood_max_m = self.right_blood_max_m.max(self.right_blood_m);
+        }
+    }
+
+    /// Stamps `DecalKind::BloodyTrackMark` decals along soaked left/right tracks every
+    /// `>= 0.42 m` of dry-ground travel, fading from wet crimson to dried dark brown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_bloody_track_marks(
+        &mut self,
+        left_world: [f64; 3],
+        right_world: [f64; 3],
+        yaw_rad: f32,
+        left_ground: (Option<IVec3>, bool),
+        right_ground: (Option<IVec3>, bool),
+        decals: &mut Sector0DecalStore,
+    ) {
+        if !yaw_rad.is_finite() {
+            return;
+        }
+        Self::step_bloody_track_side(
+            &mut self.left_blood_m,
+            &mut self.left_blood_max_m,
+            &mut self.last_left_stamp,
+            left_world,
+            yaw_rad,
+            left_ground.0,
+            left_ground.1,
+            0.17,
+            decals,
+        );
+        Self::step_bloody_track_side(
+            &mut self.right_blood_m,
+            &mut self.right_blood_max_m,
+            &mut self.last_right_stamp,
+            right_world,
+            yaw_rad,
+            right_ground.0,
+            right_ground.1,
+            0.73,
+            decals,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_bloody_track_side(
+        blood_m: &mut f32,
+        blood_max_m: &mut f32,
+        last_stamp: &mut Option<[f64; 3]>,
+        track_pos: [f64; 3],
+        yaw_rad: f32,
+        dry_support: Option<IVec3>,
+        in_water: bool,
+        side_seed_off: f32,
+        decals: &mut Sector0DecalStore,
+    ) {
+        if !blood_m.is_finite() || *blood_m <= 0.0 || !track_pos.iter().all(|v| v.is_finite()) {
+            *blood_m = 0.0;
+            *last_stamp = None;
+            return;
+        }
+        let Some(prev) = *last_stamp else {
+            if dry_support.is_some() {
+                *last_stamp = Some(track_pos);
+            }
+            return;
+        };
+        let dist = (track_pos[0] - prev[0]).hypot(track_pos[2] - prev[2]) as f32;
+        if !dist.is_finite() || dist > 6.0 {
+            *last_stamp = Some(track_pos);
+            return;
+        }
+        if in_water {
+            // Driving through water washes blood off tracks without stamping underwater.
+            *blood_m = (*blood_m - dist * 2.5).max(0.0);
+            *last_stamp = if *blood_m > 0.0 {
+                Some(track_pos)
+            } else {
+                None
+            };
+            return;
+        }
+        let Some(support) = dry_support else {
+            // Airborne: update anchor so airtime does not fake ground travel.
+            *last_stamp = Some(track_pos);
+            return;
+        };
+        if dist < BLOODY_TRACK_STAMP_STEP_M {
+            return;
+        }
+        let max_m = if blood_max_m.is_finite() && *blood_max_m > 0.1 {
+            *blood_max_m
+        } else {
+            *blood_m
+        };
+        let frac = (*blood_m / max_m).clamp(0.0, 1.0);
+        // Smooth fade from wet crimson [0.24, 0.008, 0.011] (alpha 0.92)
+        // to dried dark brown [0.10, 0.018, 0.018] (alpha 0.14).
+        let color = [
+            0.10 + (0.24 - 0.10) * frac,
+            0.018 + (0.008 - 0.018) * frac,
+            0.018 + (0.011 - 0.018) * frac,
+        ];
+        let alpha = 0.14 + (0.92 - 0.14) * frac;
+        let seed = ((support.x.wrapping_mul(37) ^ support.z.wrapping_mul(17)) as f32) * 0.11
+            + side_seed_off
+            + *blood_m * 0.23;
+        decals.push(DecalEntry {
+            pos_world: [track_pos[0], f64::from(support.y + 1) + 0.02, track_pos[2]],
+            yaw_rad,
+            normal: [0.0, 1.0, 0.0],
+            half_extents: [0.34, 0.22, 0.30],
+            kind: DecalKind::BloodyTrackMark,
+            color,
+            alpha,
+            seed,
+            support_block: Some(support),
+            support_state: None,
+        });
+        *blood_m = (*blood_m - dist).max(0.0);
+        *last_stamp = if *blood_m > 0.0 {
+            Some(track_pos)
+        } else {
+            None
+        };
+    }
+}
+
+/// Probes the voxel column beneath `pos` to return `(dry_support_block, is_water)`.
+fn probe_dry_ground_block(
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    pos: [f64; 3],
+) -> (Option<IVec3>, bool) {
+    let Some((columns, blocks)) = columns.zip(blocks) else {
+        return (None, false);
+    };
+    if !pos.iter().all(|v| v.is_finite()) {
+        return (None, false);
+    }
+    let bx = pos[0].floor() as i32;
+    let bz = pos[2].floor() as i32;
+    let start_y = (pos[1] + 0.25).floor() as i32;
+    for dy in 0..=2 {
+        let by = start_y - dy;
+        let Ok(id) = columns.block(BlockPos::new(bx, by, bz)) else {
+            continue;
+        };
+        let state = blocks.state(id);
+        if state.fluid.is_some_and(|f| f.fluid == Fluid::Water.id()) {
+            return (None, true);
+        }
+        if !state.flags.contains(BlockStateFlags::IS_AIR)
+            && state.flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+        {
+            return (Some(IVec3::new(bx, by, bz)), false);
+        }
+    }
+    (None, false)
+}
+
+/// Computes world-space left and right track contact centers for a vehicle hull.
+fn vehicle_track_contact_points(
+    pos: [f64; 3],
+    q: glam::Quat,
+    spec: Option<&sector0_data::vehicle::VehicleSpec>,
+) -> ([f64; 3], [f64; 3]) {
+    let mut left_local = Vec3::new(-1.35, 0.05, 0.35);
+    let mut right_local = Vec3::new(1.35, 0.05, 0.35);
+    if let Some(sp) = spec {
+        let sc = 1.0 / sp.units_per_meter.max(1.0);
+        let side_contact = |side: &sector0_data::vehicle::TrackSideDef| -> Option<Vec3> {
+            if side.roadwheel_centers.is_empty() {
+                return None;
+            }
+            let n = side.roadwheel_centers.len() as f32;
+            let mut sum = Vec3::ZERO;
+            for c in &side.roadwheel_centers {
+                sum += Vec3::new(-c[0] * sc, (c[1] - side.roadwheel_radius) * sc + 0.05, c[2] * sc);
+            }
+            Some(sum / n)
+        };
+        if let Some(l) = sp.tracks_left.as_ref().and_then(side_contact) {
+            left_local = l;
+        }
+        if let Some(r) = sp.tracks_right.as_ref().and_then(side_contact) {
+            right_local = r;
+        }
+        if sp.tracks_left.is_none()
+            && sp.tracks_right.is_none()
+            && let Some(wheeled) = sp.wheeled.as_ref()
+            && !wheeled.wheels.is_empty()
+        {
+            let mut l_sum = Vec3::ZERO;
+            let mut l_n = 0.0_f32;
+            let mut r_sum = Vec3::ZERO;
+            let mut r_n = 0.0_f32;
+            for w in &wheeled.wheels {
+                let p = Vec3::new(
+                    -w.center[0] * sc,
+                    (w.center[1] - w.radius_u) * sc + 0.05,
+                    w.center[2] * sc,
+                );
+                if w.side == sector0_data::vehicle::WheelSide::Left {
+                    l_sum += p;
+                    l_n += 1.0;
+                } else {
+                    r_sum += p;
+                    r_n += 1.0;
+                }
+            }
+            if l_n > 0.0 {
+                left_local = l_sum / l_n;
+            }
+            if r_n > 0.0 {
+                right_local = r_sum / r_n;
+            }
+        }
+    }
+    let lw = q * left_local;
+    let rw = q * right_local;
+    (
+        [
+            pos[0] + f64::from(lw.x),
+            pos[1] + f64::from(lw.y),
+            pos[2] + f64::from(lw.z),
+        ],
+        [
+            pos[0] + f64::from(rw.x),
+            pos[1] + f64::from(rw.y),
+            pos[2] + f64::from(rw.z),
+        ],
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +499,8 @@ pub struct Sector0VfxPool {
     pub(crate) last_wind_xz: [f32; 2],
     pub(crate) last_camera_pos: Option<[f64; 3]>,
     pub(crate) recent_voxel_blasts: Vec<([f64; 3], f32)>,
+    local_1p_muzzle_vfx: VecDeque<(u32, f64)>,
+    local_hot_barrel_accum_s: f32,
     lightning_seq: u32,
     rng_state: u64,
 }
@@ -364,6 +646,261 @@ impl Sector0VfxPool {
             let dz = prev[2] - pos[2];
             dx * dx + dy * dy + dz * dz <= tol2
         })
+    }
+
+    fn prune_local_1p_muzzle_vfx(&mut self, now_s: f64) {
+        while self
+            .local_1p_muzzle_vfx
+            .front()
+            .is_some_and(|&(_, t)| now_s < t || (now_s - t) > LOCAL_1P_MUZZLE_PRUNE_S)
+        {
+            self.local_1p_muzzle_vfx.pop_front();
+        }
+    }
+
+    /// Records a locally triggered 0 ms 1P muzzle VFX shot so the echoing server
+    /// `WeaponShotBroadcast` does not double-spawn muzzle flash/smoke/light.
+    /// Matches `shot_seq` within `0.8 s` or falls back to `<= 0.12 s`.
+    pub fn record_local_1p_muzzle_vfx(&mut self, shot_seq: u32, now_s: f64) {
+        if !now_s.is_finite() {
+            return;
+        }
+        self.prune_local_1p_muzzle_vfx(now_s);
+        if self.local_1p_muzzle_vfx.len() >= MAX_LOCAL_1P_MUZZLE_ENTRIES {
+            self.local_1p_muzzle_vfx.pop_front();
+        }
+        self.local_1p_muzzle_vfx.push_back((shot_seq, now_s));
+    }
+
+    pub(crate) fn consume_local_1p_muzzle_vfx(
+        &mut self,
+        expected_shot_seq: u32,
+        now_s: f64,
+    ) -> bool {
+        if !now_s.is_finite() {
+            return false;
+        }
+        self.prune_local_1p_muzzle_vfx(now_s);
+        if expected_shot_seq != 0
+            && let Some(idx) = self.local_1p_muzzle_vfx.iter().position(|&(seq, t)| {
+                seq == expected_shot_seq && (now_s - t) <= LOCAL_1P_MUZZLE_SEQ_WINDOW_S
+            })
+        {
+            self.local_1p_muzzle_vfx.remove(idx);
+            return true;
+        }
+        if let Some(idx) = self.local_1p_muzzle_vfx.iter().position(|&(seq, t)| {
+            let age = now_s - t;
+            if expected_shot_seq != 0 && seq != 0 {
+                age <= LOCAL_1P_MUZZLE_SEQ_WINDOW_S && expected_shot_seq.wrapping_sub(seq) <= 16
+            } else {
+                age <= LOCAL_1P_MUZZLE_UNSEQ_WINDOW_S
+            }
+        }) {
+            self.local_1p_muzzle_vfx.remove(idx);
+            return true;
+        }
+        false
+    }
+
+    /// Spawns ballistic `ParticleKind::GlassShard` fragments along a shattered glass pane:
+    /// 65% forward cone (`22°-40°` around `impulse_dir`, `5.0..12.0 m/s`),
+    /// 22% larger chunks near the frame (`2.2..4.8 m/s`), and
+    /// 13% back-spall (`1.2..2.6 m/s`), tinted by `tint_rgb`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_glass_shards(
+        &mut self,
+        origin: [f64; 3],
+        impulse_dir: [f32; 3],
+        speed_mps: f32,
+        caliber_scale: f32,
+        tint_rgb: [f32; 3],
+        count: usize,
+        seed: u32,
+    ) {
+        if !origin.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let total = count.clamp(1, 64);
+        let dir = if impulse_dir.iter().all(|v| v.is_finite()) {
+            Vec3::from_array(impulse_dir).normalize_or(Vec3::NEG_Z)
+        } else {
+            Vec3::NEG_Z
+        };
+        let up_ref = if dir.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let t1 = dir.cross(up_ref).normalize_or(Vec3::X);
+        let t2 = dir.cross(t1).normalize_or(Vec3::Y);
+
+        let cal = if caliber_scale.is_finite() {
+            caliber_scale.clamp(0.45, 2.2)
+        } else {
+            1.0
+        };
+        let cal_sz = cal.sqrt().clamp(0.75, 1.45);
+        let speed_boost = if speed_mps.is_finite() && speed_mps > 0.0 {
+            (speed_mps / 600.0).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let base_tint = [
+            if tint_rgb[0].is_finite() {
+                tint_rgb[0].clamp(0.05, 1.5)
+            } else {
+                0.78
+            },
+            if tint_rgb[1].is_finite() {
+                tint_rgb[1].clamp(0.05, 1.5)
+            } else {
+                0.88
+            },
+            if tint_rgb[2].is_finite() {
+                tint_rgb[2].clamp(0.05, 1.5)
+            } else {
+                0.95
+            },
+        ];
+
+        // Deterministic PRNG seeded by caller `seed` (independent of pool RNG state).
+        let mut rng = u64::from(seed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0xBF58_476D_1CE4_E5B9;
+        let mut next_u01 = || -> f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+
+        let forward_count = ((total as f32) * 0.65).round() as usize;
+        let back_count = ((total as f32) * 0.13).round() as usize;
+        let frame_count = total.saturating_sub(forward_count + back_count);
+
+        for i in 0..total {
+            let phi = next_u01() * std::f32::consts::TAU;
+            let (plane_r, vel, size) = if i < forward_count {
+                // 65% forward ballistic cone: 22..40 deg around impulse_dir, 5.0..12.0 m/s.
+                let theta = (22.0 + next_u01() * 18.0).to_radians();
+                let lateral = t1 * phi.cos() + t2 * phi.sin();
+                let vdir = (dir * theta.cos() + lateral * theta.sin()).normalize_or(dir);
+                let spd = (5.0 + (0.20 * speed_boost + 0.80 * next_u01()) * 7.0).clamp(5.0, 12.0);
+                let sz = (0.028 + next_u01() * 0.030) * cal_sz;
+                (0.06 + next_u01() * 0.34, vdir * spd, sz)
+            } else if i < forward_count + frame_count {
+                // 22% larger chunks near the pane perimeter: 2.2..4.8 m/s.
+                let lateral = t1 * phi.cos() + t2 * phi.sin();
+                let vdir = (dir * (0.28 + next_u01() * 0.28)
+                    + lateral * 0.74
+                    + Vec3::Y * (0.08 + next_u01() * 0.24))
+                    .normalize_or(dir);
+                let spd = (2.2 + (0.20 * speed_boost + 0.80 * next_u01()) * 2.6).clamp(2.2, 4.8);
+                let sz = (0.058 + next_u01() * 0.036) * cal_sz;
+                (0.28 + next_u01() * 0.20, vdir * spd, sz)
+            } else {
+                // 13% back-spall opposite impulse_dir: 1.2..2.6 m/s.
+                let theta = (16.0 + next_u01() * 26.0).to_radians();
+                let lateral = t1 * phi.cos() + t2 * phi.sin();
+                let vdir = (-dir * theta.cos() + lateral * theta.sin()).normalize_or(-dir);
+                let spd = (1.2 + (0.20 * speed_boost + 0.80 * next_u01()) * 1.4).clamp(1.2, 2.6);
+                let sz = (0.024 + next_u01() * 0.024) * cal_sz;
+                (0.04 + next_u01() * 0.26, vdir * spd, sz)
+            };
+
+            let plane_off = (t1 * phi.cos() + t2 * phi.sin()) * plane_r;
+            let shade = 0.88 + next_u01() * 0.24;
+            let shard_seed = (i as f32) * 1.6180339 + next_u01() * 64.0;
+            let part = Particle {
+                pos_world: [
+                    origin[0] + f64::from(plane_off.x),
+                    origin[1] + f64::from(plane_off.y),
+                    origin[2] + f64::from(plane_off.z),
+                ],
+                vel: vel.to_array(),
+                size,
+                grow_rate: 0.0,
+                color_hdr: [
+                    base_tint[0] * shade,
+                    base_tint[1] * shade,
+                    base_tint[2] * shade,
+                ],
+                alpha: 0.56 + next_u01() * 0.22,
+                kind: ParticleKind::GlassShard,
+                rot_rad: next_u01() * std::f32::consts::TAU,
+                gravity: 13.5,
+                drag: 0.45,
+                age: 0.0,
+                lifetime: 1.8 + next_u01() * 1.4,
+                // Stable per-shard seed passed to GPU via `axis_len.x` (depth soft-fade disabled for shards).
+                soft_fade: shard_seed,
+            };
+            self.push(part);
+        }
+    }
+
+    /// Emits subtle rising thin wisps from the live 1P barrel muzzle when weapon barrel heat > 0.45.
+    pub(crate) fn step_local_hot_barrel_wisp(
+        &mut self,
+        dt: f32,
+        heat_01: f32,
+        muzzle_pose: Option<(glam::DVec3, Vec3)>,
+        wind_xz_raw: [f32; 2],
+    ) {
+        if !dt.is_finite() || dt <= 0.0 || !heat_01.is_finite() || heat_01 <= 0.45 {
+            self.local_hot_barrel_accum_s = 0.0;
+            return;
+        }
+        let Some((muzzle_pos, muzzle_dir)) = muzzle_pose else {
+            self.local_hot_barrel_accum_s = 0.0;
+            return;
+        };
+        if !muzzle_pos.is_finite() || !muzzle_dir.is_finite() {
+            return;
+        }
+        let heat_frac = ((heat_01 - 0.45) / 0.55).clamp(0.0, 1.0);
+        let interval = 0.24 - 0.13 * heat_frac;
+        self.local_hot_barrel_accum_s += dt.min(0.15);
+        if self.local_hot_barrel_accum_s < interval {
+            return;
+        }
+        self.local_hot_barrel_accum_s = (self.local_hot_barrel_accum_s - interval).min(interval);
+        let dir = muzzle_dir.normalize_or(Vec3::NEG_Z);
+        let wind_x = if wind_xz_raw[0].is_finite() {
+            wind_xz_raw[0].clamp(-6.0, 6.0)
+        } else {
+            0.0
+        };
+        let wind_z = if wind_xz_raw[1].is_finite() {
+            wind_xz_raw[1].clamp(-6.0, 6.0)
+        } else {
+            0.0
+        };
+        let pos = [
+            muzzle_pos.x + f64::from(dir.x * 0.05),
+            muzzle_pos.y + f64::from(dir.y * 0.05) + 0.015,
+            muzzle_pos.z + f64::from(dir.z * 0.05),
+        ];
+        let vel = [
+            wind_x * 0.16 + self.rand_signed() * 0.05,
+            0.28 + self.next_rand() * 0.22 + heat_frac * 0.12,
+            wind_z * 0.16 + self.rand_signed() * 0.05,
+        ];
+        let size = 0.06 + self.next_rand() * 0.05;
+        let alpha = (0.18 + heat_frac * 0.14).clamp(0.18, 0.32);
+        let part = Particle {
+            pos_world: pos,
+            vel,
+            size,
+            grow_rate: 0.08 + heat_frac * 0.06,
+            color_hdr: [0.56, 0.58, 0.62],
+            alpha,
+            kind: ParticleKind::Smoke,
+            rot_rad: self.next_rand() * std::f32::consts::TAU,
+            gravity: -0.18,
+            drag: 1.85,
+            age: 0.0,
+            lifetime: 0.55 + self.next_rand() * 0.35,
+            soft_fade: 0.25,
+        };
+        self.push(part);
     }
 
     fn upsert_small_arms_bore_wisp(&mut self, pos_world: [f64; 3], dir: [f32; 3], duration_s: f32) {
@@ -1828,6 +2365,79 @@ impl Sector0VfxPool {
                 // Lightning ribbons store `dir * half_len` in `vel` and stay anchored in world space.
                 return true;
             }
+            if p.kind == ParticleKind::GlassShard {
+                let below = IVec3::new(
+                    p.pos_world[0].floor() as i32,
+                    (p.pos_world[1] - 0.06).floor() as i32,
+                    p.pos_world[2].floor() as i32,
+                );
+                let resting = p.vel[0].abs() < 1e-3
+                    && p.vel[1].abs() < 1e-3
+                    && p.vel[2].abs() < 1e-3
+                    && is_solid(below);
+                if resting {
+                    return true;
+                }
+                let damp = (1.0 - p.drag * dt).clamp(0.1, 1.0);
+                p.vel[0] *= damp;
+                p.vel[1] = (p.vel[1] - p.gravity * dt) * damp;
+                p.vel[2] *= damp;
+
+                let old_x = p.pos_world[0];
+                let old_y = p.pos_world[1];
+                let old_z = p.pos_world[2];
+                let mut nx = old_x + f64::from(p.vel[0] * dt);
+                let mut ny = old_y + f64::from(p.vel[1] * dt);
+                let mut nz = old_z + f64::from(p.vel[2] * dt);
+
+                // X wall ricochet
+                let cell_x = IVec3::new(nx.floor() as i32, old_y.floor() as i32, old_z.floor() as i32);
+                if p.vel[0].abs() > 1e-4 && is_solid(cell_x) {
+                    p.vel[0] = -p.vel[0] * 0.46;
+                    p.vel[2] *= 0.78;
+                    p.rot_rad = (p.rot_rad + 1.37).rem_euclid(std::f32::consts::TAU);
+                    nx = old_x;
+                }
+                // Z wall ricochet
+                let cell_z = IVec3::new(nx.floor() as i32, old_y.floor() as i32, nz.floor() as i32);
+                if p.vel[2].abs() > 1e-4 && is_solid(cell_z) {
+                    p.vel[2] = -p.vel[2] * 0.46;
+                    p.vel[0] *= 0.78;
+                    p.rot_rad = (p.rot_rad + 1.91).rem_euclid(std::f32::consts::TAU);
+                    nz = old_z;
+                }
+                // Floor / ceiling bounce (2-3 crisp floor bounces with horizontal friction & spin randomization).
+                let cell_y = IVec3::new(nx.floor() as i32, ny.floor() as i32, nz.floor() as i32);
+                if is_solid(cell_y) {
+                    if p.vel[1] < 0.0 {
+                        let hash_01 = (p.rot_rad * 3.17 + p.soft_fade * 0.37).fract().abs();
+                        let restitution = 0.28 + 0.16 * hash_01;
+                        let bounced_vy = -p.vel[1] * restitution;
+                        p.vel[0] *= 0.62;
+                        p.vel[2] *= 0.62;
+                        p.rot_rad = (p.rot_rad + 1.618 + bounced_vy * 0.47)
+                            .rem_euclid(std::f32::consts::TAU);
+                        ny = f64::from(cell_y.y + 1) + 0.025;
+                        if bounced_vy >= 0.45 {
+                            p.vel[1] = bounced_vy;
+                        } else {
+                            p.vel = [0.0, 0.0, 0.0];
+                            // Rest and glimmer on the floor for 1.2-2.2 s before fading out.
+                            let rest_hold = 1.2 + (p.rot_rad / std::f32::consts::TAU) * 1.0;
+                            p.lifetime = p.lifetime.min(p.age + rest_hold).max(p.age + 0.6);
+                        }
+                    } else if p.vel[1] > 0.0 {
+                        p.vel[1] = -p.vel[1] * 0.30;
+                        ny = old_y;
+                    }
+                } else {
+                    let h_spd = p.vel[0].hypot(p.vel[2]);
+                    p.rot_rad = (p.rot_rad + dt * (5.5 + h_spd * 1.15))
+                        .rem_euclid(std::f32::consts::TAU);
+                }
+                p.pos_world = [nx, ny, nz];
+                return true;
+            }
             let damp = (1.0 - p.drag * dt).clamp(0.1, 1.0);
             p.vel[0] *= damp;
             p.vel[1] = (p.vel[1] - p.gravity * dt) * damp;
@@ -1904,6 +2514,7 @@ struct VfxUniforms {
     cam_pos_time: [f32; 4],
     viewport: [f32; 4],
     fog_color_density: [f32; 4],
+    sun_dir: [f32; 4],
 }
 
 #[repr(C)]
@@ -2013,17 +2624,50 @@ pub(crate) struct ExtractedVfx {
 #[derive(Resource)]
 pub(crate) struct BlockChipGpuPipeline {
     pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
     instances_buf: wgpu::Buffer,
 }
 
 #[derive(Resource)]
 pub(crate) struct VfxGpuPipeline {
     opaque_pipeline: wgpu::RenderPipeline,
+    weather_pipeline: wgpu::RenderPipeline,
+    glass_shard_pipeline: wgpu::RenderPipeline,
     smoke_pipeline: wgpu::RenderPipeline,
     additive_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
     instances_buf: wgpu::Buffer,
+    _fallback_occl_tex: wgpu::Texture,
+    fallback_occl_view: wgpu::TextureView,
+    fallback_occl_samp: wgpu::Sampler,
+}
+
+#[derive(SystemParam)]
+struct StepVfxWorld<'w> {
+    columns: Option<Res<'w, ColumnStore>>,
+    blocks: Option<Res<'w, Blocks>>,
+    atm: Option<Res<'w, Sector0AtmosphereState>>,
+    world_state: Option<Res<'w, Sector0ClientWorldState>>,
+    catalog: Option<Res<'w, VehicleSpecCatalog>>,
+    render_cfg: Option<Res<'w, Sector0RenderConfig>>,
+    inf: Option<Res<'w, crate::infantry::state::InfantryControlState>>,
+    live_muzzle: Option<Res<'w, super::viewmodel_pass::LiveMuzzlePoseShare>>,
+}
+
+#[derive(SystemParam)]
+struct StepVfxOutputs<'w> {
+    lights: Option<ResMut<'w, Sector0DynamicLights>>,
+    decals: Option<ResMut<'w, Sector0DecalStore>>,
+    blood_soak: Option<ResMut<'w, super::geo_gbuffer::VehicleBloodSoakQueue>>,
+    pool: ResMut<'w, Sector0VfxPool>,
+}
+
+#[derive(SystemParam)]
+pub(crate) struct VfxPassTargets<'w> {
+    depth_copy: Option<Res<'w, Sector0DepthCopy>>,
+    hdr_target: Option<Res<'w, Sector0HdrTarget>>,
+    smoke_occl: Option<Res<'w, super::smoke::SmokeOcclusionTarget>>,
 }
 
 pub struct Sector0VfxPassPlugin;
@@ -2058,6 +2702,7 @@ impl Plugin for Sector0VfxPassPlugin {
 fn consume_server_vfx_events(
     mut events: MessageReader<Sector0ServerEvent>,
     mut lightning_events: MessageReader<LightningStrikeEvent>,
+    time: Res<Time>,
     state: Option<Res<Sector0ClientWorldState>>,
     sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     columns: Option<Res<ColumnStore>>,
@@ -2066,6 +2711,7 @@ fn consume_server_vfx_events(
     joined: Query<&JoinedGame>,
     camera: Option<Res<CameraMode>>,
     cam_origin: Option<Res<CameraOrigin>>,
+    inf: Option<Res<crate::infantry::state::InfantryControlState>>,
     mut pool: ResMut<Sector0VfxPool>,
     mut lights: ResMut<Sector0DynamicLights>,
     mut decals: ResMut<Sector0DecalStore>,
@@ -2142,15 +2788,20 @@ fn consume_server_vfx_events(
                 if !origin.iter().all(|x| x.is_finite()) {
                     continue;
                 }
-                let is_local_fp = first_person && local_id == Some(shot.shooter_entity_id);
-                gunfire::spawn_infantry_muzzle_vfx(
+                let is_local_shooter = local_id == Some(shot.shooter_entity_id);
+                let is_local_fp = first_person && is_local_shooter;
+                let local_shot_seq = inf.as_deref().map_or(0, |i| i.shot_seq);
+                gunfire::handle_weapon_shot_broadcast_muzzle_vfx(
                     &mut pool,
                     origin,
                     dir,
                     shot.weapon_kind,
                     shot.muzzle_kind,
                     shot.suppressed,
+                    is_local_shooter,
                     is_local_fp,
+                    local_shot_seq,
+                    time.elapsed_secs_f64(),
                     Some(&mut lights),
                 );
                 pool.record_small_arms_shot_heat(
@@ -2393,7 +3044,7 @@ fn consume_server_vfx_events(
                     } else {
                         u2 * std::f32::consts::TAU
                     };
-                    decals.push(crate::render::decal_pass::DecalEntry {
+                    decals.push(DecalEntry {
                         pos_world: pos,
                         yaw_rad,
                         normal,
@@ -2403,6 +3054,7 @@ fn consume_server_vfx_events(
                         alpha,
                         seed: (d.pos[0].wrapping_mul(31) ^ d.pos[2]) as f32 * 0.13,
                         support_block: support,
+                        support_state: None,
                     });
                 }
             }
@@ -2418,15 +3070,25 @@ fn step_vfx_pool(
     fixed_time: Option<Res<Time<Fixed>>>,
     game_time: Option<Res<ClientGameTime>>,
     cam_origin: Option<Res<CameraOrigin>>,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
-    atm: Option<Res<Sector0AtmosphereState>>,
-    world_state: Option<Res<Sector0ClientWorldState>>,
-    catalog: Option<Res<VehicleSpecCatalog>>,
-    render_cfg: Option<Res<Sector0RenderConfig>>,
-    mut lights: Option<ResMut<Sector0DynamicLights>>,
-    mut pool: ResMut<Sector0VfxPool>,
+    world: StepVfxWorld,
+    out: StepVfxOutputs,
 ) {
+    let StepVfxWorld {
+        columns,
+        blocks,
+        atm,
+        world_state,
+        catalog,
+        render_cfg,
+        inf,
+        live_muzzle,
+    } = world;
+    let StepVfxOutputs {
+        mut lights,
+        mut decals,
+        mut blood_soak,
+        mut pool,
+    } = out;
     if ended.read().next().is_some() {
         pool.particles.clear();
         pool.block_chips.clear();
@@ -2436,6 +3098,8 @@ fn step_vfx_pool(
         pool.debris_rains.clear();
         pool.crater_embers.clear();
         pool.recent_voxel_blasts.clear();
+        pool.local_1p_muzzle_vfx.clear();
+        pool.local_hot_barrel_accum_s = 0.0;
         pool.vehicle_tracks.clear();
         pool.shooter_heat.clear();
     }
@@ -2486,6 +3150,67 @@ fn step_vfx_pool(
     // Step post-shot bore-evacuator and heated small-arms wisps with shared wind drift.
     pool.step_bore_wisps(dt, wind_xz);
 
+    // Hot-barrel smoke wisp (§8.9): emit subtle rising thin wisps from live 1P barrel when heat_01 > 0.45.
+    let local_heat_01 = inf.as_deref().map_or(0.0, |i| {
+        let recoil_heat = if i.recoil.heat_01.is_finite() {
+            i.recoil.heat_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let synced_heat = i
+            .qa
+            .weapon_override
+            .as_ref()
+            .or_else(|| world_state.as_deref().and_then(|ws| ws.local_weapon.as_ref()))
+            .map_or(0.0, |w| f32::from(w.heat_q) / 255.0);
+        recoil_heat.max(synced_heat).clamp(0.0, 1.0)
+    });
+    let live_muzzle_pose = live_muzzle
+        .as_deref()
+        .and_then(|share| share.0.try_read().ok().and_then(|g| *g));
+    pool.step_local_hot_barrel_wisp(dt, local_heat_01, live_muzzle_pose, wind_xz);
+
+    // Drain Tank Crush 2.0 blood-soak events and charge nearest vehicle track(s) within <= 5.5 m.
+    if let Some(soak_queue) = blood_soak.as_deref_mut()
+        && !soak_queue.0.is_empty()
+    {
+        for ev in soak_queue.0.drain(..) {
+            if !ev.crush_pos.is_finite() {
+                continue;
+            }
+            let Some(ws) = world_state.as_deref() else {
+                continue;
+            };
+            let max_d2 = BLOODY_TRACK_SOAK_RADIUS_M * BLOODY_TRACK_SOAK_RADIUS_M;
+            let nearest = ws
+                .vehicles
+                .iter()
+                .filter_map(|(&vid, v)| {
+                    let vp = v.smooth_pos();
+                    let dx = ev.crush_pos.x - vp[0];
+                    let dy = ev.crush_pos.y - vp[1];
+                    let dz = ev.crush_pos.z - vp[2];
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    (d2.is_finite() && d2 <= max_d2).then_some((d2, vid, vp, v.smooth_hull_quat()))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, vid, vp, q)) = nearest {
+                let right_world = q * Vec3::X;
+                let right_xz = Vec3::new(right_world.x, 0.0, right_world.z).normalize_or(Vec3::X);
+                let delta = Vec3::new(
+                    (ev.crush_pos.x - vp[0]) as f32,
+                    0.0,
+                    (ev.crush_pos.z - vp[2]) as f32,
+                );
+                let lat = delta.dot(right_xz);
+                pool.vehicle_tracks
+                    .entry(vid)
+                    .or_default()
+                    .soak_blood(lat, ev.distance_m);
+            }
+        }
+    }
+
     // Permanent & conditional vehicle particles: rear exhaust (RPM/turbine/diesel/damaged/ESS),
     // roadwheel track dust + clods + landing bursts, hull-anchored fire & knocked-out smoke.
     if let Some(ws) = world_state.as_deref() {
@@ -2534,6 +3259,25 @@ fn step_vfx_pool(
             }
             tr.prev_rpm = v.engine_rpm;
             tr.prev_vy = v.vel[1];
+
+            // Stamp double bloody track trail (8-12 m) after crushing an infantry body.
+            if (tr.left_blood_m > 0.0 || tr.right_blood_m > 0.0)
+                && let Some(decals_store) = decals.as_deref_mut()
+            {
+                let (left_pos, right_pos) = vehicle_track_contact_points(pos, q, spec);
+                let left_ground =
+                    probe_dry_ground_block(columns.as_deref(), blocks.as_deref(), left_pos);
+                let right_ground =
+                    probe_dry_ground_block(columns.as_deref(), blocks.as_deref(), right_pos);
+                tr.step_bloody_track_marks(
+                    left_pos,
+                    right_pos,
+                    v.smooth_yaw_rad(),
+                    left_ground,
+                    right_ground,
+                    decals_store,
+                );
+            }
 
             // A. Rear exhaust anchored to `spec.exhausts` (or rear-hull fallback).
             if !knocked_out {
@@ -3244,6 +3988,7 @@ fn extract_vfx(
         let light = match p.kind {
             ParticleKind::Smoke
             | ParticleKind::VoxelClod
+            | ParticleKind::GlassShard
             | ParticleKind::Rain
             | ParticleKind::Splash
             | ParticleKind::Ripple
@@ -3280,7 +4025,7 @@ fn extract_vfx(
     }
 }
 
-fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
+fn create_vfx_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> VfxGpuPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sector0_vfx_particle_wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/vfx_particle.wgsl").into()),
@@ -3316,6 +4061,22 @@ fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
                     view_dimension: wgpu::TextureViewDimension::D2,
                     multisampled: false,
                 },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
         ],
@@ -3363,9 +4124,20 @@ fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
         })
     };
 
-    let opaque_pipeline = make_pipe("sector0_vfx_opaque_pipeline", None);
-    // Smoke updates destination alpha as transmittance: dst_a' = dst_a * (1 - src_a) so post_final
-    // attenuates sky godrays and FLIR thermal heat cleanly through smoke plumes!
+    // Preserve Sector0HdrTarget.a (smoke transmittance) on every non-smoke VFX pipeline.
+    let alpha_preserve_blend = Some(wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: PRESERVE_DST_ALPHA,
+    });
+    let opaque_pipeline = make_pipe("sector0_vfx_opaque_pipeline", alpha_preserve_blend);
+    let weather_pipeline = make_pipe("sector0_vfx_weather_pipeline", alpha_preserve_blend);
+    let glass_shard_pipeline = make_pipe("sector0_vfx_glass_shard_pipeline", alpha_preserve_blend);
+    // ONLY ParticleKind::Smoke updates destination alpha as transmittance: dst_a' = dst_a * (1 - src_a)
+    // so post_final attenuates sky godrays, bloom, and FLIR thermal heat cleanly through smoke plumes.
     let smoke_pipeline = make_pipe(
         "sector0_vfx_smoke_pipeline",
         Some(wgpu::BlendState {
@@ -3389,11 +4161,7 @@ fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
                 dst_factor: wgpu::BlendFactor::One,
                 operation: wgpu::BlendOperation::Add,
             },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
+            alpha: PRESERVE_DST_ALPHA,
         }),
     );
     let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3408,30 +4176,121 @@ fn create_vfx_pipeline(device: &wgpu::Device) -> VfxGpuPipeline {
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+
+    // 1x1 Rgba16Float fallback occlusion texture ([1e4, 1.0, 1e4, 1e4] = clear/no active smoke).
+    let fallback_occl_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sector0_vfx_fallback_smoke_occl"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let clear_occl: [u16; 4] = [
+        rain::f32_to_f16_bits(1.0e4),
+        rain::f32_to_f16_bits(1.0),
+        rain::f32_to_f16_bits(1.0e4),
+        rain::f32_to_f16_bits(1.0e4),
+    ];
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &fallback_occl_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(&clear_occl),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(8),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let fallback_occl_view =
+        fallback_occl_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let fallback_occl_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("sector0_vfx_fallback_smoke_occl_samp"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        ..Default::default()
+    });
+
     VfxGpuPipeline {
         opaque_pipeline,
+        weather_pipeline,
+        glass_shard_pipeline,
         smoke_pipeline,
         additive_pipeline,
         bgl,
         uniform_buf,
         instances_buf,
+        _fallback_occl_tex: fallback_occl_tex,
+        fallback_occl_view,
+        fallback_occl_samp,
     }
 }
 
 fn create_block_chip_pipeline(
     device: &wgpu::Device,
     cache: &PipelineCache,
-    vfx_bgl: &wgpu::BindGroupLayout,
     terrain: &Terrain,
 ) -> BlockChipGpuPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("sector0_vfx_block_chip_wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/vfx_block_chip.wgsl").into()),
     });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("sector0_vfx_block_chip_bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
     let tiles_bgl = cache.get_bind_group_layout(terrain.draw_layout());
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("sector0_vfx_block_chip_layout"),
-        bind_group_layouts: &[Some(vfx_bgl), Some(&tiles_bgl)],
+        bind_group_layouts: &[Some(&bgl), Some(&tiles_bgl)],
         immediate_size: 0,
     });
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -3462,7 +4321,14 @@ fn create_block_chip_pipeline(
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format: Sector0HdrTarget::FORMAT,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: PRESERVE_DST_ALPHA,
+                }),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
@@ -3477,6 +4343,7 @@ fn create_block_chip_pipeline(
     });
     BlockChipGpuPipeline {
         pipeline,
+        bgl,
         instances_buf,
     }
 }
@@ -3487,8 +4354,7 @@ pub(crate) fn run_vfx_pass(
     extracted: Res<ExtractedVfx>,
     frame_view: Option<Res<FrameView>>,
     sky: Option<Res<ExtractedSky>>,
-    depth_copy: Option<Res<Sector0DepthCopy>>,
-    hdr_target: Option<Res<Sector0HdrTarget>>,
+    targets: VfxPassTargets,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     pipe_opt: Option<Res<VfxGpuPipeline>>,
@@ -3499,9 +4365,15 @@ pub(crate) fn run_vfx_pass(
     mut details: super::gpu_timers::Details,
     mut ctx: RenderContext,
 ) {
+    let VfxPassTargets {
+        depth_copy,
+        hdr_target,
+        smoke_occl,
+    } = targets;
     let wgpu_dev = device.wgpu_device();
+    let wgpu_queue: &wgpu::Queue = &queue;
     if pipe_opt.is_none() {
-        commands.insert_resource(create_vfx_pipeline(wgpu_dev));
+        commands.insert_resource(create_vfx_pipeline(wgpu_dev, wgpu_queue));
         return;
     }
     let Some(pipe) = pipe_opt else {
@@ -3510,12 +4382,7 @@ pub(crate) fn run_vfx_pass(
     if chip_pipe_opt.is_none()
         && let Some(t) = terrain.as_deref()
     {
-        commands.insert_resource(create_block_chip_pipeline(
-            wgpu_dev,
-            &pipeline_cache,
-            &pipe.bgl,
-            t,
-        ));
+        commands.insert_resource(create_block_chip_pipeline(wgpu_dev, &pipeline_cache, t));
     }
     let plan = extracted.config.resolve();
     if !plan.use_hdr_pipeline
@@ -3538,6 +4405,7 @@ pub(crate) fn run_vfx_pass(
     );
     let mut opaque_parts: Vec<ParticleInstanceGpu> = Vec::new();
     let mut weather_parts: Vec<ParticleInstanceGpu> = Vec::new();
+    let mut glass_parts: Vec<(f32, ParticleInstanceGpu)> = Vec::new();
     let mut smoke_parts: Vec<(f32, ParticleInstanceGpu)> = Vec::new();
     let mut additive_parts: Vec<ParticleInstanceGpu> = Vec::new();
 
@@ -3565,6 +4433,11 @@ pub(crate) fn run_vfx_pass(
                 let fo = ((age_01 - 0.25) / 0.75).clamp(0.0, 1.0);
                 let fade_out = 1.0 - fo * fo * (3.0 - 2.0 * fo);
                 fade_in * fade_out
+            }
+            ParticleKind::GlassShard => {
+                // Keep shards crisp while bouncing & glimmering on floor, then fade smoothly over final 25%.
+                let fo = ((age_01 - 0.75) / 0.25).clamp(0.0, 1.0);
+                1.0 - fo * fo * (3.0 - 2.0 * fo)
             }
             ParticleKind::Lightning => 1.0,
             _ => (1.0 - age_01 * age_01).clamp(0.0, 1.0),
@@ -3619,6 +4492,21 @@ pub(crate) fn run_vfx_pass(
                 let half_len = (v.length() * (0.85 + age_01 * 0.45)).clamp(0.22, 3.2);
                 [dir.x, dir.y, dir.z, half_len]
             }
+            ParticleKind::GlassShard => {
+                let spd = Vec3::from_array(p.vel).length();
+                let seed_val = if p.soft_fade.is_finite() {
+                    p.soft_fade
+                } else {
+                    0.0
+                };
+                let spin = if spd > 0.25 {
+                    16.0 + seed_val.fract().abs() * 14.0
+                } else {
+                    4.0 + seed_val.fract().abs() * 3.0
+                };
+                // w = 0.0 keeps GlassShard as a billboard quad while carrying stable seed & spin.
+                [seed_val, spin, 0.0, 0.0]
+            }
             ParticleKind::VoxelClod
                 if p.gravity == 0.0 && Vec3::from_array(p.vel).length_squared() > 1e-5 =>
             {
@@ -3660,6 +4548,7 @@ pub(crate) fn run_vfx_pass(
                 voxel_rgb(0.16, 0.18)
             }
             ParticleKind::VoxelClod => voxel_rgb(0.18, 0.35),
+            ParticleKind::GlassShard => voxel_rgb(0.28, 0.30),
             ParticleKind::Smoke => voxel_rgb(0.14, 1.0),
             _ => [1.0, 1.0, 1.0],
         };
@@ -3679,12 +4568,17 @@ pub(crate) fn run_vfx_pass(
                 } else {
                     age_01
                 },
-                p.soft_fade,
+                if p.kind == ParticleKind::GlassShard {
+                    0.0
+                } else {
+                    p.soft_fade
+                },
             ],
             axis_len,
         };
         match p.kind {
             ParticleKind::VoxelClod => opaque_parts.push(inst),
+            ParticleKind::GlassShard => glass_parts.push((rel.distance_squared(cam_off), inst)),
             ParticleKind::Smoke => smoke_parts.push((rel.distance_squared(cam_off), inst)),
             ParticleKind::Rain
             | ParticleKind::Ripple
@@ -3698,15 +4592,20 @@ pub(crate) fn run_vfx_pass(
             | ParticleKind::Lightning => additive_parts.push(inst),
         }
     }
-    // Sort ONLY translucent smoke puffs (~<200); keep up to 16k rain/snow/splash particles unsorted.
+    // Sort translucent smoke puffs & glass shards back-to-front; keep weather particles unsorted.
+    if glass_parts.len() > 1 {
+        glass_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    }
     if smoke_parts.len() > 1 {
         smoke_parts.sort_by(|a, b| b.0.total_cmp(&a.0));
     }
 
     let opaque_count = opaque_parts.len() as u32;
-    let smoke_count = (weather_parts.len() + smoke_parts.len()) as u32;
+    let weather_count = weather_parts.len() as u32;
+    let glass_count = glass_parts.len() as u32;
+    let smoke_count = smoke_parts.len() as u32;
     let additive_count = additive_parts.len() as u32;
-    let total = opaque_count + smoke_count + additive_count;
+    let total = opaque_count + weather_count + glass_count + smoke_count + additive_count;
 
     let mut chip_gpu: Vec<BlockChipInstanceGpu> = Vec::new();
     let flir_active = matches!(
@@ -3769,6 +4668,7 @@ pub(crate) fn run_vfx_pass(
         let mut flat: Vec<ParticleInstanceGpu> = Vec::with_capacity(total as usize);
         flat.extend(opaque_parts);
         flat.extend(weather_parts);
+        flat.extend(glass_parts.into_iter().map(|(_, g)| g));
         flat.extend(smoke_parts.into_iter().map(|(_, g)| g));
         flat.extend(additive_parts);
         queue.write_buffer(&pipe.instances_buf, 0, bytemuck::cast_slice(&flat));
@@ -3823,6 +4723,17 @@ pub(crate) fn run_vfx_pass(
         0.0
     };
 
+    let sun_dir = sky
+        .as_deref()
+        .map_or(Vec3::new(0.45, 0.82, 0.35).normalize(), |s| {
+            let angle = s.uniform.angles[0];
+            if angle.is_finite() {
+                Vec3::new(angle.sin(), angle.cos().max(0.18), 0.32).normalize_or(Vec3::Y)
+            } else {
+                Vec3::new(0.45, 0.82, 0.35).normalize()
+            }
+        });
+
     let u = VfxUniforms {
         clip_from_relative: clip_from_rel.to_cols_array_2d(),
         relative_from_clip: rel_from_clip.to_cols_array_2d(),
@@ -3831,8 +4742,17 @@ pub(crate) fn run_vfx_pass(
         cam_pos_time: [cam_off.x, cam_off.y, cam_off.z, extracted.time_sec],
         viewport: [hdr_target.size.x as f32, hdr_target.size.y as f32, 0.0, 0.0],
         fog_color_density: [fog_rgb[0], fog_rgb[1], fog_rgb[2], fog_density],
+        sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, daylight],
     };
     queue.write_buffer(&pipe.uniform_buf, 0, bytemuck::bytes_of(&u));
+
+    let (smoke_occl_view, smoke_occl_samp) = smoke_occl
+        .as_deref()
+        .filter(|s| s.has_active_smoke)
+        .map_or(
+            (&pipe.fallback_occl_view, &pipe.fallback_occl_samp),
+            |s| (&s.view, &s.sampler),
+        );
 
     let bg = wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sector0_vfx_bg"),
@@ -3850,13 +4770,21 @@ pub(crate) fn run_vfx_pass(
                 binding: 2,
                 resource: wgpu::BindingResource::TextureView(&depth_copy.view),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(smoke_occl_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(smoke_occl_samp),
+            },
         ],
     });
 
     let chip_bg = if let (Some(cp), true) = (chip_pipe_opt.as_deref(), chip_count > 0) {
         Some(wgpu_dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sector0_vfx_block_chip_bg"),
-            layout: &pipe.bgl,
+            layout: &cp.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -3914,7 +4842,19 @@ pub(crate) fn run_vfx_pass(
             pass.set_pipeline(&pipe.opaque_pipeline);
             pass.draw(0..6, 0..opaque_count);
         }
-        let smoke_start = opaque_count;
+        let weather_start = opaque_count;
+        let weather_end = weather_start + weather_count;
+        if weather_count > 0 {
+            pass.set_pipeline(&pipe.weather_pipeline);
+            pass.draw(0..6, weather_start..weather_end);
+        }
+        let glass_start = weather_end;
+        let glass_end = glass_start + glass_count;
+        if glass_count > 0 {
+            pass.set_pipeline(&pipe.glass_shard_pipeline);
+            pass.draw(0..6, glass_start..glass_end);
+        }
+        let smoke_start = glass_end;
         let smoke_end = smoke_start + smoke_count;
         if smoke_count > 0 {
             pass.set_pipeline(&pipe.smoke_pipeline);
@@ -4173,5 +5113,232 @@ mod tests {
         );
         assert!(pool.particles.iter().any(|p| p.kind == ParticleKind::Smoke));
         assert!(!pool.block_chips.is_empty());
+    }
+
+    #[test]
+    fn vfx_uniforms_are_16_byte_aligned() {
+        assert_eq!(std::mem::size_of::<VfxUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<VfxUniforms>(), 224);
+    }
+
+    #[test]
+    fn spawn_glass_shards_produces_65_22_13_distribution_and_bounces_with_ricochet() {
+        let mut pool = Sector0VfxPool::default();
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+        pool.spawn_glass_shards(
+            [0.0, 66.0, 0.0],
+            dir.to_array(),
+            720.0,
+            1.0,
+            [0.45, 0.85, 0.95],
+            40,
+            1337,
+        );
+        assert_eq!(pool.particles.len(), 40);
+
+        let mut forward = 0usize;
+        let mut frame = 0usize;
+        let mut back = 0usize;
+        let mut forward_size_sum = 0.0_f32;
+        let mut frame_size_sum = 0.0_f32;
+        let cos_min = 40.2_f32.to_radians().cos();
+        let cos_max = 21.8_f32.to_radians().cos();
+
+        for p in &pool.particles {
+            assert_eq!(p.kind, ParticleKind::GlassShard);
+            assert!((p.gravity - 13.5).abs() < 1e-4);
+            assert!((p.drag - 0.45).abs() < 1e-4);
+            assert!((1.8..=3.201).contains(&p.lifetime), "lifetime={}", p.lifetime);
+            assert!(
+                p.color_hdr[2] > p.color_hdr[1] && p.color_hdr[1] > p.color_hdr[0],
+                "tint ordering should preserve stained glass rgb: {:?}",
+                p.color_hdr
+            );
+            let v = Vec3::from_array(p.vel);
+            let spd = v.length();
+            let dot = v.normalize_or_zero().dot(dir);
+            if dot < 0.0 {
+                back += 1;
+                assert!((1.19..=2.61).contains(&spd), "back-spall speed={spd}");
+            } else if spd >= 4.95 {
+                forward += 1;
+                forward_size_sum += p.size;
+                assert!((4.99..=12.01).contains(&spd), "forward speed={spd}");
+                assert!(
+                    (cos_min..=cos_max).contains(&dot),
+                    "forward cone dot={dot} outside 22..40 deg"
+                );
+            } else {
+                frame += 1;
+                frame_size_sum += p.size;
+                assert!((2.19..=4.81).contains(&spd), "frame chunk speed={spd}");
+            }
+        }
+        assert_eq!(forward, 26, "expected 65% (26/40) forward shards");
+        assert_eq!(frame, 9, "expected 22.5% (9/40) frame chunks");
+        assert_eq!(back, 5, "expected 12.5% (5/40) back-spall shards");
+        assert!(
+            frame_size_sum / frame as f32 > forward_size_sum / forward as f32,
+            "frame chunks must be larger on average than forward shards"
+        );
+
+        // Count clamping to 1..=64.
+        pool.particles.clear();
+        pool.spawn_glass_shards([0.0, 66.0, 0.0], dir.to_array(), 500.0, 1.0, [0.9; 3], 0, 1);
+        assert_eq!(pool.particles.len(), 1);
+        pool.particles.clear();
+        pool.spawn_glass_shards([0.0, 66.0, 0.0], dir.to_array(), 500.0, 1.0, [0.9; 3], 200, 2);
+        assert_eq!(pool.particles.len(), 64);
+
+        // Physics: X wall ricochet + multi-floor bounce + resting glimmer.
+        pool.particles.clear();
+        pool.push(Particle {
+            pos_world: [0.95, 65.1, 0.5],
+            vel: [5.0, -6.5, 0.0],
+            size: 0.04,
+            grow_rate: 0.0,
+            color_hdr: [0.8, 0.9, 1.0],
+            alpha: 0.7,
+            kind: ParticleKind::GlassShard,
+            rot_rad: 0.4,
+            gravity: 13.5,
+            drag: 0.45,
+            age: 0.0,
+            lifetime: 2.8,
+            soft_fade: 3.14,
+        });
+        let solid = |b: IVec3| b.y < 64 || b.x >= 1;
+        let mut saw_x_ricochet = false;
+        let mut floor_bounces = 0usize;
+        let mut prev_vy = -6.5_f32;
+        for _ in 0..80 {
+            pool.step(0.02, solid);
+            let p = &pool.particles[0];
+            if p.vel[0] < -0.5 {
+                saw_x_ricochet = true;
+            }
+            if prev_vy < -0.1 && p.vel[1] > 0.3 {
+                floor_bounces += 1;
+            }
+            prev_vy = p.vel[1];
+        }
+        assert!(saw_x_ricochet, "glass shard should ricochet off solid X wall");
+        assert!(
+            floor_bounces >= 2,
+            "glass shard should bounce at least twice on floor, got {floor_bounces}"
+        );
+        assert!(
+            pool.particles[0].vel == [0.0, 0.0, 0.0] && pool.particles[0].pos_world[1] >= 64.0,
+            "glass shard should settle on floor after bounces: {:?}",
+            pool.particles[0]
+        );
+    }
+
+    #[test]
+    fn vehicle_blood_soak_stamps_bloody_track_marks_fading_crimson_to_brown() {
+        let mut tr = VehicleVfxTrack::default();
+        // Left-only soak (lat < -0.7 m).
+        tr.soak_blood(-1.2, 11.0);
+        assert!((tr.left_blood_m - 11.0).abs() < 1e-4);
+        assert_eq!(tr.right_blood_m, 0.0);
+
+        // Centerline soak (|lat| < 0.7 m) charges BOTH tracks.
+        let mut dual = VehicleVfxTrack::default();
+        dual.soak_blood(0.25, 10.5);
+        assert!((dual.left_blood_m - 10.5).abs() < 1e-4);
+        assert!((dual.right_blood_m - 10.5).abs() < 1e-4);
+
+        // Drive soaked left track 12.6 m in 0.21 m increments on dry ground.
+        let mut decals = Sector0DecalStore::default();
+        let yaw = 0.35_f32;
+        // Step 0 anchors last_left_stamp at z = 0.0 without stamping.
+        tr.step_bloody_track_marks(
+            [-1.3, 64.0, 0.0],
+            [1.3, 64.0, 0.0],
+            yaw,
+            (Some(IVec3::new(-2, 63, 0)), false),
+            (Some(IVec3::new(1, 63, 0)), false),
+            &mut decals,
+        );
+        assert!(decals.decals.is_empty());
+
+        // Step 1 moves only 0.22 m (< 0.42 m threshold) -> still 0 stamps.
+        tr.step_bloody_track_marks(
+            [-1.3, 64.0, -0.22],
+            [1.3, 64.0, -0.22],
+            yaw,
+            (Some(IVec3::new(-2, 63, -1)), false),
+            (Some(IVec3::new(1, 63, -1)), false),
+            &mut decals,
+        );
+        assert!(decals.decals.is_empty());
+
+        for step in 2..=65 {
+            let z = -(step as f64) * 0.22;
+            let bz = z.floor() as i32;
+            tr.step_bloody_track_marks(
+                [-1.3, 64.0, z],
+                [1.3, 64.0, z],
+                yaw,
+                (Some(IVec3::new(-2, 63, bz)), false),
+                (Some(IVec3::new(1, 63, bz)), false),
+                &mut decals,
+            );
+        }
+
+        assert!(
+            (22..=28).contains(&decals.decals.len()),
+            "expected ~26 stamps over 11 m at 0.42 m spacing, got {}",
+            decals.decals.len()
+        );
+        assert_eq!(tr.left_blood_m, 0.0);
+
+        for d in &decals.decals {
+            assert_eq!(d.kind, DecalKind::BloodyTrackMark);
+            assert!(d.support_block.is_some());
+            assert_eq!(d.support_state, None);
+            assert!((d.yaw_rad - yaw).abs() < 1e-4);
+        }
+        // Check spacing >= 0.42 m between consecutive stamps.
+        for pair in decals.decals.windows(2) {
+            let d = (pair[1].pos_world[0] - pair[0].pos_world[0])
+                .hypot(pair[1].pos_world[2] - pair[0].pos_world[2]);
+            assert!(d >= 0.419, "stamps must be spaced >= 0.42 m, got {d}");
+        }
+        // First stamp: wet crimson [0.24, 0.008, 0.011], alpha ~0.92.
+        let first = &decals.decals[0];
+        assert!(first.color[0] > 0.22 && first.color[1] < 0.010);
+        assert!(first.alpha > 0.88);
+        // Final stamp: dried dark brown approaching [0.10, 0.018, 0.018], low alpha.
+        let last = &decals.decals[decals.decals.len() - 1];
+        assert!(last.color[0] < 0.13 && last.color[1] > 0.016);
+        assert!(last.alpha < 0.24 && last.alpha >= 0.14);
+    }
+
+    #[test]
+    fn hot_barrel_wisp_emits_only_above_threshold_with_subtle_smoke_params() {
+        let mut pool = Sector0VfxPool::default();
+        let pose = Some((glam::DVec3::new(1.0, 65.5, -2.0), Vec3::NEG_Z));
+        for _ in 0..5 {
+            pool.step_local_hot_barrel_wisp(0.10, 0.40, pose, [0.5, 0.3]);
+        }
+        assert!(
+            pool.particles.is_empty(),
+            "heat <= 0.45 must not emit hot-barrel wisps"
+        );
+
+        for _ in 0..5 {
+            pool.step_local_hot_barrel_wisp(0.10, 0.80, pose, [0.5, 0.3]);
+        }
+        assert!(
+            !pool.particles.is_empty(),
+            "heat > 0.45 must emit hot-barrel smoke wisps"
+        );
+        for p in &pool.particles {
+            assert_eq!(p.kind, ParticleKind::Smoke);
+            assert!((0.06..=0.111).contains(&p.size), "wisp size={}", p.size);
+            assert!((0.18..=0.321).contains(&p.alpha), "wisp alpha={}", p.alpha);
+            assert!(p.vel[1] > 0.25, "wisp must drift gently upward: {:?}", p.vel);
+        }
     }
 }

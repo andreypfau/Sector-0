@@ -6,6 +6,7 @@ struct VfxUniforms {
     cam_pos_time: vec4<f32>,       // xyz = camera_offset, w = time_sec
     viewport: vec4<f32>,           // x = vp_w, y = vp_h
     fog_color_density: vec4<f32>,  // rgb = linear fog color, w = effective smoke fog density
+    sun_dir: vec4<f32>,            // xyz = normalized world sun direction, w = daylight [0..1]
 };
 
 struct ParticleInstanceGpu {
@@ -13,16 +14,19 @@ struct ParticleInstanceGpu {
     pos_size: vec4<f32>,
     // rgb = linear HDR color (> 1.0 triggers bloom), w = alpha
     color_alpha: vec4<f32>,
-    // x = kind (0=smoke, 1=fireball, 2=ring, 3=spark, 4=voxel_clod, 5=tracer, 6=flame_jet),
+    // x = kind (0=smoke, 1=fireball, 2=ring, 3=spark, 4=voxel_clod, 5=tracer, 6=flame_jet,
+    //           7=rain, 8=splash, 9=ripple, 10=snow, 11=lightning, 12=glass_shard),
     // y = rot_rad, z = age_01, w = soft_fade_m
     info: vec4<f32>,
-    // xyz = world unit axis for directional ribbons (tracer / flame_jet), w = half_length_m (>0 enables ribbon)
+    // xyz = world unit axis for directional ribbons (or x=seed, y=spin for glass shards), w = half_length_m (>0 enables ribbon)
     axis_len: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: VfxUniforms;
 @group(0) @binding(1) var<storage, read> particles: array<ParticleInstanceGpu>;
 @group(0) @binding(2) var depth_tex: texture_depth_2d;
+@group(0) @binding(3) var smoke_occl_tex: texture_2d<f32>;
+@group(0) @binding(4) var smoke_occl_samp: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -30,7 +34,7 @@ struct VsOut {
     @location(1) color_alpha: vec4<f32>,
     @location(2) @interpolate(flat) info: vec4<f32>,
     @location(3) world_rel: vec3<f32>,
-    @location(4) @interpolate(flat) streak: f32,
+    @location(4) @interpolate(flat) extra: vec4<f32>, // x = streak, y = size_m, z = seed, w = spin
 };
 
 @vertex
@@ -88,6 +92,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
             along_vec = along_vec + view_axis * (half_w * 1.45 * end_on * end_on);
         }
         world_rel = p.pos_size.xyz + along_vec * c.x + side * (c.y * half_w);
+    } else if (p.info.x < 0.5) {
+        // Keep ParticleKind::Smoke screen-aligned so pixel grid texels never blur diagonally;
+        // internal lobes rotate by info.y inside fs_main.
+        world_rel = p.pos_size.xyz + (u.cam_right.xyz * c.x + u.cam_up.xyz * c.y) * p.pos_size.w;
     } else {
         let ca = cos(p.info.y);
         let sa = sin(p.info.y);
@@ -101,7 +109,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, @builtin(instance_index) inst_idx: u
     out.color_alpha = p.color_alpha;
     out.info = p.info;
     out.world_rel = world_rel;
-    out.streak = select(0.0, 1.0, p.axis_len.w > 0.001);
+    out.extra = vec4<f32>(
+        select(0.0, 1.0, p.axis_len.w > 0.001),
+        p.pos_size.w,
+        p.axis_len.x,
+        p.axis_len.y,
+    );
     return out;
 }
 
@@ -128,6 +141,39 @@ fn voxel_fbm(p: vec2<f32>) -> f32 {
         + voxel_noise(p * 12.0 + vec2<f32>(4.7, 19.2)) * 0.15;
 }
 
+fn bayer4(cell: vec2<f32>) -> f32 {
+    let p = vec2<u32>(vec2<i32>(floor(cell)) & vec2<i32>(3i));
+    let b0 = ((p.x ^ p.y) & 1u) << 3u;
+    let b1 = (p.y & 1u) << 2u;
+    let b2 = (((p.x >> 1u) ^ (p.y >> 1u)) & 1u) << 1u;
+    let b3 = (p.y >> 1u) & 1u;
+    return (f32(b0 | b1 | b2 | b3) + 0.5) / 16.0;
+}
+
+fn glass_shard_mask(px: vec2<i32>, variant: u32) -> bool {
+    if (px.x < 0i || px.x > 7i || px.y < 0i || px.y > 7i) {
+        return false;
+    }
+    if (variant == 0u) {
+        // Wedge: sharp angular glass triangle.
+        return px.y >= 1i && px.y <= 6i && px.x >= 1i && px.x <= (7i - px.y);
+    } else if (variant == 1u) {
+        // Trapezoid: fractured window corner chunk.
+        return px.y >= 2i && px.y <= 5i && px.x >= (px.y - 1i) && px.x <= (7i - (px.y - 2i) / 2i);
+    } else if (variant == 2u) {
+        // Needle: slender oblique glass sliver with 1-px tapered tips.
+        let lo = px.y / 2i + 2i;
+        let hi = lo + 1i;
+        let tip_trim = (px.y == 0i && px.x == hi) || (px.y == 7i && px.x == lo);
+        return px.x >= lo && px.x <= hi && !tip_trim;
+    } else {
+        // Diamond: crisp 7x7 rhombus glass splinter.
+        let dx = abs(px.x - 3i);
+        let dy = abs(px.y - 3i);
+        return (dx + dy) <= 3i;
+    }
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kind = u32(in.info.x + 0.5);
@@ -138,6 +184,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var shape = 0.0;
     var col = in.color_alpha.rgb;
+    var smoke_cell_px = vec2<f32>(0.0);
 
     if (kind == 7u) {
         // Minecraft / Sector-0 pixel-art raindrop streak: crisp stepped vertical pixels with brighter lower head.
@@ -240,18 +287,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shape = max(core, corona) * end_taper * flicker;
         col = mix(col * vec3<f32>(0.55, 0.72, 1.25), col * vec3<f32>(1.35, 1.38, 1.48), core);
     } else if (kind == 0u) {
-        // Java-style pixelated 16x16 voxel-grain smoke puff (9 alpha steps, 7 top-left shade steps).
-        let cell_uv = (floor(in.uv * 16.0) + vec2<f32>(0.5)) / 16.0;
+        // Pixel-art Minecraft-parity smoke puff: size-scaled unrotated pixel grid,
+        // internally rotated lobes, world sun_dir 5-step directional shading, and
+        // 5-step Bayer alpha quantization performed AFTER soft_fade below.
+        let g = clamp(round(in.extra.y * 10.0), 6.0, 20.0);
+        let cell_px = floor(in.uv * g);
+        smoke_cell_px = cell_px;
+        let cell_uv = (cell_px + vec2<f32>(0.5)) / g;
         let q = (cell_uv - vec2<f32>(0.5)) * 2.0;
         let qd = length(q);
-        let ang = atan2(q.y, q.x);
+        let ca = cos(rot);
+        let sa = sin(rot);
+        let qr = vec2<f32>(q.x * ca - q.y * sa, q.x * sa + q.y * ca);
+        let ang = atan2(qr.y, qr.x);
         let seed_off = vec2<f32>(sin(rot * 3.7) * 4.3, cos(rot * 2.9) * 4.3);
-        let n = voxel_fbm(cell_uv + seed_off);
+        let n = voxel_fbm(qr * 0.5 + vec2<f32>(0.5) + seed_off);
         let lobe = clamp(
             0.72
-                + 0.12 * sin(ang * 3.0 + rot * 1.3)
-                + 0.08 * cos(ang * 5.0 - rot * 1.9)
-                + (n - 0.5) * 0.24,
+                + 0.14 * sin(ang * 3.0 + rot * 1.3)
+                + 0.09 * cos(ang * 5.0 - rot * 1.9)
+                + (n - 0.5) * 0.26,
             0.48,
             0.94,
         );
@@ -259,12 +314,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (rd >= 1.0) {
             discard;
         }
-        let raw_a = clamp(smoothstep(1.0, 0.14, rd) * (0.74 + 0.36 * n), 0.0, 0.88);
-        shape = round(raw_a * 9.0) / 9.0;
-        // Top-left directional luminance quantized to 7 discrete voxel levels (0.60..1.05).
-        let dir_lit = clamp(0.68 + (0.5 - cell_uv.x) * 0.24 + (cell_uv.y - 0.5) * 0.36 + (n - 0.5) * 0.20, 0.60, 1.05);
-        let q_lit = 0.60 + round(((dir_lit - 0.60) / 0.45) * 6.0) / 6.0 * 0.45;
-        col = col * q_lit;
+        shape = clamp(smoothstep(1.0, 0.14, rd) * (0.74 + 0.36 * n), 0.0, 0.92);
+
+        // World sun_dir projected onto camera basis for crisp 5-step Bayer shading.
+        let sun_r = dot(u.sun_dir.xyz, u.cam_right.xyz);
+        let sun_u = dot(u.sun_dir.xyz, u.cam_up.xyz);
+        let sun_f = dot(u.sun_dir.xyz, cross(u.cam_right.xyz, u.cam_up.xyz));
+        let z_hem = sqrt(max(0.0, 1.0 - min(qd * qd, 1.0)));
+        let ndotl = q.x * sun_r + q.y * sun_u + z_hem * abs(sun_f) * 0.40;
+        let bayer_l = (bayer4(cell_px) - 0.5) * 0.35;
+        let raw_lit = clamp(0.56 + ndotl * 0.42 + (n - 0.5) * 0.22, 0.0, 1.0);
+        let q_lit = floor(clamp(raw_lit * 5.0 + bayer_l, 0.0, 5.0)) / 5.0;
+        let shade_tint = mix(vec3<f32>(0.48, 0.52, 0.58), vec3<f32>(1.08, 1.05, 1.01), q_lit);
+        col = col * shade_tint;
 
         // Analytical per-particle atmospheric fog (continuous across horizon & terrain).
         if (u.fog_color_density.w > 0.00001) {
@@ -307,7 +369,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shape = round(clamp(ring, 0.0, 1.0) * 6.0) / 6.0;
     } else if (kind == 3u) {
         // Pixel-art incandescent spark: velocity-stretched hot dash when moving, crisp 4x4 pixel dot when static (e.g. laser dot).
-        if (in.streak > 0.5) {
+        if (in.extra.x > 0.5) {
             let px = floor(in.uv * vec2<f32>(8.0, 3.0));
             let u_step = (px.x + 0.5) / 8.0;
             let center_row = (px.y > 0.5) && (px.y < 1.5);
@@ -360,6 +422,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shape = round(clamp(raw_a, 0.0, 1.0) * 6.0) / 6.0;
         let hot = round(clamp(smoothstep(0.62, 0.04, cross_w) * smoothstep(0.58, 0.06, u_pos), 0.0, 1.0) * 5.0) / 5.0;
         col = mix(col, vec3<f32>(1.55, 1.38, 0.92) * max(col.r * 0.55, 0.95), hot);
+    } else if (kind == 12u) {
+        // Ballistic GlassShard: crisp 8x8 pixel-art 4 angular shard shapes (wedge, trapezoid, needle, diamond)
+        // with translucent stained-glass body, 1-px beveled specular edge, and pulsing HDR tumbling glints.
+        let px = vec2<i32>(clamp(floor(in.uv * 8.0), vec2<f32>(0.0), vec2<f32>(7.0)));
+        let shard_seed = in.extra.z;
+        let variant = u32(floor(fract(shard_seed * 0.6180339 + 0.13) * 4.0)) % 4u;
+        if (!glass_shard_mask(px, variant)) {
+            discard;
+        }
+        let is_edge = !glass_shard_mask(px + vec2<i32>(1i, 0i), variant)
+            || !glass_shard_mask(px + vec2<i32>(-1i, 0i), variant)
+            || !glass_shard_mask(px + vec2<i32>(0i, 1i), variant)
+            || !glass_shard_mask(px + vec2<i32>(0i, -1i), variant);
+        let top_bevel = !glass_shard_mask(px + vec2<i32>(0i, 1i), variant)
+            || !glass_shard_mask(px + vec2<i32>(-1i, 0i), variant);
+        let facet = 0.86 + 0.24 * fract(f32(px.x + px.y) * 0.125 + shard_seed * 0.17);
+        let base_body = col * facet;
+        let bevel_col = base_body * 1.45 + vec3<f32>(0.36, 0.44, 0.50);
+        col = select(base_body, mix(base_body * 1.15, bevel_col, select(0.35, 0.82, top_bevel)), is_edge);
+
+        let spin = max(in.extra.w, 4.0);
+        let glint_s = abs(sin(age_01 * spin + shard_seed + u.cam_pos_time.w * 1.15));
+        let glint_s2 = glint_s * glint_s;
+        let glint_s4 = glint_s2 * glint_s2;
+        let glint = glint_s4 * glint_s4;
+        col = col + vec3<f32>(1.6, 2.0, 2.3) * (glint * select(0.68, 1.25, is_edge));
+        // Translucent body (0.45..0.78 when scaled by color_alpha.w) with brighter beveled rim & glint peak.
+        let base_shape = select(0.74, 1.0, is_edge);
+        shape = clamp(max(base_shape, glint * 0.96), 0.45, 1.0);
     } else {
         // Voxel dirt/debris clod: crisp pixel cube silhouette with subtle top shade.
         let edge = max(abs(p.x), abs(p.y));
@@ -374,27 +465,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    // Soft linear-distance depth fade against opaque geometry (skip depth fetch for hard weather/sparks).
+    let vp = max(u.viewport.xy, vec2<f32>(1.0));
+    let screen_uv = clamp(in.clip_pos.xy / vp, vec2<f32>(0.0), vec2<f32>(1.0));
+    let part_dist_m = length(in.world_rel - u.cam_pos_time.xyz);
+
+    // Soft linear-distance depth fade against opaque geometry (skip depth fetch for hard weather/sparks/shards).
     var soft = 1.0;
-    if (in.info.w > 0.01) {
+    if (in.info.w > 0.01 && kind != 12u) {
         let dims = vec2<i32>(i32(u.viewport.x), i32(u.viewport.y));
         let px = clamp(vec2<i32>(in.clip_pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
         let scene_d = textureLoad(depth_tex, px, 0);
         if (scene_d > 0.000001) {
-            let suv = in.clip_pos.xy / max(u.viewport.xy, vec2<f32>(1.0));
-            let sndc = vec2<f32>(suv.x * 2.0 - 1.0, (1.0 - suv.y) * 2.0 - 1.0);
+            let sndc = vec2<f32>(screen_uv.x * 2.0 - 1.0, (1.0 - screen_uv.y) * 2.0 - 1.0);
             let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
             let scene_rel = sp.xyz / max(abs(sp.w), 1e-5) * sign(sp.w);
             let scene_dist = length(scene_rel - u.cam_pos_time.xyz);
-            let part_dist = length(in.world_rel - u.cam_pos_time.xyz);
-            let sep_m = max(scene_dist - part_dist, 0.0);
+            let sep_m = max(scene_dist - part_dist_m, 0.0);
             soft = smoothstep(0.0, max(in.info.w, 0.25), sep_m);
         }
     }
 
-    let alpha = clamp(shape * in.color_alpha.w * soft, 0.0, 1.0);
+    // 3D occlusion behind volumetric smoke clouds (preserves particles in front or inside CS2 bullet tunnels).
+    let occ = textureSampleLevel(smoke_occl_tex, smoke_occl_samp, screen_uv, 0.0);
+    var smoke_vis = 1.0;
+    if (kind == 0u) {
+        // Do not self-occlude smoke against its own cloud; only attenuate when strictly behind another cloud.
+        if (part_dist_m > occ.b + 0.5) {
+            smoke_vis = occ.g;
+        }
+    } else if (part_dist_m > occ.r) {
+        smoke_vis = mix(1.0, occ.g, smoothstep(occ.r, max(occ.b, occ.r + 0.35), part_dist_m));
+    }
+
+    let is_additive = (kind == 1u) || (kind == 2u) || (kind == 3u)
+        || (kind == 5u) || (kind == 6u) || (kind == 11u);
+    if (is_additive) {
+        col = col * smoke_vis;
+    }
+
+    var alpha = clamp(shape * in.color_alpha.w * soft * smoke_vis, 0.0, 1.0);
     if (alpha < 0.012) {
         discard;
+    }
+    if (kind == 0u) {
+        // 5-step Bayer alpha quantization AFTER soft_fade and smoke occlusion.
+        let dither = bayer4(smoke_cell_px) * 0.94 + 0.03;
+        alpha = floor(clamp(alpha * 5.0 + dither, 0.0, 5.0)) / 5.0;
+        if (alpha < 0.012) {
+            discard;
+        }
     }
     return vec4<f32>(col, alpha);
 }
