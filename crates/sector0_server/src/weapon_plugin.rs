@@ -17,7 +17,7 @@ use mcrs_minecraft_engine_item::{RequestSource, Selected, Slots};
 use mcrs_minecraft_engine_player::{
     PoseSystems, TeleportState, player_network_id, process_movement,
 };
-use mcrs_minecraft_engine_shared::OutboundPlayerPacket;
+use mcrs_minecraft_engine_shared::{OutboundPlayerPacket, PacketPayload, to};
 use mcrs_minecraft_engine_world::block_update::BlockSetRequest;
 use mcrs_minecraft_engine_world::entity::physics::Transform;
 use mcrs_minecraft_engine_world::entity::player::Player;
@@ -29,6 +29,7 @@ use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_item_component::CustomData;
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
+use mcrs_minecraft_protocol_game::clientbound::ClientboundLevelEvent;
 use mcrs_minecraft_simulation::BlockUpdateFlags;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
 use mcrs_minecraft_volume::BlockVolume;
@@ -64,17 +65,19 @@ use sector0_protocol::messages::{
     MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_MELEE_BASH, MOVEMENT_EVENT_MINE_BLOCK,
     MOVEMENT_EVENT_PUNCH_AIR, MOVEMENT_EVENT_PUNCH_HIT, MOVEMENT_EVENT_ROLL,
     MOVEMENT_EVENT_VAULT_1B, MOVEMENT_FLAG_ADS_HELD, MOVEMENT_FLAG_HOLD_BREATH,
-    MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING, MOVEMENT_FLAG_TAC_SPRINTING, MagPackActionMsg,
-    MagPackSessionSyncMsg, NpcPosture, PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg,
-    PlayerMovementEventMsg, PlayerStaminaSyncMsg, PlayerStanceRequestMsg, PlayerStanceSyncMsg,
-    PlayerVocalEventMsg, PlayerWeaponVisualSyncMsg, RELOAD_PHASE_CYCLIC_CANCEL,
-    RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP,
-    RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, RELOAD_PHASE_TACTICAL,
-    STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
-    STAMINA_FLAG_LEG_EXHAUSTED, ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT,
-    VOCAL_PAIN_FRACTURE, WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
+    MOVEMENT_FLAG_MOUNTED, MOVEMENT_FLAG_SPRINTING, MOVEMENT_FLAG_TAC_SPRINTING,
+    MUTILATION_STAGE_DESTROYED, MagPackActionMsg, MagPackSessionSyncMsg, NPC_AI_FLAG_CROUCHING,
+    NpcPosture, PlayerBodyAnimSyncMsg, PlayerCombatFlinchMsg, PlayerMovementEventMsg,
+    PlayerStaminaSyncMsg, PlayerStanceRequestMsg, PlayerStanceSyncMsg, PlayerVocalEventMsg,
+    PlayerWeaponVisualSyncMsg, RELOAD_PHASE_CYCLIC_CANCEL, RELOAD_PHASE_CYCLIC_EMPTY_START,
+    RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY,
+    RELOAD_PHASE_IDLE, RELOAD_PHASE_TACTICAL, STAMINA_FLAG_ARM_EXHAUSTED,
+    STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY, STAMINA_FLAG_LEG_EXHAUSTED,
+    ServerMessage, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_FRACTURE,
+    WeaponActionRequestMsg, WeaponAttachSwapRequestMsg, WeaponBulletBounceMsg,
     WeaponBulletImpactMsg, WeaponFireRequestMsg, WeaponHitFeedbackMsg, WeaponObstructionSyncMsg,
-    WeaponShotBroadcastMsg, WeaponStateSyncMsg, pack_body_action_cycle, pack_reload_state,
+    WeaponShotBroadcastMsg, WeaponStateSyncMsg, mutilation_stage, pack_body_action_cycle,
+    pack_reload_state,
 };
 use sector0_weapons::{
     ActiveMagPackSession, AmmoBoxStack, AmmoDef, AttachSlotKind, BulletFlightState, FireReject,
@@ -100,7 +103,7 @@ use crate::intel_plugin::TEAM_FRIENDLY;
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
     PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
-    apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage, is_invulnerable_gamemode,
+    apply_corpse_ballistic_damage, apply_corpse_kinetic_impulse, is_invulnerable_gamemode,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
@@ -115,7 +118,9 @@ use crate::weapon_items::{
     ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
     ITEM_ID_MUZZLE_AWM_BRAKE, ITEM_ID_MUZZLE_AWM_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
     ITEM_ID_MUZZLE_PISTOL_9MM_SUPP, ITEM_ID_MUZZLE_SOCOM556_RC2, ITEM_ID_MUZZLE_SVDS_FLASH,
-    ITEM_ID_SVDS, ammo_box_id_for_ammo, build_ammo_box_stack_catalog, build_attachment_stack,
+    ITEM_ID_S0_CINDER, ITEM_ID_S0_DUNE, ITEM_ID_S0_EMBER, ITEM_ID_S0_NOCTURNE, ITEM_ID_S0_OCHRE,
+    ITEM_ID_S0_RIFT, ITEM_ID_S0_SLATE, ITEM_ID_S0_STORM, ITEM_ID_S0_TAIGA, ITEM_ID_SVDS,
+    ammo_box_id_for_ammo, build_ammo_box_stack_catalog, build_attachment_stack,
     build_magazine_stack_catalog, build_weapon_stack_catalog, next_item_nonce, read_item_nonce,
     read_slot_ammo_box_catalog, read_slot_attachment, read_slot_magazine, read_slot_weapon,
 };
@@ -146,6 +151,11 @@ const MAX_BULLET_SUBSTEPS_PER_TICK: usize = 4;
 const TANK_HEAVY_ARMOR_MIN_RHA_MM: f32 = 12.0;
 const ENCLOSURE_PROBE_DIST_M: f64 = 8.0;
 const TACTICAL_FLAG_NVG_BIT: u8 = 1 << 3;
+const LEVEL_EVENT_BLOCK_BREAK: i32 = 2001;
+const LEVEL_EVENT_FENCE_GATE_OPEN: i32 = 1008;
+const DOOR_SOUND_BROADCAST_RANGE_M: f64 = 48.0;
+const DOOR_BREACH_AI_SOUND_RANGE_M: f32 = 28.0;
+const CLOSE_SHOTGUN_RANGE_M: f32 = 7.0;
 
 // Wire reject reasons for `WeaponStateSync (0x30)`.
 pub const REJECT_NONE: u8 = 0;
@@ -539,6 +549,70 @@ fn quantize_01(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+#[inline]
+fn is_metal_door_or_trapdoor_path(bare_name: &str) -> bool {
+    let name = bare_name.rsplit_once(':').map_or(bare_name, |(_, p)| p);
+    name.contains("iron_door")
+        || name.contains("iron_trapdoor")
+        || name.contains("copper_door")
+        || name.contains("copper_trapdoor")
+}
+
+#[inline]
+fn is_breachable_door_path(bare_name: &str) -> bool {
+    let name = bare_name.rsplit_once(':').map_or(bare_name, |(_, p)| p);
+    name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate")
+}
+
+#[inline]
+fn is_12g_ammo(ammo: &AmmoDef) -> bool {
+    ammo.caliber_mm() >= 18.0 || ammo.id.starts_with("12g") || ammo.pellet_count > 1
+}
+
+#[inline]
+fn is_12g_slug(ammo: &AmmoDef) -> bool {
+    is_12g_ammo(ammo) && ammo.pellet_count <= 1
+}
+
+#[inline]
+fn compute_door_ballistic_damage(ammo: &AmmoDef, impact_speed_mps: f32) -> f32 {
+    if !impact_speed_mps.is_finite() || impact_speed_mps <= 0.0 {
+        return 0.0;
+    }
+    let vel_ratio = (impact_speed_mps / ammo.muzzle_velocity_mps.max(1.0)).clamp(0.0, 1.5);
+    let base = (ammo.flesh_damage * 0.32 + ammo.mass_g * 1.35) * vel_ratio.powf(1.5);
+    if is_12g_ammo(ammo) { base * 1.5 } else { base }
+}
+
+fn broadcast_level_event_within_range(
+    packets: &mut MessageWriter<OutboundPlayerPacket>,
+    peer_positions: &[(PlayerSession, DVec3)],
+    pos: BlockPos,
+    effect: i32,
+    effect_data: i32,
+    range_m: f64,
+) {
+    let center = DVec3::new(
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    );
+    let max_sq = range_m * range_m;
+    for &(session, p) in peer_positions {
+        if p.is_finite() && p.distance_squared(center) <= max_sq {
+            packets.write(to(
+                session,
+                PacketPayload::LevelEvent(ClientboundLevelEvent {
+                    effect,
+                    pos,
+                    effect_data,
+                    global: false,
+                }),
+            ));
+        }
+    }
+}
+
 /// Maps Minecraft block identifier path to Spec §4.2 `VoxelMaterialClass` and thin-block chord scale.
 pub fn classify_block_name_ballistics(
     bare_name: &str,
@@ -570,11 +644,10 @@ pub fn classify_block_name_ballistics(
     if !has_collision {
         return None;
     }
-    if name.contains("iron_bars")
-        || name.contains("iron_door")
-        || name.contains("iron_trapdoor")
-        || name.contains("chain")
-    {
+    if is_metal_door_or_trapdoor_path(name) {
+        return Some((VoxelMaterialClass::MetalArmor, 0.75));
+    }
+    if name.contains("iron_bars") || name.contains("chain") {
         return Some((VoxelMaterialClass::MetalArmor, 0.15));
     }
     if name.contains("iron_block")
@@ -671,18 +744,19 @@ pub trait SmallArmsVoxelQuery {
     }
 
     /// Intersects ray `(origin, unit dir)` over `[t_enter, t_exit]` against the exact sub-voxel
-    /// collision shape of `pos` (slabs, stairs, fences, etc.). Default treats non-empty voxels
-    /// as full `[0,1]^3` cubes so existing mock queries remain exact.
+    /// collision shape of `pos` (doors, slabs, stairs, fences, etc.), returning
+    /// `(t_enter, t_exit, entry_normal)`. Default treats non-empty voxels as full `[0,1]^3` cubes.
     fn intersect_voxel_shape(
         &self,
         _pos: [i32; 3],
         _origin: DVec3,
         _dir: DVec3,
         t_enter: f64,
-        _t_exit: f64,
+        t_exit: f64,
         entry_normal: Vec3,
-    ) -> Option<(f64, Vec3)> {
-        Some((t_enter.max(0.0), entry_normal))
+    ) -> Option<(f64, f64, Vec3)> {
+        let enter = t_enter.max(0.0);
+        Some((enter, t_exit.max(enter), entry_normal))
     }
 
     /// Returns `true` if world point `p` lies strictly inside a solid collision AABB (not in the
@@ -693,7 +767,7 @@ pub trait SmallArmsVoxelQuery {
     }
 }
 
-/// Ray vs axis-aligned box intersection over `[t_min, t_max]`; returns `(hit_t, hit_normal)`.
+/// Ray vs axis-aligned box intersection over `[t_min, t_max]`; returns `(t_enter, t_exit, hit_normal)`.
 fn ray_intersect_aabb(
     origin: DVec3,
     dir: DVec3,
@@ -702,7 +776,7 @@ fn ray_intersect_aabb(
     t_min: f64,
     t_max: f64,
     fallback_normal: Vec3,
-) -> Option<(f64, Vec3)> {
+) -> Option<(f64, f64, Vec3)> {
     let mut t0 = t_min;
     let mut t1 = t_max;
     let mut hit_normal = fallback_normal;
@@ -738,7 +812,8 @@ fn ray_intersect_aabb(
         }
     }
     if t0 <= t1 && t1 >= 0.0 {
-        Some((t0.max(0.0), hit_normal))
+        let enter = t0.max(0.0);
+        Some((enter, t1.max(enter), hit_normal))
     } else {
         None
     }
@@ -812,15 +887,16 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
         t_enter: f64,
         t_exit: f64,
         entry_normal: Vec3,
-    ) -> Option<(f64, Vec3)> {
+    ) -> Option<(f64, f64, Vec3)> {
         if self
             .tick_broken
             .is_some_and(|set| !set.is_empty() && set.contains(&pos))
         {
             return None;
         }
+        let enter_clamped = t_enter.max(0.0);
         let Ok(state_id) = self.view.block(BlockPos::new(pos[0], pos[1], pos[2])) else {
-            return Some((t_enter.max(0.0), entry_normal));
+            return Some((enter_clamped, t_exit.max(enter_clamped), entry_normal));
         };
         if state_id == BlockStateId::AIR {
             return None;
@@ -829,10 +905,11 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
         let boxes = self.blocks.0.shape(state.collision_shape);
         if boxes.is_empty() {
             // Non-colliding ballistic voxels (water, foliage) still occupy the full cell.
-            return Some((t_enter.max(0.0), entry_normal));
+            return Some((enter_clamped, t_exit.max(enter_clamped), entry_normal));
         }
         let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
-        let mut best: Option<(f64, Vec3)> = None;
+        let mut best: Option<(f64, f64, Vec3)> = None;
+        let mut max_exit = f64::NEG_INFINITY;
         for aabb in boxes {
             let min_b = base
                 + DVec3::new(
@@ -846,14 +923,16 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
                     f64::from(aabb.max.y),
                     f64::from(aabb.max.z),
                 );
-            if let Some((ht, hn)) =
+            if let Some((ht_enter, ht_exit, hn)) =
                 ray_intersect_aabb(origin, dir, min_b, max_b, t_enter, t_exit, entry_normal)
-                && best.is_none_or(|(prev_t, _)| ht < prev_t)
             {
-                best = Some((ht, hn));
+                max_exit = max_exit.max(ht_exit);
+                if best.is_none_or(|(prev_t, _, _)| ht_enter < prev_t) {
+                    best = Some((ht_enter, ht_exit, hn));
+                }
             }
         }
-        best
+        best.map(|(enter, exit, norm)| (enter, exit.max(max_exit), norm))
     }
 
     fn is_point_in_solid_collider(&self, p: DVec3) -> bool {
@@ -905,11 +984,27 @@ impl SmallArmsVoxelQuery for McrsSmallArmsVoxelQuery<'_> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SmallArmsVoxelHit {
     pub dist: f64,
+    pub exit_dist: f64,
+    pub chord_m: f32,
     pub pos: DVec3,
     pub voxel: [i32; 3],
     pub normal: Vec3,
     pub material: VoxelMaterialClass,
     pub thickness_scale: f32,
+}
+
+/// Effective chord passed to `resolve_voxel_impact`: enforces `>= 0.75 m` (`pen_cost >= 90`) on
+/// iron/copper doors & trapdoors so all small arms (`<= 72`) are blocked with sparks & ricochets.
+#[inline]
+fn effective_pen_chord_m(vhit: &SmallArmsVoxelHit, block_path: Option<&str>) -> f32 {
+    let is_metal_door = block_path.is_some_and(is_metal_door_or_trapdoor_path)
+        || (vhit.material == VoxelMaterialClass::MetalArmor
+            && (vhit.thickness_scale - 0.75).abs() < 0.01);
+    if is_metal_door {
+        vhit.chord_m.max(0.75)
+    } else {
+        vhit.chord_m
+    }
 }
 
 /// Exact 3D DDA raycast for small-arms bullets (or solid-only obstruction checks).
@@ -966,9 +1061,10 @@ pub fn raycast_small_arms_voxels(
 
     // Test the starting voxel against its exact sub-voxel shape (allows shooting from the open
     // upper half of a bottom slab or stair without immediately hitting dist=0!).
-    let start_exit = t_max_x.min(t_max_y).min(t_max_z).min(max_dist);
+    // Keep full cell exit un-clamped by `max_dist` so sub-voxel chord stays exact near segment ends.
+    let start_exit = t_max_x.min(t_max_y).min(t_max_z);
     if let Some((material, thickness_scale)) = sample_at(vx, vy, vz)
-        && let Some((hit_dist, hit_normal)) = query.intersect_voxel_shape(
+        && let Some((hit_enter, hit_exit, hit_normal)) = query.intersect_voxel_shape(
             [vx, vy, vz],
             origin,
             d,
@@ -976,11 +1072,14 @@ pub fn raycast_small_arms_voxels(
             start_exit,
             (-d).as_vec3().normalize_or_zero(),
         )
-        && hit_dist <= max_dist
+        && hit_enter <= max_dist
     {
+        let chord_m = ((hit_exit - hit_enter) as f32).clamp(0.04, 1.74);
         return Some(SmallArmsVoxelHit {
-            dist: hit_dist,
-            pos: origin + d * hit_dist,
+            dist: hit_enter,
+            exit_dist: hit_exit,
+            chord_m,
+            pos: origin + d * hit_enter,
             voxel: [vx, vy, vz],
             normal: hit_normal,
             material,
@@ -1009,21 +1108,24 @@ pub fn raycast_small_arms_voxels(
         if t > max_dist {
             break;
         }
-        let t_exit = t_max_x.min(t_max_y).min(t_max_z).min(max_dist);
+        let cell_exit = t_max_x.min(t_max_y).min(t_max_z);
         if let Some((material, thickness_scale)) = sample_at(vx, vy, vz)
-            && let Some((hit_dist, hit_normal)) = query.intersect_voxel_shape(
+            && let Some((hit_enter, hit_exit, hit_normal)) = query.intersect_voxel_shape(
                 [vx, vy, vz],
                 origin,
                 d,
                 t.max(0.0),
-                t_exit,
+                cell_exit,
                 Vec3::new(nx, ny, nz),
             )
-            && hit_dist <= max_dist
+            && hit_enter <= max_dist
         {
+            let chord_m = ((hit_exit - hit_enter) as f32).clamp(0.04, 1.74);
             return Some(SmallArmsVoxelHit {
-                dist: hit_dist,
-                pos: origin + d * hit_dist,
+                dist: hit_enter,
+                exit_dist: hit_exit,
+                chord_m,
+                pos: origin + d * hit_enter,
                 voxel: [vx, vy, vz],
                 normal: hit_normal,
                 material,
@@ -1198,7 +1300,7 @@ pub fn measure_ceiling_clearance_m(query: &dyn SmallArmsVoxelQuery, foot_pos: DV
             let start = (f64::from(by) - base_y).max(0.06);
             let end = (f64::from(by) + 1. - base_y).min(f64::from(min_clearance));
             if start <= end
-                && let Some((height, _)) =
+                && let Some((height, _, _)) =
                     query.intersect_voxel_shape(cell, origin, DVec3::Y, start, end, Vec3::NEG_Y)
             {
                 min_clearance = min_clearance.min(height as f32);
@@ -1303,15 +1405,137 @@ pub fn ray_segment_prone_obb_hit(
     Some(tmin)
 }
 
-/// Ray-segment intersection against a horizontal lying corpse / downed-NPC OBB
-/// (`local_x ∈ [-0.52, +0.52]`, `local_y ∈ [0.0, 0.50]`, `local_fwd ∈ [-0.95, +0.95]`).
-pub fn ray_segment_corpse_obb_hit(
+/// Resolves anatomical body zone and impact quadrant (`0..=3`) on a fallen/lying corpse or
+/// downed/dead NPC whose head lies along `+dir = (sin(lean_dir_rad), 0, cos(lean_dir_rad))`
+/// and legs along `-dir`.
+pub fn resolve_corpse_anatomical_hit(
+    foot_pos: DVec3,
+    lean_dir_rad: f32,
+    hit_pos: DVec3,
+    seg_dir: Vec3,
+) -> (BodyZone, u8) {
+    if !foot_pos.is_finite() || !lean_dir_rad.is_finite() || !hit_pos.is_finite() {
+        return (BodyZone::Thorax, 0);
+    }
+    let (sin_l, cos_l) = lean_dir_rad.sin_cos();
+    let dir = Vec3::new(sin_l, 0.0, cos_l);
+    let right = Vec3::new(-cos_l, 0.0, sin_l);
+    let rel = (hit_pos - foot_pos).as_vec3();
+    let along = rel.dot(dir);
+    let lat = rel.dot(right);
+
+    let zone = if along >= 0.45 {
+        BodyZone::Head
+    } else if (-0.05..0.45).contains(&along) {
+        if lat.abs() > 0.24 {
+            if lat >= 0.0 {
+                BodyZone::RightArm
+            } else {
+                BodyZone::LeftArm
+            }
+        } else {
+            BodyZone::Thorax
+        }
+    } else if (-0.38..-0.05).contains(&along) {
+        BodyZone::Stomach
+    } else if lat >= 0.0 {
+        BodyZone::RightLeg
+    } else {
+        BodyZone::LeftLeg
+    };
+
+    let safe_dir = if seg_dir.is_finite() {
+        seg_dir
+    } else {
+        Vec3::ZERO
+    };
+    let q_along = u8::from(safe_dir.dot(dir) >= 0.0);
+    let q_right = u8::from(safe_dir.dot(right) >= 0.0);
+    (zone, (q_along << 1) | q_right)
+}
+
+fn corpse_anatomical_hit(
+    foot_pos: DVec3,
+    lean_dir_rad: f32,
+    hit_pos: DVec3,
+    seg_dir: Vec3,
+) -> (AnatomicalHit, u8) {
+    let (zone, quadrant) = resolve_corpse_anatomical_hit(foot_pos, lean_dir_rad, hit_pos, seg_dir);
+    let safe_dir = if seg_dir.is_finite() {
+        seg_dir
+    } else {
+        Vec3::NEG_Y
+    };
+    let (sin_l, cos_l) = if lean_dir_rad.is_finite() {
+        lean_dir_rad.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let dir = Vec3::new(sin_l, 0.0, cos_l);
+    let right = Vec3::new(-cos_l, 0.0, sin_l);
+    let d_along = safe_dir.dot(dir);
+    let d_right = safe_dir.dot(right);
+    let surface_side = if safe_dir.y.abs() > d_along.abs() && safe_dir.y.abs() > d_right.abs() {
+        if safe_dir.y <= 0.0 { 0 } else { 1 }
+    } else if d_along.abs() >= d_right.abs() {
+        if d_along <= 0.0 { 0 } else { 1 }
+    } else {
+        let is_left = matches!(zone, BodyZone::LeftArm | BodyZone::LeftLeg);
+        let from_right = d_right < 0.0;
+        if (is_left && !from_right) || (!is_left && from_right) {
+            2
+        } else {
+            3
+        }
+    };
+    (
+        AnatomicalHit {
+            zone,
+            surface_side,
+            surface_u: 0.5,
+            surface_v: if zone == BodyZone::Head { 0.75 } else { 0.5 },
+        },
+        quadrant,
+    )
+}
+
+#[inline]
+fn standing_hit_quadrant(yaw_rad: f32, seg_dir: Vec3) -> u8 {
+    let (sin_y, cos_y) = if yaw_rad.is_finite() {
+        yaw_rad.sin_cos()
+    } else {
+        (0.0, 1.0)
+    };
+    let fwd = Vec3::new(-sin_y, 0.0, -cos_y);
+    let right = Vec3::new(cos_y, 0.0, -sin_y);
+    let safe_dir = if seg_dir.is_finite() {
+        seg_dir
+    } else {
+        Vec3::ZERO
+    };
+    let q_fwd = u8::from(safe_dir.dot(fwd) >= 0.0);
+    let q_right = u8::from(safe_dir.dot(right) >= 0.0);
+    (q_fwd << 1) | q_right
+}
+
+#[inline]
+fn is_corpse_zone_destroyed(
+    mutilation_mask: u16,
+    destroyed_zones_mask: u8,
+    zone: BodyZone,
+) -> bool {
+    mutilation_stage(mutilation_mask, crate::medical_plugin::to_proto_zone(zone))
+        >= MUTILATION_STAGE_DESTROYED
+        || (destroyed_zones_mask & zone.bit()) != 0
+}
+
+fn ray_segment_corpse_obb_interval(
     origin: DVec3,
     dir: DVec3,
     seg_len: f64,
     foot_pos: DVec3,
     lean_dir_rad: f32,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     if !origin.is_finite()
         || !dir.is_finite()
         || !seg_len.is_finite()
@@ -1359,7 +1583,52 @@ pub fn ray_segment_corpse_obb_hit(
             }
         }
     }
-    Some(tmin)
+    Some((tmin, tmax))
+}
+
+/// Ray-segment intersection against a horizontal lying corpse / downed-NPC OBB
+/// (`local_x ∈ [-0.52, +0.52]`, `local_y ∈ [0.0, 0.50]`, `local_fwd ∈ [-0.95, +0.95]`).
+pub fn ray_segment_corpse_obb_hit(
+    origin: DVec3,
+    dir: DVec3,
+    seg_len: f64,
+    foot_pos: DVec3,
+    lean_dir_rad: f32,
+) -> Option<f64> {
+    ray_segment_corpse_obb_interval(origin, dir, seg_len, foot_pos, lean_dir_rad)
+        .map(|(tmin, _)| tmin)
+}
+
+/// Corpse OBB hit that skips zones already completely destroyed (`stage >= MUTILATION_STAGE_DESTROYED`)
+/// so bullets fly straight through a severed head or limb.
+fn ray_segment_corpse_obb_hit_intact(
+    origin: DVec3,
+    dir: DVec3,
+    seg_len: f64,
+    foot_pos: DVec3,
+    lean_dir_rad: f32,
+    mutilation_mask: u16,
+    destroyed_zones_mask: u8,
+) -> Option<f64> {
+    let (tmin, tmax) =
+        ray_segment_corpse_obb_interval(origin, dir, seg_len, foot_pos, lean_dir_rad)?;
+    if mutilation_mask == 0 && destroyed_zones_mask == 0 {
+        return Some(tmin);
+    }
+    let dir_f32 = dir.as_vec3();
+    let mut t = tmin;
+    for _ in 0..24 {
+        let hit_pos = origin + dir * t;
+        let (zone, _) = resolve_corpse_anatomical_hit(foot_pos, lean_dir_rad, hit_pos, dir_f32);
+        if !is_corpse_zone_destroyed(mutilation_mask, destroyed_zones_mask, zone) {
+            return Some(t);
+        }
+        if t >= tmax - 1e-6 {
+            break;
+        }
+        t = (t + 0.14).min(tmax);
+    }
+    None
 }
 
 /// Evaluates small-arms hit against a player's wearable `ArmorLoadout`, mutating plate durability
@@ -1768,22 +2037,51 @@ pub fn resolve_small_arms_vehicle_hit(
 
 pub(crate) fn weapon_kind_wire(weapon_id: &str) -> u8 {
     match weapon_id {
-        ITEM_ID_AK12_2023 => 0,
-        ITEM_ID_M4A1_BLOCK2 => 1,
+        ITEM_ID_AK12_2023 | ITEM_ID_S0_SLATE | ITEM_ID_S0_EMBER => 0,
+        ITEM_ID_M4A1_BLOCK2 | ITEM_ID_S0_CINDER | ITEM_ID_S0_DUNE => 1,
         ITEM_ID_AWM_338 => 2,
-        ITEM_ID_SVDS => 3,
+        ITEM_ID_SVDS | ITEM_ID_S0_OCHRE => 3,
         ITEM_ID_GLOCK17 => 4,
         ITEM_ID_DEAGLE_50 => 5,
+        ITEM_ID_S0_NOCTURNE | ITEM_ID_S0_TAIGA | ITEM_ID_S0_RIFT | ITEM_ID_S0_STORM => 6,
         _ => 0,
     }
 }
 
 pub(crate) fn weapon_kind_wire_with_catalog(weapon_id: &str, catalog: &WeaponCatalog) -> u8 {
-    if catalog
-        .weapon(weapon_id)
-        .is_some_and(|w| w.weapon_class == WeaponClass::Shotgun)
-    {
-        return 6;
+    if let Some(w) = catalog.weapon(weapon_id) {
+        let cal_mm = w
+            .caliber
+            .split(['x', 'X'])
+            .next()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(5.45);
+        return match w.weapon_class {
+            WeaponClass::Shotgun => 6,
+            WeaponClass::Pistol => {
+                if cal_mm >= 11.0 {
+                    5
+                } else {
+                    4
+                }
+            }
+            WeaponClass::Sniper => {
+                if w.bolt_action || cal_mm >= 8.2 {
+                    2
+                } else {
+                    3
+                }
+            }
+            WeaponClass::Rifle => {
+                if cal_mm >= 7.0 {
+                    3
+                } else if (cal_mm - 5.56).abs() < 0.08 {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
     }
     weapon_kind_wire(weapon_id)
 }
@@ -6186,7 +6484,8 @@ pub fn step_bullet_against_voxels_segment(
             break;
         };
 
-        let chord_m = compute_voxel_chord_m(vhit.voxel, vhit.pos, seg_dir, vhit.thickness_scale);
+        let chord_m = vhit.chord_m;
+        let pen_chord_m = effective_pen_chord_m(&vhit, None);
         let rng_u01 = next_unit_f32(seed);
         let rng_cone = [
             next_unit_f32(seed) * 2.0 - 1.0,
@@ -6197,7 +6496,7 @@ pub fn step_bullet_against_voxels_segment(
             ammo,
             vhit.material,
             vhit.normal.as_dvec3(),
-            chord_m,
+            pen_chord_m,
             rng_u01,
             rng_cone,
         );
@@ -6292,6 +6591,7 @@ pub(crate) struct SmallArmsWorldAccess<'w, 's> {
     dimension: Option<Single<'w, 's, Entity, With<Dimension>>>,
     world: WorldView<'w, 's>,
     blocks: Option<Res<'w, Blocks>>,
+    door_integrity: Option<ResMut<'w, crate::interact_plugin::DoorIntegrityMap>>,
     tick_broken: Option<ResMut<'w, TickBrokenBlocks>>,
     journal: Option<ResMut<'w, SectorRestoreJournalRes>>,
     sets: MessageWriter<'w, BlockSetRequest>,
@@ -6374,6 +6674,7 @@ pub(crate) fn step_small_arms_bullets(
     let peer_sessions: Vec<PlayerSession> = peer_positions.iter().map(|(s, _)| *s).collect();
     let mut spawned_uav_fragments: Vec<ActiveProjectile> = Vec::new();
     let mut broken_glass_blocks: Vec<[i32; 3]> = Vec::new();
+    let mut breached_doors: HashSet<BlockPos> = HashSet::new();
     let dim_view = dim_entity.and_then(|dim| world_access.world.get(dim));
     let mut local_broken: HashSet<[i32; 3]> = world_access
         .tick_broken
@@ -6443,6 +6744,8 @@ pub(crate) fn step_small_arms_bullets(
             })
             .map(|h| SmallArmsVoxelHit {
                 dist: h.dist,
+                exit_dist: h.dist + 1.0,
+                chord_m: 1.0,
                 pos: h.pos,
                 voxel: h.voxel,
                 normal: h.normal,
@@ -6562,7 +6865,25 @@ pub(crate) fn step_small_arms_bullets(
                     .and_then(|s| s.upright_capsule);
                 let hit_t = if let Some((h, r)) = tick_upright_capsule {
                     let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
-                    ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r)
+                    ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, h, r).filter(|&t| {
+                        if !npc.is_dead() {
+                            return true;
+                        }
+                        let hp = seg_start + seg_dir * t;
+                        let zone = resolve_anatomical_hit_for_stance(
+                            npc.pos.to_array(),
+                            npc.yaw_rad,
+                            PlayerStance::Standing,
+                            hp.to_array(),
+                            seg_dir.as_vec3().to_array(),
+                        )
+                        .zone;
+                        !is_corpse_zone_destroyed(
+                            npc.mutilation_mask,
+                            npc.destroyed_zones_mask,
+                            zone,
+                        )
+                    })
                 } else if matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
                     let (h, r) = npc.capsule_dimensions();
                     let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
@@ -6571,25 +6892,65 @@ pub(crate) fn step_small_arms_bullets(
                     // While an NPC is clutching chest / staggering upright, allow follow-up shots
                     // to connect with BOTH their stooped upright capsule and the ground hitbox.
                     let foot = BevyDVec3::new(npc.pos.x, npc.pos.y, npc.pos.z);
-                    let upright_t = ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, 1.58, 0.42);
-                    let ground_t = ray_segment_corpse_obb_hit(
+                    let upright_t =
+                        ray_segment_capsule_hit(seg_start, seg_dir, seg_len, foot, 1.58, 0.42)
+                            .filter(|&t| {
+                                if !npc.is_dead() {
+                                    return true;
+                                }
+                                let hp = seg_start + seg_dir * t;
+                                let zone = resolve_anatomical_hit_for_stance(
+                                    npc.pos.to_array(),
+                                    npc.yaw_rad,
+                                    PlayerStance::Standing,
+                                    hp.to_array(),
+                                    seg_dir.as_vec3().to_array(),
+                                )
+                                .zone;
+                                !is_corpse_zone_destroyed(
+                                    npc.mutilation_mask,
+                                    npc.destroyed_zones_mask,
+                                    zone,
+                                )
+                            });
+                    let ground_t = ray_segment_corpse_obb_hit_intact(
                         seg_start,
                         seg_dir,
                         seg_len,
                         npc.pos,
                         npc.lean_dir_rad,
+                        if npc.is_dead() {
+                            npc.mutilation_mask
+                        } else {
+                            0
+                        },
+                        if npc.is_dead() {
+                            npc.destroyed_zones_mask
+                        } else {
+                            0
+                        },
                     );
                     match (upright_t, ground_t) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     }
                 } else {
-                    ray_segment_corpse_obb_hit(
+                    ray_segment_corpse_obb_hit_intact(
                         seg_start,
                         seg_dir,
                         seg_len,
                         npc.pos,
                         npc.lean_dir_rad,
+                        if npc.is_dead() {
+                            npc.mutilation_mask
+                        } else {
+                            0
+                        },
+                        if npc.is_dead() {
+                            npc.destroyed_zones_mask
+                        } else {
+                            0
+                        },
                     )
                 };
                 if let Some(t) = hit_t
@@ -6599,19 +6960,21 @@ pub(crate) fn step_small_arms_bullets(
                 }
             }
 
-            // 5) Nearest resting non-obliterated PlayerCorpseEntity hit.
+            // 5) Nearest resting non-obliterated PlayerCorpseEntity hit (skip severed/destroyed zones).
             let mut best_corpse: Option<(Entity, f64)> = None;
             for (c_entity, corpse) in &player_corpses {
                 if (corpse.destroyed_zones_mask & crate::npc_plugin::ZONE_BIT_OBLITERATED) != 0 {
                     continue;
                 }
                 let corpse_pos = DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
-                if let Some(t) = ray_segment_corpse_obb_hit(
+                if let Some(t) = ray_segment_corpse_obb_hit_intact(
                     seg_start,
                     seg_dir,
                     seg_len,
                     corpse_pos,
                     corpse.lean_dir_rad,
+                    corpse.mutilation_mask,
+                    corpse.destroyed_zones_mask,
                 ) && best_corpse.is_none_or(|(_, bt)| t < bt)
                 {
                     best_corpse = Some((c_entity, t));
@@ -6677,6 +7040,7 @@ pub(crate) fn step_small_arms_bullets(
                         }),
                     );
                 }
+                whiz_end = uav_hit_pos;
                 bullet.state.proj.alive = false;
                 break;
             }
@@ -6731,6 +7095,7 @@ pub(crate) fn step_small_arms_bullets(
                                 &peer_positions,
                                 &msg,
                             );
+                            whiz_end = pos;
                             break;
                         }
                         Some(SmallArmsVehicleOutcome::ArmorRicochet {
@@ -6938,6 +7303,7 @@ pub(crate) fn step_small_arms_bullets(
                             }),
                         );
                     }
+                    whiz_end = hit_pos;
                     bullet.state.proj.alive = false;
                     break;
                 }
@@ -6953,29 +7319,37 @@ pub(crate) fn step_small_arms_bullets(
                     } else {
                         post_step_speed
                     };
+                    let hit_range_m =
+                        (bullet.state.traveled_m - (seg_len - t_hit).max(0.0) as f32).max(0.0);
+                    let close_shotgun = is_12g_ammo(ammo) && hit_range_m <= CLOSE_SHOTGUN_RANGE_M;
                     let tick_upright_capsule = tick_npc_impulses
                         .get(&npc.npc_id)
                         .and_then(|s| s.upright_capsule);
                     let is_standing = matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
                         || npc.is_staggering_upright()
                         || tick_upright_capsule.is_some();
-                    let npc_stance = if is_standing {
-                        PlayerStance::Standing
+                    let (anat, quadrant, body_yaw) = if is_standing {
+                        let anat = resolve_anatomical_hit_for_stance(
+                            npc.pos.to_array(),
+                            npc.yaw_rad,
+                            PlayerStance::Standing,
+                            hit_pos.to_array(),
+                            seg_dir.as_vec3().to_array(),
+                        );
+                        (
+                            anat,
+                            standing_hit_quadrant(npc.yaw_rad, seg_dir.as_vec3()),
+                            npc.yaw_rad,
+                        )
                     } else {
-                        PlayerStance::Prone
+                        let (anat, quadrant) = corpse_anatomical_hit(
+                            npc.pos,
+                            npc.lean_dir_rad,
+                            hit_pos,
+                            seg_dir.as_vec3(),
+                        );
+                        (anat, quadrant, npc.lean_dir_rad + std::f32::consts::PI)
                     };
-                    let body_yaw = if is_standing {
-                        npc.yaw_rad
-                    } else {
-                        npc.lean_dir_rad
-                    };
-                    let anat = resolve_anatomical_hit_for_stance(
-                        npc.pos.to_array(),
-                        body_yaw,
-                        npc_stance,
-                        hit_pos.to_array(),
-                        seg_dir.as_vec3().to_array(),
-                    );
                     let ball_input = to_medical_hit_input(
                         &bullet.state,
                         ammo,
@@ -7006,11 +7380,18 @@ pub(crate) fn step_small_arms_bullets(
                             && anat.zone == BodyZone::Head
                             && npc.armor.helmet.is_none()
                             && eval.surface == ArmorSurfaceResult::Unarmored;
-                        if unhelmeted_head_pop {
-                            if npc.posture != NpcPosture::DeadCrushed {
-                                npc.posture = NpcPosture::DeadTornOpen;
-                            }
-                            npc.destroyed_zones_mask |= BodyZone::Head.bit();
+                        if eval.surface != ArmorSurfaceResult::RicochetedOffArmor
+                            && eval.effective_damage > 0.0
+                        {
+                            let _ = npc.accumulate_corpse_zone_damage(
+                                anat.zone,
+                                eval.effective_damage,
+                                eval.effective_caliber_mm,
+                                ammo.pellet_count,
+                                close_shotgun,
+                                unhelmeted_head_pop,
+                                quadrant,
+                            );
                         }
                         // Repeatable finishing shot impulse (`добивание`): scales with real impact
                         // energy/momentum and accumulates same-tick multi-pellet shotgun blasts.
@@ -7039,10 +7420,24 @@ pub(crate) fn step_small_arms_bullets(
                             1.0
                         };
                         entry.accum_impulse += (horiz * kb_h + Vec3::Y * kb_v) * ric_scale;
-                        let max_len = if entry.killed_this_tick { 8.8 } else { 7.2 };
+                        let (max_len, vel_base_scale) = if entry.killed_this_tick {
+                            (8.8, 1.0)
+                        } else {
+                            (7.2, 0.35)
+                        };
                         let total_imp = entry.accum_impulse.clamp_length_max(max_len);
                         npc.impulse = total_imp;
-                        npc.vel = (entry.base_vel * 0.35 + total_imp).clamp_length_max(max_len);
+                        npc.vel =
+                            (entry.base_vel * vel_base_scale + total_imp).clamp_length_max(max_len);
+                        // Never let a post-mortem hit invent a fresh upright stagger on a corpse
+                        // that already died without an active fall record.
+                        if npc.fall.is_none() {
+                            npc.fall = Some(sector0_protocol::messages::NpcFall {
+                                generation: 1,
+                                age_ms: u16::MAX,
+                                stagger: None,
+                            });
+                        }
                         npc.bump_event();
 
                         if eval.surface == ArmorSurfaceResult::Unarmored {
@@ -7119,7 +7514,10 @@ pub(crate) fn step_small_arms_bullets(
                                 }),
                             )
                         };
+                        let hit_rel_y = (hit_pos.y - npc.pos.y) as f32;
+                        let was_crouching = (npc.ai_flags & NPC_AI_FLAG_CROUCHING) != 0;
                         npc.record_hit_context(anat.zone, horiz, false);
+                        npc.record_hit_extra(hit_rel_y, ammo.caliber_mm(), was_crouching);
                         let incapacitated = outcome.life_state != LifeState::Alive;
                         let kb_mode = if incapacitated {
                             BallisticKnockbackMode::Lethal
@@ -7145,25 +7543,38 @@ pub(crate) fn step_small_arms_bullets(
                         if incapacitated {
                             entry.killed_this_tick = true;
                         }
-                        let (max_len, vel_base_scale) = if entry.killed_this_tick {
-                            (8.8, 0.35)
-                        } else {
-                            (3.8, 1.0)
-                        };
+                        let max_len = if entry.killed_this_tick { 8.8 } else { 3.8 };
                         let total_imp = entry.accum_impulse.clamp_length_max(max_len);
                         npc.impulse = total_imp;
-                        npc.vel =
-                            (entry.base_vel * vel_base_scale + total_imp).clamp_length_max(max_len);
+                        // Preserve 100% running momentum on lethal hit for Bodycam stagger-run & sprint face-plant.
+                        npc.vel = (entry.base_vel + total_imp).clamp_length_max(max_len);
                         if outcome.life_state != LifeState::Alive {
                             npc.lean_dir_rad = angle_of_xz(horiz);
                         }
-                        if outcome.life_state == LifeState::Dead
-                            && let Some(DismembermentKind::ZoneDestroyed(dz)) = outcome.ragdoll
-                        {
-                            npc.posture = NpcPosture::DeadTornOpen;
-                            npc.destroyed_zones_mask |= dz.bit();
-                        }
                         npc.sync_posture_from_medical();
+                        // Strict dead-only mutilation: apply ONLY once the lethal shot has killed the NPC.
+                        if npc.is_dead() {
+                            if let Some(DismembermentKind::ZoneDestroyed(dz)) = outcome.ragdoll {
+                                let _ = npc.apply_dead_mutilation(
+                                    dz,
+                                    MUTILATION_STAGE_DESTROYED,
+                                    Some(quadrant),
+                                );
+                            }
+                            if eval.surface != ArmorSurfaceResult::RicochetedOffArmor
+                                && eval.effective_damage > 0.0
+                            {
+                                let _ = npc.accumulate_corpse_zone_damage(
+                                    anat.zone,
+                                    eval.effective_damage,
+                                    eval.effective_caliber_mm,
+                                    ammo.pellet_count,
+                                    close_shotgun,
+                                    unhelmeted_head_pop,
+                                    quadrant,
+                                );
+                            }
+                        }
                         if outcome.life_state == LifeState::Alive {
                             npc.notify_incoming_fire(hit_pos - seg_dir * 10.0);
                         }
@@ -7226,6 +7637,7 @@ pub(crate) fn step_small_arms_bullets(
                             );
                         }
                     }
+                    whiz_end = hit_pos;
                     bullet.state.proj.alive = false;
                     break;
                 }
@@ -7234,12 +7646,12 @@ pub(crate) fn step_small_arms_bullets(
                     && let Ok((_, mut corpse)) = player_corpses.get_mut(c_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
-                    let anat = resolve_anatomical_hit_for_stance(
-                        corpse.pos.to_array(),
+                    let corpse_pos = DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
+                    let (anat, quadrant) = corpse_anatomical_hit(
+                        corpse_pos,
                         corpse.lean_dir_rad,
-                        PlayerStance::Prone,
-                        hit_pos.to_array(),
-                        seg_dir.as_vec3().to_array(),
+                        hit_pos,
+                        seg_dir.as_vec3(),
                     );
                     let ball_input = to_medical_hit_input(
                         &bullet.state,
@@ -7249,30 +7661,82 @@ pub(crate) fn step_small_arms_bullets(
                         anat.surface_u,
                         anat.surface_v,
                     );
-                    let mut bare = ArmorLoadout::default();
-                    let eval = evaluate_armored_hit(&mut bare, ball_input);
-                    broadcast_body_bullet_impact(
-                        &mut packets,
-                        &peer_positions,
-                        hit_pos,
-                        seg_dir,
-                        ammo.ammo_id,
-                        eval,
+                    let rng_ric = next_unit_f32(&mut bullet.seed);
+                    let (graze_deg, surf_normal) = estimate_armor_graze_angle_deg(
+                        anat.zone,
+                        anat.surface_side,
+                        anat.surface_u,
+                        anat.surface_v,
+                        corpse.lean_dir_rad + std::f32::consts::PI,
+                        seg_dir.as_vec3(),
                     );
-                    let imp = (seg_dir.as_vec3() * 1.35 + Vec3::Y * 0.22).to_array();
-                    let pm_caliber = if bullet.head_pop_unhelmeted && anat.zone == BodyZone::Head {
-                        eval.effective_caliber_mm.max(DISMEMBER_CALIBER_MM)
+                    let eval = evaluate_armored_hit_with_angle(
+                        &mut corpse.armor,
+                        ball_input,
+                        graze_deg,
+                        rng_ric,
+                    );
+                    if eval.surface == ArmorSurfaceResult::Unarmored {
+                        broadcast_body_bullet_impact(
+                            &mut packets,
+                            &peer_positions,
+                            hit_pos,
+                            seg_dir,
+                            ammo.ammo_id,
+                            eval,
+                        );
                     } else {
-                        eval.effective_caliber_mm
+                        broadcast_armor_impact_event(
+                            &mut packets,
+                            &peer_positions,
+                            corpse.owner_entity_id,
+                            anat.zone,
+                            eval,
+                            hit_pos,
+                            surf_normal,
+                        );
+                    }
+                    let post_step_speed = bullet.state.current_speed_mps();
+                    let impact_speed = if solid_substeps == 0 && seg_len > 1e-6 {
+                        let frac = (t_hit / seg_len).clamp(0.0, 1.0) as f32;
+                        pre_step_speed + (post_step_speed - pre_step_speed) * frac
+                    } else {
+                        post_step_speed
                     };
-                    let pm_upd = apply_postmortem_corpse_damage(
+                    let hit_range_m =
+                        (bullet.state.traveled_m - (seg_len - t_hit).max(0.0) as f32).max(0.0);
+                    let close_shotgun = is_12g_ammo(ammo) && hit_range_m <= CLOSE_SHOTGUN_RANGE_M;
+                    let (kb_h, kb_v) = compute_ballistic_knockback(
+                        ammo,
+                        impact_speed,
+                        anat.zone,
+                        BallisticKnockbackMode::DeadCorpse,
+                    );
+                    let horiz =
+                        Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32).normalize_or_zero();
+                    let ric_scale = if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                        0.25
+                    } else {
+                        1.0
+                    };
+                    let imp = ((horiz * kb_h + Vec3::Y * kb_v) * ric_scale).to_array();
+                    let head_pop = bullet.head_pop_unhelmeted
+                        && anat.zone == BodyZone::Head
+                        && corpse.armor.helmet.is_none()
+                        && eval.surface == ArmorSurfaceResult::Unarmored;
+                    let dmg = if eval.surface == ArmorSurfaceResult::RicochetedOffArmor {
+                        0.0
+                    } else {
+                        eval.effective_damage
+                    };
+                    let pm_upd = apply_corpse_ballistic_damage(
                         &mut corpse,
                         anat.zone,
-                        eval.effective_damage / 60.0,
-                        eval.effective_cause,
-                        pm_caliber,
-                        0.0,
-                        100.0,
+                        dmg,
+                        eval.effective_caliber_mm,
+                        close_shotgun,
+                        head_pop,
+                        quadrant,
                         imp,
                     )
                     .or_else(|| apply_corpse_kinetic_impulse(&mut corpse, imp));
@@ -7283,7 +7747,10 @@ pub(crate) fn step_small_arms_bullets(
                             IMPACT_BROADCAST_RANGE_M,
                             &peer_positions,
                             &crate::medical_plugin::impact_cue(
-                                corpse.owner_entity_id, corpse.corpse_id, upd.event_seq, anat,
+                                corpse.owner_entity_id,
+                                corpse.corpse_id,
+                                upd.event_seq,
+                                anat,
                             ),
                         );
                         broadcast_within_range(
@@ -7294,12 +7761,32 @@ pub(crate) fn step_small_arms_bullets(
                             &ServerMessage::CorpsePostMortemUpdate(upd),
                         );
                     }
+                    whiz_end = hit_pos;
                     bullet.state.proj.alive = false;
                     break;
                 }
             } else if let Some(vhit) = best_voxel {
-                let chord_m =
-                    compute_voxel_chord_m(vhit.voxel, vhit.pos, seg_dir, vhit.thickness_scale);
+                let hit_bpos = BlockPos::new(vhit.voxel[0], vhit.voxel[1], vhit.voxel[2]);
+                let hit_state_id = dim_view
+                    .as_ref()
+                    .and_then(|dv| dv.block(hit_bpos).ok())
+                    .filter(|&st| st != BlockStateId::AIR);
+                let hit_entry = match (hit_state_id, world_access.blocks.as_deref()) {
+                    (Some(st), Some(blocks_ref)) => blocks_ref.0.owner(st),
+                    _ => None,
+                };
+                let hit_path = hit_entry.map(|e| e.identifier.path());
+                let chord_m = vhit.chord_m;
+                let pen_chord_m = effective_pen_chord_m(&vhit, hit_path);
+                let post_step_speed = bullet.state.current_speed_mps();
+                let impact_speed = if solid_substeps == 0 && seg_len > 1e-6 {
+                    let frac = (vhit.dist / seg_len).clamp(0.0, 1.0) as f32;
+                    pre_step_speed + (post_step_speed - pre_step_speed) * frac
+                } else {
+                    post_step_speed
+                };
+                let hit_range_m =
+                    (bullet.state.traveled_m - (seg_len - vhit.dist).max(0.0) as f32).max(0.0);
                 let rng_u01 = next_unit_f32(&mut bullet.seed);
                 let rng_cone = [
                     next_unit_f32(&mut bullet.seed) * 2.0 - 1.0,
@@ -7310,10 +7797,193 @@ pub(crate) fn step_small_arms_bullets(
                     ammo,
                     vhit.material,
                     vhit.normal.as_dvec3(),
-                    chord_m,
+                    pen_chord_m,
                     rng_u01,
                     rng_cone,
                 );
+
+                // Ballistic door/trapdoor/fence-gate breaching & wooden door destruction.
+                if let (
+                    Some(dv),
+                    Some(blocks_ref),
+                    Some(dim),
+                    Some(state_id),
+                    Some(entry),
+                    Some(door_map),
+                ) = (
+                    dim_view.as_ref(),
+                    world_access.blocks.as_deref(),
+                    dim_entity,
+                    hit_state_id,
+                    hit_entry,
+                    world_access.door_integrity.as_deref_mut(),
+                ) && is_breachable_door_path(entry.identifier.path())
+                {
+                    let path = entry.identifier.path();
+                    let lower_pos =
+                        crate::interact_plugin::door_lower_pos(entry, state_id, hit_bpos);
+                    let dmg = compute_door_ballistic_damage(ammo, impact_speed);
+                    let is_12g = is_12g_ammo(ammo);
+                    let is_slug = is_12g_slug(ammo);
+                    let is_heavy_non_shotgun = !is_12g && ammo.projectile_caliber_mm() >= 12.0;
+                    let latch_hit =
+                        crate::interact_plugin::is_door_latch_hit(entry, state_id, lower_pos, vhit.pos);
+
+                    let integrity = door_map
+                        .0
+                        .entry(lower_pos)
+                        .or_insert_with(|| crate::interact_plugin::door_default_integrity(path));
+                    if integrity.is_metal {
+                        if is_heavy_non_shotgun {
+                            integrity.hp -= dmg;
+                        }
+                        if latch_hit && (is_heavy_non_shotgun || (is_slug && hit_range_m < 6.0)) {
+                            integrity.latch_hp -= dmg * if is_slug { 1.8 } else { 1.0 };
+                        }
+                    } else {
+                        integrity.hp -= dmg;
+                        if latch_hit {
+                            integrity.latch_hp -= dmg * if is_12g { 1.8 } else { 1.0 };
+                        }
+                    }
+
+                    let door_destroyed = integrity.hp <= 0.0;
+                    let latch_blown = !door_destroyed && integrity.latch_hp <= 0.0;
+
+                    if door_destroyed {
+                        let mut halves: [(BlockPos, BlockStateId); 2] =
+                            [(hit_bpos, state_id), (hit_bpos, BlockStateId::AIR)];
+                        let mut half_count = 1usize;
+                        if path.ends_with("_door") {
+                            let lower_state = dv.block(lower_pos).unwrap_or(BlockStateId::AIR);
+                            let upper_pos = BlockPos::new(lower_pos.x, lower_pos.y + 1, lower_pos.z);
+                            let upper_state = dv.block(upper_pos).unwrap_or(BlockStateId::AIR);
+                            half_count = 0;
+                            if lower_state != BlockStateId::AIR
+                                && blocks_ref
+                                    .0
+                                    .owner(lower_state)
+                                    .is_some_and(|o| o.identifier == entry.identifier)
+                            {
+                                halves[half_count] = (lower_pos, lower_state);
+                                half_count += 1;
+                            }
+                            if upper_state != BlockStateId::AIR
+                                && blocks_ref
+                                    .0
+                                    .owner(upper_state)
+                                    .is_some_and(|o| o.identifier == entry.identifier)
+                            {
+                                halves[half_count] = (upper_pos, upper_state);
+                                half_count += 1;
+                            }
+                            if half_count == 0 {
+                                halves[0] = (hit_bpos, state_id);
+                                half_count = 1;
+                            }
+                        }
+                        for &(bpos, half_state) in &halves[..half_count] {
+                            let coords = [bpos.x, bpos.y, bpos.z];
+                            if let Some(j) = world_access.journal.as_deref_mut() {
+                                j.0.record_block(coords, u32::from(half_state.number()));
+                            }
+                            local_broken.insert(coords);
+                            if let Some(tb) = world_access.tick_broken.as_deref_mut() {
+                                tb.0.insert(coords);
+                            }
+                            world_access.sets.write(BlockSetRequest {
+                                dimension: dim,
+                                pos: bpos,
+                                new_state: BlockStateId::AIR,
+                                flags: BlockUpdateFlags::CLIENTS,
+                                recursion_left: 0,
+                            });
+                            broadcast_level_event_within_range(
+                                &mut packets,
+                                &peer_positions,
+                                bpos,
+                                LEVEL_EVENT_BLOCK_BREAK,
+                                i32::from(half_state.number()),
+                                DOOR_SOUND_BROADCAST_RANGE_M,
+                            );
+                        }
+                        door_map.0.remove(&lower_pos);
+                        if let Some(bus) = acoustic_bus.as_deref_mut() {
+                            bus.push_sound(AiSoundEvent {
+                                pos: DVec3::new(
+                                    f64::from(hit_bpos.x) + 0.5,
+                                    f64::from(hit_bpos.y) + 0.5,
+                                    f64::from(hit_bpos.z) + 0.5,
+                                ),
+                                kind: AiSoundKind::DoorToggle,
+                                source_team_id: Some(npc_src.map_or(TEAM_FRIENDLY, |s| s.team_id)),
+                                source_entity: Some(
+                                    npc_src.map_or(bullet.shooter, |s| s.npc_entity),
+                                ),
+                                base_range_m: DOOR_BREACH_AI_SOUND_RANGE_M,
+                            });
+                        }
+                    } else if latch_blown {
+                        let is_currently_open = entry
+                            .value_of(state_id, "open")
+                            .is_some_and(|v| v.renders_to("true"));
+                        if !is_currently_open
+                            && breached_doors.insert(lower_pos)
+                            && crate::interact_plugin::toggle_door_pair(
+                                dv,
+                                blocks_ref,
+                                dim,
+                                hit_bpos,
+                                state_id,
+                                entry,
+                                true,
+                                &mut world_access.sets,
+                            )
+                        {
+                            let sound_ev = if path.ends_with("_door") {
+                                crate::interact_plugin::door_sound_event(path, true)
+                            } else if path.ends_with("_trapdoor") {
+                                crate::interact_plugin::trapdoor_sound_event(path, true)
+                            } else {
+                                LEVEL_EVENT_FENCE_GATE_OPEN
+                            };
+                            broadcast_level_event_within_range(
+                                &mut packets,
+                                &peer_positions,
+                                hit_bpos,
+                                sound_ev,
+                                0,
+                                DOOR_SOUND_BROADCAST_RANGE_M,
+                            );
+                            broadcast_level_event_within_range(
+                                &mut packets,
+                                &peer_positions,
+                                hit_bpos,
+                                LEVEL_EVENT_BLOCK_BREAK,
+                                i32::from(state_id.number()),
+                                DOOR_SOUND_BROADCAST_RANGE_M,
+                            );
+                            if let Some(bus) = acoustic_bus.as_deref_mut() {
+                                bus.push_sound(AiSoundEvent {
+                                    pos: DVec3::new(
+                                        f64::from(hit_bpos.x) + 0.5,
+                                        f64::from(hit_bpos.y) + 0.5,
+                                        f64::from(hit_bpos.z) + 0.5,
+                                    ),
+                                    kind: AiSoundKind::DoorToggle,
+                                    source_team_id: Some(
+                                        npc_src.map_or(TEAM_FRIENDLY, |s| s.team_id),
+                                    ),
+                                    source_entity: Some(
+                                        npc_src.map_or(bullet.shooter, |s| s.npc_entity),
+                                    ),
+                                    base_range_m: DOOR_BREACH_AI_SOUND_RANGE_M,
+                                });
+                            }
+                        }
+                    }
+                }
+
                 let frac_used = (vhit.dist / seg_len).clamp(0.0, 1.0) as f32;
                 remaining_dt = (remaining_dt * (1.0 - frac_used)).max(0.0);
 
@@ -7344,8 +8014,7 @@ pub(crate) fn step_small_arms_bullets(
                         ..
                     } => {
                         let exit_pos = vhit.pos + seg_dir * f64::from(chord_m);
-                        if break_block {
-                            local_broken.insert(vhit.voxel);
+                        if break_block && local_broken.insert(vhit.voxel) {
                             broken_glass_blocks.push(vhit.voxel);
                         }
                         let is_foliage = vhit.material == VoxelMaterialClass::Foliage;
@@ -7410,15 +8079,15 @@ pub(crate) fn step_small_arms_bullets(
             }
         }
 
+        let end_pos = if bullet.state.proj.alive {
+            bullet.state.proj.pos
+        } else {
+            whiz_end
+        };
         if let Some(ripples) = smoke_ripples.as_deref_mut() {
-            ripples.push_streak(tick_origin, bullet.state.proj.pos);
+            ripples.push_streak(tick_origin, end_pos);
         }
         if let Some(bus) = acoustic_bus.as_deref_mut() {
-            let end_pos = if bullet.state.proj.alive {
-                bullet.state.proj.pos
-            } else {
-                whiz_end
-            };
             let shooter_team_id = npc_src.map_or(TEAM_FRIENDLY, |src| src.team_id);
             let shooter_entity = Some(npc_src.map_or(bullet.shooter, |src| src.npc_entity));
             bus.push_bullet_segment(BulletWhizSegment {
@@ -7442,22 +8111,34 @@ pub(crate) fn step_small_arms_bullets(
             .extend(spawned_uav_fragments.into_iter().take(MAX_ACTIVE_FRAGMENTS));
     }
 
-    // Flush shattered glass blocks through BlockSetRequest + restore journal.
+    // Flush shattered glass blocks through BlockSetRequest + restore journal + LevelEvent(2001).
     if !broken_glass_blocks.is_empty()
         && let Some(dim) = dim_entity
     {
         for pos in broken_glass_blocks {
-            if let (Some(dv), Some(j)) = (dim_view.as_ref(), world_access.journal.as_deref_mut())
-                && let Ok(old_state) = dv.block(BlockPos::new(pos[0], pos[1], pos[2]))
+            let bpos = BlockPos::new(pos[0], pos[1], pos[2]);
+            if let Some(dv) = dim_view.as_ref()
+                && let Ok(old_state) = dv.block(bpos)
+                && old_state != BlockStateId::AIR
             {
-                j.0.record_block(pos, u32::from(old_state.number()));
+                if let Some(j) = world_access.journal.as_deref_mut() {
+                    j.0.record_block(pos, u32::from(old_state.number()));
+                }
+                broadcast_level_event_within_range(
+                    &mut packets,
+                    &peer_positions,
+                    bpos,
+                    LEVEL_EVENT_BLOCK_BREAK,
+                    i32::from(old_state.number()),
+                    DOOR_SOUND_BROADCAST_RANGE_M,
+                );
             }
             if let Some(tb) = world_access.tick_broken.as_deref_mut() {
                 tb.0.insert(pos);
             }
             world_access.sets.write(BlockSetRequest {
                 dimension: dim,
-                pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                pos: bpos,
                 new_state: BlockStateId::AIR,
                 flags: BlockUpdateFlags::CLIENTS,
                 recursion_left: 0,
@@ -8342,7 +9023,7 @@ mod tests {
                 start: f64,
                 end: f64,
                 normal: Vec3,
-            ) -> Option<(f64, Vec3)> {
+            ) -> Option<(f64, f64, Vec3)> {
                 let (lo, hi) = if y == -61 {
                     (0., self.floor)
                 } else {
@@ -9010,7 +9691,7 @@ mod tests {
             .clone();
         let ammo_pp = catalog.ammo(AMMO_ID_545_PP).unwrap();
 
-        // 1) Dead intact RagdollNpc lying along +Z at (0.5, 0.0, 5.0).
+        // 1) Dead intact RagdollNpc lying with head along +Z (`lean_dir_rad = 0.0`) at (0.5, 0.0, 5.0).
         let mut dead_npc = RagdollNpc::new(77, DVec3::new(0.5, 0.0, 5.0), 0.0);
         dead_npc.medical.life_state = LifeState::Dead;
         dead_npc.posture = NpcPosture::DeadIntact;
@@ -9018,11 +9699,12 @@ mod tests {
         dead_npc.event_seq = 3;
         let npc_ent = app.world_mut().spawn(dead_npc).id();
 
+        // Shoot from +Z toward -Z into the head end (+dir = +Z) of the fallen corpse.
         app.world_mut().spawn(ActiveSmallArmsBullet {
             shooter,
             shooter_session,
             shooter_net_id: player_network_id(shooter_session) as u32,
-            state: BulletFlightState::spawn(DVec3::new(0.5, 0.22, 2.0), DVec3::Z, ammo_pp, 1.0),
+            state: BulletFlightState::spawn(DVec3::new(0.5, 0.22, 8.0), DVec3::NEG_Z, ammo_pp, 1.0),
             seed: 9001,
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
@@ -9050,7 +9732,7 @@ mod tests {
             "shooting dead NPC must impart twitch impulse"
         );
 
-        // 2) Resting PlayerCorpseEntity at (-4.0, 0.0, 5.0).
+        // 2) Resting PlayerCorpseEntity at (-4.0, 0.0, 5.0), head along +Z (`lean_dir_rad = 0.0`).
         let corpse_ent = app
             .world_mut()
             .spawn(PlayerCorpseEntity {
@@ -9063,6 +9745,9 @@ mod tests {
                 lean_dir_rad: 0.0,
                 posture: NpcPosture::DeadIntact,
                 destroyed_zones_mask: 0,
+                mutilation_mask: 0,
+                corpse_zone_dmg: [0.0; 7],
+                armor: ArmorLoadout::default(),
                 lifetime_s: 60.0,
                 event_seq: 1,
             })
@@ -9071,7 +9756,12 @@ mod tests {
             shooter,
             shooter_session,
             shooter_net_id: player_network_id(shooter_session) as u32,
-            state: BulletFlightState::spawn(DVec3::new(-4.0, 0.22, 2.0), DVec3::Z, ammo_pp, 1.0),
+            state: BulletFlightState::spawn(
+                DVec3::new(-4.0, 0.22, 8.0),
+                DVec3::NEG_Z,
+                ammo_pp,
+                1.0,
+            ),
             seed: 9002,
             age_s: 0.0,
             max_age_s: BULLET_MAX_AGE_S,
@@ -9088,6 +9778,17 @@ mod tests {
                 ServerMessage::WeaponBulletImpact(imp) if imp.material_class == MATERIAL_CLASS_FLESH
             )),
             "shooting dead PlayerCorpseEntity must broadcast MATERIAL_CLASS_FLESH, got {corpse_msgs:?}"
+        );
+        assert!(
+            corpse_msgs.iter().any(|m| matches!(
+                m,
+                ServerMessage::PlayerImpactCue {
+                    corpse_id: 55,
+                    zone: sector0_protocol::messages::BodyZone::Head,
+                    ..
+                }
+            )),
+            "shooting +dir (+Z) end of lean_dir_rad=0 corpse must resolve to Head, got {corpse_msgs:?}"
         );
         assert!(
             corpse_msgs.iter().any(|m| matches!(
@@ -9877,7 +10578,7 @@ mod tests {
                 t_enter: f64,
                 t_exit: f64,
                 entry_normal: Vec3,
-            ) -> Option<(f64, Vec3)> {
+            ) -> Option<(f64, f64, Vec3)> {
                 let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
                 ray_intersect_aabb(
                     origin,
@@ -10808,6 +11509,440 @@ mod tests {
         assert!(
             skim_deg < 20.0,
             "shallow helmet edge skim must remain < 20 deg, got {skim_deg}"
+        );
+    }
+
+    #[test]
+    fn door_subvoxel_chord_is_symmetric_and_exit_pos_sits_on_far_face() {
+        struct ThinDoorQuery {
+            mat: VoxelMaterialClass,
+            thickness_scale: f32,
+        }
+        impl SmallArmsVoxelQuery for ThinDoorQuery {
+            fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                (pos == [0, 1, 2]).then_some((self.mat, self.thickness_scale))
+            }
+            fn intersect_voxel_shape(
+                &self,
+                pos: [i32; 3],
+                origin: DVec3,
+                dir: DVec3,
+                t_enter: f64,
+                t_exit: f64,
+                entry_normal: Vec3,
+            ) -> Option<(f64, f64, Vec3)> {
+                let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+                ray_intersect_aabb(
+                    origin,
+                    dir,
+                    base,
+                    base + DVec3::new(1.0, 1.0, 0.1875),
+                    t_enter,
+                    t_exit,
+                    entry_normal,
+                )
+            }
+        }
+
+        let catalog = WeaponServerRegistry::load_default().catalog().clone();
+        let ammo_556 = catalog.ammo(5).expect("556_m855a1");
+        let door = ThinDoorQuery {
+            mat: VoxelMaterialClass::Wood,
+            thickness_scale: 0.25,
+        };
+
+        // Front-to-back (+Z): enters at z=2.0, exits at z=2.1875.
+        let hit_fwd =
+            raycast_small_arms_voxels(&door, DVec3::new(0.5, 1.5, 0.5), DVec3::Z, 5.0, false, None)
+                .expect("forward hit");
+        assert!((hit_fwd.chord_m - 0.1875).abs() < 1e-4);
+        assert!((hit_fwd.pos.z - 2.0).abs() < 1e-5);
+        assert!(((hit_fwd.pos + DVec3::Z * f64::from(hit_fwd.chord_m)).z - 2.1875).abs() < 1e-5);
+
+        // Back-to-front (-Z): enters at z=2.1875, exits at z=2.0 (identical 0.1875 m chord!).
+        let hit_rev = raycast_small_arms_voxels(
+            &door,
+            DVec3::new(0.5, 1.5, 4.0),
+            DVec3::NEG_Z,
+            5.0,
+            false,
+            None,
+        )
+        .expect("reverse hit");
+        assert!((hit_rev.chord_m - 0.1875).abs() < 1e-4);
+        assert!((hit_rev.pos.z - 2.1875).abs() < 1e-5);
+        assert!(((hit_rev.pos + DVec3::NEG_Z * f64::from(hit_rev.chord_m)).z - 2.0).abs() < 1e-5);
+
+        // Even when segment max_dist ends inside the door voxel, chord stays full 0.1875 m.
+        let hit_short = raycast_small_arms_voxels(
+            &door,
+            DVec3::new(0.5, 1.5, 1.5),
+            DVec3::Z,
+            0.55,
+            false,
+            None,
+        )
+        .expect("short-segment hit");
+        assert!((hit_short.chord_m - 0.1875).abs() < 1e-4);
+
+        // Full bullet step through wooden door places exit_pos strictly on the far surface (2.1875).
+        let mut b = BulletFlightState::spawn(DVec3::new(0.5, 1.5, 0.5), DVec3::Z, ammo_556, 1.0);
+        let mut seed = 42u64;
+        let mut last_pen = None;
+        let ev = step_bullet_against_voxels_segment(
+            &mut b,
+            ammo_556,
+            &door,
+            &mut seed,
+            FIXED_TICK_DT_S,
+            &mut last_pen,
+        );
+        assert_eq!(ev.impacts.len(), 1);
+        assert!(ev.impacts[0].penetrated);
+        let exit = ev.impacts[0].exit_pos.expect("wood door exit_pos");
+        assert!(
+            (exit[2] - 2.1875).abs() < 1e-4,
+            "exit_pos must lie strictly on far door face z=2.1875, got {exit:?}"
+        );
+    }
+
+    #[test]
+    fn iron_and_copper_doors_block_all_small_arms_including_338_ap() {
+        for name in [
+            "iron_door",
+            "iron_trapdoor",
+            "copper_door",
+            "waxed_oxidized_copper_trapdoor",
+        ] {
+            let (mat, scale) = classify_block_name_ballistics(name, true)
+                .expect("metal door must classify");
+            assert_eq!(mat, VoxelMaterialClass::MetalArmor, "{name}");
+            assert!((scale - 0.75).abs() < 1e-4, "{name} scale={scale}");
+        }
+
+        struct IronDoorQuery;
+        impl SmallArmsVoxelQuery for IronDoorQuery {
+            fn sample_ballistic(&self, pos: [i32; 3]) -> Option<(VoxelMaterialClass, f32)> {
+                (pos == [0, 1, 2])
+                    .then(|| classify_block_name_ballistics("iron_door", true).unwrap())
+            }
+            fn intersect_voxel_shape(
+                &self,
+                pos: [i32; 3],
+                origin: DVec3,
+                dir: DVec3,
+                t_enter: f64,
+                t_exit: f64,
+                entry_normal: Vec3,
+            ) -> Option<(f64, f64, Vec3)> {
+                let base = DVec3::new(f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2]));
+                ray_intersect_aabb(
+                    origin,
+                    dir,
+                    base,
+                    base + DVec3::new(1.0, 1.0, 0.1875),
+                    t_enter,
+                    t_exit,
+                    entry_normal,
+                )
+            }
+        }
+
+        let catalog = WeaponServerRegistry::load_default().catalog().clone();
+        // 9x19 Pst (12), 5.56 M995 (6), .338 AP (9, highest pen=72) must ALL be stopped (pen_cost >= 90).
+        for ammo_id in [12u8, 6, 9] {
+            let ammo = catalog.ammo(ammo_id).expect("ammo");
+            let mut b = BulletFlightState::spawn(DVec3::new(0.5, 1.5, 0.5), DVec3::Z, ammo, 1.0);
+            let mut seed = 100 + u64::from(ammo_id);
+            let mut last_pen = None;
+            let ev = step_bullet_against_voxels_segment(
+                &mut b,
+                ammo,
+                &IronDoorQuery,
+                &mut seed,
+                FIXED_TICK_DT_S,
+                &mut last_pen,
+            );
+            assert!(
+                !b.proj.alive,
+                "iron_door must stop small arms ammo_id={ammo_id} (pen={})",
+                ammo.pen_power
+            );
+            assert!(
+                ev.impacts.iter().any(|i| {
+                    i.material_class == VoxelMaterialClass::MetalArmor.wire_tag() && !i.penetrated
+                }),
+                "iron_door must report non-penetrating MetalArmor impact for ammo_id={ammo_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn weapon_kind_wire_maps_all_s0_weapons_accurately() {
+        let catalog = WeaponServerRegistry::load_default().catalog().clone();
+        assert_eq!(weapon_kind_wire_with_catalog(ITEM_ID_S0_OCHRE, &catalog), 3);
+        assert_eq!(weapon_kind_wire_with_catalog(ITEM_ID_S0_CINDER, &catalog), 1);
+        assert_eq!(weapon_kind_wire_with_catalog(ITEM_ID_S0_DUNE, &catalog), 1);
+        assert_eq!(weapon_kind_wire_with_catalog(ITEM_ID_S0_SLATE, &catalog), 0);
+        assert_eq!(weapon_kind_wire_with_catalog(ITEM_ID_S0_EMBER, &catalog), 0);
+        for sg in [
+            ITEM_ID_S0_NOCTURNE,
+            ITEM_ID_S0_TAIGA,
+            ITEM_ID_S0_RIFT,
+            ITEM_ID_S0_STORM,
+        ] {
+            assert_eq!(weapon_kind_wire_with_catalog(sg, &catalog), 6, "{sg}");
+            assert_eq!(weapon_kind_wire(sg), 6, "{sg}");
+        }
+        assert_eq!(weapon_kind_wire(ITEM_ID_S0_OCHRE), 3);
+        assert_eq!(weapon_kind_wire(ITEM_ID_S0_CINDER), 1);
+        assert_eq!(weapon_kind_wire(ITEM_ID_S0_DUNE), 1);
+    }
+
+    #[test]
+    fn resolve_corpse_anatomical_hit_maps_head_positive_dir_and_legs_negative_dir() {
+        let foot = DVec3::new(2.0, 0.0, 5.0);
+        // lean_dir_rad = 0.0 -> dir = (0, 0, +1), right = (-1, 0, 0)
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.65), Vec3::NEG_Z).0,
+            BodyZone::Head
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.15), Vec3::NEG_Z).0,
+            BodyZone::Thorax
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(-0.35, 0.2, 0.15), Vec3::NEG_Z)
+                .0,
+            BodyZone::RightArm
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.35, 0.2, 0.15), Vec3::NEG_Z)
+                .0,
+            BodyZone::LeftArm
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, -0.20), Vec3::Z).0,
+            BodyZone::Stomach
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(-0.15, 0.2, -0.65), Vec3::Z).0,
+            BodyZone::RightLeg
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.15, 0.2, -0.65), Vec3::Z).0,
+            BodyZone::LeftLeg
+        );
+
+        // Rotated 90 deg: lean_dir_rad = FRAC_PI_2 -> dir = (+1, 0, 0), right = (0, 0, +1).
+        let yaw90 = std::f32::consts::FRAC_PI_2;
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, yaw90, foot + DVec3::new(0.60, 0.2, 0.0), Vec3::NEG_X)
+                .0,
+            BodyZone::Head
+        );
+        assert_eq!(
+            resolve_corpse_anatomical_hit(foot, yaw90, foot + DVec3::new(-0.60, 0.2, 0.10), Vec3::X)
+                .0,
+            BodyZone::RightLeg
+        );
+
+        // All 4 quadrants (0..=3) are distinct across the 4 horizontal entry signs.
+        let q0 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(1.0, 0.0, -1.0)).1;
+        let q1 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(-1.0, 0.0, -1.0)).1;
+        let q2 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(1.0, 0.0, 1.0)).1;
+        let q3 = resolve_corpse_anatomical_hit(foot, 0.0, foot + DVec3::new(0.0, 0.2, 0.6), Vec3::new(-1.0, 0.0, 1.0)).1;
+        assert_eq!([q0, q1, q2, q3], [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn cumulative_corpse_mutilation_stages_living_invariant_momentum_and_smoke_clip() {
+        use sector0_medical::ArmorZonePlate;
+        use sector0_medical::armor_hook::ArmorLoadout;
+        use sector0_protocol::messages::{
+            BodyZone as ProtoZone, MUTILATION_STAGE_INTACT, MUTILATION_STAGE_PARTIAL,
+        };
+
+        let (mut app, shooter, shooter_session) = setup_inventory_test_app();
+        app.insert_resource(crate::net_bridge::environment::PendingSmokeRipples(
+            Vec::new(),
+        ));
+        let catalog = app
+            .world()
+            .resource::<WeaponServerRegistry>()
+            .catalog()
+            .clone();
+        let ammo_pp = catalog.ammo(AMMO_ID_545_PP).expect("545_pp"); // 46 dmg
+        let ammo_snb = catalog.ammo(11).expect("762x54_snb"); // 88 dmg, 62 pen
+        let shooter_net = player_network_id(shooter_session) as u32;
+
+        // 1) Living non-lethal shot MUST leave mutilation_mask == 0 and destroyed_zones_mask == 0,
+        //    and smoke carve streak MUST stop at impact (never overshoot 44 m past target!).
+        let living = app
+            .world_mut()
+            .spawn(RagdollNpc::new(501, DVec3::new(0.0, 0.0, 4.0), 0.0))
+            .id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: shooter_net,
+            state: BulletFlightState::spawn(DVec3::new(0.0, 1.15, 0.0), DVec3::Z, ammo_pp, 1.0),
+            seed: 5101,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let living_after = app.world().get::<RagdollNpc>(living).unwrap();
+        assert!(!living_after.is_dead());
+        assert_eq!(living_after.mutilation_mask, 0);
+        assert_eq!(living_after.destroyed_zones_mask, 0);
+        let ripples = &app
+            .world()
+            .resource::<crate::net_bridge::environment::PendingSmokeRipples>()
+            .0;
+        assert_eq!(ripples.len(), 1);
+        assert!(
+            ripples[0].1.z < 5.0,
+            "stopped bullet must clip smoke carve streak at impact, got {:?}",
+            ripples[0]
+        );
+
+        // 2) Running NPC killed by lethal shot preserves 100% running momentum (no * 0.35 slash).
+        let mut runner = RagdollNpc::new(502, DVec3::new(10.0, 0.0, 4.0), 0.0);
+        runner.vel = Vec3::new(4.5, 0.0, 0.0);
+        let runner_ent = app.world_mut().spawn(runner).id();
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: shooter_net,
+            state: BulletFlightState::spawn(DVec3::new(10.0, 1.65, 0.0), DVec3::Z, ammo_snb, 1.0),
+            seed: 5102,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        let runner_after = app.world().get::<RagdollNpc>(runner_ent).unwrap();
+        assert!(
+            runner_after.is_dead() || runner_after.npc_is_downed(),
+            "runner expected dead/downed, got posture={:?} life={:?} hp={:?} vel={:?}",
+            runner_after.posture,
+            runner_after.medical.life_state,
+            runner_after.medical.total_hp(),
+            runner_after.vel,
+        );
+        assert!(
+            runner_after.vel.x >= 4.0,
+            "lethal hit must preserve 100% running velocity (base 4.5 m/s X), got {:?}",
+            runner_after.vel
+        );
+
+        // 3) Cumulative unhelmeted dead NPC headshots: 1st 5.45 (46 < 50) -> Stage 0;
+        //    2nd 5.45 (92 >= 50) -> Stage 1; 3rd 5.45 (138 >= 120) -> Stage 2;
+        //    4th shot strictly through severed Head passes through (event_seq unchanged!).
+        let mut bare_dead = RagdollNpc::new(503, DVec3::new(20.0, 0.0, 5.0), 0.0);
+        bare_dead.medical.life_state = LifeState::Dead;
+        bare_dead.posture = NpcPosture::DeadIntact;
+        bare_dead.lean_dir_rad = 0.0;
+        let bare_ent = app.world_mut().spawn(bare_dead).id();
+
+        let shoot_head = |app: &mut App, x: f64, ammo: &AmmoDef, seed: u64| {
+            app.world_mut().spawn(ActiveSmallArmsBullet {
+                shooter,
+                shooter_session,
+                shooter_net_id: shooter_net,
+                state: BulletFlightState::spawn(DVec3::new(x, 0.22, 8.0), DVec3::NEG_Z, ammo, 1.0),
+                seed,
+                age_s: 0.0,
+                max_age_s: BULLET_MAX_AGE_S,
+                last_penetrated_voxel: None,
+                head_pop_unhelmeted: false,
+            });
+            app.world_mut()
+                .run_system_cached(step_small_arms_bullets)
+                .unwrap();
+        };
+
+        shoot_head(&mut app, 20.0, ammo_pp, 5201);
+        assert_eq!(
+            mutilation_stage(
+                app.world().get::<RagdollNpc>(bare_ent).unwrap().mutilation_mask,
+                ProtoZone::Head
+            ),
+            MUTILATION_STAGE_INTACT
+        );
+        shoot_head(&mut app, 20.0, ammo_pp, 5202);
+        assert_eq!(
+            mutilation_stage(
+                app.world().get::<RagdollNpc>(bare_ent).unwrap().mutilation_mask,
+                ProtoZone::Head
+            ),
+            MUTILATION_STAGE_PARTIAL
+        );
+        shoot_head(&mut app, 20.0, ammo_pp, 5203);
+        let stage2_seq = {
+            let n = app.world().get::<RagdollNpc>(bare_ent).unwrap();
+            assert_eq!(
+                mutilation_stage(n.mutilation_mask, ProtoZone::Head),
+                MUTILATION_STAGE_DESTROYED
+            );
+            n.event_seq
+        };
+        // Shoot transversely across ONLY the severed head (+Z = 5.70) -> bullet passes through!
+        app.world_mut().spawn(ActiveSmallArmsBullet {
+            shooter,
+            shooter_session,
+            shooter_net_id: shooter_net,
+            state: BulletFlightState::spawn(DVec3::new(18.0, 0.22, 5.70), DVec3::X, ammo_pp, 1.0),
+            seed: 5204,
+            age_s: 0.0,
+            max_age_s: BULLET_MAX_AGE_S,
+            last_penetrated_voxel: None,
+            head_pop_unhelmeted: false,
+        });
+        app.world_mut()
+            .run_system_cached(step_small_arms_bullets)
+            .unwrap();
+        assert_eq!(
+            app.world().get::<RagdollNpc>(bare_ent).unwrap().event_seq,
+            stage2_seq,
+            "bullet aimed strictly through severed Head must pass through without hitting corpse"
+        );
+
+        // 4) Helmeted dead NPC head requires >= 110 cumulative damage to reach Stage 1.
+        let mut helm_dead = RagdollNpc::new(504, DVec3::new(30.0, 0.0, 5.0), 0.0);
+        helm_dead.medical.life_state = LifeState::Dead;
+        helm_dead.posture = NpcPosture::DeadIntact;
+        helm_dead.lean_dir_rad = 0.0;
+        helm_dead.helmet_visual_id = sector0_protocol::messages::NPC_HELMET_VISUAL_6B47;
+        helm_dead.armor = ArmorLoadout {
+            helmet: Some(ArmorZonePlate::from_gear_id("helmet_6b47", None).unwrap()),
+            ..ArmorLoadout::default()
+        };
+        let helm_ent = app.world_mut().spawn(helm_dead).id();
+        shoot_head(&mut app, 30.0, ammo_snb, 5301);
+        assert_eq!(
+            mutilation_stage(
+                app.world().get::<RagdollNpc>(helm_ent).unwrap().mutilation_mask,
+                ProtoZone::Head
+            ),
+            MUTILATION_STAGE_INTACT,
+            "single penetrating rifle round (< 110 dmg) must not yet reach Stage 1 through helmet"
+        );
+        shoot_head(&mut app, 30.0, ammo_snb, 5302);
+        assert!(
+            mutilation_stage(
+                app.world().get::<RagdollNpc>(helm_ent).unwrap().mutilation_mask,
+                ProtoZone::Head
+            ) >= MUTILATION_STAGE_PARTIAL,
+            "cumulative >= 110 dmg through helmet must reach at least Head Stage 1"
         );
     }
 }

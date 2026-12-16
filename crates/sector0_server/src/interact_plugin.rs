@@ -53,7 +53,7 @@ const LEVEL_EVENT_FENCE_GATE_CLOSE: i32 = 1014;
 const LEVEL_EVENT_IRON_TRAPDOOR_CLOSE: i32 = 1036;
 const LEVEL_EVENT_IRON_TRAPDOOR_OPEN: i32 = 1037;
 
-fn door_sound_event(path: &str, open: bool) -> i32 {
+pub(crate) fn door_sound_event(path: &str, open: bool) -> i32 {
     if path == "iron_door" || path.contains("copper_door") {
         if open { LEVEL_EVENT_IRON_DOOR_OPEN } else { LEVEL_EVENT_IRON_DOOR_CLOSE }
     } else if open {
@@ -63,7 +63,7 @@ fn door_sound_event(path: &str, open: bool) -> i32 {
     }
 }
 
-fn trapdoor_sound_event(path: &str, open: bool) -> i32 {
+pub(crate) fn trapdoor_sound_event(path: &str, open: bool) -> i32 {
     if path == "iron_trapdoor" || path.contains("copper_trapdoor") {
         if open { LEVEL_EVENT_IRON_TRAPDOOR_OPEN } else { LEVEL_EVENT_IRON_TRAPDOOR_CLOSE }
     } else if open {
@@ -127,6 +127,16 @@ fn broadcast_level_event(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorIntegrity {
+    pub hp: f32,
+    pub latch_hp: f32,
+    pub is_metal: bool,
+}
+
+#[derive(Resource, Default, Debug)]
+pub struct DoorIntegrityMap(pub HashMap<BlockPos, DoorIntegrity>);
+
 #[derive(Debug, Clone)]
 struct PendingButtonRelease {
     dimension: Entity,
@@ -146,6 +156,7 @@ impl Plugin for Sector0BlockInteractPlugin {
     fn build(&self, app: &mut App) {
         add_dimension_scoped_plugin(app, Self, |sub_app| {
             sub_app.init_resource::<PendingButtonReleases>();
+            sub_app.init_resource::<DoorIntegrityMap>();
             sub_app.add_systems(
                 FixedUpdate,
                 (
@@ -210,6 +221,136 @@ fn prop_int(entry: &BlockEntry, state: BlockStateId, prop: &str) -> Option<i32> 
         .and_then(|v| v.to_text().parse::<i32>().ok())
 }
 
+#[must_use]
+pub(crate) fn door_lower_pos(entry: &BlockEntry, state: BlockStateId, pos: BlockPos) -> BlockPos {
+    if prop_text(entry, state, "half").as_deref() == Some("upper") {
+        BlockPos::new(pos.x, pos.y - 1, pos.z)
+    } else {
+        pos
+    }
+}
+
+#[must_use]
+pub(crate) fn door_default_integrity(path: &str) -> DoorIntegrity {
+    let path = path.rsplit_once(':').map_or(path, |(_, bare)| bare);
+    if path == "iron_door" || path.contains("copper_door") {
+        DoorIntegrity {
+            hp: 450.0,
+            latch_hp: 140.0,
+            is_metal: true,
+        }
+    } else if path == "iron_trapdoor" || path.contains("copper_trapdoor") {
+        DoorIntegrity {
+            hp: 320.0,
+            latch_hp: 110.0,
+            is_metal: true,
+        }
+    } else if path.ends_with("_door") {
+        DoorIntegrity {
+            hp: 135.0,
+            latch_hp: 52.0,
+            is_metal: false,
+        }
+    } else {
+        DoorIntegrity {
+            hp: 90.0,
+            latch_hp: 38.0,
+            is_metal: false,
+        }
+    }
+}
+
+#[must_use]
+pub(crate) fn is_door_latch_hit(
+    entry: &BlockEntry,
+    state: BlockStateId,
+    lower_pos: BlockPos,
+    hit_pos: glam::DVec3,
+) -> bool {
+    if !hit_pos.is_finite() {
+        return false;
+    }
+    const LATCH_RADIUS_M: f64 = 0.34;
+    const HALF_THICK: f64 = 0.09375;
+
+    let base_x = f64::from(lower_pos.x);
+    let base_y = f64::from(lower_pos.y);
+    let base_z = f64::from(lower_pos.z);
+
+    let (fx, fz) = match prop_text(entry, state, "facing").as_deref() {
+        Some("north") => (0.0_f64, -1.0_f64),
+        Some("south") => (0.0_f64, 1.0_f64),
+        Some("east") => (1.0_f64, 0.0_f64),
+        Some("west") => (-1.0_f64, 0.0_f64),
+        _ => return false,
+    };
+    let open = prop_is_true(entry, state, "open");
+
+    if let Some(hinge) = prop_text(entry, state, "hinge") {
+        if hit_pos.y < base_y + 0.65 || hit_pos.y > base_y + 1.28 {
+            return false;
+        }
+        // Right vector when looking along `facing`: `fwd x up = (-fz, 0, fx)`.
+        let (rx, rz) = (-fz, fx);
+        let hinge_sign = if hinge == "right" { 1.0_f64 } else { -1.0_f64 };
+        let inset = 0.5 - HALF_THICK;
+        let (leaf_cx, leaf_cz, leaf_dx, leaf_dz) = if open {
+            (
+                0.5 + rx * (hinge_sign * inset),
+                0.5 + rz * (hinge_sign * inset),
+                fx,
+                fz,
+            )
+        } else {
+            (
+                0.5 - fx * inset,
+                0.5 - fz * inset,
+                -hinge_sign * rx,
+                -hinge_sign * rz,
+            )
+        };
+        let hinge_x = base_x + leaf_cx - leaf_dx * 0.5;
+        let hinge_z = base_z + leaf_cz - leaf_dz * 0.5;
+        let along = (hit_pos.x - hinge_x) * leaf_dx + (hit_pos.z - hinge_z) * leaf_dz;
+        if !(0.60 - 1e-4..=1.0 + 1e-4).contains(&along) {
+            return false;
+        }
+        let latch_anchor = glam::DVec3::new(
+            hinge_x + leaf_dx * 0.8125,
+            base_y + 0.965,
+            hinge_z + leaf_dz * 0.8125,
+        );
+        return hit_pos.distance_squared(latch_anchor) <= LATCH_RADIUS_M * LATCH_RADIUS_M;
+    }
+
+    // Trapdoors and fence gates have no `hinge` property: check within 0.34 m of center/front latch.
+    let path = entry.identifier.path();
+    let latch_anchor = if path.ends_with("_trapdoor") {
+        if open {
+            let inset = 0.5 - HALF_THICK;
+            glam::DVec3::new(
+                base_x + 0.5 - fx * inset,
+                base_y + 0.5,
+                base_z + 0.5 - fz * inset,
+            )
+        } else {
+            let y_off = if prop_text(entry, state, "half").as_deref() == Some("top") {
+                1.0 - HALF_THICK
+            } else {
+                HALF_THICK
+            };
+            glam::DVec3::new(
+                base_x + 0.5 + fx * 0.32,
+                base_y + y_off,
+                base_z + 0.5 + fz * 0.32,
+            )
+        }
+    } else {
+        glam::DVec3::new(base_x + 0.5, base_y + 0.55, base_z + 0.5)
+    };
+    hit_pos.distance_squared(latch_anchor) <= LATCH_RADIUS_M * LATCH_RADIUS_M
+}
+
 fn aligned_gate_facing(
     entry: &BlockEntry,
     state: BlockStateId,
@@ -243,7 +384,7 @@ fn queue_block_set(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn toggle_door_pair(
+pub(crate) fn toggle_door_pair(
     view: &DimensionView<'_>,
     blocks: &Blocks,
     dimension: Entity,
@@ -360,6 +501,7 @@ pub(crate) fn npc_ensure_door_open(
 
 /// Propagates lever/button redstone power to immediately adjacent doors (including iron),
 /// trapdoors, fence gates, and redstone lamps so mechanisms work cleanly in maps.
+#[allow(clippy::too_many_arguments)]
 fn propagate_adjacent_power(
     view: &DimensionView<'_>,
     blocks: &Blocks,
@@ -368,6 +510,7 @@ fn propagate_adjacent_power(
     powered: bool,
     sets: &mut MessageWriter<BlockSetRequest>,
     sound_events: &mut Vec<(BlockPos, i32)>,
+    mut door_integrity: Option<&mut DoorIntegrityMap>,
 ) {
     let mut visited: HashMap<BlockPos, ()> = HashMap::new();
     let offsets = [
@@ -414,6 +557,9 @@ fn propagate_adjacent_power(
             if prop_is_true(entry, st, "open") != powered
                 && toggle_door_pair(view, blocks, dimension, p, st, entry, powered, sets)
             {
+                if let Some(integrity) = door_integrity.as_deref_mut() {
+                    integrity.0.remove(&door_lower_pos(entry, st, p));
+                }
                 sound_events.push((p, door_sound_event(path, powered)));
             }
         } else if path.ends_with("_trapdoor") || path.ends_with("_fence_gate") {
@@ -422,6 +568,9 @@ fn propagate_adjacent_power(
                 && let Some(next_st) = entry.with_text(st, "open", val_txt)
             {
                 queue_block_set(sets, dimension, p, next_st);
+                if let Some(integrity) = door_integrity.as_deref_mut() {
+                    integrity.0.remove(&p);
+                }
                 let ev = if path.ends_with("_trapdoor") {
                     trapdoor_sound_event(path, powered)
                 } else if powered {
@@ -451,6 +600,7 @@ fn try_interact_block(
     sets: &mut MessageWriter<BlockSetRequest>,
     buttons: &mut PendingButtonReleases,
     sound_events: &mut Vec<(BlockPos, i32)>,
+    mut door_integrity: Option<&mut DoorIntegrityMap>,
 ) -> bool {
     let Ok(state) = view.block(pos) else {
         return false;
@@ -469,6 +619,9 @@ fn try_interact_block(
     if path.ends_with("_door") && path != "iron_door" {
         let next_open = !prop_is_true(entry, state, "open");
         if toggle_door_pair(view, blocks, dimension, pos, state, entry, next_open, sets) {
+            if let Some(integrity) = door_integrity.as_deref_mut() {
+                integrity.0.remove(&door_lower_pos(entry, state, pos));
+            }
             sound_events.push((pos, door_sound_event(path, next_open)));
             return true;
         }
@@ -480,6 +633,9 @@ fn try_interact_block(
         let txt = if next_open { "true" } else { "false" };
         if let Some(next_state) = entry.with_text(state, "open", txt) {
             queue_block_set(sets, dimension, pos, next_state);
+            if let Some(integrity) = door_integrity.as_deref_mut() {
+                integrity.0.remove(&pos);
+            }
             sound_events.push((pos, trapdoor_sound_event(path, next_open)));
             return true;
         }
@@ -497,6 +653,9 @@ fn try_interact_block(
                 next_state = aligned;
             }
             queue_block_set(sets, dimension, pos, next_state);
+            if let Some(integrity) = door_integrity.as_deref_mut() {
+                integrity.0.remove(&pos);
+            }
             sound_events.push((
                 pos,
                 if next_open {
@@ -531,6 +690,7 @@ fn try_interact_block(
                 next_powered,
                 sets,
                 sound_events,
+                door_integrity.as_mut().map(|r| &mut **r),
             );
             return true;
         }
@@ -543,7 +703,16 @@ fn try_interact_block(
         {
             queue_block_set(sets, dimension, pos, next_state);
             sound_events.push((pos, LEVEL_EVENT_CLICK_ON));
-            propagate_adjacent_power(view, blocks, dimension, pos, true, sets, sound_events);
+            propagate_adjacent_power(
+                view,
+                blocks,
+                dimension,
+                pos,
+                true,
+                sets,
+                sound_events,
+                door_integrity.as_mut().map(|r| &mut **r),
+            );
             let hold_s = if path.contains("stone") || path.contains("blackstone") {
                 STONE_BUTTON_HOLD_S
             } else {
@@ -655,6 +824,7 @@ fn handle_block_interactions(
     mut packets: MessageWriter<OutboundPlayerPacket>,
     mut buttons: ResMut<PendingButtonReleases>,
     mut acoustic_bus: Option<ResMut<AiAcousticBus>>,
+    mut door_integrity: Option<ResMut<DoorIntegrityMap>>,
 ) {
     let unread: Vec<UseItemOnRequest> = cursor.read(&requests).copied().collect();
     if unread.is_empty() {
@@ -736,6 +906,7 @@ fn handle_block_interactions(
                 &mut sets,
                 &mut buttons,
                 &mut sound_events,
+                door_integrity.as_deref_mut(),
             )
         } else {
             // Swallow secondary OffHand click on interactive blocks so it doesn't double-trigger or place offhand items.
@@ -781,6 +952,7 @@ fn handle_block_interactions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tick_pending_button_releases(
     mut buttons: ResMut<PendingButtonReleases>,
     players: Query<(&Owner, &InDimension, &Transform), With<Player>>,
@@ -788,6 +960,7 @@ fn tick_pending_button_releases(
     blocks: Option<Res<Blocks>>,
     mut sets: MessageWriter<BlockSetRequest>,
     mut packets: MessageWriter<OutboundPlayerPacket>,
+    mut door_integrity: Option<ResMut<DoorIntegrityMap>>,
 ) {
     if buttons.entries.is_empty() {
         return;
@@ -822,6 +995,7 @@ fn tick_pending_button_releases(
                     false,
                     &mut sets,
                     &mut sound_events,
+                    door_integrity.as_deref_mut(),
                 );
                 for (spos, ev) in sound_events.drain(..) {
                     broadcast_level_event(&mut packets, &listeners, entry_rel.dimension, spos, ev);
@@ -878,5 +1052,148 @@ mod tests {
         for blocked in ["iron_door", "iron_trapdoor", "oak_trapdoor", "stone", "lever"] {
             assert!(!is_openable_door_name(blocked), "{blocked} must not be NPC-openable");
         }
+    }
+
+    #[test]
+    fn door_default_integrity_classifies_metal_wood_trapdoors_and_gates() {
+        let iron = door_default_integrity("iron_door");
+        assert_eq!(
+            iron,
+            DoorIntegrity {
+                hp: 450.0,
+                latch_hp: 140.0,
+                is_metal: true
+            }
+        );
+        assert_eq!(door_default_integrity("exposed_copper_door"), iron);
+
+        let iron_trap = door_default_integrity("iron_trapdoor");
+        assert_eq!(
+            iron_trap,
+            DoorIntegrity {
+                hp: 320.0,
+                latch_hp: 110.0,
+                is_metal: true
+            }
+        );
+        assert_eq!(door_default_integrity("waxed_copper_trapdoor"), iron_trap);
+
+        assert_eq!(
+            door_default_integrity("oak_door"),
+            DoorIntegrity {
+                hp: 135.0,
+                latch_hp: 52.0,
+                is_metal: false
+            }
+        );
+        let gate_or_trap = DoorIntegrity {
+            hp: 90.0,
+            latch_hp: 38.0,
+            is_metal: false,
+        };
+        assert_eq!(door_default_integrity("oak_trapdoor"), gate_or_trap);
+        assert_eq!(door_default_integrity("oak_fence_gate"), gate_or_trap);
+    }
+
+    #[test]
+    fn door_latch_hit_distinguishes_latch_side_from_hinge_and_height_for_closed_and_open_doors() {
+        let (blocks, _) = mcrs_minecraft_engine_registries::test_corpus();
+        let door_default = blocks.default_state("minecraft:oak_door").unwrap();
+        let entry = blocks.0.owner(door_default).unwrap();
+        let lower_pos = BlockPos::new(10, 64, 20);
+
+        // Closed north-facing left-hinge door: slab sits on south edge z=0.8125..1.0,
+        // hinge at x=0.0 (west), latch/handle near x=0.8125 (east), y=64.965.
+        let closed_left = entry
+            .with_text(door_default, "facing", "north")
+            .and_then(|s| entry.with_text(s, "hinge", "left"))
+            .and_then(|s| entry.with_text(s, "open", "false"))
+            .and_then(|s| entry.with_text(s, "half", "lower"))
+            .unwrap();
+        let upper_left = entry.with_text(closed_left, "half", "upper").unwrap();
+        assert_eq!(
+            door_lower_pos(entry, upper_left, BlockPos::new(10, 65, 20)),
+            lower_pos
+        );
+        assert_eq!(door_lower_pos(entry, closed_left, lower_pos), lower_pos);
+
+        // Direct hit on handle (latch side) must register.
+        assert!(is_door_latch_hit(
+            entry,
+            closed_left,
+            lower_pos,
+            glam::DVec3::new(10.82, 64.96, 20.82)
+        ));
+        // Hit on hinge side at same height must NOT register.
+        assert!(!is_door_latch_hit(
+            entry,
+            closed_left,
+            lower_pos,
+            glam::DVec3::new(10.18, 64.96, 20.82)
+        ));
+        // Hit on latch X but too low (kickplate) or too high (top panel) must NOT register.
+        assert!(!is_door_latch_hit(
+            entry,
+            closed_left,
+            lower_pos,
+            glam::DVec3::new(10.82, 64.30, 20.82)
+        ));
+        assert!(!is_door_latch_hit(
+            entry,
+            closed_left,
+            lower_pos,
+            glam::DVec3::new(10.82, 65.50, 20.82)
+        ));
+
+        // Flip hinge to right: latch moves to west side (x ~ 10.18), east side is now hinge.
+        let closed_right = entry.with_text(closed_left, "hinge", "right").unwrap();
+        assert!(is_door_latch_hit(
+            entry,
+            closed_right,
+            lower_pos,
+            glam::DVec3::new(10.18, 64.96, 20.82)
+        ));
+        assert!(!is_door_latch_hit(
+            entry,
+            closed_right,
+            lower_pos,
+            glam::DVec3::new(10.82, 64.96, 20.82)
+        ));
+
+        // Open north-facing left-hinge door: swings onto west edge (x ~ 10.09), latch near z ~ 20.19.
+        let open_left = entry.with_text(closed_left, "open", "true").unwrap();
+        assert!(is_door_latch_hit(
+            entry,
+            open_left,
+            lower_pos,
+            glam::DVec3::new(10.10, 64.96, 20.19)
+        ));
+        assert!(!is_door_latch_hit(
+            entry,
+            open_left,
+            lower_pos,
+            glam::DVec3::new(10.10, 64.96, 20.85)
+        ));
+
+        // Trapdoor without hinge: front/center latch registers, rear hinge edge rejects.
+        let trap_default = blocks.default_state("minecraft:oak_trapdoor").unwrap();
+        let trap_entry = blocks.0.owner(trap_default).unwrap();
+        let trap_closed = trap_entry
+            .with_text(trap_default, "facing", "north")
+            .and_then(|s| trap_entry.with_text(s, "half", "bottom"))
+            .and_then(|s| trap_entry.with_text(s, "open", "false"))
+            .unwrap();
+        assert!(is_door_latch_hit(
+            trap_entry,
+            trap_closed,
+            lower_pos,
+            glam::DVec3::new(10.5, 64.12, 20.15)
+        ));
+        assert!(!is_door_latch_hit(
+            trap_entry,
+            trap_closed,
+            lower_pos,
+            glam::DVec3::new(10.5, 64.12, 20.95)
+        ));
     }
 }

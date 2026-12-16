@@ -31,23 +31,26 @@ use mcrs_minecraft_item_component::{Count, CustomData};
 use mcrs_minecraft_item_table::ItemTable;
 use mcrs_minecraft_pose::Pose;
 use mcrs_minecraft_vanilla_inventory::VanillaInventoryRequests;
+use sector0_data::vehicle::WheelSide;
 use sector0_medical::armor_hook::evaluate_environmental_armor_mitigation;
 use sector0_medical::{
-    ActiveSession, ActivityLevel, AnatomicalBatchHit, AnatomicalHit, BallisticWoundParams,
-    BodyZone, CabContext, DamageCause, DismembermentKind, LifeState, LimpMode, PlayerMedicalState,
-    SessionRejectReason, TargetRef, TreatmentLedger, apply_anatomical_damage,
-    apply_anatomical_damage_batch, apply_anatomical_damage_with_params,
+    ActiveSession, ActivityLevel, AnatomicalBatchHit, AnatomicalHit, ArmorLoadout,
+    BallisticWoundParams, BodyZone, CabContext, DamageCause, DismembermentKind, LifeState,
+    LimpMode, PlayerMedicalState, SessionRejectReason, TargetRef, TreatmentLedger,
+    apply_anatomical_damage, apply_anatomical_damage_batch, apply_anatomical_damage_with_params,
     apply_blacked_leg_sprint_tick, apply_provision_portion, classify_unified_dismemberment,
     recompute_pain, step_physiology,
 };
 use sector0_protocol::messages::{
-    ArmorImpactEventMsg, BodyZone as ProtoBodyZone, ClientMessage, CorpseBinding,
-    CorpsePostMortemUpdateMsg, CorpseRagdollMsg, DetailedZoneEntry,
-    DismembermentKind as ProtoDismember, LifeStateKind, MedicalDetailedStateMsg,
+    ArmorImpactEventMsg, BodyZone as ProtoBodyZone, CORPSE_HIT_ZONE_UNKNOWN, ClientMessage,
+    CorpseBinding, CorpsePostMortemUpdateMsg, CorpseRagdollMsg, DetailedZoneEntry,
+    DismembermentKind as ProtoDismember, LifeStateKind, MUTILATION_STAGE_CRUSHED,
+    MUTILATION_STAGE_DESTROYED, MUTILATION_STAGE_PARTIAL, MedicalDetailedStateMsg,
     MedicalHoldSyncMsg, MedicalInspectSnapshotMsg, MedicalSessionAckMsg, MedicalStateMsg,
     NpcPosture, PeerMedicalVisualSyncMsg, PlayerVocalEventMsg, ServerMessage,
     VOCAL_PAIN_BLEED_WEAK, VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT,
-    VOCAL_PAIN_STOMACH_NAUSEA, WeaponModsWire, WoundWireEntry, ZoneHealthEntry,
+    VOCAL_PAIN_STOMACH_NAUSEA, WeaponModsWire, WoundWireEntry, ZoneHealthEntry, mutilation_stage,
+    raise_mutilation_stage, set_mutilation_quadrant, sync_destroyed_mask_from_mutilation,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -59,13 +62,15 @@ use crate::medical_items::{
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    RagdollNpc, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG, ZONE_BIT_OBLITERATED,
-    ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH, ZONE_BIT_THORAX,
+    DeathStaggerInput, RagdollNpc, TrackBand, ZONE_BIT_HEAD, ZONE_BIT_LEFT_ARM, ZONE_BIT_LEFT_LEG,
+    ZONE_BIT_OBLITERATED, ZONE_BIT_RIGHT_ARM, ZONE_BIT_RIGHT_LEG, ZONE_BIT_STOMACH,
+    ZONE_BIT_THORAX, evaluate_corpse_mutilation_stage, probe_track_crush_zones,
+    select_bodycam_stagger,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::vehicle_plugin::{
     Vehicle, VehicleCatalog, VehicleOccupant, build_seat_occupancy_msg_from_lookup,
-    find_safe_exit_position, vehicle_hull_half_extents_m,
+    find_safe_exit_position,
 };
 use crate::weapon_plugin::{PlayerArmorLoadout, PlayerStanceServerState};
 
@@ -234,6 +239,9 @@ pub struct PlayerCorpseEntity {
     pub lean_dir_rad: f32,
     pub posture: NpcPosture,
     pub destroyed_zones_mask: u8,
+    pub mutilation_mask: u16,
+    pub corpse_zone_dmg: [f32; 7],
+    pub armor: ArmorLoadout,
     pub lifetime_s: f32,
     pub event_seq: u16,
 }
@@ -247,13 +255,20 @@ impl PlayerCorpseEntity {
     ) -> bool {
         let old = self.pos;
         let mut position = glam::DVec3::from_array(old.to_array());
-        crate::npc_plugin::fall::step_root(
+        let duration = crate::npc_plugin::fall::fall_duration_for_stagger(
+            self.birth
+                .as_ref()
+                .and_then(|b| b.binding)
+                .and_then(|k| k.stagger),
+        );
+        crate::npc_plugin::fall::step_root_with_duration(
             &mut position,
             &mut self.velocity,
             &mut self.fall_progress,
             world,
             probe,
             dt,
+            duration,
         );
         self.pos = DVec3::from_array(position.to_array());
         self.pos != old
@@ -271,6 +286,7 @@ impl PlayerCorpseEntity {
         };
         key.event_seq = self.event_seq;
         key.destroyed_mask = self.destroyed_zones_mask;
+        key.mutilation_mask = self.mutilation_mask;
         frame.pos = self.pos.to_array();
         Some(frame)
     }
@@ -321,19 +337,6 @@ pub struct MedicalRuntimeState {
     hold_resolutions: Vec<HoldResolution>,
 }
 
-/// Shared track-band geometry check for living/downed players and resting player corpses.
-#[inline]
-pub(crate) fn is_point_in_vehicle_track_band(local: glam::Vec3, half: glam::Vec3) -> bool {
-    let track_w = (half.x * 0.42).clamp(0.45, 0.95);
-    let inner_x = (half.x - track_w).max(0.15);
-    let abs_x = local.x.abs();
-    abs_x >= inner_x - 0.20
-        && abs_x <= half.x + 0.25
-        && local.z.abs() <= half.z + 0.25
-        && local.y >= -0.80
-        && local.y <= 1.25
-}
-
 impl MedicalRuntimeState {
     // Commands and other systems can set the posture outside the damage tick.
     // Send transitions immediately and repeat active states for new observers.
@@ -345,13 +348,21 @@ impl MedicalRuntimeState {
         }
     }
 
-    fn next_stagger(&mut self, owner: u32, id: u32) -> u8 {
-        let k = self
-            .last_stagger
-            .get(&owner)
-            .map_or_else(|| (id.wrapping_sub(1) % 3) as u8, |k| (*k + 1) % 3);
-        self.last_stagger.insert(owner, k);
-        k
+    fn select_player_stagger(
+        &mut self,
+        owner: u32,
+        corpse_id: u32,
+        mut input: DeathStaggerInput,
+    ) -> Option<u8> {
+        input.seed = owner
+            .wrapping_mul(37)
+            .wrapping_add(corpse_id.wrapping_mul(13));
+        input.last_stagger = self.last_stagger.get(&owner).copied();
+        let chosen = select_bodycam_stagger(input);
+        if let Some(k) = chosen {
+            self.last_stagger.insert(owner, k);
+        }
+        chosen
     }
 
     pub fn alloc_corpse_id(&mut self) -> u32 {
@@ -766,8 +777,9 @@ fn dismember_to_corpse_posture(kind: DismembermentKind, zone: BodyZone) -> (NpcP
 
 /// Evaluates post-mortem massive trauma against a resting `PlayerCorpseEntity`.
 /// Uses the exact unified strict dismemberment threshold (`>= 30 mm` / `5x` overkill / `>= 600 kPa`
-/// within `<= 3.5 m` / `TrackCrush`). Returns `Some(CorpsePostMortemUpdateMsg)` only when the
-/// corpse state actually escalates (crushed, limb severed, or obliterated).
+/// within `<= 3.5 m` / `TrackCrush`), raising `mutilation_mask`, syncing `destroyed_zones_mask`,
+/// and applying blast/crush root velocity. Returns `Some(CorpsePostMortemUpdateMsg)` when the
+/// corpse state escalates or a blast impulse launches the body.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_postmortem_corpse_damage(
     corpse: &mut PlayerCorpseEntity,
@@ -782,32 +794,190 @@ pub fn apply_postmortem_corpse_damage(
     if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0 {
         return None;
     }
-    let kind = classify_unified_dismemberment(
-        zone,
-        overkill_ratio,
-        cause,
-        caliber_mm,
-        overpressure_kpa,
-        blast_dist_m,
-    );
+    let safe_imp = sanitize_impulse(impulse);
+    let kind = if matches!(cause, DamageCause::Blast | DamageCause::Backblast) && blast_dist_m > 3.5 {
+        DismembermentKind::IntactRagdoll
+    } else {
+        classify_unified_dismemberment(
+            zone,
+            overkill_ratio,
+            cause,
+            caliber_mm,
+            overpressure_kpa,
+            blast_dist_m,
+        )
+    };
     if kind == DismembermentKind::IntactRagdoll {
+        if matches!(cause, DamageCause::Blast | DamageCause::Backblast) {
+            let imp_vec = glam::Vec3::from_array(safe_imp);
+            if imp_vec.length_squared() > 1e-6 {
+                corpse.velocity = (corpse.velocity + imp_vec).clamp_length_max(22.0);
+                corpse.event_seq = corpse.event_seq.wrapping_add(1);
+                return Some(CorpsePostMortemUpdateMsg {
+                    corpse_id: corpse.corpse_id,
+                    owner_entity_id: corpse.owner_entity_id,
+                    posture: corpse.posture,
+                    destroyed_zones_mask: corpse.destroyed_zones_mask,
+                    impulse: safe_imp,
+                    event_seq: corpse.event_seq,
+                    mutilation_mask: corpse.mutilation_mask,
+                    hit_zone: zone as u8,
+                });
+            }
+        }
         return None;
     }
-    let (next_posture, add_mask) = dismember_to_corpse_posture(kind, zone);
-    if next_posture == corpse.posture && (corpse.destroyed_zones_mask & add_mask) == add_mask {
+    let prev_posture = corpse.posture;
+    let prev_destroyed = corpse.destroyed_zones_mask;
+    let prev_mutilation = corpse.mutilation_mask;
+
+    let (next_posture, add_mask, next_mutilation) = match kind {
+        DismembermentKind::IntactRagdoll => (corpse.posture, 0u8, corpse.mutilation_mask),
+        DismembermentKind::ZoneDestroyed(z) => {
+            let m = raise_mutilation_stage(
+                corpse.mutilation_mask,
+                to_proto_zone(z),
+                MUTILATION_STAGE_DESTROYED,
+            );
+            let p = if corpse.posture == NpcPosture::DeadCrushed {
+                NpcPosture::DeadCrushed
+            } else {
+                NpcPosture::DeadTornOpen
+            };
+            (p, zone_bit_mask_for(z), m)
+        }
+        DismembermentKind::FullBlastScatter => {
+            let mut m = corpse.mutilation_mask;
+            for z in BodyZone::ALL {
+                m = raise_mutilation_stage(m, to_proto_zone(z), MUTILATION_STAGE_DESTROYED);
+            }
+            (NpcPosture::DeadTornOpen, ZONE_BIT_OBLITERATED | 0x7F, m)
+        }
+        DismembermentKind::Crushed => {
+            let m = raise_mutilation_stage(
+                corpse.mutilation_mask,
+                to_proto_zone(zone),
+                MUTILATION_STAGE_CRUSHED,
+            );
+            (NpcPosture::DeadCrushed, zone_bit_mask_for(zone), m)
+        }
+    };
+    let next_destroyed =
+        sync_destroyed_mask_from_mutilation(corpse.destroyed_zones_mask | add_mask, next_mutilation);
+    if next_posture == prev_posture
+        && next_destroyed == prev_destroyed
+        && next_mutilation == prev_mutilation
+    {
         return None;
     }
     corpse.posture = next_posture;
-    corpse.destroyed_zones_mask |= add_mask;
+    corpse.mutilation_mask = next_mutilation;
+    corpse.destroyed_zones_mask = next_destroyed;
+    if matches!(
+        cause,
+        DamageCause::Blast | DamageCause::Backblast | DamageCause::TrackCrush
+    ) {
+        let imp_vec = glam::Vec3::from_array(safe_imp);
+        if imp_vec.length_squared() > 1e-6 {
+            corpse.velocity = (corpse.velocity + imp_vec).clamp_length_max(22.0);
+        }
+    }
     corpse.event_seq = corpse.event_seq.wrapping_add(1);
     Some(CorpsePostMortemUpdateMsg {
         corpse_id: corpse.corpse_id,
         owner_entity_id: corpse.owner_entity_id,
         posture: corpse.posture,
         destroyed_zones_mask: corpse.destroyed_zones_mask,
-        impulse: sanitize_impulse(impulse),
+        impulse: safe_imp,
         event_seq: corpse.event_seq,
-        mutilation_mask: 0,
+        mutilation_mask: corpse.mutilation_mask,
+        hit_zone: zone as u8,
+    })
+}
+
+/// Accumulates post-mortem ballistic damage on a resting `PlayerCorpseEntity`, evaluates Spec §7.1
+/// mutilation thresholds (respecting snapshotted `corpse.armor.helmet`), raises `mutilation_mask`,
+/// syncs `destroyed_zones_mask`, and returns a `0x48` update whenever mutilation escalated OR
+/// kinetic impulse is non-zero.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_corpse_ballistic_damage(
+    corpse: &mut PlayerCorpseEntity,
+    zone: BodyZone,
+    damage: f32,
+    caliber_mm: f32,
+    close_shotgun: bool,
+    head_pop_unhelmeted: bool,
+    quadrant: u8,
+    impulse: [f32; 3],
+) -> Option<CorpsePostMortemUpdateMsg> {
+    if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0 {
+        return None;
+    }
+    let safe_dmg = if damage.is_finite() && damage > 0.0 {
+        damage
+    } else {
+        0.0
+    };
+    let safe_cal = if caliber_mm.is_finite() && caliber_mm > 0.0 {
+        caliber_mm
+    } else {
+        0.0
+    };
+    let safe_imp = sanitize_impulse(impulse);
+    let has_impulse =
+        safe_imp[0] * safe_imp[0] + safe_imp[1] * safe_imp[1] + safe_imp[2] * safe_imp[2] > 1e-6;
+
+    let idx = zone as usize;
+    corpse.corpse_zone_dmg[idx] = (corpse.corpse_zone_dmg[idx] + safe_dmg).min(100_000.0);
+    let total_dmg = corpse.corpse_zone_dmg[idx];
+    let proto_zone = to_proto_zone(zone);
+    let cur_stage = mutilation_stage(corpse.mutilation_mask, proto_zone);
+    let has_helmet = corpse.armor.helmet.is_some();
+    let stage = evaluate_corpse_mutilation_stage(
+        zone,
+        total_dmg,
+        cur_stage,
+        has_helmet,
+        safe_cal,
+        close_shotgun,
+        head_pop_unhelmeted,
+    );
+
+    let prev_mask = corpse.mutilation_mask;
+    let prev_destroyed = corpse.destroyed_zones_mask;
+    let prev_posture = corpse.posture;
+
+    if stage > 0 {
+        let mut next_mask = raise_mutilation_stage(corpse.mutilation_mask, proto_zone, stage);
+        if next_mask != corpse.mutilation_mask {
+            next_mask = set_mutilation_quadrant(next_mask, quadrant);
+        }
+        corpse.mutilation_mask = next_mask;
+        corpse.destroyed_zones_mask = sync_destroyed_mask_from_mutilation(
+            corpse.destroyed_zones_mask,
+            corpse.mutilation_mask,
+        );
+        if stage >= MUTILATION_STAGE_PARTIAL && corpse.posture == NpcPosture::DeadIntact {
+            corpse.posture = NpcPosture::DeadTornOpen;
+        }
+    }
+
+    let escalated = corpse.mutilation_mask != prev_mask
+        || corpse.destroyed_zones_mask != prev_destroyed
+        || corpse.posture != prev_posture;
+    if !escalated && !has_impulse {
+        return None;
+    }
+
+    corpse.event_seq = corpse.event_seq.wrapping_add(1);
+    Some(CorpsePostMortemUpdateMsg {
+        corpse_id: corpse.corpse_id,
+        owner_entity_id: corpse.owner_entity_id,
+        posture: corpse.posture,
+        destroyed_zones_mask: corpse.destroyed_zones_mask,
+        impulse: safe_imp,
+        event_seq: corpse.event_seq,
+        mutilation_mask: corpse.mutilation_mask,
         hit_zone: zone as u8,
     })
 }
@@ -833,8 +1003,8 @@ pub fn apply_corpse_kinetic_impulse(
         destroyed_zones_mask: corpse.destroyed_zones_mask,
         impulse: safe,
         event_seq: corpse.event_seq,
-        mutilation_mask: 0,
-        hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
+        mutilation_mask: corpse.mutilation_mask,
+        hit_zone: CORPSE_HIT_ZONE_UNKNOWN,
     })
 }
 
@@ -2036,6 +2206,17 @@ fn unseat_player(
     final_pos
 }
 
+struct CorpseSpawnContext {
+    fatal_zone: BodyZone,
+    hit_surface_side: u8,
+    hit_height_rel: f32,
+    caliber_mm: f32,
+    is_blast: bool,
+    is_crouching: bool,
+    allow_stagger: bool,
+    armor: ArmorLoadout,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_and_broadcast_player_corpse(
     runtime: &mut MedicalRuntimeState,
@@ -2048,11 +2229,32 @@ fn build_and_broadcast_player_corpse(
     impulse: [f32; 3],
     kind: DismembermentKind,
     spawn_blood_pool: bool,
-    stagger: bool,
+    ctx: CorpseSpawnContext,
 ) -> PlayerCorpseEntity {
     let safe_imp = sanitize_impulse(impulse);
     let corpse_id = runtime.alloc_corpse_id();
-    let (posture, mask) = dismember_to_corpse_posture(kind, BodyZone::Thorax);
+    let fatal_zone = match kind {
+        DismembermentKind::ZoneDestroyed(z) => z,
+        _ => ctx.fatal_zone,
+    };
+    let (posture, raw_mask) = dismember_to_corpse_posture(kind, fatal_zone);
+    let initial_mutilation = match kind {
+        DismembermentKind::IntactRagdoll => 0,
+        DismembermentKind::ZoneDestroyed(z) => {
+            raise_mutilation_stage(0, to_proto_zone(z), MUTILATION_STAGE_DESTROYED)
+        }
+        DismembermentKind::FullBlastScatter => {
+            let mut m = 0u16;
+            for z in BodyZone::ALL {
+                m = raise_mutilation_stage(m, to_proto_zone(z), MUTILATION_STAGE_DESTROYED);
+            }
+            m
+        }
+        DismembermentKind::Crushed => {
+            raise_mutilation_stage(0, to_proto_zone(fatal_zone), MUTILATION_STAGE_CRUSHED)
+        }
+    };
+    let mask = sync_destroyed_mask_from_mutilation(raw_mask, initial_mutilation);
     let lean_dir_rad = if safe_imp[0] * safe_imp[0] + safe_imp[2] * safe_imp[2] > 1e-4 {
         crate::npc_plugin::angle_of_xz(glam::Vec3::new(safe_imp[0], 0.0, safe_imp[2]))
     } else {
@@ -2061,19 +2263,88 @@ fn build_and_broadcast_player_corpse(
     let mut birth =
         build_corpse_ragdoll_msg(owner_entity_id, pos, safe_imp, kind, spawn_blood_pool);
     let (yaw, prone) = facing;
+    let yaw_rad = if yaw.is_finite() {
+        std::f32::consts::PI - yaw.to_radians()
+    } else {
+        0.0
+    };
+    let imp_vec = glam::Vec3::from_array(safe_imp);
+    let imp_xz = imp_vec.with_y(0.0);
+    let hit_dir_xz = if imp_xz.length_squared() > 0.04 {
+        imp_xz.normalize()
+    } else {
+        let fwd = glam::Vec3::new(yaw_rad.sin(), 0.0, yaw_rad.cos());
+        let right = glam::Vec3::new(-yaw_rad.cos(), 0.0, yaw_rad.sin());
+        match ctx.hit_surface_side {
+            1 => fwd,
+            2 => {
+                if matches!(fatal_zone, BodyZone::LeftArm | BodyZone::LeftLeg) {
+                    right
+                } else {
+                    -right
+                }
+            }
+            3 => {
+                if matches!(fatal_zone, BodyZone::LeftArm | BodyZone::LeftLeg) {
+                    -right
+                } else {
+                    right
+                }
+            }
+            _ => -fwd,
+        }
+    };
+    let pre_speed = if prone {
+        0.0
+    } else {
+        velocity.x.hypot(velocity.z)
+    };
+    let chosen_stagger = if ctx.allow_stagger && !prone {
+        runtime.select_player_stagger(
+            owner_entity_id,
+            corpse_id,
+            DeathStaggerInput {
+                seed: 0,
+                last_stagger: None,
+                yaw_rad,
+                hit_zone: Some(fatal_zone),
+                hit_dir_xz,
+                impulse: imp_vec,
+                pre_fall_speed_mps: pre_speed,
+                hit_height_rel: ctx.hit_height_rel,
+                caliber_mm: ctx.caliber_mm,
+                is_blast: ctx.is_blast,
+                is_crouching: ctx.is_crouching,
+                is_prone: prone,
+                is_torn_or_crushed: posture != NpcPosture::DeadIntact,
+            },
+        )
+    } else {
+        None
+    };
+    let mut corpse_vel = if prone { glam::Vec3::ZERO } else { velocity };
+    if let Some(k) = chosen_stagger {
+        let fwd = glam::Vec3::new(yaw_rad.sin(), 0.0, yaw_rad.cos());
+        if k == 4 {
+            let speed = pre_speed.max(2.35).min(6.0);
+            corpse_vel = (fwd * speed).with_y(corpse_vel.y.min(0.0));
+        } else if k == 3 && pre_speed >= 0.8 {
+            let speed = pre_speed.clamp(1.2, 5.8);
+            corpse_vel = (fwd * speed).with_y(corpse_vel.y.min(0.0));
+        } else if k == 15 {
+            let speed = pre_speed.clamp(1.8, 4.5) * 0.85;
+            corpse_vel = (fwd * speed).with_y(corpse_vel.y.min(0.0));
+        }
+    }
     birth.binding = Some(CorpseBinding {
         corpse_id,
         age_ms: 0,
         event_seq: 1,
-        yaw_rad: if yaw.is_finite() {
-            std::f32::consts::PI - yaw.to_radians()
-        } else {
-            0.
-        },
+        yaw_rad,
         prone,
-        stagger: (stagger && !prone).then(|| runtime.next_stagger(owner_entity_id, corpse_id)),
+        stagger: chosen_stagger,
         destroyed_mask: mask,
-        mutilation_mask: 0,
+        mutilation_mask: initial_mutilation,
     });
     broadcast_sector0(
         packets,
@@ -2082,7 +2353,7 @@ fn build_and_broadcast_player_corpse(
     );
     let corpse = PlayerCorpseEntity {
         birth: Some(birth),
-        velocity: if prone { glam::Vec3::ZERO } else { velocity },
+        velocity: corpse_vel,
         fall_progress: 0.,
         corpse_id,
         owner_entity_id,
@@ -2090,6 +2361,9 @@ fn build_and_broadcast_player_corpse(
         lean_dir_rad,
         posture,
         destroyed_zones_mask: mask,
+        mutilation_mask: initial_mutilation,
+        corpse_zone_dmg: [0.0; 7],
+        armor: ctx.armor,
         lifetime_s: PLAYER_CORPSE_LIFETIME_S,
         event_seq: 1,
     };
@@ -2103,8 +2377,8 @@ fn build_and_broadcast_player_corpse(
             destroyed_zones_mask: mask,
             impulse: safe_imp,
             event_seq: 1,
-            mutilation_mask: 0,
-            hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
+            mutilation_mask: initial_mutilation,
+            hit_zone: fatal_zone as u8,
         }),
     );
     corpse
@@ -2123,6 +2397,7 @@ fn spawn_player_corpse(
     impulse: [f32; 3],
     kind: DismembermentKind,
     spawn_blood_pool: bool,
+    ctx: CorpseSpawnContext,
 ) {
     let corpse = build_and_broadcast_player_corpse(
         runtime,
@@ -2135,7 +2410,7 @@ fn spawn_player_corpse(
         impulse,
         kind,
         spawn_blood_pool,
-        false,
+        ctx,
     );
     commands.spawn(corpse);
 }
@@ -2174,6 +2449,7 @@ type MedicalPlayerQuery<'w, 's> = Query<
         &'static mut PlayerPostureState,
         Option<&'static VehicleOccupant>,
         Option<&'static mut PlayerArmorLoadout>,
+        Option<&'static PlayerStanceServerState>,
     ),
     With<Player>,
 >;
@@ -2205,7 +2481,7 @@ pub(crate) fn step_medical_simulation(
     let mut session_by_net: HashMap<u32, PlayerSession> = HashMap::new();
     let mut pos_by_net: HashMap<u32, DVec3> = HashMap::new();
     let mut peer_positions: Vec<(PlayerSession, DVec3)> = Vec::new();
-    for (e, o, _, tf, _, _, _, _, _, _) in &players {
+    for (e, o, _, tf, _, _, _, _, _, _, _) in &players {
         let nid = player_network_id(o.0) as u32;
         sessions.push(o.0);
         net_ids.insert(e, nid);
@@ -2242,7 +2518,7 @@ pub(crate) fn step_medical_simulation(
                 && entity_by_net.get(&nid).is_some_and(|&entity| {
                     players
                         .get(entity)
-                        .is_ok_and(|(_, _, _, _, _, _, med, posture, _, _)| {
+                        .is_ok_and(|(_, _, _, _, _, _, med, posture, _, _, _)| {
                             med.0.life_state != LifeState::Alive || posture.is_immobilized()
                         })
                 });
@@ -2287,6 +2563,7 @@ pub(crate) fn step_medical_simulation(
             mut posture,
             occupant,
             mut armor_opt,
+            stance_opt,
         )) = players.get_mut(ev.player)
         else {
             continue;
@@ -2544,25 +2821,50 @@ pub(crate) fn step_medical_simulation(
                         }),
                     );
                 }
+                let is_crouching = stance_opt
+                    .is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Crouching);
+                let is_prone = prev_life != LifeState::Alive
+                    || prev_posture.is_immobilized()
+                    || stance_opt.is_some_and(|s| {
+                        s.controller.current == sector0_weapons::PlayerStance::Prone
+                    });
+                let hit_height_rel = if ev.hit.zone == BodyZone::Thorax {
+                    1.02 + ev.hit.surface_v.clamp(0.0, 1.0) * 0.40
+                } else {
+                    1.1
+                };
+                let corpse_armor = armor_opt
+                    .as_deref()
+                    .map_or_else(ArmorLoadout::default, |a| a.0.clone());
                 let corpse = build_and_broadcast_player_corpse(
                     &mut runtime,
                     &mut packets,
                     &sessions,
                     net_id,
-                    (
-                        transform.rotation.yaw(),
-                        prev_life != LifeState::Alive || prev_posture.is_immobilized(),
-                    ),
+                    (transform.rotation.yaw(), is_prone),
                     velocity,
                     ragdoll_pos,
                     ev.impulse,
                     kind,
                     outcome.spawn_blood_pool,
-                    ev.cause == DamageCause::Ballistic
-                        && matches!(ev.hit.zone, BodyZone::Thorax | BodyZone::Stomach)
-                        && prev_life == LifeState::Alive
-                        && prev_posture == PlayerPostureState::Normal
-                        && occupant.is_none(),
+                    CorpseSpawnContext {
+                        fatal_zone: ev.hit.zone,
+                        hit_surface_side: ev.hit.surface_side,
+                        hit_height_rel,
+                        caliber_mm: ev.caliber_mm,
+                        is_blast: matches!(
+                            ev.cause,
+                            DamageCause::Blast | DamageCause::Backblast | DamageCause::TrackCrush
+                        ),
+                        is_crouching,
+                        allow_stagger: matches!(
+                            ev.cause,
+                            DamageCause::Ballistic | DamageCause::Shrapnel
+                        ) && prev_life == LifeState::Alive
+                            && prev_posture == PlayerPostureState::Normal
+                            && occupant.is_none(),
+                        armor: corpse_armor,
+                    },
                 );
                 pending_corpses.insert(net_id, corpse);
             } else if let Some(pending) = pending_corpses.get_mut(&net_id) {
@@ -2686,7 +2988,8 @@ pub(crate) fn step_medical_simulation(
         mut med,
         mut posture,
         occupant,
-        _,
+        armor_opt,
+        stance_opt,
     ) in &mut players
     {
         // A restored life state has no new damage event. Publish both the
@@ -2947,6 +3250,16 @@ pub(crate) fn step_medical_simulation(
             if *posture != PlayerPostureState::Normal && !dirty_visuals.contains(&entity) {
                 dirty_visuals.push(entity);
             }
+            let was_immobilized = posture.is_immobilized();
+            let is_crouching = stance_opt
+                .is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Crouching);
+            let is_prone = prev_life != LifeState::Alive
+                || was_immobilized
+                || stance_opt
+                    .is_some_and(|s| s.controller.current == sector0_weapons::PlayerStance::Prone);
+            let corpse_armor = armor_opt
+                .as_deref()
+                .map_or_else(ArmorLoadout::default, |a| a.0.clone());
             *posture = PlayerPostureState::Normal;
             spawn_player_corpse(
                 &mut commands,
@@ -2954,12 +3267,24 @@ pub(crate) fn step_medical_simulation(
                 &mut packets,
                 &sessions,
                 net_id,
-                (transform.rotation.yaw(), prev_life != LifeState::Alive),
+                (transform.rotation.yaw(), is_prone),
                 entry_velocity,
                 ragdoll_pos,
                 [0.0, 0.5, 0.0],
                 kind,
                 true,
+                CorpseSpawnContext {
+                    fatal_zone: BodyZone::Thorax,
+                    hit_surface_side: 0,
+                    hit_height_rel: 1.1,
+                    caliber_mm: 9.0,
+                    is_blast: false,
+                    is_crouching,
+                    allow_stagger: prev_life == LifeState::Alive
+                        && !was_immobilized
+                        && occupant.is_none(),
+                    armor: corpse_armor,
+                },
             );
             if !dirty_players.contains(&entity) {
                 dirty_players.push(entity);
@@ -2997,7 +3322,7 @@ pub(crate) fn step_medical_simulation(
             runtime.peer_visuals.remove(&sess.medic_id);
             continue;
         };
-        let Ok((_, medic_owner, _, medic_tf, _, _, medic_med, medic_posture, medic_occ, _)) =
+        let Ok((_, medic_owner, _, medic_tf, _, _, medic_med, medic_posture, medic_occ, _, _)) =
             players.get(medic_ent)
         else {
             runtime.ledger.release_medic(sess.medic_id);
@@ -3036,7 +3361,7 @@ pub(crate) fn step_medical_simulation(
                         }
                         continue;
                     };
-                    if let Ok((_, _, _, t_tf, _, _, t_med, _, _, _)) = players.get(t_ent) {
+                    if let Ok((_, _, _, t_tf, _, _, t_med, _, _, _, _)) = players.get(t_ent) {
                         if t_med.0.life_state == LifeState::Dead
                             || (t_tf.translation - medic_tf.translation).length()
                                 > ALLY_TREAT_MAX_DIST_M
@@ -3130,56 +3455,65 @@ pub(crate) fn step_medical_simulation(
             commands.entity(c_ent).despawn();
             continue;
         }
-        if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0
-            || (corpse.destroyed_zones_mask & 0x7F) == 0x7F
-        {
+        let any_uncrushed = (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) == 0
+            && BodyZone::ALL.iter().any(|&z| {
+                mutilation_stage(corpse.mutilation_mask, to_proto_zone(z))
+                    < MUTILATION_STAGE_CRUSHED
+            });
+        if !any_uncrushed {
             continue;
         }
         let base_pos = glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
-        let dir = glam::Vec3::new(corpse.lean_dir_rad.sin(), 0.0, corpse.lean_dir_rad.cos());
-        let side = glam::Vec3::new(-dir.z, 0.0, dir.x);
-        let probes: [(BodyZone, glam::DVec3); 7] = [
-            (BodyZone::Head, base_pos + (dir * 0.76).as_dvec3()),
-            (BodyZone::Thorax, base_pos + (dir * 0.28).as_dvec3()),
-            (BodyZone::Stomach, base_pos + (dir * 0.05).as_dvec3()),
-            (BodyZone::LeftArm, base_pos + (dir * 0.28 + side * 0.34).as_dvec3()),
-            (BodyZone::RightArm, base_pos + (dir * 0.28 - side * 0.34).as_dvec3()),
-            (BodyZone::LeftLeg, base_pos + (dir * -0.52 + side * 0.16).as_dvec3()),
-            (BodyZone::RightLeg, base_pos + (dir * -0.52 - side * 0.16).as_dvec3()),
-        ];
         for v in &vehicles {
-            let speed = v.chassis.vel.length() as f32;
-            if speed < TRACK_CRUSH_MIN_SPEED_MPS {
+            let horiz_speed = (v.chassis.vel.x as f32).hypot(v.chassis.vel.z as f32);
+            if horiz_speed < TRACK_CRUSH_MIN_SPEED_MPS {
                 continue;
             }
             let Some(spec) = catalog.get(&v.spec_id) else {
                 continue;
             };
-            let half = vehicle_hull_half_extents_m(spec);
+            let u_per_m = spec.units_per_meter.max(1.0);
+            let left_track = TrackBand::from_spec_side(spec, WheelSide::Left, u_per_m);
+            let right_track = TrackBand::from_spec_side(spec, WheelSide::Right, u_per_m);
             let rot = v.chassis.rotation();
-            let mut hit_mask = 0u8;
-            let mut first_zone = None;
-            let mut pop_side = 1.0_f32;
-            for (zone, pt) in probes {
-                if (corpse.destroyed_zones_mask & zone_bit_mask_for(zone)) != 0 {
-                    continue;
+            let (touched, is_left_side) = probe_track_crush_zones(
+                base_pos,
+                corpse.lean_dir_rad,
+                corpse.mutilation_mask,
+                v.chassis.pos,
+                rot.inverse(),
+                horiz_speed,
+                left_track,
+                right_track,
+            );
+            if let Some(&first_zone) = touched.first() {
+                let pop_dir = TrackBand::outward_lateral_dir(rot, is_left_side);
+                let pop_speed = if touched.contains(&BodyZone::Head) {
+                    3.2
+                } else if touched
+                    .iter()
+                    .any(|z| matches!(z, BodyZone::Thorax | BodyZone::Stomach))
+                {
+                    2.4
+                } else {
+                    1.6
+                };
+                let imp =
+                    (pop_dir * pop_speed + v.chassis.vel.as_vec3().with_y(0.0) * 0.25).to_array();
+                for &extra_zone in &touched[1..] {
+                    corpse.mutilation_mask = raise_mutilation_stage(
+                        corpse.mutilation_mask,
+                        to_proto_zone(extra_zone),
+                        MUTILATION_STAGE_CRUSHED,
+                    );
                 }
-                let local = rot.inverse() * (pt - v.chassis.pos).as_vec3();
-                if is_point_in_vehicle_track_band(local, half) {
-                    hit_mask |= zone_bit_mask_for(zone);
-                    if first_zone.is_none() {
-                        first_zone = Some(zone);
-                        pop_side = if local.x >= 0.0 { 1.0 } else { -1.0 };
-                    }
-                }
-            }
-            if let Some(zone) = first_zone {
-                let outward = rot * glam::Vec3::new(pop_side * 2.4, 0.35, 0.0);
-                let imp = (outward + v.chassis.vel.as_vec3() * 0.25).to_array();
-                corpse.destroyed_zones_mask |= hit_mask & !zone_bit_mask_for(zone);
+                corpse.destroyed_zones_mask = sync_destroyed_mask_from_mutilation(
+                    corpse.destroyed_zones_mask,
+                    corpse.mutilation_mask,
+                );
                 if let Some(upd) = apply_postmortem_corpse_damage(
                     &mut corpse,
-                    zone,
+                    first_zone,
                     10.0,
                     DamageCause::TrackCrush,
                     0.0,
@@ -3202,7 +3536,7 @@ pub(crate) fn step_medical_simulation(
     let periodic_sync = runtime
         .sync_tick
         .is_multiple_of(DETAILED_PERIODIC_SYNC_TICKS);
-    for (entity, owner, gm, _, _, kin, med, posture, _, _) in &players {
+    for (entity, owner, gm, _, _, kin, med, posture, _, _, _) in &players {
         let net_id = player_network_id(owner.0) as u32;
         let refresh =
             runtime.posture_update(net_id, posture.wire_posture_and_impulse().0, periodic_sync);
@@ -3233,7 +3567,7 @@ pub(crate) fn step_medical_simulation(
 
     // Send persistent layers to observers entering range after a completed treatment.
     if periodic_sync {
-        for (entity, _, _, _, _, _, med, _, _, _) in &players {
+        for (entity, _, _, _, _, _, med, _, _, _, _) in &players {
             if med.0.zones.iter().any(|z| z.dressings_mask != 0) && !dirty_visuals.contains(&entity)
             {
                 dirty_visuals.push(entity);
@@ -3241,7 +3575,7 @@ pub(crate) fn step_medical_simulation(
         }
     }
     for entity in dirty_visuals {
-        if let Ok((_, owner, _, tf, _, _, med, posture, _, _)) = players.get(entity) {
+        if let Ok((_, owner, _, tf, _, _, med, posture, _, _, _)) = players.get(entity) {
             let net_id = player_network_id(owner.0) as u32;
             let vis =
                 build_peer_visual_msg(net_id, &med.0, *posture, runtime.peer_visuals.get(&net_id));
@@ -3328,9 +3662,40 @@ mod fall_threshold_tests {
     #[test]
     fn unrelated_falls_do_not_repeat_a_players_last_stagger() {
         let mut runtime = MedicalRuntimeState::default();
-        for (owner, key, expected) in [(7, 3, 2), (8, 4, 0), (8, 5, 1), (7, 6, 0), (7, 9, 1)] {
-            assert_eq!(runtime.next_stagger(owner, key), expected);
+        let front_thorax = DeathStaggerInput {
+            seed: 0,
+            last_stagger: None,
+            yaw_rad: 0.0,
+            hit_zone: Some(BodyZone::Thorax),
+            hit_dir_xz: -glam::Vec3::Z,
+            impulse: glam::Vec3::new(0.0, 0.2, -1.5),
+            pre_fall_speed_mps: 0.0,
+            hit_height_rel: 1.1,
+            caliber_mm: 5.45,
+            is_blast: false,
+            is_crouching: false,
+            is_prone: false,
+            is_torn_or_crushed: false,
+        };
+        let mut prev_7 = None;
+        for corpse_id in 1..=8 {
+            let k = runtime
+                .select_player_stagger(7, corpse_id, front_thorax)
+                .expect("standing chest hit should pick a stagger");
+            assert!(k <= 17);
+            assert_ne!(Some(k), prev_7, "consecutive chest staggers must not repeat");
+            prev_7 = Some(k);
         }
+        // Headshot, blast, and prone deaths MUST return None (no upright stagger).
+        let mut head = front_thorax;
+        head.hit_zone = Some(BodyZone::Head);
+        assert_eq!(runtime.select_player_stagger(7, 20, head), None);
+        let mut blast = front_thorax;
+        blast.is_blast = true;
+        assert_eq!(runtime.select_player_stagger(7, 21, blast), None);
+        let mut prone = front_thorax;
+        prone.is_prone = true;
+        assert_eq!(runtime.select_player_stagger(7, 22, prone), None);
     }
 
     #[test]
@@ -3344,6 +3709,13 @@ mod fall_threshold_tests {
             lean_dir_rad: 0.,
             posture: NpcPosture::DeadIntact,
             destroyed_zones_mask: 2,
+            mutilation_mask: raise_mutilation_stage(
+                0,
+                to_proto_zone(BodyZone::Thorax),
+                MUTILATION_STAGE_DESTROYED,
+            ),
+            corpse_zone_dmg: [0.0; 7],
+            armor: ArmorLoadout::default(),
             lifetime_s: 48.5,
             event_seq: 4,
             birth: Some(build_corpse_ragdoll_msg(
@@ -3368,8 +3740,14 @@ mod fall_threshold_tests {
         let a = corpse.snapshot().unwrap();
         let k = a.binding.unwrap();
         assert_eq!(
-            (k.corpse_id, k.age_ms, k.event_seq, k.destroyed_mask),
-            (8, 11500, 4, 2)
+            (
+                k.corpse_id,
+                k.age_ms,
+                k.event_seq,
+                k.destroyed_mask,
+                k.mutilation_mask
+            ),
+            (8, 11500, 4, 2, corpse.mutilation_mask)
         );
         assert!(k.prone);
         assert_eq!(a, corpse.snapshot().unwrap());
@@ -3522,5 +3900,165 @@ mod fall_threshold_tests {
             heavy_encumbered_jump >= 8.5 * dt,
             ">42 kg encumbered sprint-jump takeoff (~8.26 m/s) must never rubber-band"
         );
+    }
+
+    #[test]
+    fn player_corpse_cumulative_mutilation_propagates_to_0x47_and_0x48() {
+        let make_corpse = |armor: ArmorLoadout| {
+            let mut birth = build_corpse_ragdoll_msg(
+                42,
+                DVec3::ZERO,
+                [0.0; 3],
+                DismembermentKind::IntactRagdoll,
+                true,
+            );
+            birth.binding = Some(CorpseBinding {
+                corpse_id: 17,
+                age_ms: 0,
+                event_seq: 1,
+                yaw_rad: 0.0,
+                prone: false,
+                stagger: Some(4),
+                destroyed_mask: 0,
+                mutilation_mask: 0,
+            });
+            PlayerCorpseEntity {
+                birth: Some(birth),
+                velocity: glam::Vec3::ZERO,
+                fall_progress: 1.0,
+                corpse_id: 17,
+                owner_entity_id: 42,
+                pos: DVec3::ZERO,
+                lean_dir_rad: 0.0,
+                posture: NpcPosture::DeadIntact,
+                destroyed_zones_mask: 0,
+                mutilation_mask: 0,
+                corpse_zone_dmg: [0.0; 7],
+                armor,
+                lifetime_s: 55.0,
+                event_seq: 1,
+            }
+        };
+
+        // 1) Unhelmeted corpse: Head 55 dmg -> Stage 1 (0x48 & 0x47 match); +70 dmg -> Stage 2.
+        let mut bare = make_corpse(ArmorLoadout::default());
+        let upd1 = apply_corpse_ballistic_damage(
+            &mut bare,
+            BodyZone::Head,
+            55.0,
+            7.62,
+            false,
+            false,
+            2,
+            [0.0, 0.2, 1.2],
+        )
+        .expect("Head Stage 1 must emit 0x48");
+        assert_eq!(upd1.hit_zone, BodyZone::Head as u8);
+        assert_eq!(
+            mutilation_stage(upd1.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_PARTIAL
+        );
+        assert_eq!(upd1.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(upd1.destroyed_zones_mask & ZONE_BIT_HEAD, 0);
+        let snap1 = bare.snapshot().unwrap().binding.unwrap();
+        assert_eq!(snap1.mutilation_mask, bare.mutilation_mask);
+        assert_eq!(snap1.destroyed_mask, bare.destroyed_zones_mask);
+
+        let upd2 = apply_corpse_ballistic_damage(
+            &mut bare,
+            BodyZone::Head,
+            70.0,
+            7.62,
+            false,
+            false,
+            2,
+            [0.0, 0.3, 1.5],
+        )
+        .expect("Head Stage 2 must emit 0x48");
+        assert_eq!(
+            mutilation_stage(upd2.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_DESTROYED
+        );
+        assert_ne!(upd2.destroyed_zones_mask & ZONE_BIT_HEAD, 0);
+        assert_eq!(
+            bare.snapshot().unwrap().binding.unwrap().mutilation_mask,
+            upd2.mutilation_mask
+        );
+
+        // 2) Helmeted corpse requires >= 110 dmg on Head for Stage 1, while non-zero impulse still emits 0x48 twitch.
+        let helmet_armor = ArmorLoadout {
+            helmet: sector0_medical::armor_hook::ArmorZonePlate::from_gear_id("helmet_6b47", None),
+            ..ArmorLoadout::default()
+        };
+        let mut helmeted = make_corpse(helmet_armor);
+        let twitch = apply_corpse_ballistic_damage(
+            &mut helmeted,
+            BodyZone::Head,
+            60.0,
+            7.62,
+            false,
+            false,
+            1,
+            [0.5, 0.1, 0.0],
+        )
+        .expect("non-zero impulse must still emit 0x48");
+        assert_eq!(twitch.mutilation_mask, 0);
+        let st1 = apply_corpse_ballistic_damage(
+            &mut helmeted,
+            BodyZone::Head,
+            55.0,
+            7.62,
+            false,
+            false,
+            1,
+            [0.0, 0.0, 0.0],
+        )
+        .expect("cumulative 115 dmg must escalate helmeted Head to Stage 1");
+        assert_eq!(
+            mutilation_stage(st1.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_PARTIAL
+        );
+
+        // 3) Per-zone TrackCrush sets Stage 3 ONLY on touched LeftLeg; blast > 3.5 m applies velocity without tearing.
+        let mut crushed = make_corpse(ArmorLoadout::default());
+        let crush_upd = apply_postmortem_corpse_damage(
+            &mut crushed,
+            BodyZone::LeftLeg,
+            10.0,
+            DamageCause::TrackCrush,
+            0.0,
+            0.0,
+            0.0,
+            [-2.4, 0.5, 0.0],
+        )
+        .expect("TrackCrush must emit 0x48");
+        assert_eq!(crush_upd.posture, NpcPosture::DeadCrushed);
+        assert_eq!(crush_upd.hit_zone, BodyZone::LeftLeg as u8);
+        assert_eq!(
+            mutilation_stage(crush_upd.mutilation_mask, to_proto_zone(BodyZone::LeftLeg)),
+            MUTILATION_STAGE_CRUSHED
+        );
+        assert_eq!(
+            mutilation_stage(crush_upd.mutilation_mask, to_proto_zone(BodyZone::RightLeg)),
+            0
+        );
+        assert_eq!(crushed.destroyed_zones_mask, ZONE_BIT_LEFT_LEG);
+        assert!(crushed.velocity.x < -1.0);
+
+        let mut blasted = make_corpse(ArmorLoadout::default());
+        let launch_upd = apply_postmortem_corpse_damage(
+            &mut blasted,
+            BodyZone::Thorax,
+            6.0,
+            DamageCause::Blast,
+            0.0,
+            200.0,
+            5.0,
+            [6.0, 4.5, 0.0],
+        )
+        .expect("blast > 3.5 m must launch corpse");
+        assert_eq!(launch_upd.mutilation_mask, 0);
+        assert_eq!(launch_upd.destroyed_zones_mask, 0);
+        assert!(blasted.velocity.x >= 5.5 && blasted.velocity.y >= 4.0);
     }
 }

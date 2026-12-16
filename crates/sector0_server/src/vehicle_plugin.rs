@@ -51,7 +51,7 @@ use sector0_data::geo::{DestructibleDecoCube, GeoModel, parse_geo_json};
 use sector0_data::validate::validate_vehicle_against_geo;
 use sector0_data::vehicle::{
     ChassisKind, DeployKind, PodReloadMode, SeatRole, VehicleClass, VehicleSpec, WeaponRole,
-    parse_vehicle_spec,
+    WheelSide, parse_vehicle_spec,
 };
 use sector0_destruct::BlockStrengthClass;
 use sector0_medical::{AnatomicalHit, BodyZone, DamageCause, LifeState};
@@ -100,10 +100,9 @@ use crate::intel_plugin::{
 use crate::map_atlas::{MapSurfaceAtlas, flat_ground_cell, sample_mcrs_column};
 use crate::medical_plugin::{
     LastVerticalVelocity, PlayerMedical, PlayerMedicalDamageEvent, PlayerPostureState,
-    is_point_in_vehicle_track_band,
 };
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
-use crate::npc_plugin::RagdollNpc;
+use crate::npc_plugin::{RagdollNpc, TrackBand};
 use crate::proving_ground::{GROUND_SURFACE_Y, SupplyZones};
 use crate::uav_plugin::{
     EW_JAMMER_SPOT_ID_BASE, UAV_SPOT_ID_BASE, UavCameraStreamActive, UavCatalog, UavRegistry,
@@ -4928,6 +4927,8 @@ struct VehicleCollisionSnapshot {
     vel: glam::Vec3,
     angular_vel: glam::Vec3,
     half: glam::Vec3,
+    left_track: TrackBand,
+    right_track: TrackBand,
     turret_yaw_rad: f32,
     turret_detached: bool,
     turret_envelope: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
@@ -7232,12 +7233,15 @@ pub fn step_vehicles(
                 let geo = catalog.geo(&v.spec_id);
                 let turret_envelope = catalog.turret_envelope(&v.spec_id);
                 let barrel = geo.and_then(|g| vehicle_barrel_sweep_segment(g, spec, v));
+                let u_per_m = spec.units_per_meter.max(1.0);
                 Some(VehicleCollisionSnapshot {
                     pos: v.chassis.pos,
                     rot: v.chassis.rotation(),
                     vel: v.chassis.vel.as_vec3(),
                     angular_vel: v.chassis.angular_vel,
                     half: vehicle_hull_half_extents_m(spec),
+                    left_track: TrackBand::from_spec_side(spec, WheelSide::Left, u_per_m),
+                    right_track: TrackBand::from_spec_side(spec, WheelSide::Right, u_per_m),
                     turret_yaw_rad: v.turret.yaw_rad,
                     turret_detached: v.damage.turret_detached,
                     turret_envelope,
@@ -7493,12 +7497,16 @@ pub fn step_vehicles(
                     tf.set_if_neq(tf.with_translation(pushed));
                 } else if p_local.y < support_y - 0.16 {
                     let veh_speed = snap.vel.length();
-                    let track_half = if is_prone_or_down {
-                        glam::Vec3::new(snap.half.x, snap.half.y, snap.half.z + PLAYER_HALF_WIDTH_M)
+                    let margin = if is_prone_or_down {
+                        PLAYER_HALF_WIDTH_M
                     } else {
-                        snap.half
+                        0.18
                     };
-                    let in_track = is_point_in_vehicle_track_band(p_local, track_half);
+                    let in_y = p_local.y >= -0.80 && p_local.y <= 1.25;
+                    let hit_left = in_y && snap.left_track.contains_xz(p_local.x, p_local.z, margin);
+                    let hit_right =
+                        in_y && snap.right_track.contains_xz(p_local.x, p_local.z, margin);
+                    let in_track = hit_left || hit_right;
                     if in_track
                         && ((is_prone_or_down && veh_speed >= 0.35)
                             || (veh_speed >= 2.0 && p_local.y < 0.85))
@@ -7509,6 +7517,10 @@ pub fn step_vehicles(
                                 p_entity,
                                 tick_seq.wrapping_add(PLAYER_IMPACT_COOLDOWN_TICKS),
                             );
+                            let is_left_track = hit_left && (!hit_right || p_local.x < 0.0);
+                            let outward = TrackBand::outward_lateral_dir(snap.rot, is_left_track);
+                            let crush_impulse =
+                                (outward * 2.8 + snap.vel.with_y(0.0) * 0.25).to_array();
                             med_damage.write(PlayerMedicalDamageEvent {
                                 player: p_entity,
                                 hit: AnatomicalHit::default_for(BodyZone::Thorax),
@@ -7517,7 +7529,7 @@ pub fn step_vehicles(
                                 caliber_mm: 0.0,
                                 overpressure_kpa: 0.0,
                                 blast_dist_m: 0.0,
-                                impulse: (snap.vel * 0.4).to_array(),
+                                impulse: crush_impulse,
                                 ballistic_wound: None,
                             });
                             continue;

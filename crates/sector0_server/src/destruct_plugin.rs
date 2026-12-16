@@ -34,7 +34,7 @@ use sector0_protocol::limits::MAX_FUEL_FIRE_PATCHES;
 use sector0_protocol::messages::{
     BlastWaveEventMsg, BlockDecalBatchMsg, BlockDecalEntry, CrewVoiceKind,
     DecalKind as ProtoDecalKind, FuelFirePatchEntry, FuelFirePatchSyncMsg, ServerMessage,
-    VehicleCueKind, VehicleCueMsg,
+    SmokeCloudMsg, VehicleCueKind, VehicleCueMsg,
 };
 
 use crate::add_dimension_scoped_plugin;
@@ -42,12 +42,13 @@ use crate::ballistics_plugin::detach_vehicle_turret;
 use crate::intel_plugin::TacticalIntelState;
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
-    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_postmortem_corpse_damage,
-    is_invulnerable_gamemode,
+    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_corpse_kinetic_impulse,
+    apply_postmortem_corpse_damage, is_invulnerable_gamemode,
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
-    RagdollNpc, apply_blast_splash_to_npc_with_tnt, compute_blast_overpressure_kpa,
+    RagdollNpc, ZONE_BIT_OBLITERATED, apply_blast_splash_to_npc_with_tnt,
+    compute_blast_overpressure_kpa,
 };
 use crate::vehicle_plugin::{Vehicle, VehicleCatalog, VehicleOccupant, compute_vehicle_bones};
 
@@ -63,6 +64,7 @@ pub const DEFAULT_FUEL_FIRE_DURATION_S: f32 = 12.0;
 pub const DEFAULT_FUEL_FIRE_DPS: f32 = 14.0;
 pub const DEFAULT_FUEL_FIRE_RADIUS_M: f32 = 1.65;
 const FUEL_FIRE_TICK_DT_S: f32 = 0.05;
+const MAX_SERVER_BLAST_SMOKE_CLOUDS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FuelFirePatch {
@@ -402,6 +404,10 @@ fn classify_block_name_strength(name: &str, explosion_resistance: f32) -> BlockS
         "air" | "void_air" | "cave_air" => BlockStrengthClass::Air,
         "bedrock" | "obsidian" | "barrier" | "command_block" | "reinforced_deepslate" => {
             BlockStrengthClass::Indestructible
+        }
+        "iron_door" | "iron_trapdoor" => BlockStrengthClass::ReinforcedConcrete,
+        _ if name.contains("copper_door") || name.contains("copper_trapdoor") => {
+            BlockStrengthClass::ReinforcedConcrete
         }
         _ if name.contains("fence")
             || name.contains("plank")
@@ -765,7 +771,201 @@ pub(crate) struct ExplosionAuxParams<'w, 's> {
     seated_players: Query<'w, 's, (Entity, &'static Owner, &'static VehicleOccupant), With<Player>>,
     fuel_fires: ResMut<'w, ActiveFuelFirePatches>,
     smoke_clouds: Option<ResMut<'w, crate::vehicle_plugin::SmokeClouds>>,
+    door_integrity: Option<ResMut<'w, crate::interact_plugin::DoorIntegrityMap>>,
     blast_waves: MessageWriter<'w, BlastWaveNotification>,
+}
+
+fn nearest_corpse_blast_zone(
+    corpse_pos: glam::DVec3,
+    lean_dir_rad: f32,
+    blast_center: glam::DVec3,
+) -> BodyZone {
+    let yaw = if lean_dir_rad.is_finite() {
+        lean_dir_rad
+    } else {
+        0.0
+    };
+    let dir = glam::DVec3::new(f64::from(yaw.sin()), 0.0, f64::from(yaw.cos()));
+    let side = glam::DVec3::new(-dir.z, 0.0, dir.x);
+    let base = glam::DVec3::new(corpse_pos.x, corpse_pos.y + 0.25, corpse_pos.z);
+    let candidates = [
+        (BodyZone::Head, base + dir * 0.65),
+        (BodyZone::Thorax, base + dir * 0.20),
+        (BodyZone::Stomach, base - dir * 0.18),
+        (BodyZone::LeftLeg, base - dir * 0.60 + side * 0.14),
+        (BodyZone::RightLeg, base - dir * 0.60 - side * 0.14),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|(_, a), (_, b)| {
+            a.distance_squared(blast_center)
+                .total_cmp(&b.distance_squared(blast_center))
+        })
+        .map_or(BodyZone::Thorax, |(zone, _)| zone)
+}
+
+fn build_blast_smoke_lobes(
+    center: glam::DVec3,
+    blast_power: f32,
+    tnt_eq_kg_override: Option<f32>,
+    seed: u64,
+) -> Vec<crate::vehicle_plugin::SmokeCloudEntry> {
+    if !center.is_finite() || !blast_power.is_finite() || blast_power < 3.0 {
+        return Vec::new();
+    }
+    let tnt = tnt_eq_kg_override
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(blast_power * 0.5);
+    let lobe_id = |idx: u32| -> u32 {
+        let mix = (seed as u32)
+            ^ ((seed >> 32) as u32).wrapping_mul(0x9E37_79B9)
+            ^ (center.x.to_bits() as u32).wrapping_mul(31)
+            ^ (center.z.to_bits() as u32).wrapping_mul(131)
+            ^ idx.wrapping_mul(0x45D9_F3B);
+        0x8000_0000_u32 | (mix & 0x7FFF_FFFF)
+    };
+
+    if tnt < 5.0 {
+        let s = ((tnt - 1.5) / 3.5).clamp(0.0, 1.0);
+        let r0 = (4.2 + 1.8 * s).clamp(4.2, 6.5);
+        let rem0 = (10.0 + 4.0 * s).clamp(10.0, 15.0);
+        let mut lobes = Vec::with_capacity(2);
+        lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+            cloud_id: lobe_id(0),
+            vehicle_id: 0,
+            center: center + glam::DVec3::new(0.0, f64::from(r0) * 0.42, 0.0),
+            velocity: glam::Vec3::new(0.0, 0.45, 0.0),
+            radius_m: r0,
+            remaining_s: rem0,
+            blocks_thermal: false,
+        });
+        if tnt >= 2.5 || blast_power >= 4.5 {
+            let angle = explosion_hash_unit(seed, 101) * std::f64::consts::TAU;
+            let r1 = (4.4 + 2.1 * s).clamp(4.2, 6.5);
+            let rem1 = (11.0 + 4.0 * s).clamp(10.0, 15.0);
+            lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+                cloud_id: lobe_id(1),
+                vehicle_id: 0,
+                center: center
+                    + glam::DVec3::new(angle.cos() * 1.4, f64::from(r0) * 0.85, angle.sin() * 1.4),
+                velocity: glam::Vec3::new(0.0, 0.45, 0.0),
+                radius_m: r1,
+                remaining_s: rem1,
+                blocks_thermal: false,
+            });
+        }
+        return lobes;
+    }
+
+    // Large detonations (Shahed 45 kg, Lancet, artillery, tank ammo cookoff):
+    // 4-5 overlapping voxel smoke lobes (2 dust-skirt + 1 dark stem + 1-2 mushroom cap).
+    let scale = ((tnt.ln() - 5.0_f32.ln()) / (45.0_f32.ln() - 5.0_f32.ln())).clamp(0.0, 1.0);
+    let base_angle = explosion_hash_unit(seed, 201) * std::f64::consts::TAU;
+    let dir_x = base_angle.cos();
+    let dir_z = base_angle.sin();
+    let perp_x = -dir_z;
+    let perp_z = dir_x;
+
+    let skirt_off = 3.0 + 1.5 * f64::from(scale);
+    let skirt_r = (6.5 + 3.0 * scale).clamp(6.5, 9.5);
+    let skirt_rem = (18.0 + 6.0 * scale).clamp(18.0, 24.0);
+    let stem_r = (5.5 + 2.0 * scale).clamp(5.5, 7.5);
+    let stem_rem = (20.0 + 6.0 * scale).clamp(20.0, 26.0);
+    let cap_r = (7.5 + 4.0 * scale).clamp(7.5, 11.5);
+    let cap_y = 9.5 + 2.0 * f64::from(scale);
+    let cap_rem = (22.0 + 6.0 * scale).clamp(22.0, 28.0);
+    let two_caps = tnt >= 15.0;
+
+    let mut lobes = Vec::with_capacity(if two_caps { 5 } else { 4 });
+    // 2 offset ground dust-skirt lobes.
+    lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+        cloud_id: lobe_id(0),
+        vehicle_id: 0,
+        center: center + glam::DVec3::new(dir_x * skirt_off, 2.2, dir_z * skirt_off),
+        velocity: glam::Vec3::new(0.0, 0.25, 0.0),
+        radius_m: skirt_r,
+        remaining_s: skirt_rem,
+        blocks_thermal: false,
+    });
+    lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+        cloud_id: lobe_id(1),
+        vehicle_id: 0,
+        center: center + glam::DVec3::new(-dir_x * skirt_off, 2.2, -dir_z * skirt_off),
+        velocity: glam::Vec3::new(0.0, 0.25, 0.0),
+        radius_m: (skirt_r * 0.96).clamp(6.5, 9.5),
+        remaining_s: (skirt_rem - 0.8).clamp(18.0, 24.0),
+        blocks_thermal: false,
+    });
+    // 1 rising dark stem lobe.
+    lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+        cloud_id: lobe_id(2),
+        vehicle_id: 0,
+        center: center + glam::DVec3::new(0.0, 5.5, 0.0),
+        velocity: glam::Vec3::new(0.0, 1.15, 0.0),
+        radius_m: stem_r,
+        remaining_s: stem_rem,
+        blocks_thermal: false,
+    });
+    // 1-2 wide rising mushroom cap lobes.
+    let cap_lat = if two_caps { 2.2 } else { 0.0 };
+    lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+        cloud_id: lobe_id(3),
+        vehicle_id: 0,
+        center: center + glam::DVec3::new(perp_x * cap_lat, cap_y, perp_z * cap_lat),
+        velocity: glam::Vec3::new(0.0, 0.75, 0.0),
+        radius_m: cap_r,
+        remaining_s: cap_rem,
+        blocks_thermal: false,
+    });
+    if two_caps {
+        lobes.push(crate::vehicle_plugin::SmokeCloudEntry {
+            cloud_id: lobe_id(4),
+            vehicle_id: 0,
+            center: center
+                + glam::DVec3::new(-perp_x * cap_lat, (cap_y + 1.0).min(12.5), -perp_z * cap_lat),
+            velocity: glam::Vec3::new(0.0, 0.75, 0.0),
+            radius_m: (cap_r * 0.92).clamp(7.5, 11.5),
+            remaining_s: (cap_rem - 1.0).clamp(22.0, 28.0),
+            blocks_thermal: false,
+        });
+    }
+    lobes
+}
+
+fn push_blast_smoke_lobes(
+    clouds: &mut crate::vehicle_plugin::SmokeClouds,
+    lobes: Vec<crate::vehicle_plugin::SmokeCloudEntry>,
+) -> Vec<SmokeCloudMsg> {
+    let mut emitted = Vec::with_capacity(lobes.len());
+    for mut entry in lobes {
+        if clouds.0.len() >= MAX_SERVER_BLAST_SMOKE_CLOUDS {
+            let evict_idx = clouds
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.vehicle_id == 0 && (c.cloud_id & 0x8000_0000) != 0)
+                .min_by(|(_, a), (_, b)| a.remaining_s.total_cmp(&b.remaining_s))
+                .map(|(i, _)| i);
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            clouds.0.remove(idx);
+        }
+        while clouds.0.iter().any(|c| c.cloud_id == entry.cloud_id) {
+            entry.cloud_id = 0x8000_0000_u32 | (entry.cloud_id.wrapping_add(1) & 0x7FFF_FFFF);
+        }
+        emitted.push(SmokeCloudMsg {
+            cloud_id: entry.cloud_id,
+            vehicle_id: entry.vehicle_id,
+            center: entry.center.to_array(),
+            velocity: entry.velocity.to_array(),
+            radius_m: entry.radius_m,
+            duration_s: entry.remaining_s,
+            blocks_thermal: entry.blocks_thermal,
+        });
+        clouds.0.push(entry);
+    }
+    emitted
 }
 
 fn explosion_hash_unit(seed: u64, salt: u64) -> f64 {
@@ -852,6 +1052,13 @@ pub(crate) fn process_explosions(
         let mut dirty_bounds: Option<(i32, i32, i32, i32)> = None;
         for pos in res.broken_blocks {
             tick_broken.0.insert(pos);
+            let bpos = BlockPos::new(pos[0], pos[1], pos[2]);
+            if let Some(integrity) = aux.door_integrity.as_deref_mut() {
+                integrity.0.remove(&bpos);
+                integrity
+                    .0
+                    .remove(&BlockPos::new(pos[0], pos[1].saturating_sub(1), pos[2]));
+            }
             dirty_bounds = Some(match dirty_bounds {
                 Some((lo_x, lo_z, hi_x, hi_z)) => (
                     lo_x.min(pos[0]),
@@ -863,7 +1070,7 @@ pub(crate) fn process_explosions(
             });
             sets.write(BlockSetRequest {
                 dimension: *dimension,
-                pos: BlockPos::new(pos[0], pos[1], pos[2]),
+                pos: bpos,
                 new_state: BlockStateId::AIR,
                 flags: BlockUpdateFlags::CLIENTS,
                 recursion_left: 0,
@@ -1068,9 +1275,13 @@ pub(crate) fn process_explosions(
                 }
             }
 
-            // Apply post-mortem blast trauma to tracked resting `PlayerCorpseEntity` records.
+            // Apply post-mortem blast trauma and launch velocity to tracked `PlayerCorpseEntity` records.
             let all_sessions: Vec<PlayerSession> = all_players.iter().map(|o| o.0).collect();
             for mut corpse in &mut player_corpses {
+                if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0 {
+                    continue;
+                }
+                let corpse_pos = glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
                 let torso = glam::DVec3::new(corpse.pos.x, corpse.pos.y + 0.45, corpse.pos.z);
                 let delta = torso - req.center;
                 let dist = delta.length();
@@ -1084,6 +1295,9 @@ pub(crate) fn process_explosions(
                     1 | 2 => 0.25_f32,
                     _ => continue,
                 };
+                let factor = (1.0 - (dist as f32) / outer_radius)
+                    .clamp(0.0, 1.0)
+                    .powf(1.4);
                 let overpressure_kpa = compute_blast_overpressure_kpa(
                     req.tnt_eq_kg_override,
                     req.blast_power,
@@ -1097,19 +1311,39 @@ pub(crate) fn process_explosions(
                 } else {
                     glam::Vec3::Z
                 };
-                let imp = (horiz_dir * (req.blast_power * 1.8).clamp(4.0, 18.0)
-                    + glam::Vec3::Y * 4.5)
-                    .to_array();
-                if let Some(upd) = apply_postmortem_corpse_damage(
+                let launch_horiz = (req.blast_power * 2.2 * factor * los_mult).clamp(0.0, 18.0);
+                let launch_up = (req.blast_power * 0.95 * factor * los_mult).clamp(0.0, 7.5);
+                let launch_vel = horiz_dir * launch_horiz + glam::Vec3::Y * launch_up;
+                if launch_vel.is_finite() && launch_vel.length_squared() > 1e-4 {
+                    let next_vel = corpse.velocity + launch_vel;
+                    let len = next_vel.length();
+                    corpse.velocity = if !next_vel.is_finite() {
+                        glam::Vec3::ZERO
+                    } else if len > 22.0 {
+                        next_vel * (22.0 / len)
+                    } else {
+                        next_vel
+                    };
+                }
+                let imp = if launch_vel.is_finite() {
+                    launch_vel.to_array()
+                } else {
+                    [0.0; 3]
+                };
+                let nearest_zone =
+                    nearest_corpse_blast_zone(corpse_pos, corpse.lean_dir_rad, req.center);
+                let upd = apply_postmortem_corpse_damage(
                     &mut corpse,
-                    BodyZone::Thorax,
+                    nearest_zone,
                     6.0,
                     DamageCause::Blast,
                     0.0,
                     overpressure_kpa,
                     dist as f32,
                     imp,
-                ) {
+                )
+                .or_else(|| apply_corpse_kinetic_impulse(&mut corpse, imp));
+                if let Some(upd) = upd {
                     broadcast_sector0(
                         &mut packets,
                         all_sessions.iter().copied(),
@@ -1173,26 +1407,6 @@ pub(crate) fn process_explosions(
                     source_kind: req.blast_source_kind,
                     max_radius_m,
                 });
-                // Heavy UAV warhead / ordnance / shell detonations leave a lingering volumetric
-                // blast-smoke cloud (which bullets and subsequent blasts can carve through).
-                if req.blast_power >= 3.0
-                    && let Some(clouds) = aux.smoke_clouds.as_deref_mut()
-                    && clouds.0.len() < 12
-                {
-                    let cloud_id = 0x8000_0000_u32
-                        | ((req.seed as u32) ^ (req.center.x.to_bits() as u32).wrapping_mul(31));
-                    let radius_m = (req.blast_power * 0.62).clamp(3.2, 6.4);
-                    let remaining_s = (6.5 + req.blast_power * 0.75).clamp(7.0, 14.0);
-                    clouds.0.push(crate::vehicle_plugin::SmokeCloudEntry {
-                        cloud_id,
-                        vehicle_id: 0,
-                        center: req.center + glam::DVec3::new(0.0, f64::from(radius_m) * 0.45, 0.0),
-                        velocity: glam::Vec3::new(0.0, 0.42, 0.0),
-                        radius_m,
-                        remaining_s,
-                        blocks_thermal: false,
-                    });
-                }
             }
 
             if (tnt_eq_kg >= 5.0 || req.overpressure_plate_max_mm > 0.0)
@@ -1388,6 +1602,28 @@ pub(crate) fn process_explosions(
                         }
                     }
                 }
+            }
+        }
+
+        // Heavy UAV warhead / ordnance / shell / grenade detonations leave a multi-lobe
+        // volumetric blast-smoke column that clients render and bullets/blasts can carve.
+        if req.center.is_finite()
+            && req.blast_power.is_finite()
+            && req.blast_power >= 3.0
+            && let Some(clouds) = aux.smoke_clouds.as_deref_mut()
+        {
+            let lobes = build_blast_smoke_lobes(
+                req.center,
+                req.blast_power,
+                req.tnt_eq_kg_override,
+                req.seed,
+            );
+            for msg in push_blast_smoke_lobes(clouds, lobes) {
+                broadcast_sector0(
+                    &mut packets,
+                    sessions.iter().copied(),
+                    &ServerMessage::SmokeCloud(msg),
+                );
             }
         }
 
@@ -1761,5 +1997,152 @@ mod tests {
                 "full cube block {full} must host flush block decals"
             );
         }
+    }
+
+    #[test]
+    fn metal_doors_and_trapdoors_classify_as_reinforced_concrete_while_wood_stays_wood_fence() {
+        for metal in [
+            "iron_door",
+            "iron_trapdoor",
+            "copper_door",
+            "exposed_copper_door",
+            "weathered_copper_trapdoor",
+            "waxed_oxidized_copper_door",
+        ] {
+            assert_eq!(
+                classify_block_name_strength(metal, 5.0),
+                BlockStrengthClass::ReinforcedConcrete,
+                "{metal} must classify as ReinforcedConcrete before generic door branch"
+            );
+        }
+        for wood in ["oak_door", "spruce_door", "oak_trapdoor", "oak_fence_gate"] {
+            assert_eq!(
+                classify_block_name_strength(wood, 3.0),
+                BlockStrengthClass::WoodFence,
+                "{wood} must remain WoodFence"
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_corpse_blast_zone_picks_closest_anatomical_region() {
+        let pos = glam::DVec3::new(10.0, 64.0, 20.0);
+        // Facing +X (yaw = PI/2 -> dir = (1, 0, 0), side = (0, 0, 1)).
+        let yaw = std::f32::consts::FRAC_PI_2;
+        assert_eq!(
+            nearest_corpse_blast_zone(pos, yaw, glam::DVec3::new(11.5, 64.25, 20.0)),
+            BodyZone::Head
+        );
+        assert_eq!(
+            nearest_corpse_blast_zone(pos, yaw, glam::DVec3::new(10.22, 64.25, 20.0)),
+            BodyZone::Thorax
+        );
+        assert_eq!(
+            nearest_corpse_blast_zone(pos, yaw, glam::DVec3::new(9.80, 64.25, 20.0)),
+            BodyZone::Stomach
+        );
+        assert_eq!(
+            nearest_corpse_blast_zone(pos, yaw, glam::DVec3::new(8.8, 64.25, 20.5)),
+            BodyZone::LeftLeg
+        );
+        assert_eq!(
+            nearest_corpse_blast_zone(pos, yaw, glam::DVec3::new(8.8, 64.25, 19.5)),
+            BodyZone::RightLeg
+        );
+    }
+
+    #[test]
+    fn shahed_and_medium_blast_smoke_lobes_and_cap_eviction() {
+        let center = glam::DVec3::new(100.0, 64.0, -40.0);
+
+        // Shahed (45 kg TNT): 4-5 overlapping lobes (2 dust-skirt + 1 stem + 2 cap).
+        let shahed = build_blast_smoke_lobes(center, 14.5, Some(45.0), 42);
+        assert!(
+            (4..=5).contains(&shahed.len()),
+            "Shahed must spawn 4-5 smoke lobes, got {}",
+            shahed.len()
+        );
+        assert_eq!(shahed.len(), 5);
+        for lobe in &shahed {
+            assert_ne!(lobe.cloud_id & 0x8000_0000, 0);
+            assert_eq!(lobe.vehicle_id, 0);
+            assert!(!lobe.blocks_thermal);
+        }
+        // 2 ground dust-skirt lobes.
+        for skirt in &shahed[0..2] {
+            let horiz = (skirt.center - center).with_y(0.0).length();
+            assert!((3.0..=4.51).contains(&horiz), "skirt horiz={horiz}");
+            assert!(((skirt.center.y - center.y) - 2.2).abs() < 1e-4);
+            assert!((6.5..=9.5).contains(&skirt.radius_m));
+            assert!((18.0..=24.0).contains(&skirt.remaining_s));
+            assert!((skirt.velocity.y - 0.25).abs() < 1e-4);
+        }
+        // 1 rising dark stem lobe.
+        let stem = &shahed[2];
+        assert!(((stem.center.y - center.y) - 5.5).abs() < 1e-4);
+        assert!((5.5..=7.5).contains(&stem.radius_m));
+        assert!((20.0..=26.0).contains(&stem.remaining_s));
+        assert!((stem.velocity.y - 1.15).abs() < 1e-4);
+        // 2 wide rising mushroom cap lobes.
+        for cap in &shahed[3..5] {
+            let dy = cap.center.y - center.y;
+            assert!((9.5..=12.5).contains(&dy), "cap dy={dy}");
+            assert!((7.5..=11.5).contains(&cap.radius_m));
+            assert!((22.0..=28.0).contains(&cap.remaining_s));
+            assert!((cap.velocity.y - 0.75).abs() < 1e-4);
+        }
+
+        // Medium blast (tnt < 5.0): 1-2 overlapping clouds.
+        let med = build_blast_smoke_lobes(center, 3.5, None, 7);
+        assert!((1..=2).contains(&med.len()));
+        for lobe in &med {
+            assert!((4.2..=6.5).contains(&lobe.radius_m));
+            assert!((10.0..=15.0).contains(&lobe.remaining_s));
+            assert!((lobe.velocity.y - 0.45).abs() < 1e-4);
+        }
+
+        // Below threshold blast_power < 3.0 produces no blast smoke.
+        assert!(build_blast_smoke_lobes(center, 2.5, Some(1.0), 1).is_empty());
+
+        // Cap enforcement at 32: evicts oldest non-vehicle blast clouds, preserves vehicle clouds,
+        // and keeps every cloud_id unique.
+        let mut clouds = crate::vehicle_plugin::SmokeClouds(vec![
+            crate::vehicle_plugin::SmokeCloudEntry {
+                cloud_id: 1,
+                vehicle_id: 7,
+                center,
+                velocity: glam::Vec3::ZERO,
+                radius_m: 6.5,
+                remaining_s: 12.0,
+                blocks_thermal: true,
+            },
+            crate::vehicle_plugin::SmokeCloudEntry {
+                cloud_id: 2,
+                vehicle_id: 7,
+                center,
+                velocity: glam::Vec3::ZERO,
+                radius_m: 6.5,
+                remaining_s: 12.0,
+                blocks_thermal: true,
+            },
+        ]);
+        for i in 0..8_u64 {
+            let lobes = build_blast_smoke_lobes(
+                center + glam::DVec3::new(i as f64 * 5.0, 0.0, 0.0),
+                14.5,
+                Some(45.0),
+                100 + i,
+            );
+            let msgs = push_blast_smoke_lobes(&mut clouds, lobes);
+            assert_eq!(msgs.len(), 5);
+        }
+        assert_eq!(clouds.0.len(), MAX_SERVER_BLAST_SMOKE_CLOUDS);
+        assert_eq!(
+            clouds.0.iter().filter(|c| c.vehicle_id == 7).count(),
+            2,
+            "vehicle defensive smoke must never be evicted by blast smoke"
+        );
+        let unique_ids: HashSet<u32> = clouds.0.iter().map(|c| c.cloud_id).collect();
+        assert_eq!(unique_ids.len(), clouds.0.len());
     }
 }

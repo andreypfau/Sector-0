@@ -55,13 +55,14 @@ use crate::ew_jammer_plugin::{EwJammerObb, EwJammerRegistry, ray_hit_jammer_obb}
 use crate::intel_plugin::{TEAM_FRIENDLY, TacticalIntelState};
 use crate::map_atlas::MapSurfaceAtlas;
 use crate::medical_plugin::{
-    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_corpse_kinetic_impulse,
-    apply_postmortem_corpse_damage,
+    PlayerCorpseEntity, PlayerMedical, PlayerMedicalDamageEvent, apply_corpse_ballistic_damage,
+    apply_corpse_kinetic_impulse, apply_postmortem_corpse_damage,
 };
 use crate::net_bridge::{broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{
     RagdollNpc, ZONE_BIT_OBLITERATED, angle_of_xz, apply_projectile_hit_to_npc,
-    apply_shrapnel_hit_to_npc_armored, shell_can_hit_dead_corpse,
+    apply_shrapnel_hit_to_npc_armored, classify_lying_corpse_hit_zone, classify_npc_hit_zone,
+    shell_can_hit_dead_corpse,
 };
 use crate::proving_ground::GROUND_SURFACE_Y;
 use crate::uav_plugin::{UavCatalog, UavRegistry, resolve_projectile_against_uavs};
@@ -2016,18 +2017,23 @@ pub fn step_projectiles(
             }
         }
 
-        // Earliest ragdoll NPC hit (living NPCs for all rounds; non-obliterated corpses for shrapnel & heavy cannon/explosives).
+        // Earliest ragdoll NPC hit (living NPCs for all rounds; non-obliterated corpses for shrapnel,
+        // heavy cannon/explosives, and >= 7.62 mm vehicle-mounted MGs).
         let is_heavy_apfsds = !proj.is_fragment
             && proj.shell.kind == ShellKind::Apfsds
             && proj.shell.caliber_mm >= 40.0;
-        let can_hit_corpse = proj.is_fragment || shell_can_hit_dead_corpse(&proj.shell);
+        let is_veh_mg_corpse_round = !proj.is_fragment
+            && proj.shell.kind != ShellKind::SmokeShell
+            && proj.shell.caliber_mm >= 7.62;
+        let can_hit_corpse =
+            proj.is_fragment || shell_can_hit_dead_corpse(&proj.shell) || is_veh_mg_corpse_round;
         let mut best_npc: Option<(Entity, f64)> = None;
         let mut apfsds_npc_hits: Vec<(Entity, f64)> = Vec::new();
         for (n_entity, npc) in &ragdoll_npcs {
             if npc.is_obliterated() || (npc.is_dead() && !can_hit_corpse) {
                 continue;
             }
-            let hit_t = if proj.is_fragment
+            let hit_t = if (proj.is_fragment || (is_veh_mg_corpse_round && npc.is_dead()))
                 && !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
             {
                 ray_segment_corpse_obb_hit(
@@ -2974,14 +2980,69 @@ pub fn step_projectiles(
                 && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
             {
                 let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
-                apply_projectile_hit_to_npc(
-                    &mut npc,
-                    &proj.shell,
-                    hit_pos,
-                    seg_dir,
-                    impact_speed.max(1.0),
-                    proj.seed,
-                );
+                if npc.is_dead() && !shell_can_hit_dead_corpse(&proj.shell) {
+                    // Vehicle-mounted MG / autocannon (>= 7.62 mm) hitting an ALREADY-DEAD NPC:
+                    // accumulate post-mortem zone mutilation without ever affecting living entities.
+                    let safe_cal = if proj.shell.caliber_mm.is_finite() {
+                        proj.shell.caliber_mm.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let zone = classify_npc_hit_zone(&npc, hit_pos);
+                    let dmg = if safe_cal >= 20.0 {
+                        160.0
+                    } else if safe_cal >= 12.0 {
+                        90.0
+                    } else {
+                        42.0
+                    };
+                    let quadrant = ((proj.seed ^ u64::from(npc.event_seq)) & 0b11) as u8;
+                    npc.accumulate_corpse_zone_damage(
+                        zone,
+                        dmg,
+                        safe_cal,
+                        1,
+                        false,
+                        false,
+                        quadrant,
+                    );
+                    let horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32)
+                        .normalize_or_zero();
+                    let kb_scale = if safe_cal >= 20.0 {
+                        4.2
+                    } else if safe_cal >= 12.0 {
+                        2.6
+                    } else {
+                        1.5
+                    };
+                    let twitch =
+                        (horiz * kb_scale + glam::Vec3::Y * (kb_scale * 0.22)).clamp_length_max(5.5);
+                    npc.impulse = twitch;
+                    npc.vel = (npc.vel * 0.35 + twitch).clamp_length_max(5.5);
+                    npc.bump_event();
+                    broadcast_sector0(
+                        &mut packets,
+                        sessions.iter().copied(),
+                        &ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                            pos: hit_pos.to_array(),
+                            normal: (-seg_dir).as_vec3().to_array(),
+                            material_class: MATERIAL_CLASS_FLESH,
+                            ammo_id: 0,
+                            penetrated: false,
+                            exit_pos: None,
+                            break_block: false,
+                        }),
+                    );
+                } else {
+                    apply_projectile_hit_to_npc(
+                        &mut npc,
+                        &proj.shell,
+                        hit_pos,
+                        seg_dir,
+                        impact_speed.max(1.0),
+                        proj.seed,
+                    );
+                }
                 if proj.shell.kind == ShellKind::SmokeShell {
                     spawn_smoke_shell_cloud(
                         &mut next_ids,
@@ -3210,30 +3271,60 @@ pub fn step_projectiles(
                 proj.state.alive = false;
             }
         } else {
-            // Check direct >= 30 mm cannon hits against resting post-mortem `PlayerCorpseEntity` bodies.
-            if proj.shell.caliber_mm >= sector0_medical::DISMEMBER_CALIBER_MM {
+            // Check direct >= 7.62 mm vehicle MG / cannon hits against resting post-mortem `PlayerCorpseEntity` bodies.
+            let mut stopped_in_player_corpse = false;
+            if proj.shell.kind != ShellKind::SmokeShell && proj.shell.caliber_mm >= 7.62 {
+                let safe_cal = if proj.shell.caliber_mm.is_finite() {
+                    proj.shell.caliber_mm.max(0.0)
+                } else {
+                    0.0
+                };
+                let max_t = seg_len.min(tw);
                 for (_, mut corpse) in &mut player_corpses {
-                    let center = glam::DVec3::new(corpse.pos.x, corpse.pos.y + 0.35, corpse.pos.z);
-                    let to_c = center - proj.state.prev_pos;
-                    let proj_t = to_c.dot(seg_dir);
-                    if proj_t < 0.0 || proj_t > seg_len {
+                    if (corpse.destroyed_zones_mask & ZONE_BIT_OBLITERATED) != 0 {
                         continue;
                     }
-                    let closest = proj.state.prev_pos + seg_dir * proj_t;
-                    if (closest - center).length_squared() <= 0.65 * 0.65 {
-                        let is_expl = proj.shell.kind != ShellKind::SmokeShell
-                            && proj.shell.explosive_mass_kg >= 1.5;
+                    let corpse_pos = glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
+                    let obb_t = ray_segment_corpse_obb_hit(
+                        proj.state.prev_pos,
+                        seg_dir,
+                        max_t,
+                        corpse_pos,
+                        corpse.lean_dir_rad,
+                    );
+                    let hit_t = obb_t.or_else(|| {
+                        let center = glam::DVec3::new(corpse.pos.x, corpse.pos.y + 0.35, corpse.pos.z);
+                        let proj_t = (center - proj.state.prev_pos).dot(seg_dir);
+                        if proj_t < 0.0 || proj_t > max_t {
+                            return None;
+                        }
+                        let closest = proj.state.prev_pos + seg_dir * proj_t;
+                        ((closest - center).length_squared() <= 0.65 * 0.65).then_some(proj_t)
+                    });
+                    let Some(t_hit) = hit_t else {
+                        continue;
+                    };
+                    let hit_pos = proj.state.prev_pos + seg_dir * t_hit;
+                    let zone = classify_lying_corpse_hit_zone(
+                        corpse_pos,
+                        corpse.lean_dir_rad,
+                        hit_pos,
+                    );
+                    let is_heavy = safe_cal >= sector0_medical::DISMEMBER_CALIBER_MM
+                        || (proj.shell.kind.is_explosive() && proj.shell.explosive_mass_kg >= 1.5);
+                    if is_heavy {
+                        let is_expl = proj.shell.explosive_mass_kg >= 1.5;
                         let imp = (seg_dir.as_vec3() * 12.0 + glam::Vec3::Y * 4.0).to_array();
                         if let Some(upd) = apply_postmortem_corpse_damage(
                             &mut corpse,
-                            BodyZone::Thorax,
+                            zone,
                             6.0,
                             if is_expl {
                                 DamageCause::Blast
                             } else {
                                 DamageCause::Ballistic
                             },
-                            proj.shell.caliber_mm,
+                            safe_cal,
                             if is_expl { 750.0 } else { 0.0 },
                             0.5,
                             imp,
@@ -3244,11 +3335,67 @@ pub fn step_projectiles(
                                 &ServerMessage::CorpsePostMortemUpdate(upd),
                             );
                         }
-                        break;
+                    } else {
+                        let dmg = if safe_cal >= 20.0 {
+                            160.0
+                        } else if safe_cal >= 12.0 {
+                            90.0
+                        } else {
+                            42.0
+                        };
+                        let horiz = glam::Vec3::new(seg_dir.x as f32, 0.0, seg_dir.z as f32)
+                            .normalize_or_zero();
+                        let kb_scale = if safe_cal >= 20.0 {
+                            4.2
+                        } else if safe_cal >= 12.0 {
+                            2.6
+                        } else {
+                            1.5
+                        };
+                        let imp = (horiz * kb_scale + glam::Vec3::Y * (kb_scale * 0.22))
+                            .clamp_length_max(5.5)
+                            .to_array();
+                        let quadrant = ((proj.seed ^ u64::from(corpse.event_seq)) & 0b11) as u8;
+                        if let Some(upd) = apply_corpse_ballistic_damage(
+                            &mut corpse,
+                            zone,
+                            dmg,
+                            safe_cal,
+                            false,
+                            false,
+                            quadrant,
+                            imp,
+                        ) {
+                            broadcast_sector0(
+                                &mut packets,
+                                sessions.iter().copied(),
+                                &ServerMessage::CorpsePostMortemUpdate(upd),
+                            );
+                        }
+                        broadcast_sector0(
+                            &mut packets,
+                            sessions.iter().copied(),
+                            &ServerMessage::WeaponBulletImpact(WeaponBulletImpactMsg {
+                                pos: hit_pos.to_array(),
+                                normal: (-seg_dir).as_vec3().to_array(),
+                                material_class: MATERIAL_CLASS_FLESH,
+                                ammo_id: 0,
+                                penetrated: false,
+                                exit_pos: None,
+                                break_block: false,
+                            }),
+                        );
+                        if safe_cal < 20.0 {
+                            proj.state.alive = false;
+                            stopped_in_player_corpse = true;
+                        }
                     }
+                    break;
                 }
             }
-            if let Some(vhit) = best_voxel {
+            if !stopped_in_player_corpse
+                && let Some(vhit) = best_voxel
+            {
                 let kind = if proj.shell.kind == ShellKind::SmokeShell {
                     spawn_smoke_shell_cloud(
                         &mut next_ids,

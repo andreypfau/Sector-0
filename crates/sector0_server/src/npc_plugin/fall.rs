@@ -8,8 +8,21 @@ use mcrs_minecraft_volume::{BlockVolume, Unavailable};
 use mcrs_voxel::{BlockPos, BlockStateId};
 
 const FALL_DURATION_S: f32 = 0.70;
-const HEART_RUN_FALL_DURATION_S: f32 = 1.72;
 const MAX_GLIDE_MPS: f32 = 6.0;
+const FALL_SUPPORT_HALF_M: f64 = 0.16;
+
+/// Matches `sector0_medical::body_pose::fall` `RELEASE[0..18]` durations (seconds).
+const STAGGER_FALL_DURATIONS_S: [f32; 18] = [
+    1.04, 1.29, 0.93, 0.48, 1.78, 0.96, 1.12, 0.88, 0.88, 1.48, 0.82, 1.36, 0.94, 1.52, 0.74, 0.78,
+    1.06, 0.62,
+];
+
+#[must_use]
+pub(crate) fn fall_duration_for_stagger(stagger: Option<u8>) -> f32 {
+    stagger
+        .and_then(|k| STAGGER_FALL_DURATIONS_S.get(usize::from(k)).copied())
+        .unwrap_or(FALL_DURATION_S)
+}
 
 impl RagdollNpc {
     pub(super) fn set_fallen_posture(&mut self, posture: NpcPosture) {
@@ -31,11 +44,7 @@ impl RagdollNpc {
         probe_support: bool,
         dt: f32,
     ) -> Option<f64> {
-        let duration = if self.fall.is_some_and(|f| f.stagger == Some(4)) {
-            HEART_RUN_FALL_DURATION_S
-        } else {
-            FALL_DURATION_S
-        };
+        let duration = fall_duration_for_stagger(self.fall.and_then(|f| f.stagger));
         step_root_with_duration(
             &mut self.pos,
             &mut self.vel,
@@ -50,6 +59,7 @@ impl RagdollNpc {
 
 /// Both player and NPC roots use the same sweep. Never move into an unloaded
 /// column or through a thin collision shape, even between two network ticks.
+#[cfg(test)]
 pub(crate) fn step_root(
     pos: &mut DVec3,
     vel: &mut Vec3,
@@ -61,7 +71,7 @@ pub(crate) fn step_root(
     step_root_with_duration(pos, vel, phase, query, probe_support, dt, FALL_DURATION_S)
 }
 
-fn step_root_with_duration(
+pub(crate) fn step_root_with_duration(
     pos: &mut DVec3,
     vel: &mut Vec3,
     phase: &mut f32,
@@ -80,21 +90,29 @@ fn step_root_with_duration(
     }
 
     *phase = (progress + dt / duration_s.max(0.1)).min(1.0);
-    // A quadratic speed curve stops at the end of the fall, even over an edge.
-    // Later impulses get a short, damped slide without rewinding the original event.
-    let damp = if progress < 1.0 {
-        ((1.0 - *phase) / (1.0 - progress)).powi(2)
+    let vy = finite_f32(vel.y);
+    let airborne = vy.abs() > 0.05 || !has_ground_support(q, *pos);
+    let (start, mut end) = if airborne {
+        let start = clamp_vec3_len(vel.with_y(0.0), MAX_NPC_SPEED_MPS);
+        let air_damp = (1.0 - 0.8 * dt).max(0.0);
+        (start, start * air_damp)
     } else {
-        (1.0 - 10.0 * dt).max(0.0)
+        // A quadratic speed curve stops at the end of the fall, even over an edge.
+        // Later impulses get a short, damped slide without rewinding the original event.
+        let damp = if progress < 1.0 {
+            ((1.0 - *phase) / (1.0 - progress)).powi(2)
+        } else {
+            (1.0 - 10.0 * dt).max(0.0)
+        };
+        let start = clamp_vec3_len(vel.with_y(0.0), MAX_GLIDE_MPS);
+        (start, start * damp)
     };
-    let start = clamp_vec3_len(vel.with_y(0.0), MAX_GLIDE_MPS);
-    let mut end = start * damp;
     if end.length_squared() < 0.05 * 0.05 {
         end = Vec3::ZERO;
     }
     let step = (start + end) * (0.5 * dt);
     *vel = end.with_y(
-        (finite_f32(vel.y) - GRAVITY_MPS2 * dt).clamp(-MAX_NPC_SPEED_MPS, MAX_NPC_SPEED_MPS),
+        (vy - GRAVITY_MPS2 * dt).clamp(-MAX_NPC_SPEED_MPS, MAX_NPC_SPEED_MPS),
     );
 
     // Clip each axis independently, preserving the component along a wall.
@@ -112,13 +130,24 @@ fn step_root_with_duration(
     None
 }
 
+/// Narrow vertical center-of-mass ground check so bodies over craters are treated as airborne.
+fn has_ground_support(q: &McrsWorldVoxelQuery<'_>, pos: DVec3) -> bool {
+    let mut probe = pos;
+    sweep(q, &mut probe, DVec3::Y, -0.06)
+}
+
 /// Sweep the low root box, without walking step-up or standing headroom probes.
 /// A fast fall must still hit a slab crossed between successive tick positions.
 fn sweep(q: &McrsWorldVoxelQuery<'_>, pos: &mut DVec3, axis: DVec3, distance: f64) -> bool {
     if distance == 0.0 {
         return false;
     }
-    let horizontal = DVec3::new(NPC_WALL_CLEARANCE_M, 0.0, NPC_WALL_CLEARANCE_M);
+    let half_xz = if axis.y == 0.0 {
+        NPC_WALL_CLEARANCE_M
+    } else {
+        FALL_SUPPORT_HALF_M
+    };
+    let horizontal = DVec3::new(half_xz, 0.0, half_xz);
     let min = *pos - horizontal;
     let max = *pos + horizontal + DVec3::Y * NPC_DOWNED_HEIGHT_M;
     let lo = min + axis * distance.min(0.0);
@@ -168,4 +197,151 @@ fn sweep(q: &McrsWorldVoxelQuery<'_>, pos: &mut DVec3, axis: DVec3, distance: f6
     }
     *pos += axis * allowed;
     allowed != distance
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy_ecs::prelude::Res;
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_ecs::world::World;
+    use mcrs_minecraft_block::definition::Blocks;
+    use mcrs_minecraft_engine_registries::test_corpus;
+    use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+    use mcrs_minecraft_engine_world::world::dimension::{Dimension, DimensionTypeConfig};
+    use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+    use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+    use mcrs_voxel::{LocalPos, SectionPos};
+
+    fn test_world_with_section(states: SectionStates, blocks: Blocks) -> (World, bevy_ecs::entity::Entity) {
+        let mut world = World::new();
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = world.spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(states), None, false);
+        let dim = world
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        world.insert_resource(blocks);
+        (world, dim)
+    }
+
+    #[test]
+    fn fall_duration_for_stagger_matches_all_18_release_patterns_and_fallback() {
+        let expected: [f32; 18] = [
+            1.04, 1.29, 0.93, 0.48, 1.78, 0.96, 1.12, 0.88, 0.88, 1.48, 0.82, 1.36, 0.94, 1.52,
+            0.74, 0.78, 1.06, 0.62,
+        ];
+        for (idx, exp) in expected.iter().enumerate() {
+            assert!(
+                (fall_duration_for_stagger(Some(idx as u8)) - exp).abs() < 1e-6,
+                "stagger {idx} must match RELEASE[{idx}] = {exp}"
+            );
+        }
+        assert!((fall_duration_for_stagger(None) - FALL_DURATION_S).abs() < 1e-6);
+        assert!((fall_duration_for_stagger(Some(18)) - FALL_DURATION_S).abs() < 1e-6);
+        assert!((fall_duration_for_stagger(Some(255)) - FALL_DURATION_S).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crater_one_by_one_drops_off_center_corpse_into_hole() {
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 1, z), stone);
+                states.set(LocalPos::new(x, 3, z), stone);
+            }
+        }
+        // Carve a single 1x1 crater hole at (5, 3, 5).
+        states.set(LocalPos::new(5, 3, 5), BlockStateId::AIR);
+
+        let (mut world, dim) = test_world_with_section(states, blocks.clone());
+        let (first_tick_y, final_y, final_vel) = world
+            .run_system_once(move |wv: WorldView, blocks: Res<Blocks>| {
+                let view = wv.get(dim).unwrap();
+                let q = McrsWorldVoxelQuery {
+                    view: &view,
+                    blocks: &blocks,
+                    tick_broken: None,
+                };
+                // Off-center inside the 1x1 crater: would hover under 0.44 m Y-sweep, drops under 0.16 m.
+                let mut pos = DVec3::new(5.32, 4.0, 5.65);
+                let mut vel = Vec3::ZERO;
+                let mut phase = 1.0_f32;
+                step_root(&mut pos, &mut vel, &mut phase, Some(&q), true, 0.05);
+                let first_y = pos.y;
+                for _ in 0..24 {
+                    step_root(&mut pos, &mut vel, &mut phase, Some(&q), true, 0.05);
+                }
+                (first_y, pos.y, vel)
+            })
+            .unwrap();
+        assert!(
+            first_tick_y < 4.0,
+            "body over 1x1 crater must start dropping immediately, got y={first_tick_y}"
+        );
+        assert!(
+            (final_y - 2.0).abs() < 1e-4,
+            "body must settle on y=2.0 crater floor, got y={final_y}"
+        );
+        assert_eq!(final_vel, Vec3::ZERO);
+    }
+
+    #[test]
+    fn airborne_blast_launch_preserves_high_horizontal_velocity_until_landing() {
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 1, z), stone);
+            }
+        }
+        let (mut world, dim) = test_world_with_section(states, blocks.clone());
+        let (air_vel_after_1, air_vel_after_5, air_dx, grounded_vel_after_1) = world
+            .run_system_once(move |wv: WorldView, blocks: Res<Blocks>| {
+                let view = wv.get(dim).unwrap();
+                let q = McrsWorldVoxelQuery {
+                    view: &view,
+                    blocks: &blocks,
+                    tick_broken: None,
+                };
+                let start = DVec3::new(2.5, 2.0, 8.5);
+                let mut pos = start;
+                let mut vel = Vec3::new(14.0, 5.5, 0.0);
+                let mut phase = 0.0_f32;
+                step_root(&mut pos, &mut vel, &mut phase, Some(&q), false, 0.05);
+                let v1 = vel;
+                for _ in 0..4 {
+                    step_root(&mut pos, &mut vel, &mut phase, Some(&q), false, 0.05);
+                }
+                let v5 = vel;
+                let dx = pos.x - start.x;
+
+                // Contrast: grounded root with vy == 0 still clamps to MAX_GLIDE_MPS.
+                let mut g_pos = start;
+                let mut g_vel = Vec3::new(14.0, 0.0, 0.0);
+                let mut g_phase = 0.0_f32;
+                step_root(&mut g_pos, &mut g_vel, &mut g_phase, Some(&q), false, 0.05);
+                (v1, v5, dx, g_vel)
+            })
+            .unwrap();
+        assert!(
+            air_vel_after_1.x > 13.0,
+            "airborne horizontal velocity must not clamp to MAX_GLIDE_MPS, got {:?}",
+            air_vel_after_1
+        );
+        assert!(
+            air_vel_after_5.x > 10.5 && air_dx > 2.5,
+            "airborne blast trajectory must carry momentum across ticks: vel={air_vel_after_5:?}, dx={air_dx}"
+        );
+        assert!(
+            grounded_vel_after_1.x <= MAX_GLIDE_MPS,
+            "grounded root must remain clamped by MAX_GLIDE_MPS, got {:?}",
+            grounded_vel_after_1
+        );
+    }
 }

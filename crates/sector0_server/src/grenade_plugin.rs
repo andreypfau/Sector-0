@@ -43,7 +43,7 @@ use crate::equipment_items::{
     stack_equipment_id_from_custom_data,
 };
 use crate::intel_plugin::TEAM_FRIENDLY;
-use crate::medical_plugin::PlayerMedical;
+use crate::medical_plugin::{LastVerticalVelocity, PlayerMedical};
 use crate::net_bridge::{Sector0ClientPacket, broadcast_sector0, send_sector0_to_player};
 use crate::npc_plugin::{AiAcousticBus, AiSoundEvent, AiSoundKind};
 use crate::vehicle_plugin::{
@@ -66,12 +66,21 @@ pub const GRENADE_EVENT_DESPAWN: u8 = 5;
 pub const GRENADE_EVENT_PIN_CANCELLED: u8 = 6;
 
 pub const GRENADE_RADIUS_M: f64 = 0.06;
-pub const GRENADE_RESTITUTION: f32 = 0.25;
-pub const GRENADE_RESTITUTION_MEDIUM: f32 = 0.17;
-pub const GRENADE_RESTITUTION_SOFT: f32 = 0.10;
-pub const GRENADE_FRICTION_HARD: f32 = 0.30;
-pub const GRENADE_FRICTION_MEDIUM: f32 = 0.42;
-pub const GRENADE_FRICTION_SOFT: f32 = 0.62;
+pub const GRENADE_RESTITUTION: f32 = 0.38;
+pub const GRENADE_RESTITUTION_MEDIUM: f32 = 0.28;
+pub const GRENADE_RESTITUTION_SOFT: f32 = 0.18;
+pub const GRENADE_WALL_RESTITUTION_HARD: f32 = 0.54;
+pub const GRENADE_WALL_RESTITUTION_MEDIUM: f32 = 0.42;
+pub const GRENADE_WALL_RESTITUTION_SOFT: f32 = 0.28;
+pub const GRENADE_FRICTION_HARD: f32 = 0.20;
+pub const GRENADE_FRICTION_MEDIUM: f32 = 0.30;
+pub const GRENADE_FRICTION_SOFT: f32 = 0.42;
+pub const GRENADE_WALL_FRICTION_HARD: f32 = 0.10;
+pub const GRENADE_WALL_FRICTION_MEDIUM: f32 = 0.16;
+pub const GRENADE_WALL_FRICTION_SOFT: f32 = 0.24;
+pub const GRENADE_ROLL_DRAG_HARD: f32 = 0.8;
+pub const GRENADE_ROLL_DRAG_MEDIUM: f32 = 1.4;
+pub const GRENADE_ROLL_DRAG_SOFT: f32 = 2.4;
 
 const FIXED_TICK_DT_S: f32 = 0.05;
 pub const GRENADE_GRAVITY_MPS2: f32 = 9.81;
@@ -81,12 +90,19 @@ pub const SMOKE_GRENADE_CLOUD_RADIUS_M: f32 = 6.5;
 pub const SMOKE_GRENADE_CLOUD_DURATION_S: f32 = 18.0;
 pub const SMOKE_GRENADE_BLOCKS_THERMAL: bool = true;
 const GRENADE_BOUNCE_ACOUSTIC_RANGE_M: f32 = 14.0;
-const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 0.85;
+const GRENADE_BOUNCE_EVENT_MIN_VN_MPS: f32 = 0.65;
+const GRENADE_FLOOR_SETTLE_VY_MPS: f32 = 0.55;
+const GRENADE_ROLL_STOP_SPEED_MPS: f32 = 0.12;
 const GRENADE_EYE_TOLERANCE_M: f64 = 2.5;
-const GRENADE_HIGH_THROW_LOFT_RAD: f32 = 5.0_f32.to_radians();
+const GRENADE_HIGH_THROW_LOFT_RAD: f32 = 7.0_f32.to_radians();
+const GRENADE_UNDERHAND_THROW_LOFT_RAD: f32 = 2.5_f32.to_radians();
 const FUZE_DETONATE_EPS_S: f32 = 1e-4;
-const DEFAULT_HIGH_THROW_MPS: f32 = 19.5;
-const DEFAULT_UNDERHAND_THROW_MPS: f32 = 9.2;
+const DEFAULT_HIGH_THROW_MPS: f32 = 29.25;
+const DEFAULT_UNDERHAND_THROW_MPS: f32 = 13.8;
+const THROWER_FOOT_SPEED_MAX_MPS: f32 = 8.0;
+const THROWER_INHERIT_SCALE: f32 = 0.60;
+const THROWER_INHERIT_Y_SCALE: f32 = 0.35;
+const THROWER_TELEPORT_STEP_MAX_M: f64 = 4.0;
 
 const M67_SPEC_FALLBACK: &str =
     include_str!("../../../assets/ordnance/m67_frag_grenade/m67_frag_grenade.ordnance.json");
@@ -103,8 +119,8 @@ const RDG2_SMOKE_SPEC_FALLBACK: &str = r#"{
   "blast_power": 0.0,
   "blast_radius_m": 0.0,
   "fuze_time_s": 2.2,
-  "throw_speed_high_mps": 18.0,
-  "throw_speed_underhand_mps": 9.2,
+  "throw_speed_high_mps": 27.0,
+  "throw_speed_underhand_mps": 13.8,
   "drag_coeff": 0.0052,
   "mass_kg": 0.50,
   "max_drops_per_sortie": 1
@@ -263,6 +279,7 @@ type GrenadePlayerQuery<'w, 's> = Query<
         Entity,
         &'static Owner,
         &'static Transform,
+        Option<&'static LastVerticalVelocity>,
         Option<&'static VehicleOccupant>,
         Option<&'static PlayerMedical>,
         Option<&'static Slots>,
@@ -400,15 +417,99 @@ fn preferred_slot_for_grenade(
 }
 
 fn apply_throw_loft(dir: Vec3, loft_rad: f32) -> Vec3 {
+    if !dir.is_finite() || !loft_rad.is_finite() {
+        return Vec3::NEG_Z;
+    }
     let d = dir.normalize_or_zero();
     if d.length_squared() <= 1e-8 {
         return Vec3::NEG_Z;
     }
-    let horiz = (d.x * d.x + d.z * d.z).sqrt();
-    if horiz < 0.08 {
+    let horiz = d.x.hypot(d.z);
+    if horiz < 0.08 || loft_rad.abs() <= 1e-6 {
         return d;
     }
-    (d + Vec3::Y * (loft_rad.tan() * horiz)).normalize_or(d)
+    // Smoothly fade loft toward 0 when aiming steeply down (d.y < -0.35) or near vertical up.
+    let down_fade = if d.y < -0.35 {
+        let t = ((-0.35 - d.y) / 0.50).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
+    };
+    let up_fade = if d.y > 0.55 {
+        let t = ((d.y - 0.55) / 0.40).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    } else {
+        1.0
+    };
+    let eff_loft = loft_rad * down_fade * up_fade;
+    if eff_loft.abs() <= 1e-6 {
+        return d;
+    }
+    (d + Vec3::Y * (eff_loft.tan() * horiz)).normalize_or(d)
+}
+
+fn is_occupant_enclosed(
+    occ: &VehicleOccupant,
+    vehicles: &Query<&Vehicle>,
+    vehicle_catalog: &VehicleCatalog,
+) -> bool {
+    vehicles
+        .get(occ.vehicle_entity)
+        .ok()
+        .and_then(|v| vehicle_catalog.get(&v.spec_id))
+        .and_then(|vspec| vspec.seats.iter().find(|s| s.id == occ.seat_id))
+        .is_none_or(|s| s.is_enclosed)
+}
+
+fn estimate_on_foot_thrower_velocity(
+    current_pos: DVec3,
+    prev_sim_pos: Option<DVec3>,
+    current_hand_pos: DVec3,
+    held_last_pos: DVec3,
+    dt: f32,
+) -> Vec3 {
+    if !dt.is_finite() || dt <= 1e-5 {
+        return Vec3::ZERO;
+    }
+    let inv_dt = 1.0 / dt;
+    let max_step_sq = THROWER_TELEPORT_STEP_MAX_M * THROWER_TELEPORT_STEP_MAX_M;
+    let delta_vel = |curr: DVec3, prev: DVec3| -> Option<Vec3> {
+        if !curr.is_finite() || !prev.is_finite() {
+            return None;
+        }
+        let d = curr - prev;
+        if !d.is_finite() || d.length_squared() > max_step_sq {
+            return None;
+        }
+        let v = d.as_vec3() * inv_dt;
+        v.is_finite().then_some(v)
+    };
+    let raw = prev_sim_pos
+        .and_then(|prev| delta_vel(current_pos, prev))
+        .filter(|v| v.length_squared() > 1e-6)
+        .or_else(|| delta_vel(current_hand_pos, held_last_pos))
+        .unwrap_or(Vec3::ZERO);
+    raw.clamp_length_max(THROWER_FOOT_SPEED_MAX_MPS)
+}
+
+fn add_thrower_momentum(base_vel: Vec3, thrower_vel: Vec3, from_vehicle: bool) -> Vec3 {
+    if !base_vel.is_finite() {
+        return Vec3::ZERO;
+    }
+    if !thrower_vel.is_finite() {
+        return base_vel;
+    }
+    let clamped = if from_vehicle {
+        thrower_vel.clamp_length_max(60.0)
+    } else {
+        thrower_vel.clamp_length_max(THROWER_FOOT_SPEED_MAX_MPS)
+    };
+    let inherited = clamped.with_y(clamped.y * THROWER_INHERIT_Y_SCALE) * THROWER_INHERIT_SCALE;
+    if inherited.is_finite() {
+        base_vel + inherited
+    } else {
+        base_vel
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,7 +545,7 @@ fn process_grenade_packets(
     mut ctx: GrenadePacketContext<'_, '_>,
     mut commands: bevy_ecs::prelude::Commands,
 ) {
-    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, _, _, _, _, _)| o.0).collect();
+    let sessions: Vec<PlayerSession> = players.iter().map(|(_, o, ..)| o.0).collect();
     let mut stack_remaining: HashMap<Entity, u8> = HashMap::new();
 
     for pkt in reader.read() {
@@ -487,23 +588,16 @@ fn handle_throw_grenade_packet(
     else {
         return;
     };
-    let Ok((_, owner, tf, occ, med, slots, selected)) = players.get(player) else {
+    let Ok((_, owner, tf, kin, occ, med, slots, selected)) = players.get(player) else {
         return;
     };
     if med.is_some_and(|m| m.0.life_state != LifeState::Alive) {
         return;
     }
-    if let Some(occ) = occ {
-        let is_enclosed = ctx
-            .vehicles
-            .get(occ.vehicle_entity)
-            .ok()
-            .and_then(|v| ctx.vehicle_catalog.get(&v.spec_id))
-            .and_then(|vspec| vspec.seats.iter().find(|s| s.id == occ.seat_id))
-            .is_none_or(|s| s.is_enclosed);
-        if is_enclosed {
-            return;
-        }
+    if let Some(occ) = occ
+        && is_occupant_enclosed(occ, &ctx.vehicles, &ctx.vehicle_catalog)
+    {
+        return;
     }
     let Some(slots) = slots else {
         return;
@@ -680,21 +774,44 @@ fn handle_throw_grenade_packet(
 
             let raw_dir = throw_raw.normalize();
             let (dir, speed) = if msg.action == GRENADE_ACTION_THROW_HIGH {
-                let s = if spec.throw_speed_high_mps > 0.0 {
+                let s = if spec.throw_speed_high_mps.is_finite() && spec.throw_speed_high_mps > 0.0
+                {
                     spec.throw_speed_high_mps
                 } else {
                     DEFAULT_HIGH_THROW_MPS
                 };
                 (apply_throw_loft(raw_dir, GRENADE_HIGH_THROW_LOFT_RAD), s)
             } else {
-                let s = if spec.throw_speed_underhand_mps > 0.0 {
+                let s = if spec.throw_speed_underhand_mps.is_finite()
+                    && spec.throw_speed_underhand_mps > 0.0
+                {
                     spec.throw_speed_underhand_mps
                 } else {
                     DEFAULT_UNDERHAND_THROW_MPS
                 };
-                (raw_dir, s)
+                (
+                    apply_throw_loft(raw_dir, GRENADE_UNDERHAND_THROW_LOFT_RAD),
+                    s,
+                )
             };
-            let vel = dir * speed;
+            let (thrower_vel, from_vehicle) = match occ
+                .and_then(|o| ctx.vehicles.get(o.vehicle_entity).ok())
+            {
+                Some(v) => (v.chassis.vel.as_vec3(), true),
+                None => (
+                    estimate_on_foot_thrower_velocity(
+                        DVec3::from_array(tf.translation.to_array()),
+                        kin.and_then(|k| k.prev_sim_pos)
+                            .map(|p| DVec3::from_array(p.to_array())),
+                        player_hand_drop_pos(tf),
+                        held.last_pos,
+                        FIXED_TICK_DT_S,
+                    ),
+                    false,
+                ),
+            };
+            let vel = add_thrower_momentum(dir * speed, thrower_vel, from_vehicle);
+            let spawn_dir = vel.normalize_or(dir);
             let grenade_id_num = ctx.next_ids.alloc_projectile();
             active.0.push(ActiveGrenade {
                 id: grenade_id_num,
@@ -720,7 +837,7 @@ fn handle_throw_grenade_packet(
                 GRENADE_EVENT_SPAWN_THROWN,
                 eye,
                 vel,
-                dir,
+                spawn_dir,
                 remaining_fuze_s,
             );
         }
@@ -1066,7 +1183,9 @@ fn step_grenades(
                             .and_then(stack_equipment_id_from_custom_data)
                             == Some(held.grenade_id.as_str())
                 });
-                (is_alive, occ.is_some(), slot_ok, pos)
+                let in_enclosed = occ
+                    .is_some_and(|o| is_occupant_enclosed(o, &sim.vehicles, &sim.vehicle_catalog));
+                (is_alive, in_enclosed, slot_ok, pos)
             }
             None => (false, false, false, held.last_pos),
         };
@@ -1345,10 +1464,55 @@ fn is_pos_airborne(
     .is_none()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct GrenadeSurfaceMaterial {
-    restitution: f32,
-    friction: f32,
+    floor_restitution: f32,
+    wall_restitution: f32,
+    floor_friction: f32,
+    wall_friction: f32,
+    roll_drag: f32,
+}
+
+impl GrenadeSurfaceMaterial {
+    const HARD: Self = Self {
+        floor_restitution: GRENADE_RESTITUTION,
+        wall_restitution: GRENADE_WALL_RESTITUTION_HARD,
+        floor_friction: GRENADE_FRICTION_HARD,
+        wall_friction: GRENADE_WALL_FRICTION_HARD,
+        roll_drag: GRENADE_ROLL_DRAG_HARD,
+    };
+
+    const MEDIUM: Self = Self {
+        floor_restitution: GRENADE_RESTITUTION_MEDIUM,
+        wall_restitution: GRENADE_WALL_RESTITUTION_MEDIUM,
+        floor_friction: GRENADE_FRICTION_MEDIUM,
+        wall_friction: GRENADE_WALL_FRICTION_MEDIUM,
+        roll_drag: GRENADE_ROLL_DRAG_MEDIUM,
+    };
+
+    const SOFT: Self = Self {
+        floor_restitution: GRENADE_RESTITUTION_SOFT,
+        wall_restitution: GRENADE_WALL_RESTITUTION_SOFT,
+        floor_friction: GRENADE_FRICTION_SOFT,
+        wall_friction: GRENADE_WALL_FRICTION_SOFT,
+        roll_drag: GRENADE_ROLL_DRAG_SOFT,
+    };
+
+    fn restitution_for(self, is_wall: bool) -> f32 {
+        if is_wall {
+            self.wall_restitution
+        } else {
+            self.floor_restitution
+        }
+    }
+
+    fn friction_for(self, is_wall: bool) -> f32 {
+        if is_wall {
+            self.wall_friction
+        } else {
+            self.floor_friction
+        }
+    }
 }
 
 fn block_surface_material(
@@ -1357,16 +1521,10 @@ fn block_surface_material(
     voxel: [i32; 3],
 ) -> GrenadeSurfaceMaterial {
     let Ok(state) = view.block(BlockPos::new(voxel[0], voxel[1], voxel[2])) else {
-        return GrenadeSurfaceMaterial {
-            restitution: GRENADE_RESTITUTION,
-            friction: GRENADE_FRICTION_HARD,
-        };
+        return GrenadeSurfaceMaterial::HARD;
     };
     let Some(owner) = blocks.0.owner(state) else {
-        return GrenadeSurfaceMaterial {
-            restitution: GRENADE_RESTITUTION,
-            friction: GRENADE_FRICTION_HARD,
-        };
+        return GrenadeSurfaceMaterial::HARD;
     };
     let name = owner.identifier.path();
     if matches!(
@@ -1389,10 +1547,7 @@ fn block_surface_material(
         || name.contains("wool")
         || name.contains("carpet")
     {
-        GrenadeSurfaceMaterial {
-            restitution: GRENADE_RESTITUTION_SOFT,
-            friction: GRENADE_FRICTION_SOFT,
-        }
+        GrenadeSurfaceMaterial::SOFT
     } else if matches!(name, "gravel" | "clay" | "soul_sand" | "soul_soil")
         || name.contains("planks")
         || name.contains("log")
@@ -1406,20 +1561,14 @@ fn block_surface_material(
         || name.contains("mangrove")
         || name.contains("bamboo")
     {
-        GrenadeSurfaceMaterial {
-            restitution: GRENADE_RESTITUTION_MEDIUM,
-            friction: GRENADE_FRICTION_MEDIUM,
-        }
+        GrenadeSurfaceMaterial::MEDIUM
     } else {
-        GrenadeSurfaceMaterial {
-            restitution: GRENADE_RESTITUTION,
-            friction: GRENADE_FRICTION_HARD,
-        }
+        GrenadeSurfaceMaterial::HARD
     }
 }
 
-/// Computes realistic heavy cast-iron grenade rebound velocity with surface-dependent restitution,
-/// successive-impact energy loss, grazing spin transfer, and subtle irregular-body tumble deflection.
+/// Computes realistic heavy cast-iron grenade rebound velocity with distinct wall/floor
+/// restitution & friction, successive-impact energy loss, and subtle irregular-body tumble.
 pub(crate) fn compute_grenade_bounce_velocity(
     vel: Vec3,
     normal: Vec3,
@@ -1428,20 +1577,36 @@ pub(crate) fn compute_grenade_bounce_velocity(
     bounce_count: u8,
     grenade_id: u32,
 ) -> Vec3 {
+    if !vel.is_finite() {
+        return Vec3::ZERO;
+    }
+    if !normal.is_finite() || normal.length_squared() <= 1e-8 {
+        return vel;
+    }
     let v_n = vel.dot(normal);
     if v_n >= 0.0 {
         return vel;
     }
     let impact_vn = -v_n;
     let v_t = vel - normal * v_n;
-    // Heavy steel casing loses vertical rebound energy rapidly across successive bounces and shallow grazing hits.
-    let repeat_decay = (1.0 - 0.18 * f32::from(bounce_count.min(4))).clamp(0.32, 1.0);
-    let low_speed_damp = (impact_vn / 2.2).clamp(0.35, 1.0);
-    let eff_restitution = (restitution * repeat_decay * low_speed_damp).clamp(0.04, 0.30);
-
-    // Extra tangential scrub on steep floor hits (cast-iron ribs/fuse dig into the surface).
+    let is_wall = normal.y.abs() < 0.5;
     let steep_ratio = (impact_vn / vel.length().max(0.1)).clamp(0.0, 1.0);
-    let eff_friction = (friction + 0.12 * steep_ratio).clamp(0.15, 0.85);
+
+    // Walls preserve crisper ricochets (softer repeat_decay >= 0.65 and lower tangential scrub),
+    // while floor impacts shed vertical bounce energy faster across successive hops.
+    let (eff_restitution, eff_friction) = if is_wall {
+        let repeat_decay = (1.0 - 0.09 * f32::from(bounce_count.min(4))).clamp(0.65, 1.0);
+        let low_speed_damp = (impact_vn / 1.8).clamp(0.50, 1.0);
+        let eff_r = (restitution * repeat_decay * low_speed_damp).clamp(0.06, 0.60);
+        let eff_f = (friction + 0.06 * steep_ratio).clamp(0.06, 0.65);
+        (eff_r, eff_f)
+    } else {
+        let repeat_decay = (1.0 - 0.18 * f32::from(bounce_count.min(4))).clamp(0.32, 1.0);
+        let low_speed_damp = (impact_vn / 2.2).clamp(0.35, 1.0);
+        let eff_r = (restitution * repeat_decay * low_speed_damp).clamp(0.04, 0.42);
+        let eff_f = (friction + 0.12 * steep_ratio).clamp(0.12, 0.85);
+        (eff_r, eff_f)
+    };
     let mut out = v_t * (1.0 - eff_friction) - normal * (eff_restitution * v_n);
 
     // Subtle deterministic irregular-casing lateral tumble scatter on bounces (never robotic billiard reflection).
@@ -1459,14 +1624,13 @@ pub(crate) fn compute_grenade_bounce_velocity(
     let t2 = normal.cross(t1).normalize_or_zero();
     let scatter_mag = (impact_vn * 0.055).min(0.45);
     out += (t1 * jitter_a + t2 * jitter_b) * scatter_mag;
-    out
+    if out.is_finite() { out } else { Vec3::ZERO }
 }
 
 struct BounceSurfaceHit {
     dist: f64,
     normal: Vec3,
-    restitution: f32,
-    friction: f32,
+    material: GrenadeSurfaceMaterial,
     voxel: Option<[i32; 3]>,
 }
 
@@ -1477,9 +1641,12 @@ fn ray_aabb_hit_with_normal(
     bmax: DVec3,
     max_dist: f64,
 ) -> Option<(f64, Vec3)> {
+    if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist < 0.0 {
+        return None;
+    }
     let mut tmin = 0.0_f64;
     let mut tmax = max_dist;
-    let mut hit_normal = Vec3::Y;
+    let mut hit_normal: Option<Vec3> = None;
     for axis in 0..3 {
         let o = origin[axis];
         let d = dir[axis];
@@ -1503,14 +1670,40 @@ fn ray_aabb_hit_with_normal(
         }
         if t1 > tmin {
             tmin = t1;
-            hit_normal = n;
+            hit_normal = Some(n);
         }
         tmax = tmax.min(t2);
         if tmin > tmax {
             return None;
         }
     }
-    Some((tmin, hit_normal))
+    let normal = hit_normal.unwrap_or_else(|| {
+        // Origin starts inside or on the boundary of an expanded AABB (e.g. concave corner):
+        // return the signed axis normal with the smallest exit distance, never hardcoded Vec3::Y.
+        let mut best_dist = f64::INFINITY;
+        let mut best_dot = f64::INFINITY;
+        let mut best_normal = Vec3::X;
+        for axis in 0..3 {
+            let candidates = [
+                ((origin[axis] - bmin[axis]).max(0.0), -1.0_f32),
+                ((bmax[axis] - origin[axis]).max(0.0), 1.0_f32),
+            ];
+            for (exit_dist, sign) in candidates {
+                let mut n = Vec3::ZERO;
+                n[axis] = sign;
+                let dot = f64::from(sign) * dir[axis];
+                if exit_dist + 1e-9 < best_dist
+                    || ((exit_dist - best_dist).abs() <= 1e-9 && dot < best_dot)
+                {
+                    best_dist = exit_dist;
+                    best_dot = dot;
+                    best_normal = n;
+                }
+            }
+        }
+        best_normal
+    });
+    Some((tmin, normal))
 }
 
 fn is_water_voxel(dv: &DimensionView<'_>, blocks: &Blocks, pos: DVec3) -> bool {
@@ -1555,8 +1748,7 @@ fn raycast_subvoxel_grenade(
                 BounceSurfaceHit {
                     dist: (vh.dist - GRENADE_RADIUS_M).max(0.0),
                     normal: vh.normal.normalize_or(Vec3::Y),
-                    restitution: mat.restitution,
-                    friction: mat.friction,
+                    material: mat,
                     voxel: Some(vh.voxel),
                 }
             });
@@ -1596,8 +1788,7 @@ fn raycast_subvoxel_grenade(
                     best = Some(BounceSurfaceHit {
                         dist: t,
                         normal: n,
-                        restitution: mat.restitution,
-                        friction: mat.friction,
+                        material: mat,
                         voxel: Some([x, y, z]),
                     });
                 }
@@ -1616,6 +1807,264 @@ fn emit_grenade_bounce_sound(bus: Option<&mut AiAcousticBus>, g: &ActiveGrenade)
             source_entity: g.thrower_entity,
             base_range_m: GRENADE_BOUNCE_ACOUSTIC_RANGE_M,
         });
+    }
+}
+
+/// Applies dt-independent exponential rolling drag + Coulomb friction on supported ground.
+/// Returns `(next_vel, stopped_now)` where `stopped_now` is true only on the tick a moving
+/// grenade transitions to complete rest (`Vec3::ZERO`).
+fn step_grenade_rolling_velocity(
+    vel: Vec3,
+    mat: GrenadeSurfaceMaterial,
+    dt: f32,
+) -> (Vec3, bool) {
+    if !vel.is_finite() || !dt.is_finite() || dt <= 0.0 {
+        return (Vec3::ZERO, false);
+    }
+    let prev_horiz = vel.x.hypot(vel.z);
+    if prev_horiz <= 0.0 {
+        return (Vec3::ZERO, false);
+    }
+    let exp_damp = (-mat.roll_drag * dt).exp();
+    let vx = vel.x * exp_damp;
+    let vz = vel.z * exp_damp;
+    let horiz_spd = vx.hypot(vz);
+    let coulomb_decel = (1.1 + mat.floor_friction * 2.2) * dt;
+    if horiz_spd <= coulomb_decel || horiz_spd <= GRENADE_ROLL_STOP_SPEED_MPS {
+        return (Vec3::ZERO, true);
+    }
+    let scale = (horiz_spd - coulomb_decel) / horiz_spd;
+    (Vec3::new(vx * scale, 0.0, vz * scale), false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GrenadeBounceEmission {
+    pos: DVec3,
+    vel: Vec3,
+    normal: Vec3,
+    audible: bool,
+}
+
+trait GrenadeWorldQuery {
+    fn is_water(&self, pos: DVec3) -> bool;
+    fn sweep_surface(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<BounceSurfaceHit>;
+    fn try_shatter_glass(&mut self, voxel: [i32; 3], speed_mps: f32) -> Option<f32>;
+}
+
+struct LiveGrenadeWorldQuery<'a, 'v, 'c> {
+    view: Option<&'a DimensionView<'v>>,
+    blocks: Option<&'a Blocks>,
+    tick_broken: &'a mut std::collections::HashSet<[i32; 3]>,
+    shattered_glass: &'a mut Vec<[i32; 3]>,
+    cached_vehicles: &'a [(
+        &'c VehicleSpec,
+        &'c GeoModel,
+        sector0_ballistics::BoneWorldTransforms,
+        DVec3,
+    )],
+}
+
+impl GrenadeWorldQuery for LiveGrenadeWorldQuery<'_, '_, '_> {
+    fn is_water(&self, pos: DVec3) -> bool {
+        self.view
+            .zip(self.blocks)
+            .is_some_and(|(dv, b)| is_water_voxel(dv, b, pos))
+    }
+
+    fn sweep_surface(&self, origin: DVec3, dir: DVec3, max_dist: f64) -> Option<BounceSurfaceHit> {
+        let mut best_hit: Option<BounceSurfaceHit> = None;
+        if let Some((dv, b)) = self.view.zip(self.blocks)
+            && let Some(vh) =
+                raycast_subvoxel_grenade(dv, b, self.tick_broken, origin, dir, max_dist)
+        {
+            best_hit = Some(vh);
+        }
+        let veh_max_dist = max_dist + GRENADE_RADIUS_M;
+        for (spec, geo, bones, veh_pos) in self.cached_vehicles {
+            if veh_pos.distance_squared(origin) > 144.0 {
+                continue;
+            }
+            if let Some(mut vh) =
+                raycast_vehicle_bounce_surface(spec, geo, bones, origin, dir, veh_max_dist)
+            {
+                vh.dist = (vh.dist - GRENADE_RADIUS_M).max(0.0);
+                if best_hit.as_ref().is_none_or(|b| vh.dist < b.dist) {
+                    best_hit = Some(vh);
+                }
+            }
+        }
+        best_hit
+    }
+
+    fn try_shatter_glass(&mut self, voxel: [i32; 3], speed_mps: f32) -> Option<f32> {
+        if speed_mps < 2.6 {
+            return None;
+        }
+        let (dv, b) = self.view.zip(self.blocks)?;
+        let sid = dv.block(BlockPos::new(voxel[0], voxel[1], voxel[2])).ok()?;
+        let owner = b.0.owner(sid)?;
+        if !owner.identifier.as_str().contains("glass") {
+            return None;
+        }
+        let is_pane = owner.identifier.as_str().contains("pane");
+        self.tick_broken.insert(voxel);
+        self.shattered_glass.push(voxel);
+        Some(if is_pane { 0.85 } else { 0.72 })
+    }
+}
+
+fn step_active_grenade_kinematics_core(
+    g: &mut ActiveGrenade,
+    dt: f32,
+    drag_coeff: f32,
+    world: &mut impl GrenadeWorldQuery,
+    events: &mut Vec<GrenadeBounceEmission>,
+) {
+    // Check water immersion (strong hydrodynamic drag + sinking buoyancy + entry splash event).
+    let water_now = world.is_water(g.pos);
+    if water_now && !g.in_water {
+        g.in_water = true;
+        g.vel *= 0.36;
+        g.vel.y = g.vel.y.max(-2.6);
+        events.push(GrenadeBounceEmission {
+            pos: g.pos,
+            vel: g.vel,
+            normal: Vec3::Y,
+            audible: true,
+        });
+    } else if !water_now {
+        g.in_water = false;
+    }
+
+    if g.resting {
+        let support_hit = world
+            .sweep_surface(g.pos, DVec3::NEG_Y, 0.08)
+            .filter(|h| h.normal.y > 0.5);
+        if let Some(support) = support_hit {
+            let (next_vel, stopped_now) =
+                step_grenade_rolling_velocity(g.vel, support.material, dt);
+            g.vel = next_vel;
+            if stopped_now {
+                events.push(GrenadeBounceEmission {
+                    pos: g.pos,
+                    vel: Vec3::ZERO,
+                    normal: support.normal,
+                    audible: false,
+                });
+                return;
+            }
+            if g.vel.length_squared() <= 1e-8 {
+                return;
+            }
+        } else {
+            g.resting = false;
+        }
+    }
+
+    let eff_drag = if g.in_water { drag_coeff.max(5.8) } else { drag_coeff };
+    let eff_grav = if g.in_water { 3.2_f32 } else { GRENADE_GRAVITY_MPS2 };
+
+    let mut rem_dt = dt;
+    for _ in 0..3 {
+        if rem_dt <= 1e-5 {
+            break;
+        }
+        let speed = g.vel.length();
+        // Implicitly stabilized quadratic drag rate prevents water-entry overshoot at high throw speeds.
+        let drag_rate = (eff_drag * speed) / (1.0 + eff_drag * speed * rem_dt);
+        let drag = -drag_rate * g.vel;
+        let accel = if g.resting {
+            drag
+        } else {
+            drag + Vec3::new(0.0, -eff_grav, 0.0)
+        };
+
+        let avg_vel = g.vel + accel * (0.5 * rem_dt);
+        let seg = avg_vel * rem_dt;
+        let seg_len = f64::from(seg.length());
+        if seg_len <= 1e-6 || !seg_len.is_finite() {
+            g.vel += accel * rem_dt;
+            break;
+        }
+        let seg_dir = seg.as_dvec3() / seg_len;
+
+        let Some(hit) = world.sweep_surface(g.pos, seg_dir, seg_len) else {
+            g.pos += seg.as_dvec3();
+            g.vel += accel * rem_dt;
+            // Never clear g.resting here: rolling off a ledge is handled by the downward support probe.
+            break;
+        };
+
+        let travel = hit.dist.max(0.0);
+        let frac = (travel / seg_len).clamp(0.0, 1.0) as f32;
+        g.pos += seg_dir * travel + hit.normal.as_dvec3() * 0.002;
+        g.vel += accel * (rem_dt * frac);
+
+        // Shatter glass blocks and window panes on grenade impact (>= 2.6 m/s) so thrown
+        // grenades smash cleanly through windows instead of bouncing off like concrete.
+        if let Some(vpos) = hit.voxel
+            && let Some(vel_scale) = world.try_shatter_glass(vpos, g.vel.length())
+        {
+            g.vel *= vel_scale;
+            g.pos += seg_dir * 0.08;
+            events.push(GrenadeBounceEmission {
+                pos: g.pos,
+                vel: g.vel,
+                normal: hit.normal,
+                audible: true,
+            });
+            rem_dt *= (1.0 - frac).max(0.0);
+            continue;
+        }
+
+        let v_n = g.vel.dot(hit.normal);
+        if v_n < 0.0 {
+            let impact_vn = -v_n;
+            let is_wall = hit.normal.y.abs() < 0.5;
+            let restitution = hit.material.restitution_for(is_wall);
+            let friction = hit.material.friction_for(is_wall);
+            g.vel = compute_grenade_bounce_velocity(
+                g.vel,
+                hit.normal,
+                restitution,
+                friction,
+                g.bounce_count,
+                g.id,
+            );
+            g.bounce_count = g.bounce_count.saturating_add(1);
+            g.last_surface_normal = hit.normal;
+
+            let settled_now = hit.normal.y > 0.7 && g.vel.y.abs() < GRENADE_FLOOR_SETTLE_VY_MPS;
+            let mut stopped_now = false;
+            if settled_now {
+                g.resting = true;
+                g.vel.y = 0.0;
+                if g.vel.x.hypot(g.vel.z) <= GRENADE_ROLL_STOP_SPEED_MPS {
+                    g.vel = Vec3::ZERO;
+                    stopped_now = true;
+                }
+            } else if g.resting {
+                if g.vel.y > GRENADE_FLOOR_SETTLE_VY_MPS {
+                    g.resting = false;
+                } else {
+                    g.vel.y = 0.0;
+                }
+            }
+
+            let emit_bounce = impact_vn > GRENADE_BOUNCE_EVENT_MIN_VN_MPS;
+            if emit_bounce || stopped_now {
+                events.push(GrenadeBounceEmission {
+                    pos: g.pos,
+                    vel: g.vel,
+                    normal: hit.normal,
+                    audible: emit_bounce,
+                });
+            }
+            if settled_now {
+                break;
+            }
+        }
+        rem_dt *= (1.0 - frac).max(0.0);
     }
 }
 
@@ -1638,14 +2087,16 @@ fn step_active_grenade_kinematics(
     packets: &mut MessageWriter<OutboundPlayerPacket>,
     mut acoustic_bus: Option<&mut AiAcousticBus>,
 ) {
-    // Check water immersion (strong hydrodynamic drag + sinking buoyancy + entry splash event).
-    let water_now = view
-        .zip(blocks)
-        .is_some_and(|(dv, b)| is_water_voxel(dv, b, g.pos));
-    if water_now && !g.in_water {
-        g.in_water = true;
-        g.vel *= 0.36;
-        g.vel.y = g.vel.y.max(-2.6);
+    let mut world = LiveGrenadeWorldQuery {
+        view,
+        blocks,
+        tick_broken,
+        shattered_glass,
+        cached_vehicles,
+    };
+    let mut bounce_events: Vec<GrenadeBounceEmission> = Vec::new();
+    step_active_grenade_kinematics_core(g, dt, drag_coeff, &mut world, &mut bounce_events);
+    for ev in bounce_events {
         emit_grenade_event(
             packets,
             sessions,
@@ -1653,185 +2104,14 @@ fn step_active_grenade_kinematics(
             g.thrower_net_id,
             &g.grenade_id,
             GRENADE_EVENT_BOUNCE,
-            g.pos,
-            g.vel,
-            Vec3::Y,
+            ev.pos,
+            ev.vel,
+            ev.normal,
             g.remaining_fuze_s,
         );
-        emit_grenade_bounce_sound(acoustic_bus.as_deref_mut(), g);
-    } else if !water_now {
-        g.in_water = false;
-    }
-
-    if g.resting {
-        let support_hit = view.zip(blocks).and_then(|(dv, b)| {
-            raycast_subvoxel_grenade(dv, b, tick_broken, g.pos, DVec3::NEG_Y, 0.08)
-        });
-        if let Some(mat) = support_hit {
-            // Realistic ribbed cast-iron rolling friction + Coulomb stop so grenades settle cleanly.
-            let damp = (1.0 - mat.friction * 0.65).clamp(0.25, 0.85);
-            g.vel.x *= damp;
-            g.vel.z *= damp;
-            g.vel.y = 0.0;
-            let horiz_spd = g.vel.x.hypot(g.vel.z);
-            let coulomb_decel = (1.8 + mat.friction * 3.8) * dt;
-            if horiz_spd <= coulomb_decel || horiz_spd <= 0.08 {
-                if horiz_spd > 0.0 {
-                    g.vel = Vec3::ZERO;
-                    emit_grenade_event(
-                        packets,
-                        sessions,
-                        g.id,
-                        g.thrower_net_id,
-                        &g.grenade_id,
-                        GRENADE_EVENT_BOUNCE,
-                        g.pos,
-                        Vec3::ZERO,
-                        Vec3::Y,
-                        g.remaining_fuze_s,
-                    );
-                }
-                return;
-            }
-            let scale = (horiz_spd - coulomb_decel) / horiz_spd;
-            g.vel.x *= scale;
-            g.vel.z *= scale;
-        } else {
-            g.resting = false;
-        }
-    }
-
-    let eff_drag = if g.in_water { drag_coeff.max(5.8) } else { drag_coeff };
-    let eff_grav = if g.in_water { 3.2_f32 } else { GRENADE_GRAVITY_MPS2 };
-
-    let mut rem_dt = dt;
-    for _ in 0..3 {
-        if rem_dt <= 1e-5 {
-            break;
-        }
-        let speed = g.vel.length();
-        let drag = -eff_drag * speed * g.vel;
-        let accel = if g.resting {
-            drag
-        } else {
-            drag + Vec3::new(0.0, -eff_grav, 0.0)
-        };
-
-        let avg_vel = g.vel + accel * (0.5 * rem_dt);
-        let seg = avg_vel * rem_dt;
-        let seg_len = f64::from(seg.length());
-        if seg_len <= 1e-6 || !seg_len.is_finite() {
-            g.vel += accel * rem_dt;
-            break;
-        }
-        let seg_dir = seg.as_dvec3() / seg_len;
-
-        let mut best_hit: Option<BounceSurfaceHit> = None;
-
-        if let Some((dv, b)) = view.zip(blocks)
-            && let Some(vh) = raycast_subvoxel_grenade(dv, b, tick_broken, g.pos, seg_dir, seg_len)
-        {
-            best_hit = Some(vh);
-        }
-
-        let veh_max_dist = seg_len + GRENADE_RADIUS_M;
-        for (spec, geo, bones, veh_pos) in cached_vehicles {
-            if veh_pos.distance_squared(g.pos) > 144.0 {
-                continue;
-            }
-            if let Some(mut vh) =
-                raycast_vehicle_bounce_surface(spec, geo, bones, g.pos, seg_dir, veh_max_dist)
-            {
-                vh.dist = (vh.dist - GRENADE_RADIUS_M).max(0.0);
-                if best_hit.as_ref().is_none_or(|b| vh.dist < b.dist) {
-                    best_hit = Some(vh);
-                }
-            }
-        }
-
-        let Some(hit) = best_hit else {
-            g.pos += seg.as_dvec3();
-            g.vel += accel * rem_dt;
-            g.resting = false;
-            break;
-        };
-
-        let travel = hit.dist.max(0.0);
-        let frac = (travel / seg_len).clamp(0.0, 1.0) as f32;
-        g.pos += seg_dir * travel + hit.normal.as_dvec3() * 0.002;
-        g.vel += accel * (rem_dt * frac);
-
-        // Shatter glass blocks and window panes on grenade impact (>= 2.6 m/s) so thrown
-        // grenades smash cleanly through windows instead of bouncing off like concrete!
-        if let (Some(vpos), Some(dv), Some(b)) = (hit.voxel, view, blocks)
-            && g.vel.length() >= 2.6
-            && let Ok(sid) = dv.block(BlockPos::new(vpos[0], vpos[1], vpos[2]))
-            && let Some(owner) = b.0.owner(sid)
-            && owner.identifier.as_str().contains("glass")
-        {
-            let is_pane = owner.identifier.as_str().contains("pane");
-            tick_broken.insert(vpos);
-            shattered_glass.push(vpos);
-            g.vel *= if is_pane { 0.85 } else { 0.72 };
-            g.pos += seg_dir * 0.08;
-            emit_grenade_event(
-                packets,
-                sessions,
-                g.id,
-                g.thrower_net_id,
-                &g.grenade_id,
-                GRENADE_EVENT_BOUNCE,
-                g.pos,
-                g.vel,
-                hit.normal,
-                g.remaining_fuze_s,
-            );
+        if ev.audible {
             emit_grenade_bounce_sound(acoustic_bus.as_deref_mut(), g);
-            rem_dt *= (1.0 - frac).max(0.0);
-            continue;
         }
-
-        let v_n = g.vel.dot(hit.normal);
-        if v_n < 0.0 {
-            let impact_vn = -v_n;
-            g.vel = compute_grenade_bounce_velocity(
-                g.vel,
-                hit.normal,
-                hit.restitution,
-                hit.friction,
-                g.bounce_count,
-                g.id,
-            );
-            g.bounce_count = g.bounce_count.saturating_add(1);
-            g.last_surface_normal = hit.normal;
-
-            // Settle onto floor cleanly once post-bounce upward velocity is small (< 1.15 m/s, ~6 cm hop)
-            // instead of bouncing repeatedly like a rubber ball.
-            let settled_now = hit.normal.y > 0.7 && g.vel.y.abs() < 1.15;
-            if settled_now {
-                g.resting = true;
-                g.vel.y = 0.0;
-            }
-            if impact_vn > GRENADE_BOUNCE_EVENT_MIN_VN_MPS || settled_now {
-                emit_grenade_event(
-                    packets,
-                    sessions,
-                    g.id,
-                    g.thrower_net_id,
-                    &g.grenade_id,
-                    GRENADE_EVENT_BOUNCE,
-                    g.pos,
-                    g.vel,
-                    hit.normal,
-                    g.remaining_fuze_s,
-                );
-                emit_grenade_bounce_sound(acoustic_bus.as_deref_mut(), g);
-            }
-            if settled_now {
-                break;
-            }
-        }
-        rem_dt *= (1.0 - frac).max(0.0);
     }
 }
 
@@ -1851,8 +2131,7 @@ fn raycast_vehicle_bounce_surface(
             best = Some(BounceSurfaceHit {
                 dist,
                 normal: hit.normal_world.normalize_or(Vec3::Y),
-                restitution: GRENADE_RESTITUTION,
-                friction: GRENADE_FRICTION_HARD,
+                material: GrenadeSurfaceMaterial::HARD,
                 voxel: None,
             });
         }
@@ -1882,8 +2161,7 @@ fn raycast_vehicle_bounce_surface(
                     best = Some(BounceSurfaceHit {
                         dist,
                         normal: n_world,
-                        restitution: GRENADE_RESTITUTION,
-                        friction: GRENADE_FRICTION_HARD,
+                        material: GrenadeSurfaceMaterial::HARD,
                         voxel: None,
                     });
                 }
@@ -1945,17 +2223,23 @@ mod tests {
         let m67 = cat.get(ITEM_ID_M67_FRAG_GRENADE).expect("M67 loaded");
         assert_eq!(m67.fuze_time_s, Some(4.2));
         assert_eq!(m67.fragments.as_ref().map(|f| f.ground_count), Some(55));
+        assert!((m67.throw_speed_high_mps - 30.8).abs() < 1e-4);
+        assert!((m67.throw_speed_underhand_mps - 13.8).abs() < 1e-4);
 
         let f1 = cat.get(ITEM_ID_F1_FRAG_GRENADE).expect("F-1 loaded");
         assert_eq!(f1.fuze_time_s, Some(3.8));
         assert_eq!(f1.fragments.as_ref().map(|f| f.ground_count), Some(72));
         assert!(!f1.is_smoke);
+        assert!((f1.throw_speed_high_mps - 27.0).abs() < 1e-4);
+        assert!((f1.throw_speed_underhand_mps - 13.8).abs() < 1e-4);
 
         let smoke = cat
             .get(ITEM_ID_RDG2_SMOKE_GRENADE)
             .expect("RDG-2 smoke grenade loaded");
         assert_eq!(smoke.fuze_time_s, Some(SMOKE_GRENADE_FUZE_S));
         assert!(smoke.is_smoke);
+        assert!((smoke.throw_speed_high_mps - 27.0).abs() < 1e-4);
+        assert!((smoke.throw_speed_underhand_mps - 13.8).abs() < 1e-4);
     }
 
     #[test]
@@ -2007,11 +2291,48 @@ mod tests {
     #[test]
     fn apply_throw_loft_raises_horizontal_pitch_and_preserves_vertical_edge() {
         let lofted = apply_throw_loft(Vec3::NEG_Z, GRENADE_HIGH_THROW_LOFT_RAD);
-        assert!(lofted.y > 0.08 && lofted.y < 0.10);
-        assert!(lofted.z < -0.99);
+        assert!(
+            (lofted.y - 7.0_f32.to_radians().sin()).abs() < 1e-4,
+            "expected 7 deg horizontal loft y, got {}",
+            lofted.y
+        );
+        assert!((lofted.z + 7.0_f32.to_radians().cos()).abs() < 1e-4);
+
+        let underhand = apply_throw_loft(Vec3::NEG_Z, GRENADE_UNDERHAND_THROW_LOFT_RAD);
+        assert!(
+            (underhand.y - 2.5_f32.to_radians().sin()).abs() < 1e-4,
+            "expected 2.5 deg underhand loft y, got {}",
+            underhand.y
+        );
+
+        // Aiming downward past y < -0.35 smoothly fades loft toward 0.
+        let mid_down = Vec3::new(0.0, -0.60, -0.80).normalize();
+        let lofted_mid_down = apply_throw_loft(mid_down, GRENADE_HIGH_THROW_LOFT_RAD);
+        let pitch_delta = lofted_mid_down.y.asin() - mid_down.y.asin();
+        assert!(
+            pitch_delta > 0.01 && pitch_delta < 4.0_f32.to_radians(),
+            "mid-steep downward aim should get partially faded loft, got {} deg",
+            pitch_delta.to_degrees()
+        );
+
+        let steep_down = Vec3::new(0.0, -0.90, -0.4359).normalize();
+        let lofted_steep_down = apply_throw_loft(steep_down, GRENADE_HIGH_THROW_LOFT_RAD);
+        assert!(
+            (lofted_steep_down - steep_down).length() < 1e-5,
+            "steep downward aim must fade loft to zero"
+        );
+
+        let steep_up = Vec3::new(0.0, 0.96, -0.28).normalize();
+        let lofted_steep_up = apply_throw_loft(steep_up, GRENADE_UNDERHAND_THROW_LOFT_RAD);
+        assert!(
+            (lofted_steep_up - steep_up).length() < 1e-5,
+            "steep upward aim must fade loft to zero"
+        );
 
         let straight_up = apply_throw_loft(Vec3::Y, GRENADE_HIGH_THROW_LOFT_RAD);
         assert!((straight_up - Vec3::Y).length() < 1e-5);
+        let straight_down = apply_throw_loft(Vec3::NEG_Y, GRENADE_HIGH_THROW_LOFT_RAD);
+        assert!((straight_down - Vec3::NEG_Y).length() < 1e-5);
     }
 
     #[test]
@@ -2023,6 +2344,14 @@ mod tests {
             n,
             GRENADE_RESTITUTION,
             GRENADE_FRICTION_HARD,
+            0,
+            42,
+        );
+        let medium_out = compute_grenade_bounce_velocity(
+            incoming,
+            n,
+            GRENADE_RESTITUTION_MEDIUM,
+            GRENADE_FRICTION_MEDIUM,
             0,
             42,
         );
@@ -2043,6 +2372,9 @@ mod tests {
             42,
         );
 
+        assert!((hard_out.y - 4.0 * 0.38).abs() < 1e-3);
+        assert!((medium_out.y - 4.0 * 0.28).abs() < 1e-3);
+        assert!((soft_out.y - 4.0 * 0.18).abs() < 1e-3);
         assert!(
             soft_out.y < hard_out.y * 0.5,
             "soft dirt/grass must absorb far more rebound than concrete/steel: soft={} hard={}",
@@ -2050,15 +2382,318 @@ mod tests {
             hard_out.y
         );
         assert!(
-            hard_out.y < 1.1,
-            "even hard steel/concrete bounce must feel heavy (no rubber-ball rebound), got {}",
+            hard_out.y < 1.8,
+            "even hard steel/concrete floor bounce must feel heavy, got {}",
             hard_out.y
         );
-        assert!(soft_out.x < hard_out.x, "soft ground must slow horizontal roll faster");
+        assert!(
+            soft_out.x < medium_out.x && medium_out.x < hard_out.x,
+            "softer ground must scrub horizontal speed faster: soft={} med={} hard={}",
+            soft_out.x,
+            medium_out.x,
+            hard_out.x
+        );
         assert!(
             second_hard.y < hard_out.y,
             "successive bounces must dissipate vertical energy"
         );
+    }
+
+    #[test]
+    fn thrower_velocity_inheritance_scales_clamps_and_handles_vehicles() {
+        let base = Vec3::new(0.0, 0.0, -30.0);
+
+        // Within 8 m/s on-foot clamp: adds v_thrower.with_y(y * 0.35) * 0.60.
+        let running = add_thrower_momentum(base, Vec3::new(6.0, 2.0, 0.0), false);
+        assert!((running.x - 3.6).abs() < 1e-4);
+        assert!((running.y - (2.0 * 0.35 * 0.60)).abs() < 1e-4);
+        assert!((running.z - (-30.0)).abs() < 1e-4);
+
+        // On-foot speeds above 8 m/s clamp total velocity to <= 8.0 m/s before inheritance.
+        let fast_horiz = add_thrower_momentum(base, Vec3::new(16.0, 0.0, 0.0), false);
+        assert!((fast_horiz.x - (8.0 * 0.60)).abs() < 1e-4);
+
+        let fast_diag = add_thrower_momentum(base, Vec3::new(12.0, 9.0, 0.0), false);
+        assert!((fast_diag.x - (6.4 * 0.60)).abs() < 1e-4);
+        assert!((fast_diag.y - (4.8 * 0.35 * 0.60)).abs() < 1e-4);
+
+        // Open vehicle seat inherits vehicle.chassis.vel beyond the 8 m/s foot clamp.
+        let from_veh = add_thrower_momentum(base, Vec3::new(15.0, 0.0, 0.0), true);
+        assert!((from_veh.x - (15.0 * 0.60)).abs() < 1e-4);
+
+        // Non-finite thrower velocity is ignored safely.
+        assert_eq!(add_thrower_momentum(base, Vec3::NAN, false), base);
+        assert_eq!(add_thrower_momentum(base, Vec3::INFINITY, true), base);
+
+        // Position-delta derivation prefers prev_sim_pos, falls back to held.last_pos, and clamps/rejects teleports.
+        let p0 = DVec3::new(10.0, 64.0, 0.0);
+        let p1 = DVec3::new(10.3, 64.0, 0.0);
+        let hand1 = DVec3::new(10.3, 65.15, 0.0);
+        let v_prev = estimate_on_foot_thrower_velocity(p1, Some(p0), hand1, hand1, 0.05);
+        assert!((v_prev.x - 6.0).abs() < 1e-3);
+
+        let hand0 = DVec3::new(10.0, 65.15, 0.0);
+        let v_hand = estimate_on_foot_thrower_velocity(p1, None, hand1, hand0, 0.05);
+        assert!((v_hand.x - 6.0).abs() < 1e-3);
+
+        let p_fast = DVec3::new(10.6, 64.0, 0.0);
+        let v_clamped = estimate_on_foot_thrower_velocity(p_fast, Some(p0), hand1, hand1, 0.05);
+        assert!((v_clamped.x - 8.0).abs() < 1e-3);
+
+        let p_tp = DVec3::new(60.0, 64.0, 0.0);
+        let v_tp = estimate_on_foot_thrower_velocity(p_tp, Some(p0), hand1, hand1, 0.05);
+        assert_eq!(v_tp, Vec3::ZERO);
+    }
+
+    #[test]
+    fn wall_ricochet_preserves_higher_restitution_than_floor() {
+        for mat in [
+            GrenadeSurfaceMaterial::HARD,
+            GrenadeSurfaceMaterial::MEDIUM,
+            GrenadeSurfaceMaterial::SOFT,
+        ] {
+            let wall_0 = compute_grenade_bounce_velocity(
+                Vec3::new(10.0, -2.0, 4.0),
+                Vec3::NEG_X,
+                mat.restitution_for(true),
+                mat.friction_for(true),
+                0,
+                17,
+            );
+            let floor_0 = compute_grenade_bounce_velocity(
+                Vec3::new(4.0, -10.0, 2.0),
+                Vec3::Y,
+                mat.restitution_for(false),
+                mat.friction_for(false),
+                0,
+                17,
+            );
+            assert!(
+                -wall_0.x > floor_0.y,
+                "wall ricochet must preserve higher normal speed than floor: wall={} floor={}",
+                -wall_0.x,
+                floor_0.y
+            );
+
+            // After 4 bounces, wall repeat_decay stays >= 0.65 while floor decays sharply to 0.32.
+            let wall_4 = compute_grenade_bounce_velocity(
+                Vec3::new(10.0, 0.0, 0.0),
+                Vec3::NEG_X,
+                mat.restitution_for(true),
+                mat.friction_for(true),
+                4,
+                17,
+            );
+            let floor_4 = compute_grenade_bounce_velocity(
+                Vec3::new(0.0, -10.0, 0.0),
+                Vec3::Y,
+                mat.restitution_for(false),
+                mat.friction_for(false),
+                4,
+                17,
+            );
+            let expected_wall_4 = 10.0 * mat.wall_restitution * 0.65;
+            let expected_floor_4 = 10.0 * mat.floor_restitution * 0.32;
+            assert!((-wall_4.x - expected_wall_4).abs() < 1e-3);
+            assert!((floor_4.y - expected_floor_4).abs() < 1e-3);
+            assert!(-wall_4.x > floor_4.y * 2.0);
+        }
+    }
+
+    struct FlatFloorTestWorld {
+        floor_min: DVec3,
+        floor_max: DVec3,
+        mat: GrenadeSurfaceMaterial,
+    }
+
+    impl GrenadeWorldQuery for FlatFloorTestWorld {
+        fn is_water(&self, _pos: DVec3) -> bool {
+            false
+        }
+
+        fn sweep_surface(
+            &self,
+            origin: DVec3,
+            dir: DVec3,
+            max_dist: f64,
+        ) -> Option<BounceSurfaceHit> {
+            let r = DVec3::splat(GRENADE_RADIUS_M);
+            let (dist, normal) = ray_aabb_hit_with_normal(
+                origin,
+                dir,
+                self.floor_min - r,
+                self.floor_max + r,
+                max_dist,
+            )?;
+            Some(BounceSurfaceHit {
+                dist,
+                normal,
+                material: self.mat,
+                voxel: None,
+            })
+        }
+
+        fn try_shatter_glass(&mut self, _voxel: [i32; 3], _speed_mps: f32) -> Option<f32> {
+            None
+        }
+    }
+
+    fn make_test_grenade(pos: DVec3, vel: Vec3, resting: bool) -> ActiveGrenade {
+        ActiveGrenade {
+            id: 99,
+            thrower_entity: None,
+            thrower_net_id: 1,
+            team_id: TEAM_FRIENDLY,
+            grenade_id: ITEM_ID_M67_FRAG_GRENADE.to_owned(),
+            is_smoke: false,
+            pos,
+            vel,
+            remaining_fuze_s: 4.2,
+            last_surface_normal: Vec3::Y,
+            resting,
+            in_water: false,
+            bounce_count: 1,
+        }
+    }
+
+    #[test]
+    fn rolling_on_flat_floor_does_not_oscillate_resting_or_spam_bounce_events() {
+        let mut world = FlatFloorTestWorld {
+            floor_min: DVec3::new(-20.0, -1.0, -20.0),
+            floor_max: DVec3::new(40.0, 0.0, 20.0),
+            mat: GrenadeSurfaceMaterial::HARD,
+        };
+
+        // 1) Rolling along a flat floor keeps resting == true every tick and emits exactly 1 stop event.
+        let mut g = make_test_grenade(DVec3::new(0.0, 0.062, 0.0), Vec3::new(6.0, 0.0, 0.0), true);
+        let mut all_events = Vec::new();
+        for tick in 0..80 {
+            step_active_grenade_kinematics_core(&mut g, 0.05, 0.0048, &mut world, &mut all_events);
+            assert!(
+                g.resting,
+                "rolling grenade must never oscillate resting=false on flat floor (tick {tick})"
+            );
+        }
+        assert_eq!(g.vel, Vec3::ZERO, "rolling grenade should come to rest cleanly");
+        assert!(g.pos.x > 3.0, "rolling grenade should travel smoothly before stopping");
+        assert_eq!(
+            all_events.len(),
+            1,
+            "rolling on flat floor must emit exactly one complete-rest event (no 10 Hz bounce spam)"
+        );
+        assert_eq!(all_events[0].vel, Vec3::ZERO);
+        assert!(!all_events[0].audible);
+
+        // 2) Dropped grenade bounces, settles onto floor, rolls smoothly without resting flipping back false.
+        let mut g_drop = make_test_grenade(
+            DVec3::new(0.0, 1.2, 0.0),
+            Vec3::new(5.0, -2.0, 0.0),
+            false,
+        );
+        let mut drop_events = Vec::new();
+        let mut ever_settled = false;
+        for tick in 0..100 {
+            step_active_grenade_kinematics_core(
+                &mut g_drop,
+                0.05,
+                0.0048,
+                &mut world,
+                &mut drop_events,
+            );
+            if ever_settled {
+                assert!(
+                    g_drop.resting,
+                    "once settled on flat floor, resting must not oscillate false (tick {tick})"
+                );
+            }
+            if g_drop.resting {
+                ever_settled = true;
+            }
+        }
+        assert!(ever_settled, "dropped grenade must settle onto floor");
+        assert_eq!(g_drop.vel, Vec3::ZERO);
+        assert!(
+            drop_events.len() <= 5,
+            "expected only real bounces + single rest event, got {} events",
+            drop_events.len()
+        );
+
+        // 3) Rolling off a ledge clears resting via the downward support probe and falls under gravity.
+        let mut ledge_world = FlatFloorTestWorld {
+            floor_min: DVec3::new(-5.0, -1.0, -5.0),
+            floor_max: DVec3::new(1.0, 0.0, 5.0),
+            mat: GrenadeSurfaceMaterial::HARD,
+        };
+        let mut g_ledge =
+            make_test_grenade(DVec3::new(0.5, 0.062, 0.0), Vec3::new(5.0, 0.0, 0.0), true);
+        let mut ledge_events = Vec::new();
+        for _ in 0..10 {
+            step_active_grenade_kinematics_core(
+                &mut g_ledge,
+                0.05,
+                0.0048,
+                &mut ledge_world,
+                &mut ledge_events,
+            );
+        }
+        assert!(
+            !g_ledge.resting && g_ledge.vel.y < -0.5,
+            "grenade rolling past ledge must drop off support and fall: resting={} vel={:?}",
+            g_ledge.resting,
+            g_ledge.vel
+        );
+
+        // 4) Rolling damping is dt-independent (two 0.025 s half-steps closely match one 0.05 s step).
+        let (v_full, _) =
+            step_grenade_rolling_velocity(Vec3::new(4.0, 0.0, 0.0), GrenadeSurfaceMaterial::MEDIUM, 0.05);
+        let (v_half1, _) =
+            step_grenade_rolling_velocity(Vec3::new(4.0, 0.0, 0.0), GrenadeSurfaceMaterial::MEDIUM, 0.025);
+        let (v_half2, _) =
+            step_grenade_rolling_velocity(v_half1, GrenadeSurfaceMaterial::MEDIUM, 0.025);
+        assert!(
+            (v_full.x - v_half2.x).abs() < 0.01,
+            "rolling friction must be dt-independent: full={} two_halves={}",
+            v_full.x,
+            v_half2.x
+        );
+    }
+
+    #[test]
+    fn concave_corner_inside_expanded_aabb_returns_minimum_exit_normal() {
+        let r = DVec3::splat(GRENADE_RADIUS_M);
+        let bmin = DVec3::new(1.0, 0.0, 0.0) - r; // (0.94, -0.06, -0.06)
+        let bmax = DVec3::new(2.0, 2.0, 1.0) + r; // (2.06, 2.06, 1.06)
+
+        // Penetrating near each of the 6 expanded faces must return that face's signed normal, never hardcoded Vec3::Y.
+        let cases = [
+            (DVec3::new(0.96, 1.0, 0.5), DVec3::X, Vec3::NEG_X),
+            (DVec3::new(2.04, 1.0, 0.5), DVec3::NEG_X, Vec3::X),
+            (DVec3::new(1.5, 1.0, -0.04), DVec3::Z, Vec3::NEG_Z),
+            (DVec3::new(1.5, 1.0, 1.04), DVec3::NEG_Z, Vec3::Z),
+            (DVec3::new(1.5, -0.04, 0.5), DVec3::Y, Vec3::NEG_Y),
+            (DVec3::new(1.5, 2.04, 0.5), DVec3::NEG_Y, Vec3::Y),
+        ];
+        for (origin, dir, expected_normal) in cases {
+            let (dist, normal) = ray_aabb_hit_with_normal(origin, dir, bmin, bmax, 2.0)
+                .expect("origin inside expanded AABB must report hit");
+            assert!(dist.abs() < 1e-9);
+            assert_eq!(
+                normal, expected_normal,
+                "origin={origin:?} dir={dir:?} should exit along {expected_normal:?}, got {normal:?}"
+            );
+        }
+
+        // Exact concave edge tie breaks toward the face opposing motion, never phantom Vec3::Y.
+        let (dist, edge_normal) = ray_aabb_hit_with_normal(
+            DVec3::new(0.94, 1.0, -0.06),
+            DVec3::X,
+            bmin,
+            bmax,
+            2.0,
+        )
+        .expect("corner boundary hit");
+        assert!(dist.abs() < 1e-9);
+        assert_eq!(edge_normal, Vec3::NEG_X);
     }
 
     #[test]

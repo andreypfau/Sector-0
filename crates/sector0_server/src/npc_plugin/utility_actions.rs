@@ -122,7 +122,7 @@ const SMOKE_MAX_RANGE_M: f64 = 24.0;
 const FRAG_ALLY_SAFETY_RADIUS_M: f64 = 6.5;
 const GRENADE_SOLVER_ANGLES_DEG: [f64; 3] = [28.0, 42.0, 56.0];
 const GRENADE_SOLVER_MIN_SPEED_MPS: f64 = 6.0;
-const GRENADE_SOLVER_MAX_SPEED_MPS: f64 = 22.0;
+const GRENADE_SOLVER_MAX_SPEED_MPS: f64 = 28.0;
 const GRENADE_SOLVER_SEGMENTS: usize = 12;
 const NPC_IFAK_HEAL_BUDGET_HP: f32 = 90.0;
 const CQB_SIDEARM_MAX_RANGE_M: f64 = 10.0;
@@ -726,6 +726,16 @@ mod tests {
         // Smoke rejects out-of-range throws (< 4 m or > 24 m).
         assert!(solve_grenade_arc(None, from, glam::DVec3::new(3.5, 1.4, 0.0), &[], true).is_none());
         assert!(solve_grenade_arc(None, from, glam::DVec3::new(24.5, 1.4, 0.0), &[], true).is_none());
+
+        // Steep uphill frag throw requiring 22..=28 m/s solves cleanly with the raised 28 m/s cap.
+        let uphill_target = glam::DVec3::new(20.0, 20.4, 0.0);
+        let uphill_vel = solve_grenade_arc(None, from, uphill_target, &[], false)
+            .expect("steep uphill frag throw within 28 m/s should solve");
+        let uphill_speed = uphill_vel.length();
+        assert!(
+            uphill_speed > 22.0 && uphill_speed <= GRENADE_SOLVER_MAX_SPEED_MPS,
+            "expected uphill launch speed in (22.0, 28.0], got {uphill_speed}"
+        );
     }
 
     #[test]

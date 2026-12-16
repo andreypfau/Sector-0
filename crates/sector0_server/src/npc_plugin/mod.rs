@@ -28,11 +28,14 @@ use sector0_medical::{
 };
 use sector0_protocol::limits::MAX_RAGDOLL_NPCS;
 use sector0_protocol::messages::{
-    NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST,
-    NPC_HELMET_VISUAL_NONE, NPC_VEST_VISUAL_6B45, NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE,
-    NPC_WEAPON_VISUAL_AK12, NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE,
-    NPC_WEAPON_VISUAL_GLOCK17, NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_NONE,
-    NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcBatchMsg, RagdollNpcEntry, ServerMessage,
+    MUTILATION_STAGE_CRUSHED, MUTILATION_STAGE_DESTROYED, MUTILATION_STAGE_INTACT,
+    MUTILATION_STAGE_PARTIAL, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_SPRINTING,
+    NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST, NPC_HELMET_VISUAL_NONE, NPC_VEST_VISUAL_6B45,
+    NPC_VEST_VISUAL_JPC, NPC_VEST_VISUAL_NONE, NPC_WEAPON_VISUAL_AK12, NPC_WEAPON_VISUAL_AWM,
+    NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17, NPC_WEAPON_VISUAL_M4A1,
+    NPC_WEAPON_VISUAL_NONE, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcBatchMsg,
+    RagdollNpcEntry, ServerMessage, mutilation_stage, raise_mutilation_stage,
+    set_mutilation_quadrant, sync_destroyed_mask_from_mutilation,
 };
 use sector0_vehicle_physics::VoxelSolidQuery;
 use sector0_weapons::PlayerStaminaState;
@@ -526,6 +529,8 @@ pub struct RagdollNpc {
     pub lean_dir_rad: f32,
     pub anim_progress: f32,
     pub destroyed_zones_mask: u8,
+    pub corpse_zone_dmg: [f32; 7],
+    pub mutilation_mask: u16,
     pub impulse: glam::Vec3,
     pub event_seq: u16,
     fall_count: u16,
@@ -534,6 +539,9 @@ pub struct RagdollNpc {
     last_hit_zone: Option<BodyZone>,
     last_hit_dir: glam::Vec3,
     last_hit_was_blast: bool,
+    last_hit_height_rel: f32,
+    last_hit_caliber_mm: f32,
+    was_crouching_on_hit: bool,
     pre_fall_speed_mps: f32,
     pub medical: PlayerMedicalState,
     pub armor: ArmorLoadout,
@@ -622,6 +630,8 @@ impl RagdollNpc {
             lean_dir_rad: 0.0,
             anim_progress: 0.0,
             destroyed_zones_mask: 0,
+            corpse_zone_dmg: [0.0; 7],
+            mutilation_mask: 0,
             impulse: glam::Vec3::ZERO,
             event_seq: 0,
             fall_count: 0,
@@ -630,6 +640,9 @@ impl RagdollNpc {
             last_hit_zone: None,
             last_hit_dir: glam::Vec3::ZERO,
             last_hit_was_blast: false,
+            last_hit_height_rel: 1.1,
+            last_hit_caliber_mm: 0.0,
+            was_crouching_on_hit: false,
             pre_fall_speed_mps: 0.0,
             medical: PlayerMedicalState::new(),
             armor,
@@ -757,6 +770,117 @@ impl RagdollNpc {
         self.last_hit_was_blast = is_blast;
     }
 
+    /// Captures extended fatal-shot metadata (relative impact height, caliber, crouching posture)
+    /// for Bodycam death-pattern selection (`11` throat/collar, `13` pistol shock, `14` crouched collapse).
+    pub fn record_hit_extra(&mut self, hit_height_rel: f32, caliber_mm: f32, was_crouching: bool) {
+        self.last_hit_height_rel = if hit_height_rel.is_finite() {
+            hit_height_rel
+        } else {
+            1.1
+        };
+        self.last_hit_caliber_mm = if caliber_mm.is_finite() {
+            caliber_mm.max(0.0)
+        } else {
+            0.0
+        };
+        self.was_crouching_on_hit = was_crouching;
+    }
+
+    /// Strict dead-only helper for raising a zone's 2-bit mutilation stage (`1..=3`), syncing
+    /// legacy `destroyed_zones_mask`, and transitioning posture (`DeadTornOpen` / `DeadCrushed`).
+    pub(crate) fn apply_dead_mutilation(
+        &mut self,
+        zone: BodyZone,
+        stage: u8,
+        quadrant: Option<u8>,
+    ) -> bool {
+        #[cfg(not(test))]
+        debug_assert!(self.is_dead(), "apply_dead_mutilation must only run on dead NPCs");
+        if !self.is_dead() || stage == 0 {
+            return false;
+        }
+        let clamped_stage = stage.min(MUTILATION_STAGE_CRUSHED);
+        let prev_mask = self.mutilation_mask;
+        let prev_destroyed = self.destroyed_zones_mask;
+        let prev_posture = self.posture;
+
+        let mut next_mask = raise_mutilation_stage(
+            self.mutilation_mask,
+            crate::medical_plugin::to_proto_zone(zone),
+            clamped_stage,
+        );
+        if next_mask != self.mutilation_mask
+            && let Some(q) = quadrant
+        {
+            next_mask = set_mutilation_quadrant(next_mask, q);
+        }
+        self.mutilation_mask = next_mask;
+        self.destroyed_zones_mask =
+            sync_destroyed_mask_from_mutilation(self.destroyed_zones_mask, self.mutilation_mask);
+        if clamped_stage == MUTILATION_STAGE_CRUSHED {
+            self.posture = NpcPosture::DeadCrushed;
+        } else if clamped_stage >= MUTILATION_STAGE_PARTIAL
+            && self.posture == NpcPosture::DeadIntact
+        {
+            self.posture = NpcPosture::DeadTornOpen;
+        }
+        self.mutilation_mask != prev_mask
+            || self.destroyed_zones_mask != prev_destroyed
+            || self.posture != prev_posture
+    }
+
+    /// Accumulates ballistic post-mortem damage on a dead, non-obliterated NPC and escalates
+    /// per-zone 3D mutilation stages per Spec §7.1 thresholds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn accumulate_corpse_zone_damage(
+        &mut self,
+        zone: BodyZone,
+        damage: f32,
+        caliber_mm: f32,
+        pellet_count: u8,
+        close_shotgun: bool,
+        head_pop_unhelmeted: bool,
+        quadrant: u8,
+    ) -> bool {
+        let _ = pellet_count;
+        if !self.is_dead() || self.is_obliterated() {
+            return false;
+        }
+        let safe_dmg = if damage.is_finite() && damage > 0.0 {
+            damage
+        } else {
+            0.0
+        };
+        let safe_cal = if caliber_mm.is_finite() && caliber_mm > 0.0 {
+            caliber_mm
+        } else {
+            0.0
+        };
+        let idx = zone as usize;
+        self.corpse_zone_dmg[idx] = (self.corpse_zone_dmg[idx] + safe_dmg).min(100_000.0);
+        let total_dmg = self.corpse_zone_dmg[idx];
+        let cur_stage = mutilation_stage(
+            self.mutilation_mask,
+            crate::medical_plugin::to_proto_zone(zone),
+        );
+        let has_helmet =
+            self.armor.helmet.is_some() || self.helmet_visual_id != NPC_HELMET_VISUAL_NONE;
+        let stage = evaluate_corpse_mutilation_stage(
+            zone,
+            total_dmg,
+            cur_stage,
+            has_helmet,
+            safe_cal,
+            close_shotgun,
+            head_pop_unhelmeted,
+        );
+        if stage > 0 {
+            self.apply_dead_mutilation(zone, stage, Some(quadrant))
+        } else {
+            false
+        }
+    }
+
     /// True while a dying/downed NPC is still visibly staggering upright or heart-clutch running,
     /// allowing follow-up shots to connect with the upright torso/head capsule.
     #[must_use]
@@ -769,74 +893,32 @@ impl RagdollNpc {
     }
 
     fn select_death_stagger(&self) -> Option<u8> {
-        if !(self.npc_is_downed() || self.is_dead())
-            || self.last_hit_was_blast
-            || self.impulse.length() >= 4.5
-        {
+        if !(self.npc_is_downed() || self.is_dead()) {
             return None;
         }
         let seed = self
             .npc_id
             .wrapping_mul(37)
             .wrapping_add(u32::from(self.fall_count).wrapping_mul(13));
-        let npc_fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
-        let npc_right = glam::Vec3::new(-self.yaw_rad.cos(), 0.0, self.yaw_rad.sin());
-        let hit_dir = if self.last_hit_dir.length_squared() > 0.25 {
-            self.last_hit_dir
-        } else {
-            self.impulse.with_y(0.0).normalize_or_zero()
-        };
-        let has_dir = hit_dir.length_squared() > 0.25;
-        let fwd_dot = if has_dir { hit_dir.dot(npc_fwd) } else { -1.0 };
-        let side_dot = if has_dir { hit_dir.dot(npc_right) } else { 0.0 };
-        let moving = self.pre_fall_speed_mps >= 1.05;
-
-        // Torn-open / obliterated / headshot kills drop IMMEDIATELY under ballistic trajectory
-        // physics with zero upright kinematic stagger.
-        if self.posture == NpcPosture::DeadTornOpen
-            || (self.destroyed_zones_mask & ZONE_BIT_HEAD) != 0
-        {
-            return None;
-        }
-        // Zone-driven overrides first (headshot, gut, legs).
-        let candidate = match self.last_hit_zone {
-            Some(BodyZone::Head) => None,
-            Some(BodyZone::Stomach) => {
-                if moving && seed.is_multiple_of(2) {
-                    Some(3)
-                } else {
-                    Some(9) // Gut-shot double-over & kneel
-                }
-            }
-            Some(BodyZone::LeftLeg | BodyZone::RightLeg) => Some(10), // Leg-sweep buckle & spin
-            _ if has_dir && fwd_dot > 0.42 => {
-                // Shot from behind (`в спину`): sudden face-plant when moving, or arch & forward pitch.
-                if moving && !seed.is_multiple_of(3) {
-                    Some(3)
-                } else {
-                    Some(5)
-                }
-            }
-            _ if has_dir && fwd_dot.abs() <= 0.42 => {
-                // Shot from left/right flank (`в бок`): spin away & collapse onto opposite side.
-                if side_dot > 0.0 { Some(7) } else { Some(8) }
-            }
-            _ => {
-                // Shot from front / default thorax/arm: rich mix featuring heart-clutch stagger-run (4),
-                // front heel-stagger (6), and classic bodycam staggers (0, 1, 2).
-                let pool: &[u8] = if moving {
-                    &[4, 3, 4, 6, 0, 1]
-                } else {
-                    &[4, 6, 0, 1, 2, 4]
-                };
-                let mut pick = pool[(seed as usize) % pool.len()];
-                if self.last_stagger == Some(pick) {
-                    pick = pool[((seed as usize) + 1) % pool.len()];
-                }
-                Some(pick)
-            }
-        };
-        candidate
+        select_bodycam_stagger(DeathStaggerInput {
+            seed,
+            last_stagger: self.last_stagger,
+            yaw_rad: self.yaw_rad,
+            hit_zone: self.last_hit_zone,
+            hit_dir_xz: self.last_hit_dir,
+            impulse: self.impulse,
+            pre_fall_speed_mps: self.pre_fall_speed_mps,
+            hit_height_rel: self.last_hit_height_rel,
+            caliber_mm: self.last_hit_caliber_mm,
+            is_blast: self.last_hit_was_blast,
+            is_crouching: self.was_crouching_on_hit
+                || (self.ai_flags & NPC_AI_FLAG_CROUCHING) != 0,
+            is_prone: false,
+            is_torn_or_crushed: matches!(
+                self.posture,
+                NpcPosture::DeadTornOpen | NpcPosture::DeadCrushed
+            ) || (self.destroyed_zones_mask & ZONE_BIT_HEAD) != 0,
+        })
     }
 
     // A follow-up event changes event_seq, but not the identity or age of
@@ -849,16 +931,22 @@ impl RagdollNpc {
             let stagger = self.select_death_stagger();
             if let Some(k) = stagger {
                 self.last_stagger = Some(k);
+                let fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
                 if k == 4 {
-                    // Heart-clutch stagger-run: propel root forward along facing so the dying NPC
-                    // visibly stumbles several steps while clutching their chest and remaining shootable.
-                    let fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
-                    self.vel = (fwd * 2.35).with_y(self.vel.y.min(0.0));
+                    // Heart-clutch stagger-run: preserve full sprint momentum along facing so the
+                    // dying NPC visibly stumbles several steps while clutching their chest.
+                    let speed = self.pre_fall_speed_mps.clamp(2.35, 6.0);
+                    self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
                     self.lean_dir_rad = self.yaw_rad;
                 } else if k == 3 && self.pre_fall_speed_mps >= 0.8 {
-                    // Sudden face-plant preserves forward stride slide.
-                    let fwd = glam::Vec3::new(self.yaw_rad.sin(), 0.0, self.yaw_rad.cos());
-                    self.vel = (fwd * self.pre_fall_speed_mps.clamp(1.2, 3.2)).with_y(self.vel.y.min(0.0));
+                    // Sprint face-plant preserves full forward stride slide.
+                    let speed = self.pre_fall_speed_mps.clamp(1.2, 5.8);
+                    self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
+                    self.lean_dir_rad = self.yaw_rad;
+                } else if k == 15 {
+                    // Back-shot sprint trip & skid carries ~85% of sprint momentum forward.
+                    let speed = self.pre_fall_speed_mps.clamp(1.8, 4.5) * 0.85;
+                    self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
                     self.lean_dir_rad = self.yaw_rad;
                 }
             }
@@ -882,6 +970,12 @@ impl RagdollNpc {
             // A revive or debug heal reuses this entity. Only a new life resets its clocks.
             self.anim_progress = 0.0;
             self.corpse_age_s = 0.0;
+            self.corpse_zone_dmg = [0.0; 7];
+            self.mutilation_mask = 0;
+            self.destroyed_zones_mask = 0;
+            self.last_hit_height_rel = 1.1;
+            self.last_hit_caliber_mm = 0.0;
+            self.was_crouching_on_hit = false;
             self.ai_flags &= !NPC_AI_FLAG_DOWNED;
         } else {
             self.ai.actively_steering = false;
@@ -900,6 +994,7 @@ impl RagdollNpc {
     }
 
     pub fn to_entry(&self) -> RagdollNpcEntry {
+        let dead = self.is_dead();
         RagdollNpcEntry {
             fall: self.fall,
             npc_id: self.npc_id,
@@ -917,7 +1012,7 @@ impl RagdollNpc {
             posture: self.posture,
             lean_dir_rad: finite_f32(self.lean_dir_rad),
             anim_progress: finite_f32(self.anim_progress).clamp(0.0, 1.0),
-            destroyed_zones_mask: self.destroyed_zones_mask,
+            destroyed_zones_mask: if dead { self.destroyed_zones_mask } else { 0 },
             impulse: [
                 finite_f32(self.impulse.x),
                 finite_f32(self.impulse.y),
@@ -926,7 +1021,7 @@ impl RagdollNpc {
             event_seq: self.event_seq,
             helmet_visual_id: self.helmet_visual_id,
             vest_visual_id: self.vest_visual_id,
-            weapon_visual_id: if self.is_dead() {
+            weapon_visual_id: if dead {
                 NPC_WEAPON_VISUAL_NONE
             } else {
                 self.weapon_visual_id
@@ -942,7 +1037,161 @@ impl RagdollNpc {
                 0
             },
             skin_visual_id: self.skin_visual_id,
-            mutilation_mask: 0,
+            mutilation_mask: if dead { self.mutilation_mask } else { 0 },
+        }
+    }
+}
+
+/// Evaluates Spec §7.1 cumulative post-mortem ballistic mutilation stage (`0..=2`) for a zone.
+pub(crate) fn evaluate_corpse_mutilation_stage(
+    zone: BodyZone,
+    total_dmg: f32,
+    cur_stage: u8,
+    has_helmet: bool,
+    caliber_mm: f32,
+    close_shotgun: bool,
+    head_pop_unhelmeted: bool,
+) -> u8 {
+    match zone {
+        BodyZone::Head => {
+            if head_pop_unhelmeted
+                || (close_shotgun && total_dmg >= 135.0)
+                || caliber_mm >= 20.0
+                || (cur_stage >= MUTILATION_STAGE_PARTIAL && total_dmg >= 120.0)
+            {
+                MUTILATION_STAGE_DESTROYED
+            } else if total_dmg >= if has_helmet { 110.0 } else { 50.0 } {
+                MUTILATION_STAGE_PARTIAL
+            } else {
+                MUTILATION_STAGE_INTACT
+            }
+        }
+        BodyZone::Thorax | BodyZone::Stomach => {
+            if total_dmg >= 230.0 || caliber_mm >= 30.0 {
+                MUTILATION_STAGE_DESTROYED
+            } else if total_dmg >= 105.0 {
+                MUTILATION_STAGE_PARTIAL
+            } else {
+                MUTILATION_STAGE_INTACT
+            }
+        }
+        BodyZone::LeftArm | BodyZone::RightArm | BodyZone::LeftLeg | BodyZone::RightLeg => {
+            if total_dmg >= 175.0 || caliber_mm >= 30.0 {
+                MUTILATION_STAGE_DESTROYED
+            } else if total_dmg >= 85.0 {
+                MUTILATION_STAGE_PARTIAL
+            } else {
+                MUTILATION_STAGE_INTACT
+            }
+        }
+    }
+}
+
+/// Unified input for selecting one of the 18 Bodycam death stagger archetypes (`0..=17`) or `None`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeathStaggerInput {
+    pub seed: u32,
+    pub last_stagger: Option<u8>,
+    pub yaw_rad: f32,
+    pub hit_zone: Option<BodyZone>,
+    pub hit_dir_xz: glam::Vec3,
+    pub impulse: glam::Vec3,
+    pub pre_fall_speed_mps: f32,
+    pub hit_height_rel: f32,
+    pub caliber_mm: f32,
+    pub is_blast: bool,
+    pub is_crouching: bool,
+    pub is_prone: bool,
+    pub is_torn_or_crushed: bool,
+}
+
+/// Selects a contextual Bodycam death stagger pattern (`0..=17`), or `None` for instant CNS
+/// headshot fold, blast/high-impulse launch, torn/crushed death, or prone death.
+pub(crate) fn select_bodycam_stagger(input: DeathStaggerInput) -> Option<u8> {
+    if input.is_prone
+        || input.is_blast
+        || input.impulse.length() >= 4.5
+        || input.is_torn_or_crushed
+        || input.hit_zone == Some(BodyZone::Head)
+    {
+        return None;
+    }
+    if input.is_crouching {
+        return Some(14);
+    }
+
+    let npc_fwd = glam::Vec3::new(input.yaw_rad.sin(), 0.0, input.yaw_rad.cos());
+    let npc_right = glam::Vec3::new(-input.yaw_rad.cos(), 0.0, input.yaw_rad.sin());
+    let hit_dir = if input.hit_dir_xz.length_squared() > 0.25 {
+        input.hit_dir_xz.with_y(0.0).normalize_or_zero()
+    } else {
+        input.impulse.with_y(0.0).normalize_or_zero()
+    };
+    let has_dir = hit_dir.length_squared() > 0.25;
+    let fwd_dot = if has_dir { hit_dir.dot(npc_fwd) } else { -1.0 };
+    let side_dot = if has_dir { hit_dir.dot(npc_right) } else { 0.0 };
+    let moving = input.pre_fall_speed_mps >= 1.05;
+    let sprinting = input.pre_fall_speed_mps >= 2.2;
+    let seed = input.seed;
+
+    match input.hit_zone {
+        Some(BodyZone::Thorax) if input.hit_height_rel >= 1.28 => Some(11),
+        Some(BodyZone::LeftArm | BodyZone::RightArm) => {
+            if has_dir && fwd_dot.abs() <= 0.42 && seed.is_multiple_of(3) {
+                if side_dot > 0.0 { Some(7) } else { Some(8) }
+            } else {
+                Some(12)
+            }
+        }
+        Some(BodyZone::Stomach) => {
+            if sprinting && seed.is_multiple_of(2) {
+                Some(3)
+            } else {
+                Some(9)
+            }
+        }
+        Some(BodyZone::LeftLeg | BodyZone::RightLeg) => Some(10),
+        _ if has_dir && fwd_dot > 0.42 => {
+            if sprinting {
+                if seed.is_multiple_of(3) {
+                    Some(3)
+                } else {
+                    Some(15)
+                }
+            } else if side_dot.abs() < 0.25 && seed.is_multiple_of(2) {
+                Some(17)
+            } else {
+                Some(5)
+            }
+        }
+        _ if has_dir && fwd_dot.abs() <= 0.42 => {
+            if seed.is_multiple_of(4) {
+                Some(12)
+            } else if side_dot > 0.0 {
+                Some(7)
+            } else {
+                Some(8)
+            }
+        }
+        _ => {
+            let pool: &[u8] = if moving {
+                &[4, 3, 4, 6, 16, 0, 1]
+            } else if input.caliber_mm > 0.0 && input.caliber_mm <= 9.5 {
+                &[13, 13, 0, 1, 2, 16]
+            } else {
+                &[4, 6, 16, 0, 1, 2, 13]
+            };
+            let mut pick = pool[(seed as usize) % pool.len()];
+            if input.last_stagger == Some(pick) {
+                for offset in 1..pool.len() {
+                    let cand = pool[((seed as usize) + offset) % pool.len()];
+                    if input.last_stagger != Some(cand) {
+                        pick = cand;
+                        break;
+                    }
+                }
+            }
+            Some(pick)
         }
     }
 }
@@ -1143,40 +1392,54 @@ pub fn spawn_proving_ground_npcs(
     ids
 }
 
+/// Classifies the struck body zone on a lying corpse centered at `pos` with lean heading `lean_dir_rad`.
+pub(crate) fn classify_lying_corpse_hit_zone(
+    pos: glam::DVec3,
+    lean_dir_rad: f32,
+    hit_world: glam::DVec3,
+) -> BodyZone {
+    let rel_xz = glam::Vec3::new(
+        (hit_world.x - pos.x) as f32,
+        0.0,
+        (hit_world.z - pos.z) as f32,
+    );
+    let dir = lean_dir_vec(lean_dir_rad);
+    let left = glam::Vec3::new(dir.z, 0.0, -dir.x);
+    let along = rel_xz.dot(dir);
+    let lat = rel_xz.dot(left);
+    if along >= 0.45 {
+        return BodyZone::Head;
+    }
+    if along >= -0.05 {
+        if lat > 0.22 {
+            return BodyZone::LeftArm;
+        }
+        if lat < -0.22 {
+            return BodyZone::RightArm;
+        }
+        return BodyZone::Thorax;
+    }
+    if along >= -0.38 {
+        return BodyZone::Stomach;
+    }
+    if lat >= 0.0 {
+        BodyZone::LeftLeg
+    } else {
+        BodyZone::RightLeg
+    }
+}
+
 /// Classifies the struck body zone from hit world position relative to the NPC's posture.
 pub fn classify_npc_hit_zone(npc: &RagdollNpc, hit_world: glam::DVec3) -> BodyZone {
+    if !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
+        return classify_lying_corpse_hit_zone(npc.pos, npc.lean_dir_rad, hit_world);
+    }
+
     let rel_xz = glam::Vec3::new(
         (hit_world.x - npc.pos.x) as f32,
         0.0,
         (hit_world.z - npc.pos.z) as f32,
     );
-    if !matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning) {
-        let dir = lean_dir_vec(npc.lean_dir_rad);
-        let left = glam::Vec3::new(dir.z, 0.0, -dir.x);
-        let along = rel_xz.dot(dir);
-        let lat = rel_xz.dot(left);
-        if along >= 0.45 {
-            return BodyZone::Head;
-        }
-        if along >= -0.05 {
-            if lat > 0.22 {
-                return BodyZone::LeftArm;
-            }
-            if lat < -0.22 {
-                return BodyZone::RightArm;
-            }
-            return BodyZone::Thorax;
-        }
-        if along >= -0.35 {
-            return BodyZone::Stomach;
-        }
-        return if lat >= 0.0 {
-            BodyZone::LeftLeg
-        } else {
-            BodyZone::RightLeg
-        };
-    }
-
     let rel_y = (hit_world.y - npc.pos.y) as f32;
     let left = glam::Vec3::new(npc.yaw_rad.cos(), 0.0, -npc.yaw_rad.sin());
     let lat = rel_xz.dot(left);
@@ -1301,6 +1564,9 @@ pub fn apply_projectile_hit_to_npc(
         npc.medical.life_state = LifeState::Dead;
         npc.medical.recompute_modifiers();
         npc.posture = NpcPosture::DeadTornOpen;
+        for z in BodyZone::ALL {
+            npc.apply_dead_mutilation(z, MUTILATION_STAGE_DESTROYED, None);
+        }
         npc.destroyed_zones_mask = ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
         npc.anim_progress = 1.0;
         npc.lean_dir_rad = angle_of_xz(final_dir);
@@ -1429,6 +1695,12 @@ pub fn apply_projectile_hit_to_npc(
         npc.medical.life_state = LifeState::Dead;
         npc.medical.recompute_modifiers();
         npc.posture = NpcPosture::DeadTornOpen;
+        let quadrant = ((hit_hash >> 12) & 0b11) as u8;
+        for z in BodyZone::ALL {
+            if (mask & z.bit()) != 0 {
+                npc.apply_dead_mutilation(z, MUTILATION_STAGE_DESTROYED, Some(quadrant));
+            }
+        }
         npc.destroyed_zones_mask |= mask;
         npc.anim_progress = 1.0;
         npc.lean_dir_rad = angle_of_xz(final_dir);
@@ -1524,14 +1796,20 @@ pub fn apply_projectile_hit_to_npc(
     };
     let impulse = clamp_vec3_len(final_fall_dir * kb_horiz + glam::Vec3::Y * kb_vert, 4.2);
     npc.record_hit_context(zone, horiz_dir, false);
+    npc.record_hit_extra(
+        (hit_world.y - npc.pos.y) as f32,
+        safe_cal,
+        (npc.ai_flags & NPC_AI_FLAG_CROUCHING) != 0,
+    );
     npc.impulse = impulse;
     npc.vel = clamp_vec3_len(npc.vel + impulse, 4.2);
     match outcome.life_state {
         LifeState::Dead => {
             npc.lean_dir_rad = angle_of_xz(final_fall_dir);
             if let Some(sector0_medical::DismembermentKind::ZoneDestroyed(dz)) = outcome.ragdoll {
-                npc.destroyed_zones_mask |= dz.bit();
+                let quadrant = ((hit_hash >> 12) & 0b11) as u8;
                 npc.set_fallen_posture(NpcPosture::DeadTornOpen);
+                npc.apply_dead_mutilation(dz, MUTILATION_STAGE_DESTROYED, Some(quadrant));
             } else if !npc.is_dead()
                 || !matches!(
                     npc.posture,
@@ -1746,6 +2024,48 @@ pub fn apply_blast_splash_to_npc(
     );
 }
 
+/// Computes the anatomical zone on `npc` closest in 3D to `point` (standing or lying).
+fn nearest_npc_zone_to_point(npc: &RagdollNpc, point: glam::DVec3) -> BodyZone {
+    let standing = matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning);
+    let centers: [(BodyZone, glam::DVec3); 7] = if standing {
+        let left = glam::Vec3::new(npc.yaw_rad.cos(), 0.0, -npc.yaw_rad.sin());
+        [
+            (BodyZone::Head, npc.pos + glam::DVec3::new(0.0, 1.62, 0.0)),
+            (BodyZone::Thorax, npc.pos + glam::DVec3::new(0.0, 1.22, 0.0)),
+            (BodyZone::Stomach, npc.pos + glam::DVec3::new(0.0, 0.88, 0.0)),
+            (
+                BodyZone::LeftArm,
+                npc.pos + (left * 0.34).as_dvec3() + glam::DVec3::new(0.0, 1.15, 0.0),
+            ),
+            (
+                BodyZone::RightArm,
+                npc.pos - (left * 0.34).as_dvec3() + glam::DVec3::new(0.0, 1.15, 0.0),
+            ),
+            (
+                BodyZone::LeftLeg,
+                npc.pos + (left * 0.16).as_dvec3() + glam::DVec3::new(0.0, 0.42, 0.0),
+            ),
+            (
+                BodyZone::RightLeg,
+                npc.pos - (left * 0.16).as_dvec3() + glam::DVec3::new(0.0, 0.42, 0.0),
+            ),
+        ]
+    } else {
+        lying_corpse_zone_probes(npc.pos, npc.lean_dir_rad)
+            .map(|(z, p, _)| (z, p + glam::DVec3::new(0.0, 0.20, 0.0)))
+    };
+    let mut best_zone = BodyZone::Thorax;
+    let mut best_d2 = f64::INFINITY;
+    for (z, c) in centers {
+        let d2 = c.distance_squared(point);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_zone = z;
+        }
+    }
+    best_zone
+}
+
 /// Applies explosive blast splash with optional explicit TNT equivalent (`kg`) for realistic
 /// Sadovsky overpressure scaling on UAV warheads, FPV payloads, and dropped ordnance.
 pub fn apply_blast_splash_to_npc_with_tnt(
@@ -1793,6 +2113,9 @@ pub fn apply_blast_splash_to_npc_with_tnt(
     let overpressure_kpa =
         compute_blast_overpressure_kpa(tnt_eq_kg, blast_power, outer_radius, eff_dist, los_mult);
     let mid_radius = blast_radius_m * 1.15;
+    let nearest_zone = nearest_npc_zone_to_point(npc, blast_center);
+    let blast_quadrant = (if horiz_dir.x >= 0.0 { 1u8 } else { 0u8 })
+        | (if horiz_dir.z >= 0.0 { 2u8 } else { 0u8 });
 
     if eff_dist <= DISMEMBER_BLAST_DIST_M
         && overpressure_kpa >= sector0_medical::DISMEMBER_OVERPRESSURE_KPA
@@ -1809,9 +2132,45 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.medical.life_state = LifeState::Dead;
         npc.medical.recompute_modifiers();
         npc.posture = NpcPosture::DeadTornOpen;
+        for z in BodyZone::ALL {
+            npc.apply_dead_mutilation(z, MUTILATION_STAGE_DESTROYED, None);
+        }
         npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
         npc.anim_progress = 1.0;
-        npc.record_hit_context(BodyZone::Thorax, horiz_dir, true);
+        npc.record_hit_context(nearest_zone, horiz_dir, true);
+        npc.lean_dir_rad = angle_of_xz(horiz_dir);
+        npc.impulse = impulse;
+        npc.vel = impulse;
+        npc.bump_event();
+    } else if npc.is_dead() {
+        // Already-dead corpse: scale mutilation strictly by distance (<= 1.4 m / high overpressure
+        // scatters, <= 2.5 m tears nearest anatomical zone Stage 2, > 3.5 m ONLY launches!).
+        if eff_dist >= mid_radius && eff_dist > 2.5 {
+            return;
+        }
+        let impulse = if eff_dist <= 2.5 && occluding_voxels == 0 {
+            let prox = 1.0 - (eff_dist / 2.5).clamp(0.0, 1.0);
+            let horiz_speed = (6.0 + 6.5 * prox + (blast_power * 0.35).min(3.5)).clamp(6.0, 15.0);
+            let vert_speed = (2.4 + 2.6 * prox).clamp(2.4, 5.5);
+            clamp_vec3_len(horiz_dir * horiz_speed + glam::Vec3::Y * vert_speed, 16.0)
+        } else {
+            let t = 1.0 - (eff_dist / mid_radius.max(0.1)).clamp(0.0, 1.0);
+            let speed = (5.0 + 4.5 * t + (blast_power * 0.25).min(2.5)).clamp(5.0, 11.5);
+            clamp_vec3_len(
+                horiz_dir * (speed * 0.92) + glam::Vec3::Y * (speed * 0.38).clamp(1.6, 4.2),
+                11.8,
+            )
+        };
+        if occluding_voxels == 0 && eff_dist <= 1.4 && (overpressure_kpa >= 180.0 || blast_power >= 3.0) {
+            for z in BodyZone::ALL {
+                npc.apply_dead_mutilation(z, MUTILATION_STAGE_DESTROYED, None);
+            }
+            npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
+            npc.posture = NpcPosture::DeadTornOpen;
+        } else if occluding_voxels == 0 && eff_dist <= 2.5 && (overpressure_kpa >= 65.0 || blast_power >= 1.8) {
+            npc.apply_dead_mutilation(nearest_zone, MUTILATION_STAGE_DESTROYED, Some(blast_quadrant));
+        }
+        npc.record_hit_context(nearest_zone, horiz_dir, true);
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
@@ -1846,24 +2205,25 @@ pub fn apply_blast_splash_to_npc_with_tnt(
         npc.medical.life_state = LifeState::Dead;
         npc.medical.recompute_modifiers();
         if sever_blast {
-            let sever_mask = if dy_foot < 0.72 {
-                ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG
+            npc.set_fallen_posture(NpcPosture::DeadTornOpen);
+            if dy_foot < 0.72 {
+                npc.apply_dead_mutilation(BodyZone::LeftLeg, MUTILATION_STAGE_DESTROYED, None);
+                npc.apply_dead_mutilation(BodyZone::RightLeg, MUTILATION_STAGE_DESTROYED, None);
             } else if dy_foot > 1.38 {
-                ZONE_BIT_HEAD
+                npc.apply_dead_mutilation(BodyZone::Head, MUTILATION_STAGE_DESTROYED, Some(blast_quadrant));
             } else {
                 let right_side = (npc.pos.x - blast_center.x) >= 0.0;
-                if right_side {
-                    ZONE_BIT_LEFT_ARM | ZONE_BIT_STOMACH
-                } else {
-                    ZONE_BIT_RIGHT_ARM | ZONE_BIT_STOMACH
-                }
-            };
-            npc.set_fallen_posture(NpcPosture::DeadTornOpen);
-            npc.destroyed_zones_mask |= sever_mask;
+                npc.apply_dead_mutilation(
+                    if right_side { BodyZone::LeftArm } else { BodyZone::RightArm },
+                    MUTILATION_STAGE_DESTROYED,
+                    None,
+                );
+                npc.apply_dead_mutilation(BodyZone::Stomach, MUTILATION_STAGE_DESTROYED, Some(blast_quadrant));
+            }
         } else {
             npc.set_fallen_posture(NpcPosture::DeadIntact);
         }
-        npc.record_hit_context(BodyZone::Thorax, horiz_dir, true);
+        npc.record_hit_context(nearest_zone, horiz_dir, true);
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
@@ -1875,59 +2235,63 @@ pub fn apply_blast_splash_to_npc_with_tnt(
             horiz_dir * (speed * 0.92) + glam::Vec3::Y * (speed * 0.38).clamp(1.6, 4.2),
             11.8,
         );
-        npc.record_hit_context(BodyZone::Thorax, horiz_dir, true);
+        npc.record_hit_context(nearest_zone, horiz_dir, true);
         npc.lean_dir_rad = angle_of_xz(horiz_dir);
         npc.impulse = impulse;
         npc.vel = impulse;
-        if !npc.is_dead() {
-            let close_boost = if eff_dist < 3.4 {
-                1.0 + (1.0 - (eff_dist / 3.4)).powf(1.3) * 0.85
-            } else {
-                1.0
-            };
-            let total_dmg = (blast_power * (24.0 + 46.0 * t) * close_boost * los_mult).clamp(15.0, 320.0);
-            const SHARES: [(BodyZone, f32); 6] = [
-                (BodyZone::LeftLeg, 0.10),
-                (BodyZone::RightLeg, 0.10),
-                (BodyZone::LeftArm, 0.10),
-                (BodyZone::RightArm, 0.10),
-                (BodyZone::Thorax, 0.42),
-                (BodyZone::Head, 0.18),
-            ];
-            let batch_hits: [AnatomicalBatchHit; 6] =
-                SHARES.map(|(zone, share)| AnatomicalBatchHit {
-                    hit: AnatomicalHit::default_for(zone),
-                    damage: total_dmg * share,
-                    rng_unit: 0.25,
-                });
-            let outcome = apply_anatomical_damage_batch(
-                &mut npc.medical,
-                &batch_hits,
-                DamageCause::Blast,
-                0.0,
-                overpressure_kpa,
-                eff_dist,
-            );
-            match outcome.life_state {
-                LifeState::Dead => {
-                    let posture = match outcome.ragdoll {
-                        Some(DismembermentKind::Crushed) => NpcPosture::DeadCrushed,
-                        Some(DismembermentKind::ZoneDestroyed(z)) => {
-                            npc.destroyed_zones_mask |= 1_u8 << z.wire_index();
-                            NpcPosture::DeadTornOpen
+        let close_boost = if eff_dist < 3.4 {
+            1.0 + (1.0 - (eff_dist / 3.4)).powf(1.3) * 0.85
+        } else {
+            1.0
+        };
+        let total_dmg = (blast_power * (24.0 + 46.0 * t) * close_boost * los_mult).clamp(15.0, 320.0);
+        const SHARES: [(BodyZone, f32); 6] = [
+            (BodyZone::LeftLeg, 0.10),
+            (BodyZone::RightLeg, 0.10),
+            (BodyZone::LeftArm, 0.10),
+            (BodyZone::RightArm, 0.10),
+            (BodyZone::Thorax, 0.42),
+            (BodyZone::Head, 0.18),
+        ];
+        let batch_hits: [AnatomicalBatchHit; 6] =
+            SHARES.map(|(zone, share)| AnatomicalBatchHit {
+                hit: AnatomicalHit::default_for(zone),
+                damage: total_dmg * share,
+                rng_unit: 0.25,
+            });
+        let outcome = apply_anatomical_damage_batch(
+            &mut npc.medical,
+            &batch_hits,
+            DamageCause::Blast,
+            0.0,
+            overpressure_kpa,
+            eff_dist,
+        );
+        match outcome.life_state {
+            LifeState::Dead => {
+                match outcome.ragdoll {
+                    Some(DismembermentKind::Crushed) => {
+                        npc.set_fallen_posture(NpcPosture::DeadCrushed);
+                    }
+                    Some(DismembermentKind::ZoneDestroyed(z)) => {
+                        npc.set_fallen_posture(NpcPosture::DeadTornOpen);
+                        npc.apply_dead_mutilation(z, MUTILATION_STAGE_DESTROYED, Some(blast_quadrant));
+                    }
+                    Some(DismembermentKind::FullBlastScatter) => {
+                        npc.set_fallen_posture(NpcPosture::DeadTornOpen);
+                        for z in BodyZone::ALL {
+                            npc.apply_dead_mutilation(z, MUTILATION_STAGE_DESTROYED, None);
                         }
-                        Some(DismembermentKind::FullBlastScatter) => {
-                            npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
-                            NpcPosture::DeadTornOpen
-                        }
-                        _ => NpcPosture::DeadIntact,
-                    };
-                    npc.set_fallen_posture(posture);
+                        npc.destroyed_zones_mask |= ZONE_BIT_OBLITERATED | ZONE_MASK_ALL;
+                    }
+                    _ => {
+                        npc.set_fallen_posture(NpcPosture::DeadIntact);
+                    }
                 }
-                LifeState::Downed { .. } | LifeState::Alive => {
-                    npc.set_fallen_posture(NpcPosture::KnockedDown);
-                    npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
-                }
+            }
+            LifeState::Downed { .. } | LifeState::Alive => {
+                npc.set_fallen_posture(NpcPosture::KnockedDown);
+                npc.get_up_timer_s = KNOCKDOWN_GET_UP_DELAY_S;
             }
         }
         npc.bump_event();
@@ -1939,16 +2303,16 @@ pub fn apply_blast_splash_to_npc_with_tnt(
     }
 }
 
-#[derive(Clone, Copy)]
-struct TrackBand {
-    min_x: f32,
-    max_x: f32,
-    min_z: f32,
-    max_z: f32,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrackBand {
+    pub(crate) min_x: f32,
+    pub(crate) max_x: f32,
+    pub(crate) min_z: f32,
+    pub(crate) max_z: f32,
 }
 
 impl TrackBand {
-    fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             min_x: f32::INFINITY,
             max_x: f32::NEG_INFINITY,
@@ -1957,7 +2321,7 @@ impl TrackBand {
         }
     }
 
-    fn from_spec_side(spec: &VehicleSpec, side: WheelSide, u_per_m: f32) -> Self {
+    pub(crate) fn from_spec_side(spec: &VehicleSpec, side: WheelSide, u_per_m: f32) -> Self {
         let track = match side {
             WheelSide::Left => spec.tracks_left.as_ref(),
             WheelSide::Right => spec.tracks_right.as_ref(),
@@ -2032,12 +2396,100 @@ impl TrackBand {
         }
     }
 
-    fn contains_xz(&self, lx: f32, lz: f32, margin: f32) -> bool {
+    pub(crate) fn contains_xz(&self, lx: f32, lz: f32, margin: f32) -> bool {
         lx >= self.min_x - margin
             && lx <= self.max_x + margin
             && lz >= self.min_z - margin
             && lz <= self.max_z + margin
     }
+
+    /// Outward lateral direction away from the vehicle centerline (`+lateral_axis`) with slight lift.
+    pub(crate) fn outward_lateral_dir(rot: glam::Quat, is_left_track: bool) -> glam::Vec3 {
+        let local_x = if is_left_track {
+            glam::Vec3::NEG_X
+        } else {
+            glam::Vec3::X
+        };
+        let world_lat = rot * local_x;
+        let horiz = glam::Vec3::new(world_lat.x, 0.0, world_lat.z).normalize_or_zero();
+        if horiz.length_squared() > 0.5 {
+            (horiz + glam::Vec3::Y * 0.28).normalize()
+        } else {
+            glam::Vec3::new(if is_left_track { -1.0 } else { 1.0 }, 0.28, 0.0).normalize()
+        }
+    }
+}
+
+/// Returns world-space probe positions and half-margins for all 7 anatomical zones of a lying body
+/// (with separate `LeftLeg` and `RightLeg` probes at `±0.16 * side`).
+pub(crate) fn lying_corpse_zone_probes(
+    pos: glam::DVec3,
+    lean_dir_rad: f32,
+) -> [(BodyZone, glam::DVec3, f32); 7] {
+    let dir = lean_dir_vec(lean_dir_rad);
+    let side = glam::Vec3::new(-dir.z, 0.0, dir.x);
+    let torso_world = pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
+    let stomach_world = pos + (dir * -0.14).as_dvec3();
+    let legs_base = pos + (dir * LEGS_OFFSET_ALONG_LEAN_M).as_dvec3();
+    [
+        (BodyZone::Head, pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3(), 0.16),
+        (BodyZone::Thorax, torso_world, 0.18),
+        (BodyZone::Stomach, stomach_world, 0.17),
+        (BodyZone::LeftArm, torso_world + (side * 0.34).as_dvec3(), 0.15),
+        (BodyZone::RightArm, torso_world - (side * 0.34).as_dvec3(), 0.15),
+        (BodyZone::LeftLeg, legs_base + (side * 0.16).as_dvec3(), 0.14),
+        (BodyZone::RightLeg, legs_base - (side * 0.16).as_dvec3(), 0.14),
+    ]
+}
+
+/// Probes which of the 7 zones on a lying body overlap `left_track` or `right_track` of a vehicle
+/// and are not yet at `MUTILATION_STAGE_CRUSHED`. Returns `(touched_zones, is_left_track)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_track_crush_zones(
+    pos: glam::DVec3,
+    lean_dir_rad: f32,
+    current_mutilation_mask: u16,
+    veh_pos: glam::DVec3,
+    veh_inv_rot: glam::Quat,
+    veh_horiz_speed: f32,
+    left_track: TrackBand,
+    right_track: TrackBand,
+) -> (Vec<BodyZone>, bool) {
+    let mut touched = Vec::new();
+    let mut best_priority = 0u8;
+    let mut is_left_side = false;
+    for (zone, pt, margin) in lying_corpse_zone_probes(pos, lean_dir_rad) {
+        if mutilation_stage(
+            current_mutilation_mask,
+            crate::medical_plugin::to_proto_zone(zone),
+        ) >= MUTILATION_STAGE_CRUSHED
+        {
+            continue;
+        }
+        let local = veh_inv_rot * (pt - veh_pos).as_vec3();
+        if local.y.abs() >= 0.85 {
+            continue;
+        }
+        if veh_horiz_speed < TRACK_CRUSH_MIN_SPEED_MPS && local.y.abs() >= 0.55 {
+            continue;
+        }
+        let hl = left_track.contains_xz(local.x, local.z, margin);
+        let hr = right_track.contains_xz(local.x, local.z, margin);
+        if hl || hr {
+            touched.push(zone);
+            let prio = match zone {
+                BodyZone::Head => 4,
+                BodyZone::Thorax | BodyZone::Stomach => 3,
+                BodyZone::LeftLeg | BodyZone::RightLeg => 2,
+                BodyZone::LeftArm | BodyZone::RightArm => 1,
+            };
+            if prio > best_priority {
+                best_priority = prio;
+                is_left_side = hl && (!hr || local.x < 0.0);
+            }
+        }
+    }
+    (touched, is_left_side)
 }
 
 struct VehicleFootprint {
@@ -2084,18 +2536,7 @@ impl VehicleFootprint {
     }
 
     fn outward_track_pop_dir(&self, is_left_track: bool) -> glam::Vec3 {
-        let local_x = if is_left_track {
-            glam::Vec3::NEG_X
-        } else {
-            glam::Vec3::X
-        };
-        let world_lat = self.rot * local_x;
-        let horiz = glam::Vec3::new(world_lat.x, 0.0, world_lat.z).normalize_or_zero();
-        if horiz.length_squared() > 0.5 {
-            (horiz + glam::Vec3::Y * 0.28).normalize()
-        } else {
-            glam::Vec3::new(if is_left_track { -1.0 } else { 1.0 }, 0.28, 0.0).normalize()
-        }
+        TrackBand::outward_lateral_dir(self.rot, is_left_track)
     }
 }
 
@@ -2969,109 +3410,44 @@ pub fn step_ragdoll_npcs(
             }
             NpcPosture::KnockedDown => {
                 let ground_y = npc.step_fallen_root(voxel_query.as_ref(), probe_support, dt);
-                let dir = lean_dir_vec(npc.lean_dir_rad);
-                let side = glam::Vec3::new(-dir.z, 0.0, dir.x);
-                let head_world = npc.pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3();
-                let torso_world = npc.pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
-                let legs_world = npc.pos + (dir * LEGS_OFFSET_ALONG_LEAN_M).as_dvec3();
-                let larm_world = torso_world + (side * 0.34).as_dvec3();
-                let rarm_world = torso_world - (side * 0.34).as_dvec3();
+                let probes = lying_corpse_zone_probes(npc.pos, npc.lean_dir_rad);
 
                 let mut under_any_vehicle = false;
                 let mut crushed = false;
                 for fp in npc_footprints {
-                    let head_local = fp.world_to_local(head_world);
-                    let torso_local = fp.world_to_local(torso_world);
-                    let legs_local = fp.world_to_local(legs_world);
-                    let larm_local = fp.world_to_local(larm_world);
-                    let rarm_local = fp.world_to_local(rarm_world);
-                    let root_local = fp.world_to_local(npc.pos);
-
-                    let head_left = fp.left_track.contains_xz(head_local.x, head_local.z, 0.16);
-                    let head_right = fp.right_track.contains_xz(head_local.x, head_local.z, 0.16);
-                    let head_hit = (head_left || head_right)
-                        && head_local.y.abs() < 0.85
-                        && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || head_local.y.abs() < 0.55);
-
-                    let torso_left = fp
-                        .left_track
-                        .contains_xz(torso_local.x, torso_local.z, 0.18);
-                    let torso_right =
-                        fp.right_track
-                            .contains_xz(torso_local.x, torso_local.z, 0.18);
-                    let torso_hit = (torso_left || torso_right)
-                        && torso_local.y.abs() < 0.85
-                        && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || torso_local.y.abs() < 0.55);
-
-                    let legs_left = fp.left_track.contains_xz(legs_local.x, legs_local.z, 0.16);
-                    let legs_right = fp.right_track.contains_xz(legs_local.x, legs_local.z, 0.16);
-                    let legs_hit = (legs_left || legs_right)
-                        && legs_local.y.abs() < 0.85
-                        && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || legs_local.y.abs() < 0.55);
-
-                    let larm_left = fp.left_track.contains_xz(larm_local.x, larm_local.z, 0.15);
-                    let larm_right = fp.right_track.contains_xz(larm_local.x, larm_local.z, 0.15);
-                    let larm_hit = (larm_left || larm_right)
-                        && larm_local.y.abs() < 0.85
-                        && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || larm_local.y.abs() < 0.55);
-
-                    let rarm_left = fp.left_track.contains_xz(rarm_local.x, rarm_local.z, 0.15);
-                    let rarm_right = fp.right_track.contains_xz(rarm_local.x, rarm_local.z, 0.15);
-                    let rarm_hit = (rarm_left || rarm_right)
-                        && rarm_local.y.abs() < 0.85
-                        && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                            || rarm_local.y.abs() < 0.55);
-
-                    let mut crushed_mask = 0u8;
-                    if head_hit {
-                        crushed_mask |= ZONE_BIT_HEAD;
-                    }
-                    if torso_hit {
-                        crushed_mask |= ZONE_BIT_THORAX | ZONE_BIT_STOMACH;
-                    }
-                    if legs_hit {
-                        crushed_mask |= ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG;
-                    }
-                    if larm_hit {
-                        crushed_mask |= ZONE_BIT_LEFT_ARM;
-                    }
-                    if rarm_hit {
-                        crushed_mask |= ZONE_BIT_RIGHT_ARM;
-                    }
-
-                    if crushed_mask != 0 {
-                        let is_left_side = if head_hit {
-                            head_left
-                        } else if torso_hit {
-                            torso_left
-                        } else if legs_hit {
-                            legs_left
-                        } else if larm_hit {
-                            larm_left
-                        } else {
-                            rarm_left
-                        };
+                    let (touched, is_left_side) = probe_track_crush_zones(
+                        npc.pos,
+                        npc.lean_dir_rad,
+                        0,
+                        fp.pos,
+                        fp.inv_rot,
+                        fp.horiz_speed,
+                        fp.left_track,
+                        fp.right_track,
+                    );
+                    if !touched.is_empty() {
                         let pop_dir = fp.outward_track_pop_dir(is_left_side);
                         // Keep below 4.5 m/s so crushed bodies flatten & squirt viscera outward
                         // instead of triggering explosive airborne ragdoll launches.
-                        let pop_speed = if head_hit {
+                        let pop_speed = if touched.contains(&BodyZone::Head) {
                             3.2
-                        } else if torso_hit {
+                        } else if touched
+                            .iter()
+                            .any(|z| matches!(z, BodyZone::Thorax | BodyZone::Stomach))
+                        {
                             2.4
                         } else {
                             1.6
                         };
-                        npc.posture = NpcPosture::DeadCrushed;
                         for z in &mut npc.medical.zones {
                             z.hp = 0.0;
                         }
                         npc.medical.life_state = LifeState::Dead;
                         npc.medical.recompute_modifiers();
-                        npc.destroyed_zones_mask |= crushed_mask;
+                        npc.posture = NpcPosture::DeadCrushed;
+                        for z in touched {
+                            npc.apply_dead_mutilation(z, MUTILATION_STAGE_CRUSHED, None);
+                        }
                         npc.anim_progress = 1.0;
                         npc.vel = glam::Vec3::ZERO;
                         npc.impulse = pop_dir * pop_speed;
@@ -3089,10 +3465,9 @@ pub fn step_ragdoll_npcs(
                             && pt.z.abs() <= fp.half_z + 0.25
                             && pt.y.abs() < 1.8
                     };
+                    let root_local = fp.world_to_local(npc.pos);
                     if in_hull(root_local)
-                        || in_hull(torso_local)
-                        || in_hull(head_local)
-                        || in_hull(legs_local)
+                        || probes.iter().any(|(_, pt, _)| in_hull(fp.world_to_local(*pt)))
                     {
                         under_any_vehicle = true;
                         npc.vel.x *= 0.5;
@@ -3146,140 +3521,51 @@ pub fn step_ragdoll_npcs(
             }
             NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen => {
                 let ground_y = npc.step_fallen_root(voxel_query.as_ref(), probe_support, dt);
-                let head_intact = (npc.destroyed_zones_mask & ZONE_BIT_HEAD) == 0;
-                let torso_intact =
-                    (npc.destroyed_zones_mask & (ZONE_BIT_THORAX | ZONE_BIT_STOMACH)) == 0;
-                let legs_intact =
-                    (npc.destroyed_zones_mask & (ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG)) == 0;
-                let larm_intact = (npc.destroyed_zones_mask & ZONE_BIT_LEFT_ARM) == 0;
-                let rarm_intact = (npc.destroyed_zones_mask & ZONE_BIT_RIGHT_ARM) == 0;
-                if npc.posture == NpcPosture::DeadIntact
-                    || head_intact
-                    || torso_intact
-                    || legs_intact
-                    || larm_intact
-                    || rarm_intact
-                {
-                    let dir = lean_dir_vec(npc.lean_dir_rad);
-                    let side = glam::Vec3::new(-dir.z, 0.0, dir.x);
-                    let head_world = npc.pos + (dir * HEAD_OFFSET_ALONG_LEAN_M).as_dvec3();
-                    let torso_world = npc.pos + (dir * TORSO_OFFSET_ALONG_LEAN_M).as_dvec3();
-                    let legs_world = npc.pos + (dir * LEGS_OFFSET_ALONG_LEAN_M).as_dvec3();
-                    let larm_world = torso_world + (side * 0.34).as_dvec3();
-                    let rarm_world = torso_world - (side * 0.34).as_dvec3();
-
+                let any_uncrushed = !npc.is_obliterated()
+                    && BodyZone::ALL.iter().any(|&z| {
+                        mutilation_stage(
+                            npc.mutilation_mask,
+                            crate::medical_plugin::to_proto_zone(z),
+                        ) < MUTILATION_STAGE_CRUSHED
+                    });
+                if any_uncrushed {
                     for fp in npc_footprints {
-                        let mut newly_crushed = 0u8;
-                        let mut head_left_flag = false;
-                        let mut torso_left_flag = false;
-                        let mut legs_left_flag = false;
-                        let mut arm_left_flag = false;
-
-                        if head_intact {
-                            let head_local = fp.world_to_local(head_world);
-                            let hl = fp.left_track.contains_xz(head_local.x, head_local.z, 0.16);
-                            let hr = fp.right_track.contains_xz(head_local.x, head_local.z, 0.16);
-                            if (hl || hr)
-                                && head_local.y.abs() < 0.85
-                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                    || head_local.y.abs() < 0.55)
-                            {
-                                newly_crushed |= ZONE_BIT_HEAD;
-                                head_left_flag = hl;
-                            }
-                        }
-
-                        if torso_intact {
-                            let torso_local = fp.world_to_local(torso_world);
-                            let tl = fp
-                                .left_track
-                                .contains_xz(torso_local.x, torso_local.z, 0.18);
-                            let tr = fp
-                                .right_track
-                                .contains_xz(torso_local.x, torso_local.z, 0.18);
-                            if (tl || tr)
-                                && torso_local.y.abs() < 0.85
-                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                    || torso_local.y.abs() < 0.55)
-                            {
-                                newly_crushed |= ZONE_BIT_THORAX | ZONE_BIT_STOMACH;
-                                torso_left_flag = tl;
-                            }
-                        }
-
-                        if legs_intact {
-                            let legs_local = fp.world_to_local(legs_world);
-                            let ll = fp.left_track.contains_xz(legs_local.x, legs_local.z, 0.16);
-                            let lr = fp.right_track.contains_xz(legs_local.x, legs_local.z, 0.16);
-                            if (ll || lr)
-                                && legs_local.y.abs() < 0.85
-                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                    || legs_local.y.abs() < 0.55)
-                            {
-                                newly_crushed |= ZONE_BIT_LEFT_LEG | ZONE_BIT_RIGHT_LEG;
-                                legs_left_flag = ll;
-                            }
-                        }
-
-                        if larm_intact {
-                            let local = fp.world_to_local(larm_world);
-                            let ll = fp.left_track.contains_xz(local.x, local.z, 0.15);
-                            let lr = fp.right_track.contains_xz(local.x, local.z, 0.15);
-                            if (ll || lr)
-                                && local.y.abs() < 0.85
-                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                    || local.y.abs() < 0.55)
-                            {
-                                newly_crushed |= ZONE_BIT_LEFT_ARM;
-                                arm_left_flag = ll;
-                            }
-                        }
-
-                        if rarm_intact {
-                            let local = fp.world_to_local(rarm_world);
-                            let ll = fp.left_track.contains_xz(local.x, local.z, 0.15);
-                            let lr = fp.right_track.contains_xz(local.x, local.z, 0.15);
-                            if (ll || lr)
-                                && local.y.abs() < 0.85
-                                && (fp.horiz_speed >= TRACK_CRUSH_MIN_SPEED_MPS
-                                    || local.y.abs() < 0.55)
-                            {
-                                newly_crushed |= ZONE_BIT_RIGHT_ARM;
-                                arm_left_flag = ll;
-                            }
-                        }
-
-                        if newly_crushed != 0 {
-                            let head_now = (newly_crushed & ZONE_BIT_HEAD) != 0;
-                            let torso_now = (newly_crushed & ZONE_BIT_THORAX) != 0;
-                            let legs_now = (newly_crushed & ZONE_BIT_LEFT_LEG) != 0;
-                            let is_left = if head_now {
-                                head_left_flag
-                            } else if torso_now {
-                                torso_left_flag
-                            } else if legs_now {
-                                legs_left_flag
-                            } else {
-                                arm_left_flag
-                            };
+                        let (touched, is_left) = probe_track_crush_zones(
+                            npc.pos,
+                            npc.lean_dir_rad,
+                            npc.mutilation_mask,
+                            fp.pos,
+                            fp.inv_rot,
+                            fp.horiz_speed,
+                            fp.left_track,
+                            fp.right_track,
+                        );
+                        if !touched.is_empty() {
                             let pop_dir = fp.outward_track_pop_dir(is_left);
-                            let pop_speed = if head_now {
+                            let pop_speed = if touched.contains(&BodyZone::Head) {
                                 3.2
-                            } else if torso_now {
+                            } else if touched
+                                .iter()
+                                .any(|z| matches!(z, BodyZone::Thorax | BodyZone::Stomach))
+                            {
                                 2.4
                             } else {
                                 1.6
                             };
-                            npc.posture = NpcPosture::DeadCrushed;
-                            npc.destroyed_zones_mask |= newly_crushed;
-                            npc.anim_progress = 1.0;
-                            npc.vel = glam::Vec3::ZERO;
-                            npc.impulse = pop_dir * pop_speed;
-                            if let Some(gy) = ground_y {
-                                npc.pos.y = gy;
+                            let mut changed = false;
+                            for z in touched {
+                                changed |= npc.apply_dead_mutilation(z, MUTILATION_STAGE_CRUSHED, None);
                             }
-                            npc.bump_event();
-                            break;
+                            if changed {
+                                npc.anim_progress = 1.0;
+                                npc.vel = glam::Vec3::ZERO;
+                                npc.impulse = pop_dir * pop_speed;
+                                if let Some(gy) = ground_y {
+                                    npc.pos.y = gy;
+                                }
+                                npc.bump_event();
+                                break;
+                            }
                         }
                     }
                 }
@@ -3315,6 +3601,7 @@ pub fn step_ragdoll_npcs(
             h = (h ^ u64::from(e.event_seq)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.posture as u8)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.destroyed_zones_mask)).wrapping_mul(0x100_0000_01b3);
+            h = (h ^ u64::from(e.mutilation_mask)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.helmet_visual_id)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.vest_visual_id)).wrapping_mul(0x100_0000_01b3);
             h = (h ^ u64::from(e.weapon_visual_id)).wrapping_mul(0x100_0000_01b3);
@@ -3381,7 +3668,7 @@ mod tests {
     use super::*;
     use crate::medical_plugin::PlayerMedical;
     use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
-    use sector0_protocol::messages::{NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING};
+    use sector0_protocol::messages::NPC_AI_FLAG_AIMING;
     use sector0_weapons::{StaminaStepInput, TacticalMode};
 
     fn test_shell(
@@ -4139,14 +4426,23 @@ mod tests {
             npc
         };
 
-        // Back shot (`+Z` bullet into NPC facing `+Z`): picks back-arch (5) or face-plant (3).
-        let mut back = make_npc(1, glam::Vec3::ZERO);
-        back.record_hit_context(BodyZone::Thorax, glam::Vec3::Z, false);
-        back.medical.life_state = LifeState::Dead;
-        back.set_fallen_posture(NpcPosture::DeadIntact);
-        back.bump_event();
-        assert_eq!(back.fall.and_then(|f| f.stagger), Some(5));
-        assert!(back.is_staggering_upright());
+        // Back shot (`+Z` bullet into NPC facing `+Z`): center spine even seed picks Spine-Shock (17),
+        // odd seed picks Back-Shot Spine Arch (5).
+        let mut back_spine = make_npc(1, glam::Vec3::ZERO);
+        back_spine.record_hit_context(BodyZone::Thorax, glam::Vec3::Z, false);
+        back_spine.medical.life_state = LifeState::Dead;
+        back_spine.set_fallen_posture(NpcPosture::DeadIntact);
+        back_spine.bump_event();
+        assert_eq!(back_spine.fall.and_then(|f| f.stagger), Some(17));
+        assert!(back_spine.is_staggering_upright());
+
+        let mut back_arch = make_npc(2, glam::Vec3::ZERO);
+        back_arch.record_hit_context(BodyZone::Thorax, glam::Vec3::Z, false);
+        back_arch.medical.life_state = LifeState::Dead;
+        back_arch.set_fallen_posture(NpcPosture::DeadIntact);
+        back_arch.bump_event();
+        assert_eq!(back_arch.fall.and_then(|f| f.stagger), Some(5));
+        assert!(back_arch.is_staggering_upright());
 
         // Flank shot (`+X` / `-X` into NPC facing `+Z`): picks left/right flank spin (7 or 8).
         let mut flank_l = make_npc(2, glam::Vec3::ZERO);
@@ -4358,5 +4654,289 @@ mod tests {
             "125 mm APFSDS headshot must sever ZONE_BIT_HEAD"
         );
         assert!(!npc_apfsds.is_obliterated());
+    }
+
+    #[test]
+    fn dead_only_mutilation_guard_blocks_living_and_resets_on_revive() {
+        use crate::medical_plugin::to_proto_zone;
+
+        let mut npc = RagdollNpc::new(901, glam::DVec3::ZERO, 0.0);
+        // Living NPC MUST ignore both direct mutilation and cumulative post-mortem damage.
+        assert!(!npc.apply_dead_mutilation(BodyZone::Head, MUTILATION_STAGE_DESTROYED, Some(2)));
+        assert!(!npc.accumulate_corpse_zone_damage(
+            BodyZone::Thorax,
+            500.0,
+            30.0,
+            1,
+            false,
+            true,
+            1
+        ));
+        assert_eq!(npc.mutilation_mask, 0);
+        assert_eq!(npc.destroyed_zones_mask, 0);
+        assert_eq!(npc.corpse_zone_dmg, [0.0; 7]);
+
+        // Even if fields were somehow non-zero while alive, wire `to_entry()` enforces strict 0.
+        npc.mutilation_mask = 0x5555;
+        npc.destroyed_zones_mask = 0x7F;
+        let alive_entry = npc.to_entry();
+        assert_eq!(alive_entry.mutilation_mask, 0);
+        assert_eq!(alive_entry.destroyed_zones_mask, 0);
+        npc.mutilation_mask = 0;
+        npc.destroyed_zones_mask = 0;
+
+        // Once dead, unhelmeted head escalates Stage 1 (>= 50) -> Stage 2 (>= 120 after St1).
+        npc.medical.life_state = LifeState::Dead;
+        npc.posture = NpcPosture::DeadIntact;
+        assert!(npc.accumulate_corpse_zone_damage(BodyZone::Head, 55.0, 7.62, 1, false, false, 3));
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_PARTIAL
+        );
+        assert_eq!(npc.destroyed_zones_mask & ZONE_BIT_HEAD, 0);
+        assert_eq!(npc.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(npc.to_entry().mutilation_mask, npc.mutilation_mask);
+
+        assert!(npc.accumulate_corpse_zone_damage(BodyZone::Head, 70.0, 7.62, 1, false, false, 3));
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_DESTROYED
+        );
+        assert_ne!(npc.destroyed_zones_mask & ZONE_BIT_HEAD, 0);
+
+        // Helmeted dead NPC requires >= 110 dmg for Head Stage 1.
+        let mut helmeted =
+            RagdollNpc::with_armor_preset(902, glam::DVec3::ZERO, 0.0, NpcArmorPreset::Helmet);
+        helmeted.medical.life_state = LifeState::Dead;
+        helmeted.posture = NpcPosture::DeadIntact;
+        assert!(!helmeted.accumulate_corpse_zone_damage(
+            BodyZone::Head,
+            60.0,
+            7.62,
+            1,
+            false,
+            false,
+            1
+        ));
+        assert_eq!(helmeted.mutilation_mask, 0);
+        assert!(helmeted.accumulate_corpse_zone_damage(
+            BodyZone::Head,
+            55.0,
+            7.62,
+            1,
+            false,
+            false,
+            1
+        ));
+        assert_eq!(
+            mutilation_stage(helmeted.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_PARTIAL
+        );
+
+        // Reviving / standing reset clears corpse_zone_dmg, mutilation_mask, destroyed_zones_mask.
+        npc.medical.life_state = LifeState::Alive;
+        npc.posture = NpcPosture::Standing;
+        npc.bump_event();
+        assert_eq!(npc.mutilation_mask, 0);
+        assert_eq!(npc.destroyed_zones_mask, 0);
+        assert_eq!(npc.corpse_zone_dmg, [0.0; 7]);
+    }
+
+    #[test]
+    fn all_18_bodycam_stagger_contexts_and_cns_headshot_are_reachable() {
+        let mut seen = [false; 18];
+        let kill = |id: u32,
+                    vel: glam::Vec3,
+                    zone: BodyZone,
+                    hit_dir: glam::Vec3,
+                    is_blast: bool,
+                    height_rel: f32,
+                    caliber_mm: f32,
+                    crouching: bool| {
+            let mut npc = RagdollNpc::new(id, glam::DVec3::ZERO, 0.0);
+            npc.vel = vel;
+            npc.posture = NpcPosture::Standing;
+            npc.record_hit_context(zone, hit_dir, is_blast);
+            npc.record_hit_extra(height_rel, caliber_mm, crouching);
+            npc.medical.life_state = LifeState::Dead;
+            npc.set_fallen_posture(NpcPosture::DeadIntact);
+            npc.bump_event();
+            npc
+        };
+
+        // Headshot & blast => None (instant CNS fold / explosive knockback).
+        assert_eq!(
+            kill(1, glam::Vec3::ZERO, BodyZone::Head, -glam::Vec3::Z, false, 1.62, 5.45, false)
+                .fall
+                .and_then(|f| f.stagger),
+            None
+        );
+        assert_eq!(
+            kill(2, glam::Vec3::ZERO, BodyZone::Thorax, -glam::Vec3::Z, true, 1.15, 0.0, false)
+                .fall
+                .and_then(|f| f.stagger),
+            None
+        );
+
+        // Specific contextual archetypes: 14 (crouched), 11 (throat/collar), 12 (shoulder),
+        // 9 (gut), 10 (leg), 5 (back arch), 17 (spine shock), 15 & 3 (back sprint), 7 & 8 (flanks).
+        let cases: &[(Option<u8>, RagdollNpc)] = &[
+            (Some(14), kill(1, glam::Vec3::ZERO, BodyZone::Thorax, -glam::Vec3::Z, false, 0.95, 5.45, true)),
+            (Some(11), kill(1, glam::Vec3::ZERO, BodyZone::Thorax, -glam::Vec3::Z, false, 1.32, 5.45, false)),
+            (Some(12), kill(1, glam::Vec3::ZERO, BodyZone::LeftArm, -glam::Vec3::Z, false, 1.15, 5.45, false)),
+            (Some(9), kill(1, glam::Vec3::ZERO, BodyZone::Stomach, -glam::Vec3::Z, false, 0.90, 5.45, false)),
+            (Some(10), kill(1, glam::Vec3::ZERO, BodyZone::LeftLeg, -glam::Vec3::Z, false, 0.45, 5.45, false)),
+            (Some(17), kill(1, glam::Vec3::ZERO, BodyZone::Thorax, glam::Vec3::Z, false, 1.12, 5.45, false)),
+            (Some(5), kill(2, glam::Vec3::ZERO, BodyZone::Thorax, glam::Vec3::Z, false, 1.12, 5.45, false)),
+            (Some(15), kill(1, glam::Vec3::new(0.0, 0.0, 3.8), BodyZone::Thorax, glam::Vec3::Z, false, 1.12, 5.45, false)),
+            (Some(3), kill(2, glam::Vec3::new(0.0, 0.0, 3.8), BodyZone::Thorax, glam::Vec3::Z, false, 1.12, 5.45, false)),
+            (Some(7), kill(2, glam::Vec3::ZERO, BodyZone::Thorax, -glam::Vec3::X, false, 1.12, 5.45, false)),
+            (Some(8), kill(2, glam::Vec3::ZERO, BodyZone::Thorax, glam::Vec3::X, false, 1.12, 5.45, false)),
+        ];
+        for (expected, npc) in cases {
+            let got = npc.fall.and_then(|f| f.stagger);
+            assert_eq!(got, *expected);
+            if let Some(k) = got {
+                seen[usize::from(k)] = true;
+            }
+        }
+        // Verify sprint momentum preservation on k == 15 (~85% of 3.8 m/s) and k == 3 (100% of 3.8 m/s).
+        assert!((cases[7].1.vel.z - 3.8 * 0.85).abs() < 1e-3);
+        assert!((cases[8].1.vel.z - 3.8).abs() < 1e-3);
+
+        // Front chest pools (standing rifle, moving/sprint, pistol slow) cover 0, 1, 2, 4, 6, 13, 16.
+        let mut saw_k4_sprint = false;
+        for id in 0..32 {
+            for (vel, cal) in [
+                (glam::Vec3::ZERO, 5.45),
+                (glam::Vec3::ZERO, 9.0),
+                (glam::Vec3::new(0.0, 0.0, 4.2), 5.45),
+            ] {
+                let npc = kill(id, vel, BodyZone::Thorax, -glam::Vec3::Z, false, 1.10, cal, false);
+                if let Some(k) = npc.fall.and_then(|f| f.stagger) {
+                    seen[usize::from(k)] = true;
+                    if k == 4 && vel.z > 4.0 {
+                        saw_k4_sprint = true;
+                        assert!(
+                            npc.vel.z >= 4.19,
+                            "k==4 must preserve full sprint speed, got {}",
+                            npc.vel.z
+                        );
+                    }
+                }
+            }
+        }
+        assert!(saw_k4_sprint);
+        for (idx, hit) in seen.iter().enumerate() {
+            assert!(hit, "stagger archetype {idx} was never selected");
+        }
+    }
+
+    #[test]
+    fn per_zone_track_band_crush_sets_stage_3_only_on_touched_leg() {
+        use crate::medical_plugin::to_proto_zone;
+
+        let mut npc = RagdollNpc::new(910, glam::DVec3::ZERO, 0.0);
+        npc.medical.life_state = LifeState::Dead;
+        npc.posture = NpcPosture::DeadIntact;
+        npc.lean_dir_rad = 0.0; // dir = +Z, side = -X -> LeftLeg at (-0.16, 0, -0.58), RightLeg at (+0.16, 0, -0.58).
+
+        let left_track = TrackBand {
+            min_x: -1.60,
+            max_x: -0.20,
+            min_z: -1.50,
+            max_z: -0.45,
+        };
+        let right_track = TrackBand {
+            min_x: 1.00,
+            max_x: 1.80,
+            min_z: -1.50,
+            max_z: 1.50,
+        };
+
+        let (touched, is_left) = probe_track_crush_zones(
+            npc.pos,
+            npc.lean_dir_rad,
+            npc.mutilation_mask,
+            glam::DVec3::ZERO,
+            glam::Quat::IDENTITY,
+            2.0,
+            left_track,
+            right_track,
+        );
+        assert_eq!(touched, vec![BodyZone::LeftLeg]);
+        assert!(is_left);
+
+        for z in touched {
+            assert!(npc.apply_dead_mutilation(z, MUTILATION_STAGE_CRUSHED, None));
+        }
+        assert_eq!(npc.posture, NpcPosture::DeadCrushed);
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::LeftLeg)),
+            MUTILATION_STAGE_CRUSHED
+        );
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::RightLeg)),
+            MUTILATION_STAGE_INTACT
+        );
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Thorax)),
+            MUTILATION_STAGE_INTACT
+        );
+        assert_eq!(
+            mutilation_stage(npc.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_INTACT
+        );
+        assert_eq!(npc.destroyed_zones_mask, ZONE_BIT_LEFT_LEG);
+
+        let left_pop = TrackBand::outward_lateral_dir(glam::Quat::IDENTITY, true);
+        let right_pop = TrackBand::outward_lateral_dir(glam::Quat::IDENTITY, false);
+        assert!(left_pop.x < -0.9 && right_pop.x > 0.9);
+    }
+
+    #[test]
+    fn blast_on_dead_npc_tears_nearest_zone_close_and_only_launches_beyond_3_5m() {
+        use crate::medical_plugin::to_proto_zone;
+
+        // Close blast (~2.0 m) near Head end (+Z) tears Head to Stage 2 while keeping legs intact.
+        let mut close_dead = RagdollNpc::new(920, glam::DVec3::ZERO, 0.0);
+        close_dead.medical.life_state = LifeState::Dead;
+        close_dead.posture = NpcPosture::DeadIntact;
+        close_dead.lean_dir_rad = 0.0;
+        apply_blast_splash_to_npc_with_tnt(
+            &mut close_dead,
+            glam::DVec3::new(0.0, 0.2, 2.0),
+            4.0,
+            2.1,
+            0,
+            Some(0.06),
+        );
+        assert_eq!(close_dead.posture, NpcPosture::DeadTornOpen);
+        assert_eq!(
+            mutilation_stage(close_dead.mutilation_mask, to_proto_zone(BodyZone::Head)),
+            MUTILATION_STAGE_DESTROYED
+        );
+        assert_eq!(
+            mutilation_stage(close_dead.mutilation_mask, to_proto_zone(BodyZone::LeftLeg)),
+            MUTILATION_STAGE_INTACT
+        );
+
+        // Farther blast (> 3.5 m) ONLY launches the corpse without tearing any zone.
+        let mut far_dead = RagdollNpc::new(921, glam::DVec3::ZERO, 0.0);
+        far_dead.medical.life_state = LifeState::Dead;
+        far_dead.posture = NpcPosture::DeadIntact;
+        far_dead.lean_dir_rad = 0.0;
+        apply_blast_splash_to_npc_with_tnt(
+            &mut far_dead,
+            glam::DVec3::new(0.0, 0.2, 4.2),
+            6.0,
+            3.5,
+            0,
+            None,
+        );
+        assert_eq!(far_dead.posture, NpcPosture::DeadIntact);
+        assert_eq!(far_dead.mutilation_mask, 0);
+        assert_eq!(far_dead.destroyed_zones_mask, 0);
+        assert!(far_dead.impulse.length() >= 4.5);
     }
 }
