@@ -7,6 +7,7 @@ use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_network::client::ConnectionEnded;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_protocol::ServerMessage;
@@ -68,6 +69,8 @@ pub enum CasingKind {
     Pistol50Ae,
     Shotgun12g,
     Artillery152,
+    Tank120Stub,
+    Mg127Brass,
 }
 
 impl CasingKind {
@@ -102,8 +105,9 @@ impl CasingKind {
             | Self::Sniper338
             | Self::Pistol9mm
             | Self::Pistol50Ae
-            | Self::Shotgun12g => &CLIPS_556,
-            Self::Artillery152 => return "artillery/casing_152_clang.ogg",
+            | Self::Shotgun12g
+            | Self::Mg127Brass => &CLIPS_556,
+            Self::Artillery152 | Self::Tank120Stub => return "artillery/casing_152_clang.ogg",
         };
         // Alternating shuffle bags. Keep the sequence across frames and despawns.
         const TAKES: [usize; 12] = [0, 2, 1, 2, 0, 1, 0, 1, 2, 1, 0, 2];
@@ -129,6 +133,17 @@ impl CasingKind {
             Self::Sniper338 => 0.85,
             Self::Shotgun12g => 0.82,
             Self::Artillery152 => 0.95,
+            Self::Tank120Stub => 1.12,
+            Self::Mg127Brass => 0.74,
+        }
+    }
+
+    #[must_use]
+    fn restitution_scale(self) -> f32 {
+        match self {
+            Self::Artillery152 | Self::Tank120Stub => 0.78,
+            Self::Mg127Brass => 0.88,
+            _ => 1.0,
         }
     }
 }
@@ -212,6 +227,11 @@ pub struct SecondaryPhysicsState {
 }
 
 impl SecondaryPhysicsState {
+    /// Clears all transient casings, bullets, delayed sounds, blast waves, and combat trauma.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn next_carve_seed(&mut self) -> f32 {
         self.carve_seed_seq = self.carve_seed_seq.wrapping_add(1);
         hash_carve_seed(self.carve_seed_seq)
@@ -1479,6 +1499,29 @@ fn step_client_grenade_core(
     g.vel = vel.to_array();
 }
 
+/// Resolves UAV warhead explosion radius (`11.5 m` Shahed, `7.2 m` Lancet, `5.4 m` fallback)
+/// using the post-despawn ring buffer first because `apply_server_message` removes the UAV
+/// before `handle_secondary_physics_events` reads `Sector0ServerEvent`.
+#[must_use]
+pub(crate) fn resolve_uav_detonation_blast_radius(
+    world_state: &Sector0ClientWorldState,
+    uav_id: u32,
+) -> f32 {
+    let spec_id = world_state
+        .recent_uav_spec_id(uav_id)
+        .or_else(|| world_state.uavs.get(&uav_id).map(|rec| rec.spec_id.as_str()));
+    spec_id.map_or(5.4_f32, |spec| {
+        let sid = spec.to_ascii_lowercase();
+        if sid.contains("shahed") {
+            11.5
+        } else if sid.contains("lancet") {
+            7.2
+        } else {
+            5.4
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn handle_secondary_physics_events(
     time: Res<Time>,
@@ -1778,15 +1821,67 @@ pub(crate) fn handle_secondary_physics_events(
                     clip_pending_smoke_rays_at_impact(carve, DVec3::from_array(imp.pos));
                 }
             }
-            ServerMessage::ProjectileSpawn(proj)
-                if proj.caliber_mm >= 145.0 && proj.motor_burn_s <= 0.0 =>
-            {
+            ServerMessage::ProjectileSpawn(proj) if proj.motor_burn_s <= 0.0 => {
                 if proj.origin.iter().all(|v| v.is_finite()) {
-                    phys.spawn_casing(
-                        DVec3::from_array(proj.origin),
-                        Vec3::new(0.8, 1.4, 1.1),
-                        CasingKind::Artillery152,
-                    );
+                    let origin = DVec3::from_array(proj.origin);
+                    let owner_rec = world_state.vehicles.get(&proj.owner_vehicle_id);
+                    // Ignore distant ricochet respawn packets whose origin is far from the firing vehicle.
+                    let is_distant_ricochet = owner_rec.is_some_and(|rec| {
+                        let vpos = DVec3::from_array(rec.smooth_pos());
+                        vpos.is_finite() && origin.distance_squared(vpos) > 14.0 * 14.0
+                    });
+                    if !is_distant_ricochet {
+                        if proj.caliber_mm >= 145.0 {
+                            phys.spawn_casing(
+                                origin,
+                                Vec3::new(0.8, 1.4, 1.1),
+                                CasingKind::Artillery152,
+                            );
+                        } else if proj.caliber_mm >= 100.0 {
+                            let jr = phys.next_casing_signed();
+                            let ju = phys.next_casing_signed();
+                            let jf = phys.next_casing_signed();
+                            let (eject_pos, eject_vel) = if let Some(rec) = owner_rec {
+                                let turret_q = rec.smooth_hull_quat()
+                                    * Quat::from_rotation_y(rec.smooth_turret_yaw_rad());
+                                let eject_p = DVec3::from_array(rec.smooth_pos())
+                                    + (turret_q * Vec3::new(0.45, 2.35, 1.35)).as_dvec3();
+                                let eject_v = turret_q
+                                    * Vec3::new(
+                                        0.75 + jr * 0.35,
+                                        1.65 + ju * 0.40,
+                                        1.35 + jf * 0.45,
+                                    );
+                                (eject_p, eject_v)
+                            } else {
+                                (
+                                    origin,
+                                    Vec3::new(
+                                        0.65 + jr * 0.35,
+                                        1.55 + ju * 0.40,
+                                        1.10 + jf * 0.40,
+                                    ),
+                                )
+                            };
+                            phys.spawn_casing(eject_pos, eject_vel, CasingKind::Tank120Stub);
+                        } else if (11.5..=14.5).contains(&proj.caliber_mm) {
+                            let fwd = if proj.velocity.iter().all(|v| v.is_finite()) {
+                                Vec3::from_array(proj.velocity).normalize_or(Vec3::NEG_Z)
+                            } else {
+                                Vec3::NEG_Z
+                            };
+                            let up_ref = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+                            let right = fwd.cross(up_ref).normalize_or(Vec3::X);
+                            let up = right.cross(fwd).normalize_or(Vec3::Y);
+                            let jr = phys.next_casing_signed();
+                            let ju = phys.next_casing_signed();
+                            let jf = phys.next_casing_signed();
+                            let eject_vel = right * (2.25 + jr * 0.60)
+                                + up * (1.25 + ju * 0.45)
+                                - fwd * (0.35 - jf * 0.25);
+                            phys.spawn_casing(origin, eject_vel, CasingKind::Mg127Brass);
+                        }
+                    }
                 }
             }
             ServerMessage::BlastWaveEvent(bw) => {
@@ -1905,19 +2000,7 @@ pub(crate) fn handle_secondary_physics_events(
             }
             ServerMessage::UavDespawn(d) if d.warhead_detonated => {
                 if d.pos.iter().all(|v| v.is_finite()) {
-                    let blast_r = world_state
-                        .uavs
-                        .get(&d.uav_id)
-                        .map_or(5.4_f32, |rec| {
-                            let sid = rec.spec_id.to_ascii_lowercase();
-                            if sid.contains("shahed") {
-                                11.5
-                            } else if sid.contains("lancet") {
-                                7.2
-                            } else {
-                                5.4
-                            }
-                        });
+                    let blast_r = resolve_uav_detonation_blast_radius(&world_state, d.uav_id);
                     vfx.spawn_explosion(d.pos, blast_r, Some(&mut lights), Some(&mut decals));
                 }
             }
@@ -1976,8 +2059,16 @@ pub fn step_secondary_physics(
         Option<MessageWriter<crate::audio::ballistics::CasingBounceSound>>,
         Option<MessageWriter<BlastWaveArrivalEvent>>,
     ),
-    mut owned_concussion: Local<bool>,
+    (mut ended, mut owned_concussion): (Option<MessageReader<ConnectionEnded>>, Local<bool>),
 ) {
+    if ended.as_mut().is_some_and(|r| r.read().count() > 0) {
+        phys.reset();
+        if *owned_concussion {
+            render_cfg.concussion_strength = 0.0;
+            *owned_concussion = false;
+        }
+        return;
+    }
     let dt = time.delta_secs().clamp(0.0, 0.1);
     let local_player_id = joined
         .iter()
@@ -1985,6 +2076,10 @@ pub fn step_secondary_physics(
         .and_then(|j| u32::try_from(j.player_id).ok());
     let eye_off = inf.as_deref().map_or(0.0, |i| i.smooth_eye_offset_m);
     let listener = active_listener_world_pos(&player_q, &vehicle_ctrl, &world_state, eye_off);
+
+    // 0a. Expire stale grenades (18 s TTL) and integrate falling UAV drops under -9.81 m/s^2 (20 s TTL).
+    world_state.advance_grenade_ttls(dt);
+    world_state.step_uav_drops(dt);
 
     // 0b. Step live thrown grenades every frame with swept sub-voxel AABB collision, surface
     // material bounce/rolling physics, glass passthrough, water drag & visual_offset decay.
@@ -2116,18 +2211,31 @@ pub fn step_secondary_physics(
                 c.resting = true;
             } else {
                 let impact_speed = c.vel.y.abs();
-                c.vel.y = impact_speed * rest;
-                c.vel.x *= 0.56 + rest * 0.20;
-                c.vel.z *= 0.56 + rest * 0.20;
+                let eff_rest = (rest * c.kind.restitution_scale()).clamp(0.08, 0.55);
+                c.vel.y = impact_speed * eff_rest;
+                c.vel.x *= 0.56 + eff_rest * 0.20;
+                c.vel.z *= 0.56 + eff_rest * 0.20;
                 c.ang_vel *= 0.55;
                 c.bounces += 1;
-                if (c.bounces == 1 || c.kind == CasingKind::Artillery152) && surf_gain > 0.02 {
-                    let (gain_out, pitch_out) = if c.kind == CasingKind::Artillery152 {
-                        // Match Java ShellCasingPool 152mm brass casing bounce volume & pitch.
-                        ((0.45 + impact_speed * 0.12).clamp(0.45, 1.0), 1.0)
-                    } else {
-                        let speed_scale = (impact_speed / 3.8).clamp(0.45, 1.20);
-                        (surf_gain * speed_scale, surf_pitch)
+                let is_heavy_shell =
+                    matches!(c.kind, CasingKind::Artillery152 | CasingKind::Tank120Stub);
+                if (c.bounces == 1 || is_heavy_shell) && surf_gain > 0.02 {
+                    let (gain_out, pitch_out) = match c.kind {
+                        CasingKind::Artillery152 => {
+                            // Match Java ShellCasingPool 152mm brass casing bounce volume & pitch.
+                            ((0.45 + impact_speed * 0.12).clamp(0.45, 1.0), 1.0)
+                        }
+                        CasingKind::Tank120Stub => {
+                            ((0.38 + impact_speed * 0.11).clamp(0.38, 0.92), surf_pitch)
+                        }
+                        CasingKind::Mg127Brass => {
+                            let speed_scale = (impact_speed / 3.4).clamp(0.55, 1.25);
+                            ((surf_gain * 1.18 * speed_scale).clamp(0.08, 0.95), surf_pitch)
+                        }
+                        _ => {
+                            let speed_scale = (impact_speed / 3.8).clamp(0.45, 1.20);
+                            (surf_gain * speed_scale, surf_pitch)
+                        }
                     };
                     bounced_sounds.push((c.kind, c.pos, gain_out, pitch_out, surf_kind));
                 }
@@ -2138,7 +2246,12 @@ pub fn step_secondary_physics(
         true
     });
     for (kind, pos, gain_base, pitch_base, surf_kind) in bounced_sounds.into_iter().take(4) {
-        if pos.distance_squared(listener) > 14.0 * 14.0 && kind != CasingKind::Artillery152 {
+        let max_aud_sq = match kind {
+            CasingKind::Artillery152 | CasingKind::Tank120Stub => f64::INFINITY,
+            CasingKind::Mg127Brass => 22.0 * 22.0,
+            _ => 14.0 * 14.0,
+        };
+        if pos.distance_squared(listener) > max_aud_sq {
             continue;
         }
         let clip = kind.bounce_clip(&mut phys.casing_sequence);
@@ -2146,6 +2259,11 @@ pub fn step_secondary_physics(
         let surface_band = casing_surface_band(surf_kind, is_plastic) as u8;
         let (gain_final, rate_final) = if kind == CasingKind::Artillery152 {
             (gain_base.clamp(0.45, 1.0), 0.94 + phys.next_casing_u01() * 0.14)
+        } else if kind == CasingKind::Tank120Stub {
+            (
+                gain_base.clamp(0.38, 0.92),
+                (kind.pitch_scale() * (0.94 + phys.next_casing_u01() * 0.14)).clamp(0.95, 1.32),
+            )
         } else if is_plastic {
             let gain_jit = 0.84 + phys.next_casing_u01() * 0.28;
             (
@@ -2171,7 +2289,7 @@ pub fn step_secondary_physics(
         } else {
             spatial_sounds.write(crate::audio::SpatialSound {
                 npc_fall: None,
-                clip,
+                clip: clip.into(),
                 pos,
                 gain: gain_final,
                 rate: rate_final,
@@ -2890,6 +3008,7 @@ mod tests {
             .add_message::<BulletFlybyEvent>()
             .add_message::<PlaySoundRequest>()
             .add_message::<crate::audio::SpatialSound>()
+            .add_message::<ConnectionEnded>()
             .add_systems(
                 Update,
                 (handle_secondary_physics_events, step_secondary_physics).chain(),
@@ -3146,5 +3265,179 @@ mod tests {
         let casings = &app.world().resource::<SecondaryPhysicsState>().casings;
         assert_eq!(casings.len(), 1);
         assert_eq!(casings[0].kind, CasingKind::Artillery152);
+    }
+
+    #[test]
+    fn uav_despawn_detonation_uses_recent_spec_buffer_for_shahed_and_lancet_radii() {
+        let mut ws = Sector0ClientWorldState::default();
+        for (id, spec_id) in [(101, "shahed_136"), (102, "lancet_3"), (103, "fpv_quad_10")] {
+            ws.apply_server_message(&ServerMessage::UavSpawn(
+                sector0_protocol::messages::UavSpawnMsg {
+                    uav_id: id,
+                    owner_launcher_id: 0,
+                    owner_entity_id: 1,
+                    team_id: 0,
+                    spec_id: spec_id.to_owned(),
+                    payload_id: String::new(),
+                    flags: 0,
+                    pos: [0.0, 60.0, 0.0],
+                    vel: [0.0; 3],
+                    yaw_rad: 0.0,
+                    pitch_rad: 0.0,
+                    roll_rad: 0.0,
+                    terminal_mode: 0,
+                    orbit_radius_m: 80.0,
+                    waypoints: vec![],
+                    target_pos: [0.0; 3],
+                },
+            ));
+            ws.apply_server_message(&ServerMessage::UavDespawn(
+                sector0_protocol::messages::UavDespawnMsg {
+                    uav_id: id,
+                    reason: 0,
+                    pos: [0.0, 64.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    hit_vehicle_id: None,
+                    warhead_detonated: true,
+                },
+            ));
+        }
+        assert!(ws.uavs.is_empty());
+        assert!((resolve_uav_detonation_blast_radius(&ws, 101) - 11.5).abs() < 1e-6);
+        assert!((resolve_uav_detonation_blast_radius(&ws, 102) - 7.2).abs() < 1e-6);
+        assert!((resolve_uav_detonation_blast_radius(&ws, 103) - 5.4).abs() < 1e-6);
+        assert!((resolve_uav_detonation_blast_radius(&ws, 999) - 5.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn connection_ended_resets_secondary_physics_state_cleanly() {
+        let mut app = build_secondary_physics_test_app(7);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+        {
+            let mut phys = app.world_mut().resource_mut::<SecondaryPhysicsState>();
+            phys.spawn_casing(
+                DVec3::new(0.0, 2.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                CasingKind::Rifle556,
+            );
+            phys.pending_blasts.push(PendingBlastWave {
+                origin: [10.0, 2.0, 0.0],
+                dir: [0.0, 1.0, 0.0],
+                directivity: 0.0,
+                tnt_eq_kg: 5.0,
+                max_radius_m: 60.0,
+                remaining_s: 0.5,
+            });
+            phys.enqueue_acoustic_sound("weapon/impact_stone.ogg", 50.0);
+            phys.trigger_combat_shock(0.8, 0.7, 6.0);
+            phys.record_suppression(0.6, 0.0);
+        }
+        // Step once so `owned_concussion` latches on `render_cfg.concussion_strength`.
+        app.update();
+        assert!(app.world().resource::<Sector0RenderConfig>().concussion_strength > 0.1);
+
+        app.world_mut().write_message(ConnectionEnded {
+            reason: mcrs_minecraft_network::client::ConnectionEnd::Left,
+        });
+        app.update();
+
+        let phys = app.world().resource::<SecondaryPhysicsState>();
+        assert!(phys.casings.is_empty());
+        assert!(phys.pending_casings.is_empty());
+        assert!(phys.bullets.is_empty());
+        assert!(phys.pending_blasts.is_empty());
+        assert!(phys.delayed_sounds.is_empty());
+        assert!(phys.delayed_ballistics.is_empty());
+        assert_eq!(phys.concussion_trauma, 0.0);
+        assert_eq!(phys.suppression_01, 0.0);
+        assert_eq!(phys.hit_shock_01, 0.0);
+        assert_eq!(
+            app.world().resource::<Sector0RenderConfig>().concussion_strength,
+            0.0
+        );
+    }
+
+    #[test]
+    fn tank_120_stub_and_mg_127_brass_casings_spawn_and_have_heavy_bounce_audio() {
+        let mut seq = 0;
+        assert_eq!(
+            CasingKind::Tank120Stub.bounce_sound(&mut seq),
+            "artillery/casing_152_clang.ogg"
+        );
+        let mg_clip = CasingKind::Mg127Brass.bounce_sound(&mut seq);
+        assert!(mg_clip.starts_with("weapon/casing_556_bounce_"));
+        assert!(CasingKind::Tank120Stub.restitution_scale() < 0.85);
+        assert!(CasingKind::Mg127Brass.pitch_scale() < CasingKind::Sniper338.pitch_scale());
+
+        let mut app = build_secondary_physics_test_app(7);
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(16));
+
+        // 120 mm tank cannon fires -> Tank120Stub.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
+                    projectile_id: 601,
+                    owner_vehicle_id: 20,
+                    shell_id: "m829a4_apfsds".to_owned(),
+                    origin: [0.0, 66.0, 0.0],
+                    velocity: [0.0, 0.0, -1550.0],
+                    caliber_mm: 120.0,
+                    drag_coeff: 0.0001,
+                    motor_burn_s: 0.0,
+                    motor_accel_mps2: 0.0,
+                    guidance_mode: 0,
+                    projectile_model_id: "apfsds_120_125".to_owned(),
+                    render_scale: 1.0,
+                },
+            ),
+        });
+        // 12.7 mm HMG fires -> Mg127Brass.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
+                    projectile_id: 602,
+                    owner_vehicle_id: 20,
+                    shell_id: "m2hb_127".to_owned(),
+                    origin: [0.5, 67.2, 0.0],
+                    velocity: [0.0, 0.0, -890.0],
+                    caliber_mm: 12.7,
+                    drag_coeff: 0.0008,
+                    motor_burn_s: 0.0,
+                    motor_accel_mps2: 0.0,
+                    guidance_mode: 0,
+                    projectile_model_id: String::new(),
+                    render_scale: 1.0,
+                },
+            ),
+        });
+        // 122 mm Grad rocket (motor_burn_s > 0) -> no casing!
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::ProjectileSpawn(
+                sector0_protocol::messages::ProjectileSpawnMsg {
+                    projectile_id: 603,
+                    owner_vehicle_id: 21,
+                    shell_id: "9m22u_grad".to_owned(),
+                    origin: [5.0, 66.0, 0.0],
+                    velocity: [0.0, 20.0, -40.0],
+                    caliber_mm: 122.0,
+                    drag_coeff: 0.0003,
+                    motor_burn_s: 1.9,
+                    motor_accel_mps2: 80.0,
+                    guidance_mode: 0,
+                    projectile_model_id: "rocket_122_grad".to_owned(),
+                    render_scale: 1.0,
+                },
+            ),
+        });
+
+        app.update();
+        let casings = &app.world().resource::<SecondaryPhysicsState>().casings;
+        assert_eq!(casings.len(), 2);
+        assert_eq!(casings[0].kind, CasingKind::Tank120Stub);
+        assert_eq!(casings[1].kind, CasingKind::Mg127Brass);
     }
 }

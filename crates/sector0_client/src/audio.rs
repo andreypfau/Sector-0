@@ -4,13 +4,14 @@ mod listener;
 mod output;
 mod propagation;
 pub mod qa_mix;
-mod radio_stream;
+pub mod radio_stream;
 pub(crate) mod steps;
 mod weather;
 
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ use kira::{
 use mcrs_minecraft_client_world::joined_game::JoinedGame;
 use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
+use mcrs_minecraft_network::client::ConnectionEnded;
 use sector0_data::ModuleKind;
 use sector0_data::ammo::ShellKind;
 use sector0_data::vehicle::{ChassisKind, EngineKind, NationId, WeaponRole};
@@ -36,8 +38,10 @@ use sector0_protocol::messages::{
     NPC_SKIN_VISUAL_BANDIT, NPC_SKIN_VISUAL_NATO_PMC, NPC_SKIN_VISUAL_RU_RATNIK,
     NPC_WEAPON_VISUAL_AWM, NPC_WEAPON_VISUAL_DEAGLE, NPC_WEAPON_VISUAL_GLOCK17,
     NPC_WEAPON_VISUAL_M4A1, NPC_WEAPON_VISUAL_SVDS, NpcPosture, RagdollNpcEntry,
-    VOCAL_COMBAT_CONTACT, VOCAL_COMBAT_FLANKING, VOCAL_COMBAT_GRENADE_OUT, VOCAL_COMBAT_HEALING,
-    VOCAL_COMBAT_MAN_DOWN, VOCAL_COMBAT_RELOADING, VOCAL_COMBAT_SMOKE_OUT,
+    UAV_FLAG_EW_LOST_LINK, UavFlightPhase, VOCAL_COMBAT_CONTACT, VOCAL_COMBAT_DEATH,
+    VOCAL_COMBAT_FLANKING, VOCAL_COMBAT_GRENADE_INCOMING, VOCAL_COMBAT_GRENADE_OUT,
+    VOCAL_COMBAT_HEALING, VOCAL_COMBAT_HEARD_SOLO, VOCAL_COMBAT_HEARD_SQUAD, VOCAL_COMBAT_HURT,
+    VOCAL_COMBAT_MAN_DOWN, VOCAL_COMBAT_RELOADING, VOCAL_COMBAT_SEARCHING, VOCAL_COMBAT_SMOKE_OUT,
     VOCAL_COMBAT_SUPPRESSING, VOCAL_EXERTION_BREATH, VOCAL_JUMP_EFFORT, VOCAL_PAIN_BLEED_WEAK,
     VOCAL_PAIN_BURN, VOCAL_PAIN_FRACTURE, VOCAL_PAIN_SHARP_HIT, VOCAL_PAIN_STOMACH_NAUSEA,
     VehicleCueKind,
@@ -77,10 +81,10 @@ pub(crate) struct CrewVoiceRequest {
 }
 
 /// Spatial one-shot, emitted at its world position and delayed once at playback.
-#[derive(Message, Clone, Copy)]
+#[derive(Message, Clone)]
 pub struct SpatialSound {
     pub npc_fall: Option<(u32, u16)>,
-    pub clip: &'static str,
+    pub clip: Cow<'static, str>,
     pub pos: glam::DVec3,
     pub gain: f32,
     pub rate: f32,
@@ -170,11 +174,13 @@ pub(crate) fn decode_radio_rx_for_session(
     let jam = f32::from(pkt.jammer_u8) / 255.0;
     let detune = f32::from(pkt.detune_u8) / 255.0;
 
-    // Apply radio DSP: soft saturation + weak-signal/detune hiss + EW jamming broadband crackle.
+    // Apply radio DSP: soft saturation + gentle VHF band-passed weak-signal/EW static (~350..3000 Hz).
     let voice_att = (sig_q * (1.0 - jam * 0.72) * (1.0 - detune * 0.55)).clamp(0.0, 1.0);
     let static_amp =
         (jam * 0.42 + (1.0 - sig_q) * sig_q.min(0.25) * 0.25 + detune * 0.22).clamp(0.0, 0.55);
     let mut s = (*rng_seed).max(1);
+    let mut bp_lp = 0.0_f32;
+    let mut bp_hp_dc = 0.0_f32;
     for (i, sample) in samples.iter_mut().enumerate() {
         let v = (f32::from(*sample) / 32768.0) * 1.15;
         let sat = v.tanh() * voice_att;
@@ -182,12 +188,16 @@ pub(crate) fn decode_radio_rx_for_session(
         s ^= s >> 17;
         s ^= s << 5;
         let white = ((s & 0xFFFF) as f32 / 32768.0) - 1.0;
+        // 16 kHz gentle VHF band-pass: 1-pole LP (~3.0 kHz) minus 1-pole DC/sub-bass (~350 Hz).
+        bp_lp += (white - bp_lp) * 0.54;
+        bp_hp_dc += (bp_lp - bp_hp_dc) * 0.12;
+        let band_noise = (bp_lp - bp_hp_dc) * 1.15;
         let pulse = if jam > 0.25 && ((i / 32) % 3 == 0) {
             1.35
         } else {
             0.75
         };
-        let mixed = (sat + white * static_amp * pulse).clamp(-0.98, 0.98);
+        let mixed = (sat + band_noise * static_amp * pulse).clamp(-0.98, 0.98);
         *sample = (mixed * 32767.0) as i16;
     }
     *rng_seed = s;
@@ -538,6 +548,26 @@ struct TacticalLoopHandles {
     concussion_ring: Option<StaticSoundHandle>,
 }
 
+impl TacticalLoopHandles {
+    fn stop_all(&mut self) {
+        self.nearby.clear();
+        self.uav_spec.clear();
+        for slot in [
+            &mut self.uav_prop,
+            &mut self.ew_hum,
+            &mut self.radio_static,
+            &mut self.nvg_hum,
+            &mut self.med_heartbeat,
+            &mut self.med_breath,
+            &mut self.concussion_ring,
+        ] {
+            if let Some(mut h) = slot.take() {
+                h.stop(Tween::default());
+            }
+        }
+    }
+}
+
 #[derive(Resource, Clone, Debug)]
 struct AudioSoundsRoot(PathBuf);
 
@@ -550,6 +580,17 @@ const MAX_REMOTE_VOCALS_PER_FRAME: usize = 8;
 fn spatial_max_range_m(clip: &str) -> f32 {
     if matches!(clip, "grenade/pin_pull.ogg" | "grenade/spoon_pop.ogg") {
         GRENADE_MECHANISM_MAX_RANGE_M
+    } else if matches!(
+        clip,
+        "uav/rato_launch.ogg" | "uav/shahed_dive_scream.ogg" | "uav/lancet_dive_whine.ogg"
+    ) {
+        150.0
+    } else if clip == "uav/catapult_launch.ogg" {
+        90.0
+    } else if clip == "uav/drop_servo_click.ogg" {
+        75.0
+    } else if matches!(clip, "ew/destroyed_sparks.ogg" | "weapon/barrel_hot_sizzle.ogg") {
+        65.0
     } else if clip.starts_with("npc/voice/")
         || clip.starts_with("crew/")
         || clip.starts_with("med/voice/")
@@ -571,7 +612,7 @@ fn spatial_max_range_m(clip: &str) -> f32 {
 
 #[must_use]
 fn is_combat_vocal(vocal_kind: u8) -> bool {
-    (VOCAL_COMBAT_CONTACT..=VOCAL_COMBAT_HEALING).contains(&vocal_kind)
+    (VOCAL_COMBAT_CONTACT..=VOCAL_COMBAT_DEATH).contains(&vocal_kind)
 }
 
 #[must_use]
@@ -584,129 +625,151 @@ fn npc_voice_bank(skin_visual_id: Option<u8>) -> &'static str {
     }
 }
 
+/// Ordered table of all 14 combat vocal tags (`7..=20`) for lazy `read_dir` voice discovery.
+/// `grenade_incoming` precedes `grenade` so `grenade_incoming_*.ogg` never matches `grenade_*`.
+const COMBAT_VOCAL_SCAN_ORDER: &[(u8, &[&str])] = &[
+    (VOCAL_COMBAT_GRENADE_INCOMING, &["grenade_incoming"]),
+    (VOCAL_COMBAT_GRENADE_OUT, &["grenade_out", "grenade"]),
+    (VOCAL_COMBAT_SMOKE_OUT, &["smoke_out", "smoke"]),
+    (VOCAL_COMBAT_HEARD_SQUAD, &["heard_squad"]),
+    (VOCAL_COMBAT_HEARD_SOLO, &["heard_solo"]),
+    (VOCAL_COMBAT_MAN_DOWN, &["man_down"]),
+    (VOCAL_COMBAT_CONTACT, &["contact"]),
+    (VOCAL_COMBAT_RELOADING, &["reloading"]),
+    (VOCAL_COMBAT_FLANKING, &["flanking"]),
+    (VOCAL_COMBAT_SUPPRESSING, &["suppressing"]),
+    (VOCAL_COMBAT_HEALING, &["healing"]),
+    (VOCAL_COMBAT_SEARCHING, &["searching"]),
+    (VOCAL_COMBAT_HURT, &["hurt"]),
+    (VOCAL_COMBAT_DEATH, &["death"]),
+];
+
 #[must_use]
-fn dedicated_combat_voice_candidates(bank: &str, vocal_kind: u8) -> &'static [&'static str] {
-    macro_rules! clips5 {
-        ($bank:literal, $tag:literal) => {
-            &[
-                concat!("npc/voice/", $bank, "/", $tag, "_1.ogg"),
-                concat!("npc/voice/", $bank, "/", $tag, "_2.ogg"),
-                concat!("npc/voice/", $bank, "/", $tag, "_3.ogg"),
-                concat!("npc/voice/", $bank, "/", $tag, "_4.ogg"),
-                concat!("npc/voice/", $bank, "/", $tag, "_5.ogg"),
-            ]
-        };
-    }
-    macro_rules! bank_table {
-        ($bank:literal) => {
-            match vocal_kind {
-                VOCAL_COMBAT_CONTACT => clips5!($bank, "contact"),
-                VOCAL_COMBAT_RELOADING => clips5!($bank, "reloading"),
-                VOCAL_COMBAT_GRENADE_OUT => clips5!($bank, "grenade"),
-                VOCAL_COMBAT_SMOKE_OUT => clips5!($bank, "smoke"),
-                VOCAL_COMBAT_FLANKING => clips5!($bank, "flanking"),
-                VOCAL_COMBAT_SUPPRESSING => clips5!($bank, "suppressing"),
-                VOCAL_COMBAT_MAN_DOWN => clips5!($bank, "man_down"),
-                VOCAL_COMBAT_HEALING => clips5!($bank, "healing"),
-                _ => &[],
+fn classify_voice_filename(file_name: &str) -> Option<u8> {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".ogg")?;
+    for &(vocal_kind, prefixes) in COMBAT_VOCAL_SCAN_ORDER {
+        for &prefix in prefixes {
+            if stem == prefix
+                || stem
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('_'))
+            {
+                return Some(vocal_kind);
             }
-        };
+        }
     }
-    match bank {
-        "usa" => bank_table!("usa"),
-        "scav" => bank_table!("scav"),
-        _ => bank_table!("ru"),
-    }
+    None
 }
 
 #[must_use]
-fn fallback_combat_voice_clip(bank: &str, vocal_kind: u8, variant_seed: usize) -> &'static str {
+fn classify_voice_subdir(dir_name: &str) -> Option<u8> {
+    let lower = dir_name.to_ascii_lowercase();
+    for &(vocal_kind, prefixes) in COMBAT_VOCAL_SCAN_ORDER {
+        if prefixes.iter().any(|&p| lower == p) {
+            return Some(vocal_kind);
+        }
+    }
+    None
+}
+
+fn scan_voice_bank_dir(
+    root: &Path,
+    bank: &'static str,
+    out: &mut HashMap<(&'static str, u8), Vec<String>>,
+) {
+    let bank_dir = root.join("npc").join("voice").join(bank);
+    let Ok(entries) = std::fs::read_dir(&bank_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if ft.is_file() {
+            if let Some(kind) = classify_voice_filename(&name) {
+                out.entry((bank, kind))
+                    .or_default()
+                    .push(format!("npc/voice/{bank}/{name}"));
+            }
+        } else if ft.is_dir()
+            && let Some(kind) = classify_voice_subdir(&name)
+            && let Ok(sub_entries) = std::fs::read_dir(entry.path())
+        {
+            for sub in sub_entries.flatten() {
+                if sub.file_type().is_ok_and(|t| t.is_file())
+                    && let Some(sub_name) = sub.file_name().to_str()
+                    && sub_name.to_ascii_lowercase().ends_with(".ogg")
+                {
+                    out.entry((bank, kind))
+                        .or_default()
+                        .push(format!("npc/voice/{bank}/{name}/{sub_name}"));
+                }
+            }
+        }
+    }
+}
+
+/// Infantry-only fallback clips when no custom STALKER `.ogg` pack is installed in `npc/voice/`.
+/// Never plays tank `crew/` lines; speech-only barks return `None` cleanly until a voice pack is added.
+#[must_use]
+fn fallback_combat_voice_clip(
+    _bank: &str,
+    vocal_kind: u8,
+    variant_seed: usize,
+) -> Option<&'static str> {
     match vocal_kind {
-        VOCAL_COMBAT_GRENADE_OUT => [
-            "player/voice/jump_effort_1.ogg",
-            "player/voice/jump_effort_2.ogg",
-            "player/voice/jump_effort_3.ogg",
-            "player/voice/jump_effort_4.ogg",
-        ][variant_seed % 4],
-        VOCAL_COMBAT_SMOKE_OUT => [
-            "player/vault_whoosh_1.ogg",
-            "player/vault_whoosh_2.ogg",
-            "player/vault_whoosh_3.ogg",
-        ][variant_seed % 3],
-        VOCAL_COMBAT_MAN_DOWN => [
-            "med/voice/pain_sharp_hit_1.ogg",
-            "med/voice/pain_sharp_hit_2.ogg",
-            "med/voice/pain_sharp_hit_3.ogg",
-            "med/voice/pain_sharp_hit_4.ogg",
-            "med/voice/pain_sharp_hit_5.ogg",
-        ][variant_seed % 5],
-        VOCAL_COMBAT_RELOADING => [
-            "weapon/tarkov_mag_check.ogg",
-            "weapon/mag_load_click.ogg",
-        ][variant_seed % 2],
-        VOCAL_COMBAT_HEALING => [
-            "player/voice/exertion_breath_1.ogg",
-            "player/voice/exertion_breath_2.ogg",
-            "player/voice/exertion_breath_3.ogg",
-            "med/fx/bandage_tear.ogg",
-        ][variant_seed % 4],
-        VOCAL_COMBAT_CONTACT => match bank {
-            "usa" => [
-                "crew/usa/deployed_1.ogg",
-                "crew/usa/deployed_2.ogg",
-                "crew/usa/deployed_3.ogg",
+        VOCAL_COMBAT_GRENADE_OUT => Some(
+            [
+                "player/voice/jump_effort_1.ogg",
+                "player/voice/jump_effort_2.ogg",
+                "player/voice/jump_effort_3.ogg",
+                "player/voice/jump_effort_4.ogg",
+            ][variant_seed % 4],
+        ),
+        VOCAL_COMBAT_SMOKE_OUT => Some(
+            [
+                "player/vault_whoosh_1.ogg",
+                "player/vault_whoosh_2.ogg",
+                "player/vault_whoosh_3.ogg",
             ][variant_seed % 3],
-            "scav" => [
-                "player/voice/climb_grunt_1.ogg",
-                "player/voice/climb_grunt_2.ogg",
-                "player/voice/climb_grunt_3.ogg",
-            ][variant_seed % 3],
-            _ => [
-                "crew/ru/deployed_1.ogg",
-                "crew/ru/deployed_2.ogg",
-                "crew/ru/deployed_3.ogg",
-            ][variant_seed % 3],
-        },
-        VOCAL_COMBAT_FLANKING => match bank {
-            "usa" => [
-                "crew/usa/deploying_1.ogg",
-                "crew/usa/deploying_2.ogg",
-                "crew/usa/deploying_3.ogg",
-            ][variant_seed % 3],
-            "scav" => [
-                "gear/rattle_heavy_1.ogg",
-                "gear/rattle_heavy_2.ogg",
-                "gear/rattle_heavy_3.ogg",
-            ][variant_seed % 3],
-            _ => [
-                "crew/ru/deploying_1.ogg",
-                "crew/ru/deploying_2.ogg",
-                "crew/ru/deploying_3.ogg",
-            ][variant_seed % 3],
-        },
-        VOCAL_COMBAT_SUPPRESSING => match bank {
-            "usa" => [
-                "crew/usa/salvo_away_1.ogg",
-                "crew/usa/salvo_away_2.ogg",
-                "crew/usa/salvo_away_3.ogg",
-            ][variant_seed % 3],
-            "scav" => [
-                "player/voice/climb_grunt_1.ogg",
-                "player/voice/climb_grunt_2.ogg",
-                "player/voice/climb_grunt_3.ogg",
-            ][variant_seed % 3],
-            _ => [
-                "crew/ru/salvo_away_1.ogg",
-                "crew/ru/salvo_away_2.ogg",
-                "crew/ru/salvo_away_3.ogg",
-            ][variant_seed % 3],
-        },
-        _ => [
-            "med/voice/pain_groan_1.ogg",
-            "med/voice/pain_groan_2.ogg",
-            "med/voice/pain_groan_3.ogg",
-            "med/voice/pain_groan_4.ogg",
-        ][variant_seed % 4],
+        ),
+        VOCAL_COMBAT_MAN_DOWN | VOCAL_COMBAT_HURT => Some(
+            [
+                "med/voice/pain_sharp_hit_1.ogg",
+                "med/voice/pain_sharp_hit_2.ogg",
+                "med/voice/pain_sharp_hit_3.ogg",
+                "med/voice/pain_sharp_hit_4.ogg",
+                "med/voice/pain_sharp_hit_5.ogg",
+            ][variant_seed % 5],
+        ),
+        VOCAL_COMBAT_DEATH => Some(
+            [
+                "med/voice/pain_groan_1.ogg",
+                "med/voice/pain_groan_2.ogg",
+                "med/voice/pain_groan_3.ogg",
+                "med/voice/pain_groan_4.ogg",
+            ][variant_seed % 4],
+        ),
+        VOCAL_COMBAT_RELOADING => Some(
+            [
+                "weapon/tarkov_mag_check.ogg",
+                "weapon/mag_load_click.ogg",
+            ][variant_seed % 2],
+        ),
+        VOCAL_COMBAT_HEALING => Some(
+            [
+                "player/voice/exertion_breath_1.ogg",
+                "player/voice/exertion_breath_2.ogg",
+                "player/voice/exertion_breath_3.ogg",
+                "med/fx/bandage_tear.ogg",
+            ][variant_seed % 4],
+        ),
+        // Speech barks stay silent rather than playing mismatched tank crew chatter when no voice pack is installed.
+        _ => None,
     }
 }
 
@@ -767,22 +830,38 @@ fn standard_vocal_clip(vocal_kind: u8, n: usize) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ResolvedCombatVoice {
-    clip: &'static str,
+    clip: Cow<'static, str>,
     is_dedicated: bool,
 }
 
 #[derive(Default)]
 struct VocalRouterState {
-    counters: [[u32; 16]; 2],
+    counters: [[u32; 32]; 2],
     entity_last_vocal_s: HashMap<u32, f32>,
     cached_root: Option<PathBuf>,
-    has_voice_dir: bool,
-    dedicated_cache: HashMap<(&'static str, u8), Vec<&'static str>>,
+    dedicated_cache: HashMap<(&'static str, u8), Vec<String>>,
 }
 
 impl VocalRouterState {
+    fn ensure_scanned(&mut self, root: &Path) {
+        if self.cached_root.as_deref() == Some(root) {
+            return;
+        }
+        self.cached_root = Some(root.to_path_buf());
+        self.dedicated_cache.clear();
+        if root.join("npc").join("voice").is_dir() {
+            for bank in ["ru", "scav", "usa"] {
+                scan_voice_bank_dir(root, bank, &mut self.dedicated_cache);
+            }
+            for clips in self.dedicated_cache.values_mut() {
+                clips.sort();
+                clips.dedup();
+            }
+        }
+    }
+
     fn try_acquire_entity_cooldown(&mut self, entity_id: u32, now_s: f32) -> bool {
         let now_s = if now_s.is_finite() { now_s } else { 0.0 };
         if let Some(&prev_s) = self.entity_last_vocal_s.get(&entity_id)
@@ -805,42 +884,23 @@ impl VocalRouterState {
         bank: &'static str,
         vocal_kind: u8,
         variant_seed: usize,
-    ) -> ResolvedCombatVoice {
-        let Some(root) = sounds_root else {
-            return ResolvedCombatVoice {
-                clip: fallback_combat_voice_clip(bank, vocal_kind, variant_seed),
-                is_dedicated: false,
-            };
-        };
-        if self.cached_root.as_deref() != Some(root) {
-            self.cached_root = Some(root.to_path_buf());
-            self.has_voice_dir = root.join("npc").join("voice").is_dir();
-            self.dedicated_cache.clear();
-        }
-        if self.has_voice_dir {
-            let available = self
-                .dedicated_cache
-                .entry((bank, vocal_kind))
-                .or_insert_with(|| {
-                    dedicated_combat_voice_candidates(bank, vocal_kind)
-                        .iter()
-                        .copied()
-                        .filter(|rel| resolve_sound_path(root, rel).is_file())
-                        .collect()
-                });
-            if !available.is_empty()
-                && let Some(&clip) = available.get(variant_seed % available.len())
+    ) -> Option<ResolvedCombatVoice> {
+        if let Some(root) = sounds_root {
+            self.ensure_scanned(root);
+            if let Some(available) = self.dedicated_cache.get(&(bank, vocal_kind))
+                && !available.is_empty()
+                && let Some(clip) = available.get(variant_seed % available.len())
             {
-                return ResolvedCombatVoice {
-                    clip,
+                return Some(ResolvedCombatVoice {
+                    clip: Cow::Owned(clip.clone()),
                     is_dedicated: true,
-                };
+                });
             }
         }
-        ResolvedCombatVoice {
-            clip: fallback_combat_voice_clip(bank, vocal_kind, variant_seed),
+        fallback_combat_voice_clip(bank, vocal_kind, variant_seed).map(|clip| ResolvedCombatVoice {
+            clip: Cow::Borrowed(clip),
             is_dedicated: false,
-        }
+        })
     }
 }
 
@@ -961,7 +1021,7 @@ fn step_npc_action_foley(
                 let seed = npc_id.wrapping_mul(31).wrapping_add(u32::from(phase));
                 emit(SpatialSound {
                     npc_fall: None,
-                    clip: npc_reload_clip(e.weapon_visual_id, phase, seed),
+                    clip: Cow::Borrowed(npc_reload_clip(e.weapon_visual_id, phase, seed)),
                     pos: sound_pos,
                     gain,
                     rate: 0.96 + ((seed % 5) as f32) * 0.02,
@@ -1014,7 +1074,7 @@ fn step_npc_action_foley(
             {
                 emit(SpatialSound {
                     npc_fall: None,
-                    clip,
+                    clip: Cow::Borrowed(clip),
                     pos: sound_pos,
                     gain,
                     rate: 0.97 + ((npc_id % 4) as f32) * 0.02,
@@ -1041,7 +1101,7 @@ fn step_npc_action_foley(
                     ][(npc_id as usize) % 3];
                     emit(SpatialSound {
                         npc_fall: None,
-                        clip,
+                        clip: Cow::Borrowed(clip),
                         pos: sound_pos,
                         gain: 0.64,
                         rate: 1.02 + ((npc_id % 4) as f32) * 0.03,
@@ -1057,7 +1117,7 @@ fn step_npc_action_foley(
                 ][(npc_id as usize) % 3];
                 emit(SpatialSound {
                     npc_fall: None,
-                    clip,
+                    clip: Cow::Borrowed(clip),
                     pos: sound_pos,
                     gain: 0.64,
                     rate: 1.02 + ((npc_id % 4) as f32) * 0.03,
@@ -1170,12 +1230,138 @@ impl AudioVolumeMix {
     }
 }
 
+/// Maximum decoded PCM frames kept resident (~96 MB stereo f32 frames).
+const MAX_CACHED_PCM_FRAMES: usize = 12_000_000;
+
+struct CachedClipEntry {
+    data: StaticSoundData,
+    last_used_seq: u64,
+}
+
+/// LRU decoded PCM cache that evicts oldest clips down to `75%` of budget instead of stalling
+/// combat with a full cache wipe.
+struct PcmClipCache {
+    entries: HashMap<String, CachedClipEntry>,
+    total_frames: usize,
+    access_seq: u64,
+    max_frames: usize,
+}
+
+impl PcmClipCache {
+    fn new(max_frames: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_frames: 0,
+            access_seq: 0,
+            max_frames: max_frames.max(1),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<StaticSoundData> {
+        let entry = self.entries.get_mut(key)?;
+        self.access_seq = self.access_seq.wrapping_add(1);
+        entry.last_used_seq = self.access_seq;
+        Some(entry.data.clone())
+    }
+
+    fn insert(&mut self, key: String, data: StaticSoundData) {
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_frames = self.total_frames.saturating_sub(old.data.frames.len());
+        }
+        let new_frames = data.frames.len();
+        if self.total_frames.saturating_add(new_frames) > self.max_frames
+            && !self.entries.is_empty()
+        {
+            let target_frames = (self.max_frames.saturating_mul(3)) / 4;
+            let mut order: Vec<(u64, String)> = self
+                .entries
+                .iter()
+                .map(|(k, v)| (v.last_used_seq, k.clone()))
+                .collect();
+            order.sort_unstable_by_key(|(seq, _)| *seq);
+            for (_, old_key) in order {
+                if self.total_frames.saturating_add(new_frames) <= target_frames {
+                    break;
+                }
+                if let Some(removed) = self.entries.remove(&old_key) {
+                    self.total_frames = self
+                        .total_frames
+                        .saturating_sub(removed.data.frames.len());
+                }
+            }
+        }
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.total_frames = self.total_frames.saturating_add(new_frames);
+        self.entries.insert(
+            key,
+            CachedClipEntry {
+                data,
+                last_used_seq: self.access_seq,
+            },
+        );
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_frames(&self) -> usize {
+        self.total_frames
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+}
+
+/// Six persistent LPF band buses shared by all 3D `SpatialSound` and weather thunder layers so
+/// busy firefights never spawn transient Kira sub-tracks per sound.
+#[derive(Default)]
+pub(super) struct SpatialLpfBuses {
+    buses: Option<[kira::track::TrackHandle; 6]>,
+    with_room: bool,
+}
+
+impl SpatialLpfBuses {
+    pub(super) fn ensure<B: kira::backend::Backend>(
+        &mut self,
+        mgr: &mut AudioManager<B>,
+        room: Option<&environment::Bus>,
+    ) -> Option<&mut [kira::track::TrackHandle; 6]> {
+        let want_room = room.is_some();
+        if self.buses.is_none() || self.with_room != want_room {
+            let mut built = Vec::with_capacity(6);
+            for (idx, &hz) in ballistics::BALLISTIC_BAND_HZ.iter().enumerate() {
+                let mut builder = kira::track::TrackBuilder::new().sound_capacity(64);
+                if idx > 0 {
+                    builder = builder.with_effect(kira::effect::filter::FilterBuilder::new().cutoff(hz));
+                }
+                if let Some(bus) = room {
+                    builder = bus.route(builder, false);
+                }
+                match mgr.add_sub_track(builder) {
+                    Ok(handle) => built.push(handle),
+                    Err(_) => return None,
+                }
+            }
+            if let Ok(arr) = built.try_into() {
+                self.buses = Some(arr);
+                self.with_room = want_room;
+            }
+        }
+        self.buses.as_mut()
+    }
+}
+
 struct KiraAudioInner {
     manager: Option<AudioManager<DefaultBackend>>,
     room: Option<environment::Bus>,
+    spatial_buses: SpatialLpfBuses,
     radio_pcm: Option<radio_stream::RadioPcmHandle>,
     sounds_root: PathBuf,
-    cache: HashMap<String, StaticSoundData>,
+    cache: PcmClipCache,
     vehicle_loops: HashMap<u32, VehicleLoopHandles>,
     tactical_loops: TacticalLoopHandles,
     weather: weather::WeatherAudio,
@@ -1183,12 +1369,10 @@ struct KiraAudioInner {
     volumes: AudioVolumeMix,
     master_gain_atomic: Arc<std::sync::atomic::AtomicU32>,
     concussion_01_atomic: Arc<std::sync::atomic::AtomicU32>,
+    adrenaline_muffle_atomic: Arc<std::sync::atomic::AtomicU32>,
     active_crew_voice: Option<StaticSoundHandle>,
     active_local_vocal: Option<(StaticSoundHandle, u8)>,
     last_local_vocal_finished_at: Option<std::time::Instant>,
-    /// Keeps transient `persist_until_sounds_finish` sub-tracks alive for a few frames so
-    /// Kira's mixer processes queued `.play()` before checking `is_marked_for_removal()`.
-    transient_tracks: Vec<(kira::track::TrackHandle, u8)>,
     foley_pitch_seq: u64,
 }
 
@@ -1265,6 +1449,130 @@ fn check_local_vocal_gate(audio: &mut KiraAudioInner, new_prio: u8) -> VocalGate
     should_play_local_vocal(active_playing, new_prio, since_last_end_s)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct MedicalHoldAudioState {
+    session_id: u32,
+    fired_mask: u8,
+}
+
+/// Phase-aligned `med/fx/*.ogg` cues for authoritative `MedicalHoldSync` timelines.
+#[must_use]
+fn medical_hold_phase_cues(item_id: &str) -> &'static [(f32, &'static str, f32)] {
+    match item_id {
+        "aseptic_bandage" => &[
+            (0.05, "med/fx/bandage_tear.ogg", 0.78),
+            (0.40, "med/fx/bandage_wrap_step.ogg", 0.74),
+            (0.78, "med/fx/bandage_wrap_step.ogg", 0.76),
+        ],
+        "tourniquet_cat" => &[
+            (0.15, "med/fx/tourniquet_ratchet.ogg", 0.80),
+            (0.50, "med/fx/tourniquet_ratchet.ogg", 0.82),
+            (0.84, "med/fx/tourniquet_lock.ogg", 0.86),
+        ],
+        "alu_splint" => &[
+            (0.12, "med/fx/splint_velcro.ogg", 0.80),
+            (0.62, "med/fx/splint_velcro.ogg", 0.82),
+        ],
+        "ifak_medkit" => &[
+            (0.04, "med/fx/ifak_zip.ogg", 0.82),
+            (0.38, "med/fx/bandage_tear.ogg", 0.74),
+            (0.72, "med/fx/bandage_wrap_step.ogg", 0.76),
+        ],
+        "cms_kit" => &[
+            (0.04, "med/fx/ifak_zip.ogg", 0.80),
+            (0.35, "med/fx/cms_forceps_pull.ogg", 0.82),
+            (0.68, "med/fx/cms_staple_click.ogg", 0.84),
+            (0.88, "med/fx/cms_staple_click.ogg", 0.84),
+        ],
+        "field_plaster" => &[
+            (0.08, "med/fx/plaster_peel.ogg", 0.76),
+            (0.72, "med/fx/plaster_stick.ogg", 0.78),
+        ],
+        "analgin_blister" | "charcoal_blister" => &[
+            (0.12, "med/fx/blister_pop.ogg", 0.76),
+            (0.68, "med/fx/pill_swallow.ogg", 0.78),
+        ],
+        "adrenaline_syringe" | "morphine_syringe" => &[
+            (0.08, "med/fx/syringe_cap_pop.ogg", 0.78),
+            (0.65, "med/fx/syringe_inject.ogg", 0.84),
+        ],
+        "tushonka_can" => &[
+            (0.08, "med/fx/can_pop.ogg", 0.78),
+            (0.45, "med/fx/eat_bite.ogg", 0.74),
+            (0.78, "med/fx/eat_bite_2.ogg", 0.74),
+        ],
+        "energy_drink" => &[
+            (0.08, "med/fx/can_pop.ogg", 0.78),
+            (0.42, "med/fx/drink_sip.ogg", 0.74),
+            (0.75, "med/fx/drink_sip_2.ogg", 0.74),
+        ],
+        "mre_ration" | "ration_bar" => &[
+            (0.08, "med/fx/mre_tear.ogg", 0.76),
+            (0.45, "med/fx/eat_bite.ogg", 0.74),
+            (0.78, "med/fx/eat_bite_2.ogg", 0.74),
+        ],
+        "canteen_water" | "water_bottle" => &[
+            (0.08, "med/fx/canteen_open.ogg", 0.76),
+            (0.45, "med/fx/drink_sip.ogg", 0.74),
+            (0.78, "med/fx/drink_sip_2.ogg", 0.74),
+        ],
+        _ => &[],
+    }
+}
+
+#[must_use]
+fn uav_dive_clip(spec_id: &str) -> &'static str {
+    if spec_id.contains("shahed") {
+        "uav/shahed_dive_scream.ogg"
+    } else {
+        "uav/lancet_dive_whine.ogg"
+    }
+}
+
+#[derive(Default)]
+struct UavEwBeepWatch {
+    ew_lost_active: bool,
+    was_live_feed: bool,
+    last_jammer_intensity: f32,
+    last_beep_s: f32,
+}
+
+impl UavEwBeepWatch {
+    fn step(&mut self, live_feed: bool, ew_lost_now: bool, jammer_01: f32, now_s: f32) -> bool {
+        let now_s = if now_s.is_finite() { now_s } else { 0.0 };
+        let mut emit = false;
+        if live_feed {
+            if ew_lost_now {
+                if !self.ew_lost_active || now_s < self.last_beep_s || now_s - self.last_beep_s >= 2.5
+                {
+                    emit = true;
+                    self.last_beep_s = now_s;
+                }
+            }
+            self.ew_lost_active = ew_lost_now;
+            self.last_jammer_intensity = if jammer_01.is_finite() {
+                jammer_01.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        } else {
+            // Sudden feed drop while under strong EW jamming also triggers a single link-lost beep.
+            if self.was_live_feed
+                && !self.ew_lost_active
+                && self.last_jammer_intensity >= 0.50
+                && (now_s < self.last_beep_s || now_s - self.last_beep_s >= 0.8)
+            {
+                emit = true;
+                self.last_beep_s = now_s;
+            }
+            self.ew_lost_active = false;
+            self.last_jammer_intensity = 0.0;
+        }
+        self.was_live_feed = live_feed;
+        emit
+    }
+}
+
 #[derive(Resource, Default)]
 struct MedAudioWatch {
     last_pain: f32,
@@ -1272,6 +1580,7 @@ struct MedAudioWatch {
     last_cough_seq: u16,
     last_vomit_seq: u16,
     variant: u32,
+    hold_states: HashMap<u32, MedicalHoldAudioState>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1318,7 +1627,9 @@ struct VehicleAudioWatch {
     shrapnel_times: VecDeque<f32>,
     tracked_projectiles: HashMap<u32, TrackedProjMeta>,
     last_ext_flags: HashMap<u32, u16>,
+    last_fpe_charges: HashMap<u32, u8>,
     last_npc_event_seq: HashMap<u32, u16>,
+    uav_dive_last_s: HashMap<u32, f32>,
     impact_variant: u32,
     jitter_state: u32,
 }
@@ -1772,16 +2083,21 @@ impl Plugin for Sector0AudioPlugin {
         let mut metrics = AudioMetrics::default();
         let master_gain_atomic = Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()));
         let concussion_01_atomic = Arc::new(std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()));
+        let adrenaline_muffle_atomic =
+            Arc::new(std::sync::atomic::AtomicU32::new(0.0_f32.to_bits()));
         let mut manager = if self.muted {
             tracing::info!("sector0 audio initialized in muted mode");
             None
         } else {
             let mut settings = AudioManagerSettings::default();
+            settings.capacities.sub_track_capacity = 256;
+            settings.main_track_builder = settings.main_track_builder.sound_capacity(256);
             settings
                 .main_track_builder
-                .add_built_effect(Box::new(output::Output::with_concussion(
+                .add_built_effect(Box::new(output::Output::with_effects(
                     Arc::clone(&master_gain_atomic),
                     Arc::clone(&concussion_01_atomic),
+                    Arc::clone(&adrenaline_muffle_atomic),
                 )));
             if let Some(probe) = app.world().get_resource::<qa_mix::Probe>() {
                 settings.main_track_builder.add_built_effect(probe.effect());
@@ -1812,7 +2128,7 @@ impl Plugin for Sector0AudioPlugin {
                 .ok()
         });
         // Pre-warm shotgun 1P clips at startup so the first shotgun blast never stalls on Vorbis decode.
-        let mut initial_cache = HashMap::new();
+        let mut initial_cache = PcmClipCache::new(MAX_CACHED_PCM_FRAMES);
         for prewarm in [
             "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
             "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
@@ -1847,6 +2163,7 @@ impl Plugin for Sector0AudioPlugin {
             .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
                 manager,
                 room,
+                spatial_buses: SpatialLpfBuses::default(),
                 radio_pcm: None,
                 sounds_root: self.sounds_root.clone(),
                 cache: initial_cache,
@@ -1857,10 +2174,10 @@ impl Plugin for Sector0AudioPlugin {
                 volumes: AudioVolumeMix::default(),
                 master_gain_atomic,
                 concussion_01_atomic,
+                adrenaline_muffle_atomic,
                 active_crew_voice: None,
                 active_local_vocal: None,
                 last_local_vocal_finished_at: None,
-                transient_tracks: Vec::new(),
                 foley_pitch_seq: 0,
             })))
             .add_systems(
@@ -1989,7 +2306,10 @@ fn emit_ballistic(
 fn trigger_server_sounds(
     time: Res<Time>,
     mut next_feedback: Local<[f32; 2]>,
-    mut events: MessageReader<Sector0ServerEvent>,
+    (mut events, mut ended): (
+        MessageReader<Sector0ServerEvent>,
+        Option<MessageReader<ConnectionEnded>>,
+    ),
     ctrl: Option<Res<VehicleControlState>>,
     world_state: Res<Sector0ClientWorldState>,
     (catalog, sounds_root): (Option<Res<VehicleSpecCatalog>>, Option<Res<AudioSoundsRoot>>),
@@ -2012,6 +2332,20 @@ fn trigger_server_sounds(
     mut cues: Option<MessageWriter<InterfaceCue>>,
     mut crew_voices: Option<MessageWriter<CrewVoiceRequest>>,
 ) {
+    if ended
+        .as_mut()
+        .is_some_and(|r| r.read().next().is_some())
+    {
+        if let Some(w) = watch.as_deref_mut() {
+            *w = VehicleAudioWatch::default();
+        }
+        if let Some(mw) = med_watch.as_deref_mut() {
+            *mw = MedAudioWatch::default();
+        }
+        vocal_state.entity_last_vocal_s.clear();
+        for _ in events.read() {}
+        return;
+    }
     let now_s = time.elapsed_secs();
     let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
     let local_player_id = joined
@@ -2052,7 +2386,8 @@ fn trigger_server_sounds(
                 // Record metadata for accurate impact clip selection (Java trackedProjectiles).
                 if let Some(w) = watch.as_deref_mut() {
                     if w.tracked_projectiles.len() > 512 {
-                        w.tracked_projectiles.clear();
+                        w.tracked_projectiles
+                            .retain(|id, _| world_state.projectiles.contains_key(id));
                     }
                     w.tracked_projectiles.insert(
                         proj.projectile_id,
@@ -2223,11 +2558,58 @@ fn trigger_server_sounds(
                     is_local: false,
                 });
             }
+            ServerMessage::VehicleDespawn(vehicle_id) => {
+                if let Some(w) = watch.as_deref_mut() {
+                    w.last_ext_flags.remove(vehicle_id);
+                    w.last_fpe_charges.remove(vehicle_id);
+                    w.last_mg_sound_s.remove(vehicle_id);
+                    w.last_smoke_sound_s.remove(vehicle_id);
+                }
+            }
             ServerMessage::VehicleState(st) => {
                 if let Some(w) = watch.as_deref_mut() {
+                    if w.last_ext_flags.len() > 256 {
+                        w.last_ext_flags
+                            .retain(|id, _| world_state.vehicles.contains_key(id));
+                    }
+                    if w.last_fpe_charges.len() > 256 {
+                        w.last_fpe_charges
+                            .retain(|id, _| world_state.vehicles.contains_key(id));
+                    }
+                    let is_local = seated_vid == Some(st.vehicle_id);
+                    let prev_fpe = w.last_fpe_charges.insert(st.vehicle_id, st.fpe_charges);
+                    if let Some(prev_charges) = prev_fpe
+                        && st.fpe_charges < prev_charges
+                    {
+                        if is_local {
+                            if let Some(cw) = cues.as_mut() {
+                                cw.write(InterfaceCue {
+                                    clip: "artillery/smoke_burst.ogg",
+                                    gain: 0.68,
+                                    rate: 1.35,
+                                });
+                                cw.write(InterfaceCue {
+                                    clip: "weapon/barrel_hot_sizzle.ogg",
+                                    gain: 0.85,
+                                    rate: 0.84,
+                                });
+                            } else {
+                                requests.write(PlaySoundRequest {
+                                    relative_path: "weapon/barrel_hot_sizzle.ogg".to_owned(),
+                                });
+                            }
+                        } else if st.pos.iter().all(|v| v.is_finite()) {
+                            spatial.write(SpatialSound {
+                                npc_fall: None,
+                                clip: Cow::Borrowed("weapon/barrel_hot_sizzle.ogg"),
+                                pos: glam::DVec3::from_array(st.pos),
+                                gain: 0.82,
+                                rate: 0.84,
+                            });
+                        }
+                    }
                     let prev = w.last_ext_flags.insert(st.vehicle_id, st.ext_flags);
                     if let Some(prev_flags) = prev {
-                        let is_local = seated_vid == Some(st.vehicle_id);
                         let deploy_bits = EXT_FLAG_DEPLOYING | EXT_FLAG_UNDEPLOYING;
                         if (prev_flags & deploy_bits) == 0 && (st.ext_flags & deploy_bits) != 0 {
                             if is_local {
@@ -2276,10 +2658,19 @@ fn trigger_server_sounds(
                     }
                 }
             }
+            ServerMessage::RagdollNpcDespawn(npc_id) => {
+                if let Some(w) = watch.as_deref_mut() {
+                    w.last_npc_event_seq.remove(npc_id);
+                }
+                vocal_state
+                    .entity_last_vocal_s
+                    .remove(&(npc_id | 0x8000_0000));
+            }
             ServerMessage::RagdollNpcBatch(batch) => {
                 if let Some(w) = watch.as_deref_mut() {
                     if w.last_npc_event_seq.len() > 256 {
-                        w.last_npc_event_seq.clear();
+                        w.last_npc_event_seq
+                            .retain(|id, _| world_state.ragdoll_npcs.contains_key(id));
                     }
                     for npc in &batch.npcs {
                         let prev = w.last_npc_event_seq.insert(npc.npc_id, npc.event_seq);
@@ -2685,7 +3076,7 @@ fn trigger_server_sounds(
                             if in_range {
                                 spatial.write(SpatialSound {
                                     npc_fall: None,
-                                    clip,
+                                    clip: Cow::Borrowed(clip),
                                     pos,
                                     gain: if g.event_kind == 0 { 0.72 } else { 0.80 },
                                     rate: 1.0,
@@ -2696,7 +3087,7 @@ fn trigger_server_sounds(
                     3 => {
                         spatial.write(SpatialSound {
                             npc_fall: None,
-                            clip: "grenade/bounce.ogg",
+                            clip: Cow::Borrowed("grenade/bounce.ogg"),
                             pos: glam::DVec3::from_array(g.pos),
                             gain: OBJECT_CONTACT_GAIN,
                             rate: 1.,
@@ -2704,6 +3095,78 @@ fn trigger_server_sounds(
                     }
                     // Detonation (`event_kind == 4`) is voiced by the 3-layer spatial `BlastWaveEvent` pipeline.
                     _ => {}
+                }
+            }
+            ServerMessage::MedicalHoldSync(sync) => {
+                if let Some(mw) = med_watch.as_deref_mut() {
+                    if sync.status == 2 {
+                        mw.hold_states.remove(&sync.entity_id);
+                        continue;
+                    }
+                    let phase_cues = medical_hold_phase_cues(&sync.item_id);
+                    if phase_cues.is_empty() {
+                        continue;
+                    }
+                    if mw.hold_states.len() > 128 {
+                        mw.hold_states
+                            .retain(|id, _| world_state.medical_timelines.contains_key(id));
+                    }
+                    let is_local = local_player_id == Some(sync.entity_id);
+                    let progress = if sync.status == 1 {
+                        1.0
+                    } else {
+                        (f32::from(sync.elapsed_ticks) / f32::from(sync.duration_ticks.max(1)))
+                            .clamp(0.0, 1.0)
+                    };
+                    let state = mw.hold_states.entry(sync.entity_id).or_default();
+                    if state.session_id != sync.session_id {
+                        state.session_id = sync.session_id;
+                        state.fired_mask = 0;
+                        // Late observer seeing an already-completed hold only hears the final cue.
+                        if sync.status == 1 && phase_cues.len() > 1 {
+                            for idx in 0..(phase_cues.len() - 1) {
+                                state.fired_mask |= 1u8 << idx;
+                            }
+                        }
+                    }
+                    let mut latest: Option<(&'static str, f32)> = None;
+                    for (idx, &(threshold, clip, gain)) in phase_cues.iter().enumerate() {
+                        if idx >= 8 {
+                            break;
+                        }
+                        let bit = 1u8 << idx;
+                        if (state.fired_mask & bit) == 0 && progress >= threshold {
+                            state.fired_mask |= bit;
+                            latest = Some((clip, gain));
+                        }
+                    }
+                    if sync.status != 0 {
+                        mw.hold_states.remove(&sync.entity_id);
+                    }
+                    if let Some((clip, gain)) = latest {
+                        mw.variant = mw.variant.wrapping_add(1);
+                        let rate = 0.97 + ((mw.variant % 5) as f32) * 0.015;
+                        if is_local {
+                            if let Some(cw) = cues.as_mut() {
+                                cw.write(InterfaceCue { clip, gain, rate });
+                            } else {
+                                requests.write(PlaySoundRequest {
+                                    relative_path: clip.to_owned(),
+                                });
+                            }
+                        } else if sync.target_kind == 2
+                            && let Some(npc) = world_state.ragdoll_npcs.get(&sync.target_id)
+                            && npc.pos.iter().all(|v| v.is_finite())
+                        {
+                            spatial.write(SpatialSound {
+                                npc_fall: None,
+                                clip: Cow::Borrowed(clip),
+                                pos: glam::DVec3::from_array(npc.pos) + glam::DVec3::Y * 1.1,
+                                gain: gain * 0.85,
+                                rate,
+                            });
+                        }
+                    }
                 }
             }
             ServerMessage::PlayerVocalEvent(v) => {
@@ -2724,13 +3187,17 @@ fn trigger_server_sounds(
                     }
                 }
                 let bucket = usize::from(is_local);
-                let slot = usize::from(v.vocal_kind).min(15);
+                let slot = usize::from(v.vocal_kind).min(31);
                 let n = vocal_state.counters[bucket][slot] as usize;
-                let (path, gain_scale) = if is_combat {
+                let (path, gain_scale): (Cow<'static, str>, f32) = if is_combat {
                     let npc_entry = world_state.ragdoll_npcs.get(&(v.entity_id & 0x7FFF_FFFF));
                     let bank = npc_voice_bank(npc_entry.map(|e| e.skin_visual_id));
                     let root = sounds_root.as_deref().map(|r| r.0.as_path());
-                    let resolved = vocal_state.resolve_combat_clip(root, bank, v.vocal_kind, n);
+                    let Some(resolved) =
+                        vocal_state.resolve_combat_clip(root, bank, v.vocal_kind, n)
+                    else {
+                        continue;
+                    };
                     // Skip fallback mechanical click when active reload phase foley already triggered.
                     if !resolved.is_dedicated
                         && v.vocal_kind == VOCAL_COMBAT_RELOADING
@@ -2750,16 +3217,19 @@ fn trigger_server_sounds(
                     };
                     (resolved.clip, scale)
                 } else {
-                    (standard_vocal_clip(v.vocal_kind, n), 1.0)
+                    (Cow::Borrowed(standard_vocal_clip(v.vocal_kind, n)), 1.0)
                 };
-                if !is_local && !vocal_state.try_acquire_entity_cooldown(v.entity_id, now_s) {
+                if !is_local
+                    && v.vocal_kind != VOCAL_COMBAT_DEATH
+                    && !vocal_state.try_acquire_entity_cooldown(v.entity_id, now_s)
+                {
                     continue;
                 }
                 vocal_state.counters[bucket][slot] =
                     vocal_state.counters[bucket][slot].wrapping_add(1);
                 if is_local {
                     requests.write(PlaySoundRequest {
-                        relative_path: path.to_owned(),
+                        relative_path: path.into_owned(),
                     });
                     if let Some(mw) = med_watch.as_mut()
                         && now_s.is_finite()
@@ -2779,31 +3249,83 @@ fn trigger_server_sounds(
             }
             ServerMessage::UavSpawn(spawn) => {
                 // Only play launch propulsion cues for catapult/RATO launchers; quad ground placement stays silent
-                // (connect beep now fires exclusively on live camera connection in `tactical/uav.rs`).
+                // (connect beep fires exclusively on live camera connection in `tactical/uav.rs`).
                 let path = match spawn.spec_id.as_str() {
                     "shahed_136" => Some("uav/rato_launch.ogg"),
                     "lancet_3" => Some("uav/catapult_launch.ogg"),
                     _ => None,
                 };
-                if let Some(p) = path {
-                    requests.write(PlaySoundRequest {
-                        relative_path: p.to_owned(),
+                if let Some(p) = path
+                    && spawn.pos.iter().all(|v| v.is_finite())
+                {
+                    spatial.write(SpatialSound {
+                        npc_fall: None,
+                        clip: Cow::Borrowed(p),
+                        pos: glam::DVec3::from_array(spawn.pos),
+                        gain: if spawn.spec_id == "shahed_136" { 1.0 } else { 0.92 },
+                        rate: 1.0,
                     });
                 }
             }
+            ServerMessage::UavStateBatch(batch) => {
+                if let Some(w) = watch.as_deref_mut() {
+                    if w.uav_dive_last_s.len() > 128 {
+                        w.uav_dive_last_s
+                            .retain(|id, _| world_state.uavs.contains_key(id));
+                    }
+                    for entry in &batch.entries {
+                        if matches!(
+                            entry.flight_phase,
+                            UavFlightPhase::TerminalDive | UavFlightPhase::BurningSpiral
+                        ) {
+                            let should_fire = match w.uav_dive_last_s.get(&entry.uav_id) {
+                                Some(&prev_s) => {
+                                    !now_s.is_finite() || now_s < prev_s || now_s - prev_s >= 2.8
+                                }
+                                None => true,
+                            };
+                            if should_fire && entry.pos.iter().all(|v| v.is_finite()) {
+                                w.uav_dive_last_s.insert(entry.uav_id, now_s);
+                                let spec_id = world_state
+                                    .uavs
+                                    .get(&entry.uav_id)
+                                    .map_or("", |r| r.spec_id.as_str());
+                                let clip = uav_dive_clip(spec_id);
+                                let rate = if entry.flight_phase == UavFlightPhase::BurningSpiral {
+                                    0.88
+                                } else {
+                                    1.0
+                                };
+                                spatial.write(SpatialSound {
+                                    npc_fall: None,
+                                    clip: Cow::Borrowed(clip),
+                                    pos: glam::DVec3::from_array(entry.pos),
+                                    gain: if spec_id.contains("shahed") { 1.0 } else { 0.92 },
+                                    rate,
+                                });
+                            }
+                        } else {
+                            w.uav_dive_last_s.remove(&entry.uav_id);
+                        }
+                    }
+                }
+            }
             ServerMessage::UavDespawn(d) => {
+                if let Some(w) = watch.as_deref_mut() {
+                    w.uav_dive_last_s.remove(&d.uav_id);
+                }
                 if d.pos.iter().all(|v| v.is_finite()) && !d.warhead_detonated && d.reason <= 2 {
                     let pos = glam::DVec3::from_array(d.pos);
                     spatial.write(SpatialSound {
                         npc_fall: None,
-                        clip: "player/helmet_bump.ogg",
+                        clip: Cow::Borrowed("player/helmet_bump.ogg"),
                         pos,
                         gain: 0.78,
                         rate: 0.88,
                     });
                     spatial.write(SpatialSound {
                         npc_fall: None,
-                        clip: "ew/destroyed_sparks.ogg",
+                        clip: Cow::Borrowed("ew/destroyed_sparks.ogg"),
                         pos,
                         gain: 0.55,
                         rate: 1.0,
@@ -2812,9 +3334,13 @@ fn trigger_server_sounds(
             }
             ServerMessage::UavDropProjectile(drop) => {
                 // Impact/airburst detonations (`event_kind 1|2`) are voiced by the 3-layer `BlastWaveEvent` pipeline.
-                if drop.event_kind == 0 {
-                    requests.write(PlaySoundRequest {
-                        relative_path: "uav/drop_servo_click.ogg".to_owned(),
+                if drop.event_kind == 0 && drop.pos.iter().all(|v| v.is_finite()) {
+                    spatial.write(SpatialSound {
+                        npc_fall: None,
+                        clip: Cow::Borrowed("uav/drop_servo_click.ogg"),
+                        pos: glam::DVec3::from_array(drop.pos),
+                        gain: 0.75,
+                        rate: 1.0,
                     });
                 }
             }
@@ -2841,12 +3367,18 @@ fn trigger_server_sounds(
                     relative_path: "radio/button_press.ogg".to_owned(),
                 });
             }
-            ServerMessage::EwJammerRadioSync(sync)
-                if sync.jammers.iter().any(|j| j.just_destroyed) =>
-            {
-                requests.write(PlaySoundRequest {
-                    relative_path: "ew/destroyed_sparks.ogg".to_owned(),
-                });
+            ServerMessage::EwJammerRadioSync(sync) => {
+                for j in &sync.jammers {
+                    if j.just_destroyed && j.pos.iter().all(|v| v.is_finite()) {
+                        spatial.write(SpatialSound {
+                            npc_fall: None,
+                            clip: Cow::Borrowed("ew/destroyed_sparks.ogg"),
+                            pos: glam::DVec3::from_array(j.pos),
+                            gain: 0.85,
+                            rate: 1.0,
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -2859,20 +3391,12 @@ fn load_or_cache_clip(
     metrics: &mut AudioMetrics,
 ) -> Option<StaticSoundData> {
     if let Some(cached) = inner.cache.get(relative_path) {
-        return Some(cached.clone());
+        return Some(cached);
     }
     let path = resolve_sound_path(&inner.sounds_root, relative_path);
     match StaticSoundData::from_file(&path) {
         Ok(raw_data) => {
             let data = shape_gunshot_punch_if_applicable(relative_path, raw_data);
-            // Cap decoded PCM audio cache (~96 MB stereo f32 frames) so multi-hour sessions never bloat RAM.
-            const MAX_CACHED_FRAMES: usize = 12_000_000;
-            let total_frames: usize = inner.cache.values().map(|d| d.frames.len()).sum();
-            if total_frames.saturating_add(data.frames.len()) > MAX_CACHED_FRAMES
-                && inner.cache.len() > 24
-            {
-                inner.cache.clear();
-            }
             inner.cache.insert(relative_path.to_owned(), data.clone());
             metrics.cached_clips = inner.cache.len();
             Some(data)
@@ -2910,6 +3434,8 @@ fn watch_local_vehicle_audio(
     uav: Option<Res<UavControlState>>,
     phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
     listener: listener::Listener<'_, '_>,
+    joined: Query<&JoinedGame>,
+    mut ended: Option<MessageReader<ConnectionEnded>>,
     world_state: Res<Sector0ClientWorldState>,
     catalog: Option<Res<VehicleSpecCatalog>>,
     audio_res: Res<KiraAudioState>,
@@ -2917,11 +3443,32 @@ fn watch_local_vehicle_audio(
     mut metrics: ResMut<AudioMetrics>,
     mut cues: MessageWriter<InterfaceCue>,
 ) {
+    let disconnected = ended
+        .as_mut()
+        .is_some_and(|r| r.read().next().is_some())
+        || joined.is_empty();
+    if disconnected {
+        *watch = VehicleAudioWatch::default();
+        if let Ok(mut inner) = audio_res.0.lock() {
+            for (_, mut old) in inner.vehicle_loops.drain() {
+                old.stop_all();
+            }
+            if let Some(mut h) = inner.active_crew_voice.take() {
+                h.stop(Tween::default());
+            }
+        }
+        metrics.active_loops = 0;
+        return;
+    }
+
     let dt = time.delta_secs().clamp(0.0, 0.2);
     let seated_vid = ctrl.as_deref().and_then(|c| c.seated_vehicle_id);
+    // Only treat the local player as seated once the authoritative vehicle record exists so
+    // disconnect/spawn races never oscillate `last_vehicle_id` and spam `hatch_clank.ogg`.
+    let resolved_seated_vid = seated_vid.filter(|vid| world_state.vehicles.contains_key(vid));
 
     // 1. Seated-only one-shots (authoritative seat enter/exit hatch clank, LRF ping, reload lock/autoloader).
-    if watch.last_vehicle_id != seated_vid {
+    if watch.last_vehicle_id != resolved_seated_vid {
         let j = watch.next_jitter_01();
         cues.write(InterfaceCue {
             clip: "abrams/hatch_clank.ogg",
@@ -2929,7 +3476,7 @@ fn watch_local_vehicle_audio(
             rate: 0.97 + j * 0.06,
         });
     }
-    if let Some(rec) = seated_vid.and_then(|vid| world_state.vehicles.get(&vid)) {
+    if let Some(rec) = resolved_seated_vid.and_then(|vid| world_state.vehicles.get(&vid)) {
         if watch.last_vehicle_id != Some(rec.vehicle_id) {
             watch.last_vehicle_id = Some(rec.vehicle_id);
             watch.last_lrf_m = rec.lrf_distance_m;
@@ -3424,17 +3971,21 @@ pub(crate) struct AcousticPreview {
 #[allow(clippy::too_many_arguments)]
 fn watch_tactical_and_medical_loops(
     time: Res<Time>,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
-    mut changes: MessageReader<mcrs_minecraft_client_world::column_change::ColumnChange>,
+    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
+    (mut changes, mut ended): (
+        MessageReader<mcrs_minecraft_client_world::column_change::ColumnChange>,
+        Option<MessageReader<ConnectionEnded>>,
+    ),
     preview: Option<Res<AcousticPreview>>,
     mut field: Local<propagation::Field>,
-    mut med_watch: ResMut<MedAudioWatch>,
+    (mut med_watch, mut uav_ew_watch): (ResMut<MedAudioWatch>, Local<UavEwBeepWatch>),
     ears: listener::Listener,
     world_state: Res<Sector0ClientWorldState>,
-    uav: Option<Res<UavControlState>>,
-    radio: Option<Res<RadioEwState>>,
-    phys: Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
+    (uav, radio, phys): (
+        Option<Res<UavControlState>>,
+        Option<Res<RadioEwState>>,
+        Option<Res<crate::tactical::physics::SecondaryPhysicsState>>,
+    ),
     joined: Query<&JoinedGame>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
@@ -3443,33 +3994,135 @@ fn watch_tactical_and_medical_loops(
     let Ok(mut inner) = audio_res.0.lock() else {
         return;
     };
-    let conc = phys.as_deref().map_or(0.0, |p| {
-        if p.concussion_trauma.is_finite() {
-            p.concussion_trauma.clamp(0.0, 1.0)
-        } else {
-            0.0
+    let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
+    let now = time.elapsed_secs_f64();
+    let disconnected = ended
+        .as_mut()
+        .is_some_and(|r| r.read().next().is_some())
+        || joined.is_empty();
+    if disconnected {
+        inner
+            .concussion_01_atomic
+            .store(0.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        inner
+            .adrenaline_muffle_atomic
+            .store(0.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        inner.tactical_loops.stop_all();
+        if let Some(mut h) = inner.active_crew_voice.take() {
+            h.stop(Tween::default());
         }
-    });
+        if let Some((mut h, _)) = inner.active_local_vocal.take() {
+            h.stop(Tween::default());
+        }
+        if let Some(stream) = inner.radio_pcm.as_ref() {
+            stream.clear();
+        }
+        inner.radio_pcm = None;
+        if let Some(room) = &mut inner.room {
+            room.listen(now, None, terrain, &mut changes, &mut metrics);
+        } else {
+            for _ in changes.read() {}
+        }
+        *field = propagation::Field::default();
+        *med_watch = MedAudioWatch::default();
+        *uav_ew_watch = UavEwBeepWatch::default();
+        metrics.observer_loops = 0;
+        metrics.loudest_observer_gain = 0.0;
+        metrics.loudest_observer_pan = 0.0;
+        metrics.observer_acoustics = [0.0; 4];
+        return;
+    }
+
+    let local_id = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok());
+    let inf = ears.infantry.as_deref();
+    let med = inf
+        .and_then(|i| i.qa.medical_override.as_ref())
+        .or_else(|| local_id.and_then(|pid| world_state.player_medical.get(&pid)));
+    let det = local_id.and_then(|pid| world_state.player_medical_detailed.get(&pid));
+    let is_dead = med.is_some_and(|m| m.life_state == LifeStateKind::Dead);
+
+    let conc = if is_dead {
+        0.0
+    } else {
+        phys.as_deref().map_or(0.0, |p| {
+            if p.concussion_trauma.is_finite() {
+                p.concussion_trauma.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+    };
     inner
         .concussion_01_atomic
         .store(conc.to_bits(), std::sync::atomic::Ordering::Relaxed);
+
+    // Subtle warm LPF muffling during adrenaline rush or strong morphine/painkiller analgesia.
+    let adrenaline_muffle = if is_dead {
+        0.0
+    } else if let Some(d) = det {
+        let adr_s = if d.adrenaline_s.is_finite() {
+            d.adrenaline_s.max(0.0)
+        } else {
+            0.0
+        };
+        let adr_norm = (adr_s / 15.0).clamp(0.0, 1.0);
+        let pk_s = if d.painkiller_s.is_finite() {
+            d.painkiller_s.max(0.0)
+        } else {
+            0.0
+        };
+        let pk_str = if d.painkiller_strength.is_finite() {
+            d.painkiller_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pk_norm = if pk_s > 0.0 && pk_str >= 0.55 {
+            ((pk_str - 0.50) / 0.50).clamp(0.0, 1.0) * (pk_s / 10.0).clamp(0.0, 1.0) * 0.75
+        } else {
+            0.0
+        };
+        adr_norm.max(pk_norm).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    inner
+        .adrenaline_muffle_atomic
+        .store(adrenaline_muffle.to_bits(), std::sync::atomic::Ordering::Relaxed);
+
     if inner.manager.is_none() {
         return;
     }
 
-    // 1. UAV propulsion + RF static loops (keep impact static audible during post-crash burst).
-    let (uav_spec, uav_gain, uav_pitch, static_gain) = if let Some(u) = uav.as_deref() {
+    let now_s = time.elapsed_secs();
+
+    // 1. UAV propulsion + RF static loops + EW link-lost beep (stop cleanly on death).
+    let (uav_spec, uav_gain, uav_pitch, static_gain, live_feed, ew_lost_now, uav_jam) = if is_dead {
+        (String::new(), 0.0, 1.0, 0.0, false, false, 0.0)
+    } else if let Some(u) = uav.as_deref() {
         if u.is_live_feed()
             && let Some(rec) = active_uav_record(&world_state, u)
         {
             let tel = active_uav_telemetry(&world_state, u);
             let noise = compute_uav_signal_noise(tel, u.impact_static_s);
             let (gain, rpm_n) = rotor_mix(&rec.spec_id, rec.prop_rpm);
+            let jam = tel.map_or(0.0, |t| t.jammer_intensity.clamp(0.0, 1.0));
+            let ew_lost = (rec.flags & UAV_FLAG_EW_LOST_LINK) != 0
+                || tel.is_some_and(|t| {
+                    !t.fiber_optic
+                        && ((t.link_q <= 0.15 && t.jammer_intensity >= 0.50)
+                            || t.jammer_intensity >= 0.85)
+                });
             (
                 rec.spec_id.clone(),
                 gain,
                 rpm_n,
                 (noise * 0.45).clamp(0.0, 0.5),
+                true,
+                ew_lost,
+                jam,
             )
         } else if u.impact_static_s > 0.01 {
             (
@@ -3477,13 +4130,25 @@ fn watch_tactical_and_medical_loops(
                 0.0,
                 1.0,
                 (u.impact_static_s / 0.65).clamp(0.0, 1.0) * 0.42,
+                false,
+                false,
+                0.0,
             )
         } else {
-            (String::new(), 0.0, 1.0, 0.0)
+            (String::new(), 0.0, 1.0, 0.0, false, false, 0.0)
         }
     } else {
-        (String::new(), 0.0, 1.0, 0.0)
+        (String::new(), 0.0, 1.0, 0.0, false, false, 0.0)
     };
+    if !is_dead && uav_ew_watch.step(live_feed, ew_lost_now, uav_jam, now_s) {
+        cues.write(InterfaceCue {
+            clip: "ew/signal_lost_beep.ogg",
+            gain: 0.64,
+            rate: 1.0,
+        });
+    } else if is_dead {
+        *uav_ew_watch = UavEwBeepWatch::default();
+    }
     if inner.tactical_loops.uav_spec != uav_spec {
         if let Some(mut old) = inner.tactical_loops.uav_prop.take() {
             old.stop(Tween::default());
@@ -3504,8 +4169,6 @@ fn watch_tactical_and_medical_loops(
     );
     inner.tactical_loops.uav_prop = uav_h;
     let listener = ears.pose().filter(|_| uav_spec.is_empty() && !joined.is_empty());
-    let terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
-    let now = time.elapsed_secs_f64();
     if let Some(room) = &mut inner.room {
         room.listen(now, listener, terrain, &mut changes, &mut metrics);
     }
@@ -3565,8 +4228,16 @@ fn watch_tactical_and_medical_loops(
     );
     inner.tactical_loops.radio_static = static_h;
 
-    // 2. Active EW Jammer hum.
-    let ew_gain = if radio.as_deref().is_some_and(|r| r.ew_active) {
+    // 2. Active EW Jammer hum (stops cleanly on death or loss/destruction of carried EW jammer).
+    let has_active_carried_ew = local_id.is_some_and(|pid| {
+        world_state.ew_jammers.values().any(|e| {
+            e.owner_entity_id == pid && e.placement_mode == 0 && e.active && !e.just_destroyed
+        })
+    });
+    let ew_gain = if !is_dead
+        && has_active_carried_ew
+        && radio.as_deref().is_some_and(|r| r.ew_active)
+    {
         0.18 * radio_vol
     } else {
         0.0
@@ -3582,9 +4253,8 @@ fn watch_tactical_and_medical_loops(
     );
     inner.tactical_loops.ew_hum = ew_h;
 
-    // 3. Infantry NVG transformer hum.
-    let inf = ears.infantry;
-    let nvg_gain = if inf.as_deref().is_some_and(|i| i.infantry_nvg_active) {
+    // 3. Infantry NVG transformer hum (stops cleanly on death).
+    let nvg_gain = if !is_dead && inf.is_some_and(|i| i.infantry_nvg_active) {
         0.14 * world_vol
     } else {
         0.0
@@ -3601,16 +4271,6 @@ fn watch_tactical_and_medical_loops(
     inner.tactical_loops.nvg_hum = nvg_h;
 
     // 4. Medical heartbeat, heavy breathing & detailed pain/cough/vomit cues.
-    let local_id = joined
-        .iter()
-        .next()
-        .and_then(|j| u32::try_from(j.player_id).ok());
-    let med = inf
-        .as_deref()
-        .and_then(|i| i.qa.medical_override.as_ref())
-        .or_else(|| local_id.and_then(|pid| world_state.player_medical.get(&pid)));
-    let det = local_id.and_then(|pid| world_state.player_medical_detailed.get(&pid));
-    let now_s = time.elapsed_secs();
     let (hb_gain, hb_pitch, breath_gain) = if let Some(m) = med {
         if m.life_state == LifeStateKind::Dead {
             med_watch.last_pain = 0.0;
@@ -3773,6 +4433,7 @@ fn drain_sound_requests(
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     ears: listener::Listener,
+    mut ended: Option<MessageReader<ConnectionEnded>>,
     mut spatial: MessageReader<SpatialSound>,
     mut requests: MessageReader<PlaySoundRequest>,
     mut cues: MessageReader<InterfaceCue>,
@@ -3784,10 +4445,29 @@ fn drain_sound_requests(
     let Ok(mut audio) = audio_res.0.lock() else {
         return;
     };
-    audio.transient_tracks.retain_mut(|(_, ttl)| {
-        *ttl = ttl.saturating_sub(1);
-        *ttl > 0
-    });
+    if ended
+        .as_mut()
+        .is_some_and(|r| r.read().next().is_some())
+    {
+        for (_, mut handle) in voices.drain() {
+            handle.stop(Tween::default());
+        }
+        if let Some(mut h) = audio.active_crew_voice.take() {
+            h.stop(Tween::default());
+        }
+        if let Some((mut h, _)) = audio.active_local_vocal.take() {
+            h.stop(Tween::default());
+        }
+        if let Some(stream) = audio.radio_pcm.as_ref() {
+            stream.clear();
+        }
+        audio.radio_pcm = None;
+        metrics.npc_voices_active = 0;
+        for _ in spatial.read() {}
+        for _ in crew_voices.read() {}
+        for _ in pcm_requests.read() {}
+        return;
+    }
     let current = |(id, generation): (u32, u16)| {
         use sector0_protocol::messages::{NPC_AI_FLAG_DOWNED, NpcPosture};
         world.ragdoll_npcs.get(&id).is_some_and(|e| {
@@ -3817,9 +4497,10 @@ fn drain_sound_requests(
         let Some((ear, yaw)) = ears.pose() else {
             continue;
         };
+        let clip_str = event.clip.as_ref();
         let offset = event.pos - ear;
         let d = offset.length() as f32;
-        let max_range = spatial_max_range_m(event.clip);
+        let max_range = spatial_max_range_m(clip_str);
         if d >= max_range
             || !d.is_finite()
             || !event.gain.is_finite()
@@ -3835,12 +4516,12 @@ fn drain_sound_requests(
         let gain = event.gain
             * mix.gain
             * (1. - d / max_range).powi(2)
-            * audio.volumes.for_clip(event.clip);
+            * audio.volumes.for_clip(clip_str);
         if gain <= 0.001 {
             continue;
         }
         let cutoff = mix.cutoff.clamp(220.0, 14_500.0);
-        if let Some(clip) = load_or_cache_clip(&mut audio, event.clip, &mut metrics) {
+        if let Some(clip) = load_or_cache_clip(&mut audio, clip_str, &mut metrics) {
             let clip = clip
                 .start_time(std::time::Duration::from_secs_f32(
                     d / crate::tactical::physics::SPEED_OF_SOUND_MPS,
@@ -3852,35 +4533,32 @@ fn drain_sound_requests(
                     0.0
                 }))
                 .playback_rate(safe_playback_rate(event.rate));
+            let band_idx = ballistics::select_ballistic_band(cutoff);
             let audio = &mut *audio;
             if let Some(mgr) = audio.manager.as_mut() {
-                let mut builder = kira::track::TrackBuilder::new()
-                    .sound_capacity(1)
-                    .sub_track_capacity(1)
-                    .persist_until_sounds_finish(true)
-                    .with_effect(kira::effect::filter::FilterBuilder::new().cutoff(cutoff));
-                if let Some(room) = &audio.room {
-                    builder = room.route(builder, false);
-                }
-                let result = mgr
-                    .add_sub_track(builder)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut track| {
-                        let handle = track.play(clip).map_err(|e| e.to_string())?;
-                        Ok((track, handle))
-                    });
+                let result = if let Some(buses) =
+                    audio.spatial_buses.ensure(mgr, audio.room.as_ref())
+                {
+                    buses[band_idx].play(clip).map_err(|e| e.to_string())
+                } else {
+                    mgr.play(clip).map_err(|e| e.to_string())
+                };
                 match result {
-                    Ok((track, handle)) => {
-                        audio.transient_tracks.push((track, 4));
-                        if event.clip.starts_with("player/steps/")
-                            || event.clip.starts_with("player/crawl_")
+                    Ok(handle) => {
+                        if clip_str.starts_with("player/steps/")
+                            || clip_str.starts_with("player/crawl_")
                         {
                             metrics.steps_started = metrics.steps_started.saturating_add(1);
-                            metrics.last_step = Some(event.clip);
+                            if let Cow::Borrowed(s) = &event.clip {
+                                metrics.last_step = Some(*s);
+                            }
                         }
-                        if event.clip.starts_with("player/feedback/fall_") {
-                            metrics.fall_sounds_started = metrics.fall_sounds_started.saturating_add(1);
-                            metrics.last_fall_sound = Some(event.clip);
+                        if clip_str.starts_with("player/feedback/fall_") {
+                            metrics.fall_sounds_started =
+                                metrics.fall_sounds_started.saturating_add(1);
+                            if let Cow::Borrowed(s) = &event.clip {
+                                metrics.last_fall_sound = Some(*s);
+                            }
                         }
                         if let Some(key) = event.npc_fall {
                             voices.insert(key, handle);
@@ -4611,15 +5289,15 @@ mod tests {
             .world_mut()
             .resource_mut::<Messages<SpatialSound>>()
             .drain()
-            .map(|s| (s.clip, s.pos.to_array()))
+            .map(|s| (s.clip.into_owned(), s.pos.to_array()))
             .collect();
         assert!(dry_remote.is_empty());
         assert_eq!(
             spatial_remote,
             [
-                ("grenade/pin_pull.ogg", [8.0, 1.0, 0.0]),
-                ("grenade/pin_pull.ogg", [6.0, 1.0, 2.0]),
-                ("grenade/spoon_pop.ogg", [6.0, 1.0, 2.0]),
+                ("grenade/pin_pull.ogg".to_owned(), [8.0, 1.0, 0.0]),
+                ("grenade/pin_pull.ogg".to_owned(), [6.0, 1.0, 2.0]),
+                ("grenade/spoon_pop.ogg".to_owned(), [6.0, 1.0, 2.0]),
             ]
         );
         assert_eq!(spatial_max_range_m("grenade/pin_pull.ogg"), 18.0);
@@ -4627,7 +5305,7 @@ mod tests {
     }
 
     #[test]
-    fn combat_voice_barks_resolve_existing_fallbacks_dedicated_overrides_and_cooldown() {
+    fn combat_voice_barks_never_use_crew_fallbacks_and_support_dynamic_stalker_packs() {
         use sector0_protocol::messages::PlayerVocalEventMsg;
         use std::collections::HashSet;
 
@@ -4637,27 +5315,42 @@ mod tests {
         assert_eq!(npc_voice_bank(Some(NPC_SKIN_VISUAL_NATO_PMC)), "usa");
         assert_eq!(npc_voice_bank(Some(NPC_SKIN_VISUAL_BANDIT)), "scav");
 
+        // 1. ZERO `crew/` paths across ALL vocal_kind = 0..=20 and all 3 banks.
         let root = test_sounds_root();
-        let mut router = VocalRouterState::default();
         let mut unique_clips = HashSet::new();
-        for vocal_kind in VOCAL_COMBAT_CONTACT..=VOCAL_COMBAT_HEALING {
-            assert!(is_combat_vocal(vocal_kind));
+        for vocal_kind in 0..=VOCAL_COMBAT_DEATH {
             for bank in ["ru", "usa", "scav"] {
-                for seed in 0..6 {
-                    let resolved = router.resolve_combat_clip(Some(&root), bank, vocal_kind, seed);
-                    assert!(
-                        resolved.clip.ends_with(".ogg"),
-                        "invalid clip path for kind={vocal_kind} bank={bank}: {}",
-                        resolved.clip
-                    );
-                    let disk_path = resolve_sound_path(&root, resolved.clip);
-                    assert!(
-                        disk_path.is_file(),
-                        "missing fallback clip on disk for kind={vocal_kind} bank={bank}: {}",
-                        resolved.clip
-                    );
-                    unique_clips.insert(resolved.clip);
+                for seed in 0..8 {
+                    if let Some(clip) = fallback_combat_voice_clip(bank, vocal_kind, seed) {
+                        assert!(
+                            !clip.contains("crew/"),
+                            "infantry fallback must NEVER reference crew/: kind={vocal_kind} bank={bank} clip={clip}"
+                        );
+                        assert!(clip.ends_with(".ogg"), "invalid clip {clip}");
+                        assert!(
+                            resolve_sound_path(&root, clip).is_file(),
+                            "missing fallback clip on disk: {clip}"
+                        );
+                        unique_clips.insert(clip);
+                    }
                 }
+            }
+        }
+        // Speech barks stay cleanly silent (`None`) when no STALKER pack is installed.
+        for speech_kind in [
+            VOCAL_COMBAT_CONTACT,
+            VOCAL_COMBAT_FLANKING,
+            VOCAL_COMBAT_SUPPRESSING,
+            VOCAL_COMBAT_HEARD_SQUAD,
+            VOCAL_COMBAT_HEARD_SOLO,
+            VOCAL_COMBAT_GRENADE_INCOMING,
+            VOCAL_COMBAT_SEARCHING,
+        ] {
+            for bank in ["ru", "usa", "scav"] {
+                assert!(
+                    fallback_combat_voice_clip(bank, speech_kind, 0).is_none(),
+                    "speech tag {speech_kind} ({bank}) should return None without voice pack"
+                );
             }
         }
         for rel in unique_clips {
@@ -4666,35 +5359,78 @@ mod tests {
             assert!(clip.duration().as_secs_f64() > 0.01, "{rel}");
         }
 
-        // Dedicated npc/voice/{bank}/{tag}_1.ogg takes precedence when present on disk.
+        // 2. Dynamic lazy `read_dir` scan discovers BOTH `<tag>_01.ogg` and `<tag>/02.ogg`
+        // across ALL 14 combat vocal tags (7..=20) with zero prefix collision on grenade_incoming.
         let tmp_root = std::env::temp_dir()
             .join(format!("sector0_npc_voice_test_{}", std::process::id()));
-        let usa_dir = tmp_root.join("npc").join("voice").join("usa");
-        std::fs::create_dir_all(&usa_dir).expect("create temp npc voice dir");
-        std::fs::write(usa_dir.join("contact_1.ogg"), b"OggS").expect("write marker file");
-        let dedicated =
-            router.resolve_combat_clip(Some(&tmp_root), "usa", VOCAL_COMBAT_CONTACT, 0);
-        assert_eq!(
-            dedicated,
-            ResolvedCombatVoice {
-                clip: "npc/voice/usa/contact_1.ogg",
-                is_dedicated: true,
-            }
-        );
-        let fallback_when_unpopulated =
-            router.resolve_combat_clip(Some(&tmp_root), "usa", VOCAL_COMBAT_FLANKING, 0);
-        assert!(!fallback_when_unpopulated.is_dedicated);
-        assert!(resolve_sound_path(&root, fallback_when_unpopulated.clip).is_file());
         let _ = std::fs::remove_dir_all(&tmp_root);
+        let ru_dir = tmp_root.join("npc").join("voice").join("ru");
+        std::fs::create_dir_all(&ru_dir).expect("create temp npc voice dir");
 
-        // Live trigger_server_sounds routing: faction lookup, 1.5 s per-entity cooldown, and >38 m cull.
+        let all_14_tags: [(u8, &str); 14] = [
+            (VOCAL_COMBAT_CONTACT, "contact"),
+            (VOCAL_COMBAT_RELOADING, "reloading"),
+            (VOCAL_COMBAT_GRENADE_OUT, "grenade"),
+            (VOCAL_COMBAT_SMOKE_OUT, "smoke"),
+            (VOCAL_COMBAT_FLANKING, "flanking"),
+            (VOCAL_COMBAT_SUPPRESSING, "suppressing"),
+            (VOCAL_COMBAT_MAN_DOWN, "man_down"),
+            (VOCAL_COMBAT_HEALING, "healing"),
+            (VOCAL_COMBAT_HEARD_SQUAD, "heard_squad"),
+            (VOCAL_COMBAT_HEARD_SOLO, "heard_solo"),
+            (VOCAL_COMBAT_GRENADE_INCOMING, "grenade_incoming"),
+            (VOCAL_COMBAT_SEARCHING, "searching"),
+            (VOCAL_COMBAT_HURT, "hurt"),
+            (VOCAL_COMBAT_DEATH, "death"),
+        ];
+        for &(kind, tag) in &all_14_tags {
+            assert!(is_combat_vocal(kind), "kind={kind} must be combat vocal");
+            std::fs::write(ru_dir.join(format!("{tag}_01.ogg")), b"OggS")
+                .expect("write flat voice file");
+            let sub = ru_dir.join(tag);
+            std::fs::create_dir_all(&sub).expect("create tag subdir");
+            std::fs::write(sub.join("02.ogg"), b"OggS").expect("write subdir voice file");
+        }
+        let mut router = VocalRouterState::default();
+        for &(kind, tag) in &all_14_tags {
+            let v0 = router
+                .resolve_combat_clip(Some(&tmp_root), "ru", kind, 0)
+                .unwrap_or_else(|| panic!("missing dedicated clip for {tag} (seed 0)"));
+            let v1 = router
+                .resolve_combat_clip(Some(&tmp_root), "ru", kind, 1)
+                .unwrap_or_else(|| panic!("missing dedicated clip for {tag} (seed 1)"));
+            assert!(v0.is_dedicated && v1.is_dedicated, "{tag}");
+            let expected_sub = format!("npc/voice/ru/{tag}/02.ogg");
+            let expected_flat = format!("npc/voice/ru/{tag}_01.ogg");
+            let pair: HashSet<&str> = [v0.clip.as_ref(), v1.clip.as_ref()].into_iter().collect();
+            assert!(
+                pair.contains(expected_sub.as_str()) && pair.contains(expected_flat.as_str()),
+                "tag={tag}: expected both flat ({expected_flat}) and subdir ({expected_sub}), got {pair:?}"
+            );
+        }
+        // `grenade` must only have 2 variants (not polluted by `grenade_incoming_01.ogg`).
+        assert_eq!(
+            router
+                .dedicated_cache
+                .get(&("ru", VOCAL_COMBAT_GRENADE_OUT))
+                .map(Vec::len),
+            Some(2)
+        );
+        // Unpopulated bank speech tag returns None cleanly (no crew fallback!).
+        assert!(
+            router
+                .resolve_combat_clip(Some(&tmp_root), "usa", VOCAL_COMBAT_FLANKING, 0)
+                .is_none()
+        );
+
+        // 3. Live trigger_server_sounds routing: faction lookup, dedicated STALKER pack, 1.5 s cooldown, >38 m cull.
         let mut app = App::new();
         app.add_message::<Sector0ServerEvent>()
             .add_message::<PlaySoundRequest>()
             .add_message::<SpatialSound>()
             .init_resource::<Time>()
             .init_resource::<Sector0ClientWorldState>()
-            .insert_resource(AudioSoundsRoot(root))
+            .insert_resource(AudioSoundsRoot(tmp_root.clone()))
             .add_systems(Update, trigger_server_sounds);
         app.world_mut().spawn((
             JoinedGame {
@@ -4704,12 +5440,12 @@ mod tests {
             Player,
             PhysicsTransform::default(),
         ));
-        let mut usa_npc = test_npc_entry(5, [10.0, 0.0, 0.0], 2, 0, 0, 0.0);
-        usa_npc.skin_visual_id = NPC_SKIN_VISUAL_NATO_PMC;
+        let mut ru_npc = test_npc_entry(5, [10.0, 0.0, 0.0], 2, 0, 0, 0.0);
+        ru_npc.skin_visual_id = NPC_SKIN_VISUAL_RU_RATNIK;
         app.world_mut()
             .resource_mut::<Sector0ClientWorldState>()
             .ragdoll_npcs
-            .insert(5, usa_npc);
+            .insert(5, ru_npc);
 
         let mut fire_bark = |dt_ms: u64, entity_id: u32, vocal_kind: u8, pos: [f64; 3]| {
             app.world_mut()
@@ -4727,27 +5463,420 @@ mod tests {
             app.world_mut()
                 .resource_mut::<Messages<SpatialSound>>()
                 .drain()
-                .map(|s| s.clip)
+                .map(|s| s.clip.into_owned())
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(
-            fire_bark(0, 0x8000_0005, VOCAL_COMBAT_CONTACT, [10.0, 1.0, 0.0]),
-            ["crew/usa/deployed_1.ogg"]
-        );
+        let first = fire_bark(0, 0x8000_0005, VOCAL_COMBAT_CONTACT, [10.0, 1.0, 0.0]);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].starts_with("npc/voice/ru/contact"), "got {first:?}");
         // Same NPC inside 1.5 s cooldown is suppressed.
         assert!(fire_bark(500, 0x8000_0005, VOCAL_COMBAT_CONTACT, [10.0, 1.0, 0.0]).is_empty());
-        // Different NPC at the same timestamp still speaks.
-        assert_eq!(
-            fire_bark(0, 0x8000_0006, VOCAL_COMBAT_GRENADE_OUT, [12.0, 1.0, 0.0]),
-            ["player/voice/jump_effort_1.ogg"]
-        );
+        // Death vocal (20) bypasses bark cooldown and exercises counter slot > 15 cleanly.
+        let death = fire_bark(100, 0x8000_0005, VOCAL_COMBAT_DEATH, [10.0, 1.0, 0.0]);
+        assert_eq!(death.len(), 1);
+        assert!(death[0].starts_with("npc/voice/ru/death"), "got {death:?}");
         // Distant NPC (> 38 m) is culled.
         assert!(fire_bark(0, 0x8000_0009, VOCAL_COMBAT_CONTACT, [50.0, 1.0, 0.0]).is_empty());
-        // After 1.5 s total elapsed, NPC 5 can bark again.
-        assert_eq!(
-            fire_bark(1100, 0x8000_0005, VOCAL_COMBAT_CONTACT, [10.0, 1.0, 0.0]),
-            ["crew/usa/deployed_2.ogg"]
+        // After 1.5 s total elapsed, NPC 5 can bark again with the next variant.
+        let second = fire_bark(1500, 0x8000_0005, VOCAL_COMBAT_CONTACT, [10.0, 1.0, 0.0]);
+        assert_eq!(second.len(), 1);
+        assert!(second[0].starts_with("npc/voice/ru/contact"), "got {second:?}");
+        assert_ne!(second[0], first[0]);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn pcm_clip_cache_evicts_lru_down_to_75_percent_instead_of_clearing_to_zero() {
+        let mk_clip = |len: usize| StaticSoundData {
+            sample_rate: 44_100,
+            frames: Arc::from(vec![kira::Frame::ZERO; len]),
+            settings: Default::default(),
+            slice: None,
+        };
+        let mut cache = PcmClipCache::new(1_000);
+        for i in 0..10 {
+            cache.insert(format!("clip_{i}.ogg"), mk_clip(100));
+        }
+        assert_eq!(cache.len(), 10);
+        assert_eq!(cache.total_frames(), 1_000);
+
+        // Touch clip_0 and clip_1 so they become the hottest (most recently used) entries.
+        assert!(cache.get("clip_0.ogg").is_some());
+        assert!(cache.get("clip_1.ogg").is_some());
+
+        // Inserting a new 100-frame clip pushes past 1000 -> LRU evicts down to <= 750 frames (75%).
+        cache.insert("clip_new.ogg".to_owned(), mk_clip(100));
+        assert!(
+            cache.total_frames() <= 750,
+            "cache must evict to <= 75% budget (750), got {}",
+            cache.total_frames()
+        );
+        assert!(cache.len() >= 6, "cache must NOT wipe to 0, got {}", cache.len());
+        // Touched clips & newest clip remain resident; oldest untouched clips were evicted first.
+        assert!(cache.contains_key("clip_0.ogg"));
+        assert!(cache.contains_key("clip_1.ogg"));
+        assert!(cache.contains_key("clip_new.ogg"));
+        assert!(!cache.contains_key("clip_2.ogg"));
+        assert!(!cache.contains_key("clip_3.ogg"));
+    }
+
+    #[test]
+    fn world_events_route_3d_spatial_and_med_hold_dive_fpe_ew_clips_exist_on_disk() {
+        use sector0_protocol::messages::{
+            BodyZone, EwJammerEntry, EwJammerRadioSyncMsg, MedicalHoldSyncMsg,
+            UavDropProjectileMsg, UavSpawnMsg, UavStateBatchMsg, UavStateEntry, VehicleStateMsg,
+        };
+
+        let root = test_sounds_root();
+        // Verify every newly wired .ogg path exists on disk.
+        let med_items = [
+            "aseptic_bandage",
+            "tourniquet_cat",
+            "alu_splint",
+            "ifak_medkit",
+            "cms_kit",
+            "field_plaster",
+            "analgin_blister",
+            "charcoal_blister",
+            "adrenaline_syringe",
+            "morphine_syringe",
+            "tushonka_can",
+            "energy_drink",
+            "mre_ration",
+            "canteen_water",
+        ];
+        for item in med_items {
+            let cues = medical_hold_phase_cues(item);
+            assert!(!cues.is_empty(), "empty medical_hold_phase_cues for {item}");
+            for &(_, clip, _) in cues {
+                assert!(
+                    resolve_sound_path(&root, clip).is_file(),
+                    "missing med/fx clip {clip} for {item}"
+                );
+            }
+        }
+        for rel in [
+            "uav/shahed_dive_scream.ogg",
+            "uav/lancet_dive_whine.ogg",
+            "uav/rato_launch.ogg",
+            "uav/catapult_launch.ogg",
+            "uav/drop_servo_click.ogg",
+            "ew/signal_lost_beep.ogg",
+            "ew/destroyed_sparks.ogg",
+            "artillery/smoke_burst.ogg",
+            "weapon/barrel_hot_sizzle.ogg",
+        ] {
+            assert!(resolve_sound_path(&root, rel).is_file(), "missing wired clip {rel}");
+        }
+
+        // Verify UAV EW link-loss beep fires on loss edge, throttles, and fires on jammed feed drop.
+        let mut ew_beep = UavEwBeepWatch::default();
+        assert!(!ew_beep.step(true, false, 0.2, 1.0));
+        assert!(ew_beep.step(true, true, 0.9, 1.2));
+        assert!(!ew_beep.step(true, true, 0.9, 2.0));
+        assert!(ew_beep.step(true, true, 0.9, 4.0));
+        assert!(!ew_beep.step(true, false, 0.65, 5.0));
+        assert!(ew_beep.step(false, false, 0.0, 5.5));
+
+        // Verify UavSpawn, UavDropProjectile, EwJammer destroyed, UavStateBatch dive -> 3D SpatialSound,
+        // and MedicalHoldSync + FPE decrement trigger expected cues.
+        let mut app = App::new();
+        app.add_message::<Sector0ServerEvent>()
+            .add_message::<PlaySoundRequest>()
+            .add_message::<SpatialSound>()
+            .add_message::<InterfaceCue>()
+            .add_message::<ConnectionEnded>()
+            .init_resource::<Time>()
+            .init_resource::<Sector0ClientWorldState>()
+            .init_resource::<VehicleAudioWatch>()
+            .init_resource::<MedAudioWatch>()
+            .add_systems(Update, trigger_server_sounds);
+        app.world_mut().spawn((
+            JoinedGame {
+                player_id: 7,
+                dimensions: vec![],
+            },
+            Player,
+            PhysicsTransform::default(),
+        ));
+
+        let shahed_spawn = UavSpawnMsg {
+            uav_id: 55,
+            owner_launcher_id: 1,
+            owner_entity_id: 9,
+            team_id: 1,
+            spec_id: "shahed_136".to_owned(),
+            payload_id: String::new(),
+            flags: 0,
+            pos: [40.0, 12.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            terminal_mode: 0,
+            orbit_radius_m: 100.0,
+            waypoints: Vec::new(),
+            target_pos: [0.0; 3],
+        };
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .uavs
+            .insert(55, crate::protocol_bridge::ClientUavRecord::from(&shahed_spawn));
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::UavSpawn(shahed_spawn),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::UavDropProjectile(UavDropProjectileMsg {
+                drop_id: 1,
+                source_uav_id: 55,
+                ordnance_id: "vog25".to_owned(),
+                event_kind: 0,
+                pos: [12.0, 20.0, 3.0],
+                vel: [0.0; 3],
+                remaining_fuze_s: 3.0,
+            }),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::EwJammerRadioSync(EwJammerRadioSyncMsg {
+                jammers: vec![EwJammerEntry {
+                    jammer_id: 3,
+                    owner_entity_id: 9,
+                    team_id: 1,
+                    placement_mode: 1,
+                    active: false,
+                    jam_mode: 1,
+                    center_freq_khz: 88_000,
+                    half_bw_khz: 500,
+                    pos: [15.0, 4.0, -5.0],
+                    yaw_rad: 0.0,
+                    attach_vehicle_id: 0,
+                    attach_bone: String::new(),
+                    attach_local_pos: [0.0; 3],
+                    attach_local_normal: [0.0; 3],
+                    radius_m: 30.0,
+                    battery_ratio: 0.0,
+                    hp_ratio: 0.0,
+                    just_destroyed: true,
+                }],
+            }),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::UavStateBatch(UavStateBatchMsg {
+                server_tick: 10,
+                entries: vec![UavStateEntry {
+                    uav_id: 55,
+                    pos: [35.0, 30.0, 0.0],
+                    vel: [0.0, -30.0, 0.0],
+                    yaw_rad: 0.0,
+                    pitch_rad: -0.7,
+                    roll_rad: 0.0,
+                    elevon_left_rad: 0.0,
+                    elevon_right_rad: 0.0,
+                    gimbal_yaw_rad: 0.0,
+                    gimbal_pitch_rad: 0.0,
+                    prop_rpm: 6000.0,
+                    flight_phase: UavFlightPhase::TerminalDive,
+                    flags: 0,
+                    remaining_fuel_s: 60.0,
+                    active_waypoint_idx: 0,
+                }],
+            }),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::MedicalHoldSync(MedicalHoldSyncMsg {
+                entity_id: 7,
+                session_id: 1,
+                request_id: 1,
+                status: 0,
+                target_kind: 0,
+                target_id: 7,
+                zone: BodyZone::Thorax,
+                elapsed_ticks: 10,
+                duration_ticks: 20,
+                steps: 2,
+                item_id: "cms_kit".to_owned(),
+            }),
+        });
+        // Prime vehicle FPE count at 2, then decrement to 1.
+        let mk_veh = |fpe_charges: u8| VehicleStateMsg {
+            vehicle_id: 10,
+            tick: 1,
+            pos: [14.0, 4.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            gear: 0,
+            engine_rpm: 800.0,
+            left_wheel_offsets: Vec::new(),
+            right_wheel_offsets: Vec::new(),
+            left_track_distance: 0.0,
+            right_track_distance: 0.0,
+            left_slip: 0.0,
+            right_slip: 0.0,
+            barrel_heat: Vec::new(),
+            lrf_distance_m: None,
+            reload_progress: 1.0,
+            crew_swap_timer_s: None,
+            flags: 0,
+            selected_ammo_slot: 0,
+            bustle_ammo_count: 10,
+            hull_ammo_count: 10,
+            smoke_charges: 2,
+            fpe_charges,
+            crew_alive_mask: 0x0F,
+            module_health: Vec::new(),
+            loaded_ammo_slot: 0,
+            per_slot_ammo: Vec::new(),
+            mg_mag_ammo: Vec::new(),
+            mg_reserve_ammo: Vec::new(),
+            mg_reload_progress: Vec::new(),
+            era_depleted_mask: 0,
+            repair_progress: 0.0,
+            lrf_zero_m: None,
+            destroyed_deco_mask: 0,
+            ext_flags: 0,
+            deploy_progress: 0.0,
+            steer_angle_rad: 0.0,
+            pod_reload_progress: 0.0,
+            active_charge_index: 0,
+            remaining_salvo_rounds: 0,
+            rocket_tube_mask: 0,
+        };
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::VehicleState(mk_veh(2)),
+        });
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::VehicleState(mk_veh(1)),
+        });
+        app.update();
+
+        let dry: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<PlaySoundRequest>>()
+            .drain()
+            .map(|r| r.relative_path)
+            .collect();
+        let spatial_clips: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<SpatialSound>>()
+            .drain()
+            .map(|s| s.clip.into_owned())
+            .collect();
+        let ui_cues: Vec<_> = app
+            .world_mut()
+            .resource_mut::<Messages<InterfaceCue>>()
+            .drain()
+            .map(|c| c.clip)
+            .collect();
+
+        assert!(dry.is_empty(), "world events must NOT emit 2D PlaySoundRequest: {dry:?}");
+        assert!(spatial_clips.contains(&"uav/rato_launch.ogg".to_owned()), "{spatial_clips:?}");
+        assert!(spatial_clips.contains(&"uav/drop_servo_click.ogg".to_owned()), "{spatial_clips:?}");
+        assert!(spatial_clips.contains(&"ew/destroyed_sparks.ogg".to_owned()), "{spatial_clips:?}");
+        assert!(
+            spatial_clips.contains(&"uav/shahed_dive_scream.ogg".to_owned()),
+            "{spatial_clips:?}"
+        );
+        assert!(
+            spatial_clips.contains(&"weapon/barrel_hot_sizzle.ogg".to_owned()),
+            "{spatial_clips:?}"
+        );
+        assert_eq!(ui_cues, ["med/fx/cms_forceps_pull.ogg"]);
+    }
+
+    #[test]
+    fn watch_local_vehicle_audio_does_not_spam_hatch_clank_on_disconnect_or_missing_vehicle() {
+        let mut app = App::new();
+        app.add_message::<InterfaceCue>()
+            .add_message::<ConnectionEnded>()
+            .init_resource::<Time>()
+            .init_resource::<Time<Fixed>>()
+            .init_resource::<Sector0ClientWorldState>()
+            .init_resource::<VehicleAudioWatch>()
+            .init_resource::<AudioMetrics>()
+            .insert_resource(VehicleControlState {
+                seated_vehicle_id: Some(42),
+                ..Default::default()
+            })
+            .insert_resource(KiraAudioState(Mutex::new(KiraAudioInner {
+                manager: None,
+                room: None,
+                spatial_buses: SpatialLpfBuses::default(),
+                radio_pcm: None,
+                sounds_root: test_sounds_root(),
+                cache: PcmClipCache::new(MAX_CACHED_PCM_FRAMES),
+                vehicle_loops: HashMap::new(),
+                tactical_loops: TacticalLoopHandles::default(),
+                weather: weather::WeatherAudio::default(),
+                ballistics: ballistics::BallisticAudio::default(),
+                volumes: AudioVolumeMix::default(),
+                master_gain_atomic: Arc::new(std::sync::atomic::AtomicU32::new(1.0_f32.to_bits())),
+                concussion_01_atomic: Arc::new(std::sync::atomic::AtomicU32::new(
+                    0.0_f32.to_bits(),
+                )),
+                adrenaline_muffle_atomic: Arc::new(std::sync::atomic::AtomicU32::new(
+                    0.0_f32.to_bits(),
+                )),
+                active_crew_voice: None,
+                active_local_vocal: None,
+                last_local_vocal_finished_at: None,
+                foley_pitch_seq: 0,
+            })))
+            .add_systems(Update, watch_local_vehicle_audio);
+
+        // 1. Disconnected (no JoinedGame): zero hatch_clank cues over multiple frames.
+        for _ in 0..5 {
+            app.update();
+        }
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<InterfaceCue>>()
+                .drain()
+                .next()
+                .is_none(),
+            "disconnected menu must emit ZERO hatch_clank cues"
+        );
+
+        // 2. Connected, seated_vehicle_id=Some(42), but vehicle 42 not in world_state.vehicles yet:
+        // must NOT spam hatch_clank every frame!
+        app.world_mut().spawn(JoinedGame {
+            player_id: 7,
+            dimensions: vec![],
+        });
+        for _ in 0..5 {
+            app.update();
+        }
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<InterfaceCue>>()
+                .drain()
+                .next()
+                .is_none(),
+            "missing vehicle record must NOT oscillate last_vehicle_id and spam hatch_clank"
+        );
+
+        // 3. ConnectionEnded resets watch cleanly without emitting hatch_clank.
+        app.world_mut()
+            .resource_mut::<VehicleAudioWatch>()
+            .last_vehicle_id = Some(42);
+        app.world_mut().write_message(ConnectionEnded {
+            reason: mcrs_minecraft_network::client::ConnectionEnd::Left,
+        });
+        app.update();
+        assert_eq!(app.world().resource::<VehicleAudioWatch>().last_vehicle_id, None);
+        assert!(
+            app.world_mut()
+                .resource_mut::<Messages<InterfaceCue>>()
+                .drain()
+                .next()
+                .is_none()
         );
     }
 
@@ -4794,7 +5923,7 @@ mod tests {
         let step = |tracker: &mut HashMap<u32, NpcActionAudioState>,
                     npcs: &HashMap<u32, RagdollNpcEntry>| {
             let mut out = Vec::new();
-            step_npc_action_foley(tracker, npcs, ear, |s| out.push(s.clip));
+            step_npc_action_foley(tracker, npcs, ear, |s| out.push(s.clip.into_owned()));
             out
         };
 

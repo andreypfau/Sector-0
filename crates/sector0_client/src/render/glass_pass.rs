@@ -483,7 +483,7 @@ pub(crate) fn flush_ready_glass_sounds(
             let s = queue.swap_remove(idx);
             emit(SpatialSound {
                 npc_fall: None,
-                clip: GLASS_IMPACT_CLIP,
+                clip: (GLASS_IMPACT_CLIP).into(),
                 pos: s.pos,
                 gain: s.gain,
                 rate: s.rate,

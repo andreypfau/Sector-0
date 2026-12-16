@@ -8,8 +8,13 @@ use kira::effect::filter::{FilterBuilder, FilterHandle};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 use kira::track::{TrackBuilder, TrackHandle};
 use kira::{AudioManager, Decibels, DefaultBackend, Frame, Panning, Tween};
+use mcrs_minecraft_client_world::joined_game::JoinedGame;
+use mcrs_minecraft_network::client::ConnectionEnded;
 
-use super::{AudioMetrics, KiraAudioState, linear_gain_to_db, listener, propagation, safe_playback_rate};
+use super::{
+    AudioMetrics, KiraAudioState, ballistics, linear_gain_to_db, listener, load_or_cache_clip,
+    propagation, safe_playback_rate,
+};
 use crate::render::atmosphere::{LightningStrikeEvent, Sector0AtmosphereState};
 use crate::render::vfx_pass::rain::Roofs;
 use crate::tactical::physics::SPEED_OF_SOUND_MPS;
@@ -17,6 +22,10 @@ use crate::tactical::physics::SPEED_OF_SOUND_MPS;
 const SAMPLE_RATE: u32 = 44_100;
 /// Maximum audible thunder propagation distance in blocks (metres).
 pub const THUNDER_MAX_RANGE_M: f32 = 1_250.0;
+pub(crate) const THUNDER_CRACK_CLIP: &str = "artillery/impact_heavy.ogg";
+pub(crate) const THUNDER_ROLL_CLIP: &str = "artillery/impact_heavy_2.ogg";
+const WIND_MAX_GAIN: f32 = 0.25;
+const RAIN_MAX_GAIN: f32 = 0.22;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThunderAcoustics {
@@ -81,7 +90,8 @@ pub fn thunder_acoustics(
     let roll_cutoff_hz = f64::from((air_roll * shelter_cutoff).clamp(240.0, 9_500.0));
     // Distant horizon thunder widens and wraps around the sky instead of hard-panning to one ear.
     let pan_scale = (1.0 - (distance_m / 900.0) * 0.55).clamp(0.35, 1.0);
-    let rate = (1.04 - (distance_m / THUNDER_MAX_RANGE_M) * 0.16).clamp(0.84, 1.08);
+    // Pitched-down real heavy-impact layers sit naturally in 0.38..=0.62 thunder pitch band.
+    let rate = (0.58 - (distance_m / THUNDER_MAX_RANGE_M) * 0.12).clamp(0.44, 0.60);
 
     Some(ThunderAcoustics {
         delay_s,
@@ -143,8 +153,6 @@ impl Drop for WeatherLoopChannel {
 }
 
 struct SynthesizedWeatherClips {
-    thunder_crack: StaticSoundData,
-    thunder_roll: StaticSoundData,
     blizzard_wind: StaticSoundData,
     rain_storm: StaticSoundData,
 }
@@ -160,11 +168,14 @@ pub(super) struct WeatherAudio {
 impl WeatherAudio {
     fn ensure_clips(&mut self) -> &SynthesizedWeatherClips {
         self.clips.get_or_insert_with(|| SynthesizedWeatherClips {
-            thunder_crack: synth_thunder_crack(),
-            thunder_roll: synth_thunder_roll(),
             blizzard_wind: synth_blizzard_wind_loop(),
             rain_storm: synth_rain_storm_loop(),
         })
+    }
+
+    pub(super) fn stop_loops(&mut self) {
+        self.wind_loop = None;
+        self.rain_loop = None;
     }
 }
 
@@ -192,110 +203,7 @@ fn synth_clip(frames: Vec<Frame>) -> StaticSoundData {
     }
 }
 
-/// Close-range electrical whip-crack + chest-thumping sub-bass boom (~2.4 s).
-fn synth_thunder_crack() -> StaticSoundData {
-    let n = (SAMPLE_RATE as f32 * 2.4) as usize;
-    let mut rng_l = XorRng::new(0x5E0_7001);
-    let mut rng_r = XorRng::new(0x5E0_7002);
-    let mut frames = Vec::with_capacity(n);
-    let mut lp_l = 0.0_f32;
-    let mut lp_r = 0.0_f32;
-    let mut prev_l = 0.0_f32;
-    let mut prev_r = 0.0_f32;
-    let mut phase_sub = 0.0_f32;
-    let sr = SAMPLE_RATE as f32;
-
-    for i in 0..n {
-        let t = i as f32 / sr;
-        let wl = rng_l.next_f32();
-        let wr = rng_r.next_f32();
-        // Razor electrical snap transient in the first 85 ms (high-pass crack + mid tear).
-        let snap_env = (-t * 28.0).exp() + 0.55 * (-(t - 0.055).max(0.0) * 34.0).exp() * f32::from(t >= 0.055);
-        let hp_l = wl - prev_l * 0.72;
-        let hp_r = wr - prev_r * 0.72;
-        prev_l = wl;
-        prev_r = wr;
-        // Jagged atmospheric crackle bursts during the first 0.75 s.
-        let crackle_env = (-t * 4.4).exp() * (0.55 + 0.45 * (t * 43.0).sin().abs());
-        // Sub-bass shockwave sweeping from 92 Hz down to 30 Hz.
-        let sub_freq = 30.0 + 62.0 * (-t * 5.2).exp();
-        phase_sub += std::f32::consts::TAU * sub_freq / sr;
-        let boom_env = (t / 0.012).min(1.0) * (-t * 1.95).exp();
-        let sub = phase_sub.sin() * boom_env * 0.72;
-
-        lp_l += (wl - lp_l) * 0.075;
-        lp_r += (wr - lp_r) * 0.075;
-        let body_env = (t / 0.018).min(1.0) * (-t * 1.35).exp();
-        let onset = (t / 0.002).min(1.0);
-        let tail_fade = (1.0 - ((t - 1.95) / 0.45).clamp(0.0, 1.0)).powi(2);
-
-        let l = (hp_l * snap_env * 0.65 + (wl * 0.45 + lp_l * 1.45) * crackle_env * 0.48 + lp_l * body_env * 1.35 + sub)
-            * onset
-            * tail_fade;
-        let r = (hp_r * snap_env * 0.65 + (wr * 0.45 + lp_r * 1.45) * crackle_env * 0.48 + lp_r * body_env * 1.35 + sub)
-            * onset
-            * tail_fade;
-        frames.push(Frame {
-            left: (l * 0.92).tanh(),
-            right: (r * 0.92).tanh(),
-        });
-    }
-    synth_clip(frames)
-}
-
-/// Wide stereo multi-echo rolling thunder rumble (~6.0 s), carrying far across the sky.
-fn synth_thunder_roll() -> StaticSoundData {
-    let n = (SAMPLE_RATE as f32 * 6.0) as usize;
-    let mut rng_l = XorRng::new(0x5E0_8011);
-    let mut rng_r = XorRng::new(0x5E0_8012);
-    let mut frames = Vec::with_capacity(n);
-    let mut b1_l = 0.0_f32;
-    let mut b2_l = 0.0_f32;
-    let mut b1_r = 0.0_f32;
-    let mut b2_r = 0.0_f32;
-    let sr = SAMPLE_RATE as f32;
-
-    // Multi-lobe rolling thunder echoes (initial shock, cloud bounce, valley roll, distant fade).
-    let lobes: [(f32, f32, f32); 5] = [
-        (0.08, 0.24, 1.00),
-        (0.62, 0.48, 0.84),
-        (1.48, 0.68, 0.72),
-        (2.55, 0.85, 0.50),
-        (3.85, 1.05, 0.30),
-    ];
-
-    for i in 0..n {
-        let t = i as f32 / sr;
-        let wl = rng_l.next_f32();
-        let wr = rng_r.next_f32();
-        // Two-pole brown/rumble shaping with slight stereo decorrelation.
-        b1_l += (wl - b1_l) * 0.028;
-        b2_l += (b1_l - b2_l) * 0.016;
-        b1_r += (wr - b1_r) * 0.027;
-        b2_r += (b1_r - b2_r) * 0.016;
-
-        let mut env_l = 0.0_f32;
-        let mut env_r = 0.0_f32;
-        for &(center, width, amp) in &lobes {
-            let dl = (t - center) / width;
-            let dr = (t - (center + 0.045)) / width;
-            env_l += (-dl * dl).exp() * amp;
-            env_r += (-dr * dr).exp() * amp;
-        }
-        let attack = (t / 0.04).min(1.0);
-        let tail = (1.0 - ((t - 5.1) / 0.9).clamp(0.0, 1.0)).powi(2);
-        let low_swell = 0.75 + 0.25 * (t * 2.9).sin();
-        let l = (b2_l * 6.8 + b1_l * 1.45) * env_l * attack * tail * low_swell;
-        let r = (b2_r * 6.8 + b1_r * 1.45) * env_r * attack * tail * low_swell;
-        frames.push(Frame {
-            left: (l * 0.88).tanh(),
-            right: (r * 0.88).tanh(),
-        });
-    }
-    synth_clip(frames)
-}
-
-/// Seamless 4.0 s stereo howling blizzard wind loop (crossfaded tail->head so loop seam is zero).
+/// Seamless 4.0 s stereo soft blizzard wind loop (crossfaded tail->head so loop seam is zero).
 fn synth_blizzard_wind_loop() -> StaticSoundData {
     let n = (SAMPLE_RATE as f32 * 4.0) as usize;
     let xfade = (SAMPLE_RATE as f32 * 0.35) as usize;
@@ -318,13 +226,13 @@ fn synth_blizzard_wind_loop() -> StaticSoundData {
         lp_l += (wl - lp_l) * 0.055;
         lp_r += (wr - lp_r) * 0.055;
 
-        // Sweeping resonant howl around 290..540 Hz (periodic over 4.0 s).
+        // Gentle wind resonance around 290..540 Hz without harsh metallic whistling.
         let w = std::f32::consts::TAU * (t / 4.0);
         let f_l = 320.0 + 135.0 * w.sin() + 45.0 * (2.0 * w + 0.9).cos();
         let f_r = 345.0 + 125.0 * (w + 0.7).sin() + 40.0 * (2.0 * w).cos();
         let a_l = (std::f32::consts::TAU * f_l / sr).cos();
         let a_r = (std::f32::consts::TAU * f_r / sr).cos();
-        let r_pole = 0.986_f32;
+        let r_pole = 0.92_f32;
         let y_l = 0.018 * wl + 2.0 * r_pole * a_l * bp_y1_l - r_pole * r_pole * bp_y2_l;
         bp_y2_l = bp_y1_l;
         bp_y1_l = y_l;
@@ -333,8 +241,8 @@ fn synth_blizzard_wind_loop() -> StaticSoundData {
         bp_y1_r = y_r;
 
         let gust = 0.76 + 0.24 * (w - 0.5).sin();
-        let l = (lp_l * 1.25 + y_l * 0.42 + wl * 0.07) * gust;
-        let r = (lp_r * 1.25 + y_r * 0.42 + wr * 0.07) * gust;
+        let l = (lp_l * 1.25 + y_l * 0.10 + wl * 0.01) * gust;
+        let r = (lp_r * 1.25 + y_r * 0.10 + wr * 0.01) * gust;
         raw.push(Frame {
             left: (l * 0.70).tanh(),
             right: (r * 0.70).tanh(),
@@ -349,7 +257,7 @@ fn synth_blizzard_wind_loop() -> StaticSoundData {
     synth_clip(raw)
 }
 
-/// Seamless 3.0 s stereo steady rain + storm wash loop.
+/// Seamless 3.0 s stereo smooth 2-pole pink rain wash loop (click-free, zero digital pops).
 fn synth_rain_storm_loop() -> StaticSoundData {
     let n = (SAMPLE_RATE as f32 * 3.0) as usize;
     let xfade = (SAMPLE_RATE as f32 * 0.25) as usize;
@@ -357,24 +265,22 @@ fn synth_rain_storm_loop() -> StaticSoundData {
     let mut rng_l = XorRng::new(0x5E0_A011);
     let mut rng_r = XorRng::new(0x5E0_A012);
     let mut raw = Vec::with_capacity(total);
-    let mut wash_l = 0.0_f32;
-    let mut wash_r = 0.0_f32;
-    let mut prev_l = 0.0_f32;
-    let mut prev_r = 0.0_f32;
+    let mut p1_l = 0.0_f32;
+    let mut p2_l = 0.0_f32;
+    let mut p1_r = 0.0_f32;
+    let mut p2_r = 0.0_f32;
 
     for _ in 0..total {
         let wl = rng_l.next_f32();
         let wr = rng_r.next_f32();
-        wash_l += (wl - wash_l) * 0.14;
-        wash_r += (wr - wash_r) * 0.14;
-        // Crisp raindrop patter ticks scattered over pink-ish downpour wash.
-        let pat_l = if wl.abs() > 0.965 { (wl - prev_l) * 0.75 } else { 0.0 };
-        let pat_r = if wr.abs() > 0.965 { (wr - prev_r) * 0.75 } else { 0.0 };
-        prev_l = wl;
-        prev_r = wr;
+        // Smooth cascaded 2-pole pink-ish filter for natural steady rainfall without click pops.
+        p1_l += (wl - p1_l) * 0.16;
+        p2_l += (p1_l - p2_l) * 0.06;
+        p1_r += (wr - p1_r) * 0.16;
+        p2_r += (p1_r - p2_r) * 0.06;
         raw.push(Frame {
-            left: ((wash_l * 0.68 + wl * 0.16 + pat_l) * 0.65).tanh(),
-            right: ((wash_r * 0.68 + wr * 0.16 + pat_r) * 0.65).tanh(),
+            left: ((p1_l * 0.50 + p2_l * 0.85) * 0.72).tanh(),
+            right: ((p1_r * 0.50 + p2_r * 0.85) * 0.72).tanh(),
         });
     }
     for i in 0..xfade {
@@ -392,6 +298,8 @@ pub(super) fn update_weather_audio(
     atm: Option<Res<Sector0AtmosphereState>>,
     roofs: Option<Res<Roofs>>,
     ears: listener::Listener,
+    joined: Query<&JoinedGame>,
+    mut ended: Option<MessageReader<ConnectionEnded>>,
     mut strikes: MessageReader<LightningStrikeEvent>,
     audio_res: Res<KiraAudioState>,
     mut metrics: ResMut<AudioMetrics>,
@@ -399,13 +307,24 @@ pub(super) fn update_weather_audio(
     let Ok(mut inner) = audio_res.0.lock() else {
         return;
     };
+    let disconnected = ended
+        .as_mut()
+        .is_some_and(|r| r.read().next().is_some())
+        || joined.is_empty();
+    if disconnected {
+        for _ in strikes.read() {}
+        inner.weather.stop_loops();
+        return;
+    }
+
     let pose = ears.pose();
     let seated = ears.seated();
     let sheltered = pose
         .zip(roofs.as_deref())
         .is_some_and(|((ear, _), roofs)| roofs.is_sheltered_at(ear));
 
-    // 1. Long-range lightning thunder strikes with true speed-of-sound delay & air absorption.
+    // 1. Long-range lightning thunder strikes using layered pitched-down real artillery impacts
+    // routed onto the shared 6-band LPF buses with true speed-of-sound delay & air absorption.
     let pending: Vec<LightningStrikeEvent> = strikes.read().copied().collect();
     if !pending.is_empty() {
         for ev in pending {
@@ -421,27 +340,33 @@ pub(super) fn update_weather_audio(
             let world_vol = inner.volumes.world;
             let seq = inner.weather.strike_seq;
             inner.weather.strike_seq = seq.wrapping_add(1);
-            let jitter_rate = ac.rate * (0.95 + ((seq % 7) as f32) * 0.017);
-            let inner_ref = &mut *inner;
-            let clips = inner_ref.weather.ensure_clips();
+            let crack_rate = (ac.rate * (0.96 + ((seq % 5) as f32) * 0.02)).clamp(0.48, 0.62);
+            let roll_rate = (crack_rate * 0.78).clamp(0.38, 0.50);
             let crack_gain = ac.crack_gain * world_vol;
             let roll_gain = ac.roll_gain * world_vol;
-            let crack_data = (crack_gain > 0.015).then(|| {
-                clips
-                    .thunder_crack
-                    .start_time(Duration::from_secs_f32(ac.delay_s))
-                    .volume(Decibels(linear_gain_to_db(crack_gain)))
-                    .panning(Panning((pan * ac.pan_scale).clamp(-0.92, 0.92)))
-                    .playback_rate(safe_playback_rate(jitter_rate))
-            });
-            let roll_data = (roll_gain > 0.008).then(|| {
-                clips
-                    .thunder_roll
-                    .start_time(Duration::from_secs_f32(ac.delay_s + 0.04))
-                    .volume(Decibels(linear_gain_to_db(roll_gain)))
-                    .panning(Panning((pan * ac.pan_scale * 0.72).clamp(-0.85, 0.85)))
-                    .playback_rate(safe_playback_rate(jitter_rate * 0.96))
-            });
+
+            let crack_data = if crack_gain > 0.015 {
+                load_or_cache_clip(&mut inner, THUNDER_CRACK_CLIP, &mut metrics).map(|clip| {
+                    clip.start_time(Duration::from_secs_f32(ac.delay_s))
+                        .volume(Decibels(linear_gain_to_db(crack_gain)))
+                        .panning(Panning((pan * ac.pan_scale).clamp(-0.92, 0.92)))
+                        .playback_rate(safe_playback_rate(crack_rate))
+                })
+            } else {
+                None
+            };
+            let roll_data = if roll_gain > 0.008 {
+                load_or_cache_clip(&mut inner, THUNDER_ROLL_CLIP, &mut metrics).map(|clip| {
+                    clip.start_time(Duration::from_secs_f32(ac.delay_s + 0.16))
+                        .volume(Decibels(linear_gain_to_db(roll_gain)))
+                        .panning(Panning((pan * ac.pan_scale * 0.72).clamp(-0.85, 0.85)))
+                        .playback_rate(safe_playback_rate(roll_rate))
+                })
+            } else {
+                None
+            };
+
+            let inner_ref = &mut *inner;
             if let Some(mgr) = inner_ref.manager.as_mut() {
                 for (clip_opt, cutoff) in [
                     (crack_data, ac.crack_cutoff_hz.clamp(220.0, 14_500.0)),
@@ -450,24 +375,16 @@ pub(super) fn update_weather_audio(
                     let Some(clip) = clip_opt else {
                         continue;
                     };
-                    let builder = TrackBuilder::new()
-                        .sound_capacity(1)
-                        .persist_until_sounds_finish(true)
-                        .with_effect(FilterBuilder::new().cutoff(cutoff));
-                    match mgr
-                        .add_sub_track(builder)
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut track| {
-                            track.play(clip).map_err(|e| e.to_string())?;
-                            Ok(track)
-                        })
+                    let band_idx = ballistics::select_ballistic_band(cutoff);
+                    let play_res = if let Some(buses) =
+                        inner_ref.spatial_buses.ensure(mgr, inner_ref.room.as_ref())
                     {
-                        Ok(track) => {
-                            inner_ref.transient_tracks.push((track, 4));
-                        }
-                        Err(e) => {
-                            metrics.last_error = Some(e);
-                        }
+                        buses[band_idx].play(clip).map_err(|e| e.to_string())
+                    } else {
+                        mgr.play(clip).map_err(|e| e.to_string())
+                    };
+                    if let Err(e) = play_res {
+                        metrics.last_error = Some(e);
                     }
                 }
             }
@@ -503,7 +420,7 @@ pub(super) fn update_weather_audio(
         1.0
     };
     let world_vol = inner.volumes.world;
-    let wind_gain = (wind_raw * shelter_mult * world_vol).clamp(0.0, 0.62);
+    let wind_gain = (wind_raw * shelter_mult * world_vol).clamp(0.0, WIND_MAX_GAIN);
     let wind_cutoff = if seated {
         560.0
     } else if sheltered {
@@ -515,7 +432,16 @@ pub(super) fn update_weather_audio(
 
     let liquid = atm.liquid_precipitation();
     let rain_raw = liquid * (0.22 + 0.18 * atm.thunder_level);
-    let rain_gain = (rain_raw * if seated { 0.44 } else if sheltered { 0.42 } else { 1.0 } * world_vol).clamp(0.0, 0.46);
+    let rain_gain = (rain_raw
+        * if seated {
+            0.44
+        } else if sheltered {
+            0.42
+        } else {
+            1.0
+        }
+        * world_vol)
+        .clamp(0.0, RAIN_MAX_GAIN);
     let rain_cutoff = if seated {
         1_150.0
     } else if sheltered {
@@ -587,16 +513,38 @@ mod tests {
         let open = thunder_acoustics(30.0, false, false).expect("open audible");
         assert!(cab.crack_cutoff_hz < open.crack_cutoff_hz * 0.4);
         assert!(cab.roll_gain > open.roll_gain * 0.65);
+        assert!((0.38..=0.62).contains(&near.rate));
+        assert!((0.38..=0.62).contains(&far.rate));
         assert!(thunder_acoustics(f32::NAN, false, false).is_none());
+
+        // Real thunder clips exist on disk and decode cleanly with Kira.
+        let sounds_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("sounds");
+        for rel in [THUNDER_CRACK_CLIP, THUNDER_ROLL_CLIP] {
+            let clip = StaticSoundData::from_file(sounds_root.join(rel))
+                .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
+            assert!(clip.duration().as_secs_f64() > 0.2, "{rel}");
+        }
     }
 
     #[test]
-    fn synthesized_weather_clips_are_finite_non_silent_and_bounded() {
-        for (name, clip) in [
-            ("thunder_crack", synth_thunder_crack()),
-            ("thunder_roll", synth_thunder_roll()),
-            ("blizzard_wind", synth_blizzard_wind_loop()),
-            ("rain_storm", synth_rain_storm_loop()),
+    fn synthesized_weather_clips_are_softened_click_free_and_bounded() {
+        assert_eq!(WIND_MAX_GAIN, 0.25);
+        assert_eq!(RAIN_MAX_GAIN, 0.22);
+
+        let wind = synth_blizzard_wind_loop();
+        let rain = synth_rain_storm_loop();
+        for (name, clip, peak_lo, peak_hi) in [
+            ("blizzard_wind", &wind, 0.08_f32, 0.72_f32),
+            ("rain_storm", &rain, 0.08_f32, 0.65_f32),
         ] {
             assert!(!clip.frames.is_empty(), "{name} empty");
             let mut peak = 0.0_f32;
@@ -605,9 +553,20 @@ mod tests {
                 peak = peak.max(f.left.abs()).max(f.right.abs());
             }
             assert!(
-                (0.15..=1.0).contains(&peak),
-                "{name} unexpected peak={peak}"
+                (peak_lo..=peak_hi).contains(&peak),
+                "{name} unexpected softened peak={peak} (expected {peak_lo}..={peak_hi})"
             );
         }
+
+        // Smooth 2-pole pink rain wash must have zero digital click pops.
+        let max_rain_step = rain
+            .frames
+            .windows(2)
+            .map(|w| (w[1].left - w[0].left).abs().max((w[1].right - w[0].right).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_rain_step < 0.16,
+            "rain wash contains sharp click spike: max_step={max_rain_step}"
+        );
     }
 }

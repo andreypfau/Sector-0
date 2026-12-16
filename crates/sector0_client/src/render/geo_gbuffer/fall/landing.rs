@@ -231,7 +231,7 @@ impl Hit {
         }
         FallSound {
             npc_fall: None,
-            clip: self.ground.clip(),
+            clip: (self.ground.clip()).into(),
             pos: self.at,
             gain: 0.42 + 0.50 * scale,
             rate: 0.95 + 0.018 * ((seed % 7) as f32),

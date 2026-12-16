@@ -1,6 +1,6 @@
 //! Distance-delayed, air-absorbed, wall-occluded ballistic audio for small arms,
 //! heavy cannons, impacts, ricochets, and supersonic/subsonic bullet flybys.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bevy::prelude::*;
@@ -21,11 +21,23 @@ use super::{
 
 const SAMPLE_RATE: u32 = 44_100;
 const MAX_ACOUSTIC_DELAY_S: f32 = 4.5;
-/// Sentinel clip key routed to the cached procedural rolling-thunder explosion tail.
-pub(crate) const SYNTH_EXPLOSION_TAIL_CLIP: &str = "__synth/explosion_tail";
+/// Recorded indoor gunshot reflection tails used when the spatial room bus is inactive.
+const INDOOR_SHOT_TAILS: [&str; 3] = [
+    "weapon/shot_tail_indoor_1.ogg",
+    "weapon/shot_tail_indoor_2.ogg",
+    "weapon/shot_tail_indoor_3.ogg",
+];
 /// Six persistent LPF band buses shared by all ballistic shots/explosions/casings so rapid fire
-/// and Grad salvos never exhaust Kira's 128 sub-track limit.
-const BALLISTIC_BAND_HZ: [f64; 6] = [18_000.0, 8_500.0, 4_200.0, 2_100.0, 1_050.0, 480.0];
+/// and Grad salvos never exhaust Kira's sub-track limit.
+pub(super) const BALLISTIC_BAND_HZ: [f64; 6] = [18_000.0, 8_500.0, 4_200.0, 2_100.0, 1_050.0, 480.0];
+
+#[inline]
+fn room_audio_disabled() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var_os("SECTOR0_ROOM_AUDIO").as_deref() == Some(std::ffi::OsStr::new("0"))
+    })
+}
 
 /// Floor surface category used to route shell casing bounces onto the shared 6-band LPF buses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +76,7 @@ pub struct CasingBounceSound {
 }
 
 /// Builds the 3 acoustic explosion layers (Near Crack `0..65 m`, Mid Boom `0..450 m`,
-/// Far Tail `25..1500 m` OGG + procedural rumble) using verified on-disk `.ogg` clips.
+/// Far Tail `25..1500 m` layered low-passed real OGGs) using verified on-disk `.ogg` clips.
 #[must_use]
 pub(crate) fn build_explosion_layers(
     origin: DVec3,
@@ -145,7 +157,7 @@ pub(crate) fn build_explosion_layers(
         });
     }
 
-    // Layer 3: Far Tail (25..1500 m) — pitched-down low-passed impact + procedural rolling rumble.
+    // Layer 3: Far Tail (25..1500 m) — pitched-down low-passed impact + delayed sub-rumble real tail.
     if (25.0..=1_500.0).contains(&dist_m) && tnt_eq_kg >= 0.05 {
         layers.push(BallisticSound {
             clip: "artillery/impact_heavy.ogg",
@@ -157,11 +169,11 @@ pub(crate) fn build_explosion_layers(
             is_local: false,
         });
         layers.push(BallisticSound {
-            clip: SYNTH_EXPLOSION_TAIL_CLIP,
+            clip: "artillery/impact_heavy_2.ogg",
             pos: origin,
             max_range_m: 1_500.0,
             base_gain: (0.45 + 0.45 * tnt_norm).clamp(0.40, 0.95),
-            rate: 0.88 + j1 * 0.22,
+            rate: 0.48 + j1 * 0.10,
             enclosure_01: 0.0,
             is_local: false,
         });
@@ -226,18 +238,6 @@ pub(crate) fn infantry_shot_range_m(weapon_kind: u8, suppressed: bool) -> f32 {
         5 => 320.0, // Deagle .50 AE
         6 => 560.0, // Shotgun 12g
         _ => 520.0, // AK-12 / M4A1
-    }
-}
-
-#[must_use]
-#[allow(dead_code)]
-pub(crate) fn projectile_shot_range_m(caliber_mm: f32) -> f32 {
-    if caliber_mm >= 145.0 {
-        1_450.0
-    } else if caliber_mm >= 40.0 {
-        1_250.0
-    } else {
-        620.0
     }
 }
 
@@ -318,8 +318,6 @@ pub(crate) fn compute_ballistic_acoustics(
 struct BallisticBanks {
     supersonic_whip: StaticSoundData,
     subsonic_whiz: StaticSoundData,
-    indoor_slap: StaticSoundData,
-    explosion_tail: StaticSoundData,
 }
 
 #[derive(Default)]
@@ -334,8 +332,6 @@ impl BallisticAudio {
         self.banks.get_or_insert_with(|| BallisticBanks {
             supersonic_whip: synth_supersonic_whip(),
             subsonic_whiz: synth_subsonic_whiz(),
-            indoor_slap: synth_indoor_slap(),
-            explosion_tail: synth_explosion_tail(),
         })
     }
 
@@ -445,95 +441,6 @@ fn synth_subsonic_whiz() -> StaticSoundData {
     }
 }
 
-/// Short tight indoor reflection tail (~0.24 s) layered when firing inside enclosed rooms (`enclosure_q`).
-fn synth_indoor_slap() -> StaticSoundData {
-    let len = (SAMPLE_RATE as f32 * 0.24) as usize;
-    let mut frames = Vec::with_capacity(len);
-    let mut rng = 0x3E71_A549u32;
-    let mut lp_l = 0.0_f32;
-    let mut lp_r = 0.0_f32;
-    for i in 0..len {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let wl = next_noise(&mut rng);
-        let wr = next_noise(&mut rng);
-        lp_l += 0.12 * (wl - lp_l);
-        lp_r += 0.11 * (wr - lp_r);
-        let tap1 = (-(t - 0.018).abs() * 140.0).exp();
-        let tap2 = (-(t - 0.044).abs() * 85.0).exp() * 0.65;
-        let tail = (-t * 11.5).exp() * 0.45;
-        let env = (tap1 + tap2 + tail) * (t / 0.008).min(1.0);
-        let fade = ((len - i) as f32 / (SAMPLE_RATE as f32 * 0.04)).min(1.0);
-        frames.push(Frame::new(
-            (lp_l * env * 0.68 * fade).clamp(-0.95, 0.95),
-            (lp_r * env * 0.68 * fade).clamp(-0.95, 0.95),
-        ));
-    }
-    StaticSoundData {
-        sample_rate: SAMPLE_RATE,
-        frames: Arc::from(frames),
-        settings: Default::default(),
-        slice: None,
-    }
-}
-
-/// Procedural distant rolling-thunder explosion tail (~2.2 s, low-passed ~180..420 Hz)
-/// layered onto far explosions so distant artillery/HE carries across valleys naturally.
-pub(crate) fn synth_explosion_tail() -> StaticSoundData {
-    let len = (SAMPLE_RATE as f32 * 2.2) as usize;
-    let mut frames = Vec::with_capacity(len);
-    let mut rng_l = 0x6A3F_91D3u32;
-    let mut rng_r = 0xB419_57A1u32;
-    let mut b1_l = 0.0_f32;
-    let mut b2_l = 0.0_f32;
-    let mut b1_r = 0.0_f32;
-    let mut b2_r = 0.0_f32;
-    let mut sub_phase = 0.0_f32;
-    let sr = SAMPLE_RATE as f32;
-    // Multi-lobe terrain/valley echo bumps over 2.2 s.
-    let lobes: [(f32, f32, f32); 4] = [
-        (0.08, 0.22, 1.00),
-        (0.42, 0.28, 0.72),
-        (0.95, 0.36, 0.48),
-        (1.48, 0.42, 0.28),
-    ];
-
-    for i in 0..len {
-        let t = i as f32 / sr;
-        let wl = next_noise(&mut rng_l);
-        let wr = next_noise(&mut rng_r);
-        // Two cascaded 1-pole LPFs (~390 Hz -> ~210 Hz) shape pink/brown rolling rumble.
-        b1_l += (wl - b1_l) * 0.055;
-        b2_l += (b1_l - b2_l) * 0.030;
-        b1_r += (wr - b1_r) * 0.055;
-        b2_r += (b1_r - b2_r) * 0.030;
-
-        let sub_freq = 26.0 + 30.0 * (-t * 2.4).exp();
-        sub_phase += std::f32::consts::TAU * sub_freq / sr;
-        let sub = sub_phase.sin() * (-t * 1.45).exp() * 0.36;
-
-        let mut env = (-t * 1.15).exp() * 0.55;
-        for &(center, width, amp) in &lobes {
-            let d = (t - center) / width;
-            env += amp * (-0.5 * d * d).exp() * 0.52;
-        }
-        let onset = (t / 0.018).min(1.0);
-        let fade = ((len - i) as f32 / (sr * 0.38)).min(1.0).powi(2);
-        let gain = onset * fade;
-        let l = ((b2_l * 3.8 + b1_l * 0.65) * env + sub) * gain;
-        let r = ((b2_r * 3.8 + b1_r * 0.65) * env + sub) * gain;
-        frames.push(Frame::new(
-            (l * 0.90).tanh().clamp(-0.95, 0.95),
-            (r * 0.90).tanh().clamp(-0.95, 0.95),
-        ));
-    }
-    StaticSoundData {
-        sample_rate: SAMPLE_RATE,
-        frames: Arc::from(frames),
-        settings: Default::default(),
-        slice: None,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn play_ballistic_audio(
     columns: Option<Res<ColumnStore>>,
@@ -579,8 +486,9 @@ pub(super) fn play_ballistic_audio(
             ev.is_local,
         );
         // Far-tail explosion layers always sit inside the low-pass rumble bands (480..1050 Hz).
-        if ev.clip == SYNTH_EXPLOSION_TAIL_CLIP {
+        if ev.clip == "artillery/impact_heavy_2.ogg" && ev.rate <= 0.60 {
             ac.cutoff_hz = ac.cutoff_hz.min(480.0);
+            ac.delay_s = (ac.delay_s + 0.12).min(MAX_ACOUSTIC_DELAY_S);
         } else if ev.clip == "artillery/impact_heavy.ogg" && ev.rate <= 0.78 {
             ac.cutoff_hz = ac.cutoff_hz.min(1_050.0);
         }
@@ -590,13 +498,8 @@ pub(super) fn play_ballistic_audio(
         if !ac.audible || ac.gain <= 0.001 {
             continue;
         }
-        let raw_clip = if ev.clip == SYNTH_EXPLOSION_TAIL_CLIP {
-            audio.ballistics.banks().explosion_tail.clone()
-        } else {
-            let Some(loaded) = load_or_cache_clip(&mut audio, ev.clip, &mut metrics) else {
-                continue;
-            };
-            loaded
+        let Some(raw_clip) = load_or_cache_clip(&mut audio, ev.clip, &mut metrics) else {
+            continue;
         };
         let mut clip = raw_clip
             .volume(Decibels(linear_gain_to_db(ac.gain)))
@@ -607,23 +510,25 @@ pub(super) fn play_ballistic_audio(
         }
 
         // Avoid double-reverb when the real spatial room bus is active, and avoid leaking
-        // synthetic room slap into dry comparison recordings (`SECTOR0_ROOM_AUDIO=0`).
-        let room_disabled =
-            std::env::var_os("SECTOR0_ROOM_AUDIO").as_deref() == Some(std::ffi::OsStr::new("0"));
-        let slap_clip = (ac.indoor_slap_gain > 0.02 && audio.room.is_none() && !room_disabled)
-            .then(|| {
-                let mut s = audio
-                    .ballistics
-                    .banks()
-                    .indoor_slap
-                    .clone()
+        // indoor tail slap into dry comparison recordings (`SECTOR0_ROOM_AUDIO=0`).
+        let slap_clip = if ac.indoor_slap_gain > 0.02
+            && audio.room.is_none()
+            && !room_audio_disabled()
+        {
+            let tail_path =
+                INDOOR_SHOT_TAILS[(metrics.sounds_played_total as usize) % INDOOR_SHOT_TAILS.len()];
+            load_or_cache_clip(&mut audio, tail_path, &mut metrics).map(|tail_data| {
+                let mut s = tail_data
                     .volume(Decibels(linear_gain_to_db(ac.indoor_slap_gain * 0.65)))
                     .panning(Panning(ac.pan * 0.5));
                 if ac.delay_s > 0.002 {
                     s = s.start_time(Duration::from_secs_f32(ac.delay_s));
                 }
                 s
-            });
+            })
+        } else {
+            None
+        };
 
         let band_idx = if ev.is_local && ac.cutoff_hz >= 17_000.0 {
             0
@@ -902,11 +807,10 @@ mod tests {
     }
 
     #[test]
-    fn procedural_flyby_and_slap_buffers_are_bounded_and_non_empty() {
+    fn procedural_flyby_and_recorded_indoor_tails_are_bounded_and_decodable() {
         for (name, data) in [
             ("whip", synth_supersonic_whip()),
             ("whiz", synth_subsonic_whiz()),
-            ("slap", synth_indoor_slap()),
         ] {
             assert!(!data.frames.is_empty(), "{name}");
             let peak = data
@@ -918,29 +822,31 @@ mod tests {
             let first = data.frames[0].left.abs().max(data.frames[0].right.abs());
             assert!(first < 0.05, "{name} onset click first={first}");
         }
+        let sounds_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("client")
+            .join("src")
+            .join("main")
+            .join("resources")
+            .join("assets")
+            .join("sector0")
+            .join("sounds");
+        for rel in INDOOR_SHOT_TAILS
+            .iter()
+            .copied()
+            .chain(["artillery/impact_heavy.ogg", "artillery/impact_heavy_2.ogg"])
+        {
+            let data = StaticSoundData::from_file(sounds_root.join(rel))
+                .unwrap_or_else(|e| panic!("decode {rel}: {e}"));
+            assert!(!data.frames.is_empty(), "{rel}");
+            assert!(data.duration().as_secs_f64() > 0.05, "{rel}");
+        }
         assert_eq!(select_ballistic_band(18_000.0), 0);
         assert_eq!(select_ballistic_band(4_200.0), 2);
         assert_eq!(select_ballistic_band(400.0), 5);
         let hot = compute_ballistic_acoustics(DVec3::ZERO, 0.0, 520.0, 1.5, 0.0, 1.0, false, true);
         assert!(hot.gain <= 0.80, "ballistic gain must stay under 0.80 limiter knee: {}", hot.gain);
-    }
-
-    #[test]
-    fn synth_explosion_tail_is_finite_non_zero_and_click_free() {
-        let tail = synth_explosion_tail();
-        assert!(tail.frames.len() >= (SAMPLE_RATE as usize) * 2);
-        let mut peak = 0.0_f32;
-        let mut energy = 0.0_f64;
-        for f in tail.frames.iter() {
-            assert!(f.left.is_finite() && f.right.is_finite());
-            let m = f.left.abs().max(f.right.abs());
-            peak = peak.max(m);
-            energy += f64::from(f.left * f.left + f.right * f.right);
-        }
-        assert!(peak > 0.15 && peak <= 1.0, "explosion tail peak={peak}");
-        assert!(energy > 10.0, "explosion tail should carry audible rumble energy");
-        let first = tail.frames[0].left.abs().max(tail.frames[0].right.abs());
-        assert!(first < 0.05, "onset click detected: {first}");
     }
 
     #[test]
@@ -952,27 +858,30 @@ mod tests {
         assert_eq!(near_frag[0].clip, "grenade/frag_blast.ogg");
         assert_eq!(near_frag[1].clip, "mlrs/impact_grad.ogg");
 
-        // Mid-close heavy HE (45 m): all 3 layers (Near Crack + Mid Boom + OGG Far Tail + Synth Tail).
+        // Mid-close heavy HE (45 m): all 3 layers (Near Crack + Mid Boom + layered real Far Tails).
         let mid_heavy = build_explosion_layers(origin, 45.0, 0, 8.0, 3);
         assert_eq!(mid_heavy.len(), 4);
         assert_eq!(mid_heavy[0].clip, "abrams/impact_pen.ogg");
         assert_eq!(mid_heavy[1].clip, "artillery/impact_heavy_2.ogg");
         assert_eq!(mid_heavy[2].clip, "artillery/impact_heavy.ogg");
         assert!((0.62..=0.76).contains(&mid_heavy[2].rate));
-        assert_eq!(mid_heavy[3].clip, SYNTH_EXPLOSION_TAIL_CLIP);
+        assert_eq!(mid_heavy[3].clip, "artillery/impact_heavy_2.ogg");
+        assert!((0.48..=0.58).contains(&mid_heavy[3].rate));
 
         // Far Shahed (220 m): Mid Boom (`shahed_explosion.ogg`) + Far Tail pair, no Near Crack.
         let far_shahed = build_explosion_layers(origin, 220.0, 4, 25.0, 2);
         assert_eq!(far_shahed.len(), 3);
         assert_eq!(far_shahed[0].clip, "uav/shahed_explosion.ogg");
         assert_eq!(far_shahed[1].clip, "artillery/impact_heavy.ogg");
-        assert_eq!(far_shahed[2].clip, SYNTH_EXPLOSION_TAIL_CLIP);
+        assert_eq!(far_shahed[2].clip, "artillery/impact_heavy_2.ogg");
+        assert!((0.48..=0.58).contains(&far_shahed[2].rate));
 
-        // Distant horizon artillery (900 m): Far Tail only.
+        // Distant horizon artillery (900 m): Far Tail pair only.
         let horizon = build_explosion_layers(origin, 900.0, 0, 10.0, 0);
         assert_eq!(horizon.len(), 2);
         assert_eq!(horizon[0].clip, "artillery/impact_heavy.ogg");
-        assert_eq!(horizon[1].clip, SYNTH_EXPLOSION_TAIL_CLIP);
+        assert_eq!(horizon[1].clip, "artillery/impact_heavy_2.ogg");
+        assert!((0.48..=0.58).contains(&horizon[1].rate));
 
         // Non-detonation blast waves (e.g. cannon muzzle source_kind=1) emit no explosion layers.
         assert!(build_explosion_layers(origin, 20.0, 1, 2.0, 0).is_empty());

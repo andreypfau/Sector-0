@@ -27,20 +27,30 @@ pub use sector0_protocol::parkour::Move as ParkourActionKind;
 pub(crate) use sector0_medical::body_pose::footwork::palm_center;
 
 /// Project the world-space contact into the independently rendered 70 degree
-/// arm layer. Keep the division in camera space after subtracting the origin.
-pub(crate) fn project_palm(
+/// arm layer, also returning camera-space Z (`< 0` in front of the camera).
+pub(crate) fn project_palm_with_z(
     at: glam::DVec3,
     eye: glam::DVec3,
     rotation: glam::Quat,
     fov: f32,
-) -> Option<Vec3> {
+) -> Option<(Vec3, f32)> {
     let v = rotation.inverse() * (at - eye).as_vec3();
     if v.z >= -0.05 || !v.is_finite() {
         return None;
     }
     let scale = 35_f32.to_radians().tan() / (0.5 * fov.to_radians()).tan();
     let xy = (v.truncate() * (scale / -v.z)).clamp(glam::Vec2::splat(-1.6), glam::Vec2::splat(1.6));
-    Some(xy.extend(-1.) * 0.43)
+    Some((xy.extend(-1.) * 0.43, v.z))
+}
+
+#[cfg(test)]
+pub(crate) fn project_palm(
+    at: glam::DVec3,
+    eye: glam::DVec3,
+    rotation: glam::Quat,
+    fov: f32,
+) -> Option<Vec3> {
+    project_palm_with_z(at, eye, rotation, fov).map(|(p, _)| p)
 }
 
 #[test]
@@ -316,6 +326,31 @@ pub struct ViewmodelPose {
     pub anim: WeaponAnimPlayback,
     pub parkour: Option<f32>,
     pub palms: Option<[Vec3; 2]>,
+    /// Closest camera-space Z (`< 0` in front of the eye) of the two parkour palm contacts,
+    /// used to smoothstep-release 1P hands before the near clip plane instead of snapping.
+    pub palm_cam_z: Option<f32>,
+}
+
+/// 1-frame ephemeral tactical laser beam state shared between infantry simulation and VFX pass.
+#[derive(Clone, Debug)]
+pub struct ActiveLaserBeam {
+    pub origin: [f64; 3],
+    pub end: [f64; 3],
+    pub hit_surface: bool,
+    pub is_ir: bool,
+    pub ambient_light_01: f32,
+    pub max_range_m: f32,
+}
+
+/// Synchronizes 1P put-away stow duration with weapon equip speed multiplier so draw/stow cadences match.
+#[must_use]
+pub(crate) fn weapon_stow_duration_s(equip_speed_mult: f32) -> f32 {
+    let mult = if equip_speed_mult.is_finite() {
+        equip_speed_mult.max(0.1)
+    } else {
+        1.0
+    };
+    (0.19 / mult).clamp(0.08, 0.48)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -362,6 +397,8 @@ pub struct InfantryControlState {
     pub obstruction_01: f32,
     pub infantry_nvg_active: bool,
     pub tactical_mode: TacticalMode,
+    /// Current frame's ephemeral tactical laser beam (recomputed every frame, never persistent).
+    pub active_laser: Option<ActiveLaserBeam>,
     pub shot_seq: u32,
     pub fire_cooldown_s: f32,
     pub dry_fire_latched: bool,
@@ -553,6 +590,7 @@ impl Default for InfantryControlState {
             obstruction_01: 0.0,
             infantry_nvg_active: false,
             tactical_mode: TacticalMode::Off,
+            active_laser: None,
             shot_seq: 0,
             fire_cooldown_s: 0.0,
             dry_fire_latched: false,
@@ -2167,10 +2205,16 @@ pub fn compute_viewmodel_pose(
     };
 
     if let Some(roll) = ctrl.roll {
-        let tuck = (roll.arch() * 1.45).clamp(0., 1.);
-        let w = tuck * tuck * (3. - 2. * tuck);
-        pos = pos.lerp(Vec3::new(0.115, -0.197, -0.44), w);
-        rot = rot.lerp(Vec3::new(1.0, 53., -14.), w);
+        let p = roll.progress();
+        let ramp_in = (p / 0.15).clamp(0.0, 1.0);
+        let ramp_out = ((1.0 - p) / 0.15).clamp(0.0, 1.0);
+        let envelope = ramp_in.min(ramp_out);
+        let w = envelope * envelope * (3.0 - 2.0 * envelope);
+        // Tuck the firearm low and close across the chest across the 0.15..0.85 roll peak
+        // so the barrel stays clear of the camera centerline throughout the 360° flip.
+        let arch_dip = 0.03 * roll.arch();
+        pos = pos.lerp(Vec3::new(0.145, -0.34 - arch_dip, -0.38), w);
+        rot = rot.lerp(Vec3::new(-26.0, 58.0, -18.0), w);
     }
     // The effect belongs to the raised pose. Fade it in over the last part
     // of the arm swing without delaying input or changing simulation state.
@@ -2179,6 +2223,7 @@ pub fn compute_viewmodel_pose(
     ViewmodelPose {
         parkour: ctrl.parkour.as_ref().map(ActiveParkourAction::progress_01),
         palms: None,
+        palm_cam_z: None,
         pos_m: pos,
         rot_deg: rot,
         muzzle_flash_01: flash * up * up * (3. - 2. * up),
@@ -3570,5 +3615,44 @@ mod tests {
         // Sprinting well past the 1B barrier -> smoothly accelerates to catch up.
         assert!(vault.advance(Some(glam::DVec3::new(0.5, 0.0, -14.80)), 0.05));
         assert!((vault.elapsed_s - 0.50).abs() < 1e-4);
+    }
+
+    #[test]
+    fn roll_peak_tucks_firearm_low_to_chest_and_stow_duration_scales_cleanly() {
+        let catalog = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let idle = InfantryControlState {
+            draw_elapsed_s: 2.0,
+            fire_anim_s: 2.0,
+            ..Default::default()
+        };
+        let rest_pose = compute_viewmodel_pose("m4a1_block2", "", 0, &idle, &catalog);
+
+        let mut roll = super::super::roll::Roll::from_input(Vec3::NEG_Z, 0.0, 1.0, false);
+        for frac in [0.15_f32, 0.50, 0.85] {
+            roll.elapsed = super::super::roll::Roll::DURATION * frac;
+            let rolling = InfantryControlState {
+                roll: Some(roll),
+                draw_elapsed_s: 2.0,
+                fire_anim_s: 2.0,
+                ..Default::default()
+            };
+            let tucked = compute_viewmodel_pose("m4a1_block2", "", 0, &rolling, &catalog);
+            assert!(
+                tucked.pos_m.y < rest_pose.pos_m.y - 0.10,
+                "roll frac {frac} should tuck rifle below chest: tucked={} rest={}",
+                tucked.pos_m.y,
+                rest_pose.pos_m.y
+            );
+            assert!(
+                tucked.rot_deg.x < -15.0,
+                "roll frac {frac} should pitch muzzle downward away from camera center: rot={:?}",
+                tucked.rot_deg
+            );
+        }
+
+        assert!((weapon_stow_duration_s(1.0) - 0.19).abs() < 1e-5);
+        assert_eq!(weapon_stow_duration_s(10.0), 0.08);
+        assert_eq!(weapon_stow_duration_s(0.1), 0.48);
+        assert!((weapon_stow_duration_s(f32::NAN) - 0.19).abs() < 1e-5);
     }
 }

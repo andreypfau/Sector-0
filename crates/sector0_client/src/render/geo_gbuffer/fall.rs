@@ -1060,7 +1060,7 @@ fn emit_body_impact_foley(
                 };
                 sounds.write(crate::audio::SpatialSound {
                     npc_fall: None,
-                    clip: gear_clip,
+                    clip: (gear_clip).into(),
                     pos: at,
                     gain,
                     rate,
@@ -1076,7 +1076,7 @@ fn emit_body_impact_foley(
         let scale = (speed / 4.0).clamp(0.28, 1.0);
         sounds.write(crate::audio::SpatialSound {
             npc_fall: None,
-            clip,
+            clip: clip.into(),
             pos: world_pos,
             gain: 0.40 + 0.46 * scale,
             rate,
@@ -1089,7 +1089,7 @@ fn emit_body_impact_foley(
             };
             sounds.write(crate::audio::SpatialSound {
                 npc_fall: None,
-                clip: gear_clip,
+                clip: (gear_clip).into(),
                 pos: world_pos,
                 gain,
                 rate: rate + 0.03,

@@ -122,6 +122,7 @@ fn embedded_base(report: &CreativeReport) -> Value {
     base
 }
 pub fn install(app: &mut App, assets: &Path) {
+    app.add_plugins(crate::inventory_gear::Sector0InventoryGearPlugin);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

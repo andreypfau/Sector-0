@@ -9,7 +9,10 @@ use kira::{Frame, effect::Effect, info::Info};
 const DEFAULT_SAMPLE_RATE_HZ: f32 = 44_100.0;
 const CUTOFF_OPEN_HZ: f32 = 20_000.0;
 const CUTOFF_COTTON_HZ: f32 = 420.0;
+/// Subtle warm low-pass ceiling during adrenaline rush or strong morphine/painkiller analgesia.
+const CUTOFF_ADRENALINE_WARM_HZ: f32 = 3_600.0;
 const EAR_DUCK_ATTACK_S: f32 = 0.008;
+const ADRENALINE_ATTACK_S: f32 = 0.45;
 const EAR_DUCK_MIN_RECOVERY_S: f32 = 2.5;
 const EAR_DUCK_MAX_RECOVERY_S: f32 = 5.5;
 const CUTOFF_RECOVERY_S: f32 = 3.0;
@@ -22,6 +25,16 @@ fn target_cutoff_hz(concussion_01: f32) -> f32 {
         0.0
     };
     CUTOFF_OPEN_HZ * (CUTOFF_COTTON_HZ / CUTOFF_OPEN_HZ).powf(c)
+}
+
+#[inline]
+fn target_adrenaline_cutoff_hz(muffle_01: f32) -> f32 {
+    let m = if muffle_01.is_finite() {
+        muffle_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    CUTOFF_OPEN_HZ * (CUTOFF_ADRENALINE_WARM_HZ / CUTOFF_OPEN_HZ).powf(m)
 }
 
 #[inline]
@@ -38,6 +51,7 @@ fn target_ear_duck_gain(concussion_01: f32) -> f32 {
 pub(super) struct Output {
     master_gain: Arc<AtomicU32>,
     concussion_01: Arc<AtomicU32>,
+    adrenaline_muffle_01: Arc<AtomicU32>,
     sample_rate_hz: f32,
     cutoff_hz: f32,
     duck_gain: f32,
@@ -54,13 +68,27 @@ impl Output {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn with_concussion(
         master_gain: Arc<AtomicU32>,
         concussion_01: Arc<AtomicU32>,
     ) -> Self {
+        Self::with_effects(
+            master_gain,
+            concussion_01,
+            Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+        )
+    }
+
+    pub(super) fn with_effects(
+        master_gain: Arc<AtomicU32>,
+        concussion_01: Arc<AtomicU32>,
+        adrenaline_muffle_01: Arc<AtomicU32>,
+    ) -> Self {
         Self {
             master_gain,
             concussion_01,
+            adrenaline_muffle_01,
             sample_rate_hz: DEFAULT_SAMPLE_RATE_HZ,
             cutoff_hz: CUTOFF_OPEN_HZ,
             duck_gain: 1.0,
@@ -88,11 +116,25 @@ impl Output {
         } else {
             0.0
         };
-        let tgt_cutoff = target_cutoff_hz(conc);
+        let raw_adr = f32::from_bits(self.adrenaline_muffle_01.load(Ordering::Relaxed));
+        let adr = if raw_adr.is_finite() {
+            raw_adr.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let conc_cutoff = target_cutoff_hz(conc);
+        let adr_cutoff = target_adrenaline_cutoff_hz(adr);
+        let tgt_cutoff = conc_cutoff.min(adr_cutoff);
         let tgt_duck = target_ear_duck_gain(conc);
 
         let attack_alpha = 1.0 - (-dt / EAR_DUCK_ATTACK_S).exp();
+        let adr_attack_alpha = 1.0 - (-dt / ADRENALINE_ATTACK_S).exp();
         let cutoff_recover_alpha = 1.0 - (-dt / CUTOFF_RECOVERY_S).exp();
+        let cutoff_down_alpha = if conc_cutoff <= adr_cutoff {
+            attack_alpha
+        } else {
+            adr_attack_alpha
+        };
 
         for frame in frames {
             if !frame.left.is_finite() {
@@ -103,7 +145,7 @@ impl Output {
             }
 
             let cutoff_alpha = if tgt_cutoff < self.cutoff_hz {
-                attack_alpha
+                cutoff_down_alpha
             } else {
                 cutoff_recover_alpha
             };
@@ -308,5 +350,78 @@ mod tests {
         for f in &bad {
             assert!(f.left.is_finite() && f.right.is_finite());
         }
+    }
+
+    #[test]
+    fn adrenaline_and_morphine_muffle_applies_warm_lpf_without_ear_ducking_and_resets_cleanly() {
+        let sr = 44_100.0_f32;
+        let dt = 1.0 / sr;
+        let master = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let conc = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let adr = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+
+        let measure_rms = |freq_hz: f32, adr_val: f32| -> (f32, f32, f32) {
+            adr.store(adr_val.to_bits(), Ordering::Relaxed);
+            let mut out = Output::with_effects(
+                Arc::clone(&master),
+                Arc::clone(&conc),
+                Arc::clone(&adr),
+            );
+            // 2.5 s -> >5x ADRENALINE_ATTACK_S so gentle warm LPF reaches steady state.
+            let n = 110_250usize;
+            let mut buf: Vec<Frame> = (0..n)
+                .map(|i| {
+                    let s = (TAU * freq_hz * (i as f32 / sr)).sin() * 0.5;
+                    Frame::from_mono(s)
+                })
+                .collect();
+            out.apply_cotton_ears(&mut buf, dt);
+            let tail = &buf[n - 8_820..];
+            let rms =
+                (tail.iter().map(|f| f.left * f.left).sum::<f32>() / tail.len() as f32).sqrt();
+            (rms, out.duck_gain, out.cutoff_hz)
+        };
+
+        let (bass_dry, _, _) = measure_rms(120.0, 0.0);
+        let (bass_adr, duck_adr, cutoff_adr) = measure_rms(120.0, 1.0);
+        let (mid_adr, _, _) = measure_rms(1_000.0, 1.0);
+        let (hi_adr, _, _) = measure_rms(10_000.0, 1.0);
+
+        // No deafening concussion ear-ducking; cutoff settles near warm 3.6 kHz.
+        assert!((duck_adr - 1.0).abs() < 1e-4, "duck_adr={duck_adr}");
+        assert!(
+            (3_400.0..=3_900.0).contains(&cutoff_adr),
+            "expected ~3600 Hz warm cutoff, got {cutoff_adr}"
+        );
+        assert!(bass_adr / bass_dry > 0.95, "bass must pass cleanly");
+        assert!(
+            mid_adr / bass_dry > 0.80,
+            "1 kHz voice clarity must stay strong: {}",
+            mid_adr / bass_dry
+        );
+        assert!(
+            hi_adr / bass_dry < 0.25,
+            "10 kHz harsh highs should be warmly rolled off: {}",
+            hi_adr / bass_dry
+        );
+
+        // Reset to 0.0 (death/disconnect) smoothly reopens cutoff back toward 20 kHz, NaN stays safe.
+        adr.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        let mut out = Output::with_effects(Arc::clone(&master), Arc::clone(&conc), Arc::clone(&adr));
+        let mut engage = vec![Frame::from_mono(0.1); 88_200];
+        out.apply_cotton_ears(&mut engage, dt);
+        assert!(out.cutoff_hz < 4_200.0);
+        adr.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        let mut recover = vec![Frame::from_mono(0.1); 44_100 * 6];
+        out.apply_cotton_ears(&mut recover, dt);
+        assert!(
+            out.cutoff_hz > 17_000.0,
+            "cutoff must reopen after reset, got {}",
+            out.cutoff_hz
+        );
+        adr.store(f32::NAN.to_bits(), Ordering::Relaxed);
+        let mut nan_buf = vec![Frame::from_mono(0.2); 64];
+        out.apply_cotton_ears(&mut nan_buf, dt);
+        assert!(nan_buf.iter().all(|f| f.left.is_finite() && f.right.is_finite()));
     }
 }

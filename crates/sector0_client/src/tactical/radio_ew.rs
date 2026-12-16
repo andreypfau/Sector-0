@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use bevy::ecs::system::SystemParam;
@@ -11,7 +12,7 @@ use mcrs_minecraft_client_world::player::Player;
 use mcrs_minecraft_client_world::screen::Screen;
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_gui_screen::ScreenStack;
-use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_network::client::{ClientConnection, ConnectionEnded};
 use sector0_protocol::ClientMessage;
 use sector0_protocol::limits::{RADIO_FREQ_MAX_KHZ, RADIO_FREQ_MIN_KHZ};
 use sector0_protocol::messages::{
@@ -26,8 +27,10 @@ use sector0_radio::{
 
 pub use super::radio_ui::RadioPointer;
 use super::radio_ui::{Frame, RadioUi};
+use crate::audio::radio_stream::RadioPcmHandle;
 use crate::audio::{
-    MicCaptureHandle, PlayPcmFrameRequest, PlaySoundRequest, decode_radio_rx_for_session,
+    DecodedRadioRx, MicCaptureHandle, PlayPcmFrameRequest, PlaySoundRequest,
+    decode_radio_rx_for_session,
 };
 use crate::infantry::state::InfantryControlState;
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
@@ -43,6 +46,7 @@ use crate::vehicle::control::{
 pub struct RadioUiGuard<'w, 's> {
     cues: MessageWriter<'w, crate::audio::InterfaceCue>,
     events: MessageReader<'w, 's, crate::protocol_bridge::Sector0ServerEvent>,
+    ended: MessageReader<'w, 's, ConnectionEnded>,
     focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
     camera: Query<'w, 's, &'static Transform, With<mcrs_minecraft_client::camera::PlayerCamera>>,
     slots: Query<'w, 's, &'static mcrs_minecraft_engine_item::Slots, With<Player>>,
@@ -61,18 +65,25 @@ pub struct RadioUiGuard<'w, 's> {
     inf: Res<'w, InfantryControlState>,
 }
 
-/// Keep the native crosshair off the LCD throughout the complete lift and
-/// return. A HUD already hidden by the user or a vehicle is not ours to show.
+/// Keep the native crosshair off the LCD and Sector-0 modals (radio, EW, gear/backpack,
+/// medical inspection) throughout open and close. A HUD already hidden by the user (F1)
+/// or a vehicle is not ours to show.
 pub(super) fn radio_crosshair(
     radio: Res<RadioEwState>,
     vehicle: Res<VehicleControlState>,
+    gear_ui: Option<Res<GearUiState>>,
+    inf: Option<Res<InfantryControlState>>,
     hud: Option<ResMut<HudVisibility>>,
     mut restore: Local<bool>,
 ) {
     let Some(mut hud) = hud else {
         return;
     };
-    if radio.radio_panel_open {
+    let modal_open = radio.radio_panel_open
+        || radio.ew_panel_open
+        || gear_ui.is_some_and(|g| g.is_open())
+        || inf.is_some_and(|i| i.med_inspect_open);
+    if modal_open {
         if *hud == HudVisibility::Shown {
             *restore = true;
             *hud = HudVisibility::Hidden;
@@ -114,6 +125,15 @@ impl std::fmt::Debug for RadioLink {
         f.debug_struct("RadioLink")
             .field("peer", &self.peer)
             .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct DebugRadioPcmHandle(RadioPcmHandle);
+
+impl std::fmt::Debug for DebugRadioPcmHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RadioPcmHandle(..)")
     }
 }
 
@@ -213,10 +233,13 @@ pub struct RadioEwState {
     pub ew_jam_mode: u8,
     pub ew_center_freq_khz: u32,
     pub ew_bandwidth_khz: u16,
+    /// Target world-deployed EW jammer hydrated when opening `F7` (`0` = own carried jammer).
+    pub ew_target_jammer_id: u32,
     pub udp_auth_sent: bool,
     pub udp_keepalive_s: f32,
     pub udp_seq: u32,
     udp_socket: Option<RadioLink>,
+    stream_handle: Option<DebugRadioPcmHandle>,
     mic: Option<MicCaptureHandle>,
     pub mic_init_attempted: bool,
     pub mic_device_name: Option<String>,
@@ -257,10 +280,12 @@ impl Default for RadioEwState {
             ew_jam_mode: 1,
             ew_center_freq_khz: 88_000,
             ew_bandwidth_khz: 1_000,
+            ew_target_jammer_id: 0,
             udp_auth_sent: false,
             udp_keepalive_s: 2.0,
             udp_seq: 0,
             udp_socket: None,
+            stream_handle: None,
             mic: None,
             mic_init_attempted: false,
             mic_device_name: None,
@@ -484,10 +509,14 @@ fn project_cab_radio_aim(
     })
 }
 
-fn find_aimed_world_ew_jammer(
-    world_state: &Sector0ClientWorldState,
+/// Server-authoritative max reach (meters) for configuring a world-deployed EW jammer via `F7`.
+pub const EW_WORLD_CONFIG_MAX_DIST_M: f64 = 3.6;
+
+fn find_aimed_world_ew_entry<'a>(
+    world_state: &'a Sector0ClientWorldState,
     ptf: &PhysicsTransform,
-) -> Option<AimedEwJammerInfo> {
+    max_dist_m: f64,
+) -> Option<&'a sector0_protocol::messages::EwJammerEntry> {
     let eye = DVec3::new(
         ptf.translation.x,
         ptf.translation.y + 1.62,
@@ -497,22 +526,62 @@ fn find_aimed_world_ew_jammer(
     world_state
         .ew_jammers
         .values()
-        .filter(|j| j.placement_mode != 0)
+        .filter(|j| j.placement_mode != 0 && !j.just_destroyed && j.hp_ratio > 0.0)
         .filter_map(|j| {
             let jp = DVec3::from_array(j.pos);
             let d = eye.distance(jp);
             let dot = look.dot((jp - eye).as_vec3().normalize_or_zero());
-            (d <= 5.5 && dot > 0.72).then_some((
-                AimedEwJammerInfo {
-                    jammer_id: j.jammer_id,
-                    pos: j.pos,
-                    active: j.active,
-                },
-                d,
-            ))
+            (d <= max_dist_m && dot > 0.72).then_some((j, d))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(info, _)| info)
+        .map(|(j, _)| j)
+}
+
+fn find_aimed_world_ew_jammer(
+    world_state: &Sector0ClientWorldState,
+    ptf: &PhysicsTransform,
+) -> Option<AimedEwJammerInfo> {
+    let j = find_aimed_world_ew_entry(world_state, ptf, EW_WORLD_CONFIG_MAX_DIST_M)?;
+    Some(AimedEwJammerInfo {
+        jammer_id: j.jammer_id,
+        pos: j.pos,
+        active: j.active,
+    })
+}
+
+/// Hydrates `F7` EW panel fields from the aimed world-deployed jammer within `3.6 m` (if any),
+/// or from the player's own carried jammer otherwise (never overwriting a world jammer with stale state).
+fn hydrate_ew_panel_on_open(
+    radio: &mut RadioEwState,
+    world_state: &Sector0ClientWorldState,
+    ptf: Option<&PhysicsTransform>,
+    local_id: Option<u32>,
+) {
+    if let Some(ptf) = ptf
+        && let Some(world_j) =
+            find_aimed_world_ew_entry(world_state, ptf, EW_WORLD_CONFIG_MAX_DIST_M)
+    {
+        radio.ew_target_jammer_id = world_j.jammer_id;
+        radio.ew_active = world_j.active;
+        radio.ew_jam_mode = world_j.jam_mode;
+        radio.ew_center_freq_khz = clamp_radio_freq_khz(world_j.center_freq_khz);
+        radio.ew_bandwidth_khz = ew_bandwidth_for_mode(world_j.jam_mode);
+        return;
+    }
+    radio.ew_target_jammer_id = 0;
+    if let Some(pid) = local_id
+        && let Some(carried) = world_state
+            .ew_jammers
+            .values()
+            .find(|e| e.owner_entity_id == pid && e.placement_mode == 0)
+    {
+        radio.ew_active = carried.active;
+        radio.ew_jam_mode = carried.jam_mode;
+        radio.ew_center_freq_khz = clamp_radio_freq_khz(carried.center_freq_khz);
+        radio.ew_bandwidth_khz = ew_bandwidth_for_mode(carried.jam_mode);
+    } else {
+        radio.ew_active = false;
+    }
 }
 
 /// Deterministic QA RF spectrum preview with live signals + active EW jamming curtain.
@@ -582,12 +651,13 @@ pub fn poll_radio_ew_controls(
         .next()
         .and_then(|j| u32::try_from(j.player_id).ok());
 
-    // Decay HUD RX/jammer indicators smoothly.
+    // Decay HUD RX/jammer indicators smoothly (gate spectrum jammer on handheld `device_kind == 0`).
     radio.rx_active_s = (radio.rx_active_s - dt).max(0.0);
     if radio.rx_active_s <= 0.01 {
         let spec_jam = world_state
             .radio_spectrum
             .as_ref()
+            .filter(|s| s.device_kind == 0)
             .map(|s| s.jammer_01.clamp(0.0, 1.0))
             .unwrap_or(0.0);
         radio.rx_jammer_01 = spec_jam;
@@ -599,14 +669,22 @@ pub fn poll_radio_ew_controls(
         .map_or_else(crate::menu::HudOptions::default, |m| m.hud)
         .radio_ptt;
     let key_held = binding.held(&keys);
-    if local_id.is_none() {
+    let disconnected = guard.ended.read().next().is_some();
+    if disconnected || local_id.is_none() {
         radio.udp_auth_sent = false;
         radio.udp_socket = None;
+        if let Some(handle) = radio.stream_handle.as_ref() {
+            handle.0.clear();
+        }
         radio.ptt_active = false;
         radio.update_mic(false);
         radio.radio_panel_open = false;
         radio.ew_panel_open = false;
+        radio.ew_active = false;
+        radio.ew_target_jammer_id = 0;
         radio.ew_cursor_px = None;
+        radio.rx_active_s = 0.0;
+        radio.rx_jammer_01 = 0.0;
         radio.cab_aim_cache = None;
         radio.aimed_ew_jammer = None;
         radio.ui = RadioUi::default();
@@ -638,14 +716,19 @@ pub fn poll_radio_ew_controls(
     }
     if !radio.ew_panel_open
         && let Some(pid) = local_id
-        && let Some(j) = world_state
+    {
+        if let Some(j) = world_state
             .ew_jammers
             .values()
             .find(|e| e.owner_entity_id == pid && e.placement_mode == 0)
-    {
-        radio.ew_active = j.active;
-        radio.ew_jam_mode = j.jam_mode;
-        radio.ew_center_freq_khz = clamp_radio_freq_khz(j.center_freq_khz);
+        {
+            radio.ew_active = j.active;
+            radio.ew_jam_mode = j.jam_mode;
+            radio.ew_center_freq_khz = clamp_radio_freq_khz(j.center_freq_khz);
+            radio.ew_bandwidth_khz = ew_bandwidth_for_mode(j.jam_mode);
+        } else {
+            radio.ew_active = false;
+        }
     }
 
     // Request UDP voice session once Play-state `JoinedGame` exists; only latch on `Ok(())`.
@@ -823,6 +906,11 @@ pub fn poll_radio_ew_controls(
         tick_radio_udp_tx(dt, &mut radio);
     }
 
+    if !alive {
+        radio.ew_active = false;
+        radio.ew_panel_open = false;
+        radio.ew_target_jammer_id = 0;
+    }
     if modal_blocked || radio.radio_panel_open || !focused || !alive {
         radio.ew_cursor_px = None;
         return;
@@ -918,6 +1006,9 @@ pub fn poll_radio_ew_controls(
         radio.ew_panel_open = !radio.ew_panel_open;
         if radio.ew_panel_open {
             radio.radio_panel_open = false;
+            hydrate_ew_panel_on_open(&mut radio, &world_state, player_q.iter().next(), local_id);
+        } else {
+            radio.ew_target_jammer_id = 0;
         }
         sound_requests.write(PlaySoundRequest {
             relative_path: "radio/button_press.ogg".to_owned(),
@@ -934,6 +1025,7 @@ pub fn poll_radio_ew_controls(
         keys.clear_just_pressed(KeyCode::Escape);
         radio.radio_panel_open = false;
         radio.ew_panel_open = false;
+        radio.ew_target_jammer_id = 0;
         radio.ew_cursor_px = None;
         return;
     }
@@ -975,6 +1067,7 @@ pub fn poll_radio_ew_controls(
         if lmb_just && let Some(cp) = cursor_px {
             if layout.btn_close.contains(cp) {
                 radio.ew_panel_open = false;
+                radio.ew_target_jammer_id = 0;
                 radio.ew_cursor_px = None;
                 sound_requests.write(PlaySoundRequest {
                     relative_path: "radio/button_press.ogg".to_owned(),
@@ -1045,32 +1138,33 @@ pub fn poll_radio_ew_controls(
             });
         }
         if changed && let Some(mut conn) = connections.iter_mut().next() {
-            // If looking directly at a world/vehicle EW jammer within 6 m, edit that jammer_id; else carried (0).
-            let target_jammer_id = player_q
-                .iter()
-                .next()
-                .and_then(|ptf| {
-                    let eye = DVec3::new(
-                        ptf.translation.x,
-                        ptf.translation.y + 1.62,
-                        ptf.translation.z,
-                    );
-                    let look =
-                        mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-                    world_state
-                        .ew_jammers
-                        .values()
-                        .filter(|j| j.placement_mode != 0)
-                        .filter_map(|j| {
-                            let jp = DVec3::from_array(j.pos);
-                            let d = eye.distance(jp);
-                            let dot = look.dot((jp - eye).as_vec3().normalize_or_zero());
-                            (d <= 6.0 && dot > 0.72).then_some((j.jammer_id, d))
-                        })
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(id, _)| id)
-                })
-                .unwrap_or(0);
+            // Restrict world/vehicle EW jammer config strictly to server reach (`3.6 m`),
+            // targeting the jammer hydrated on F7 open (or aimed within 3.6 m), else carried (`0`).
+            let target_jammer_id = if let Some(ptf) = player_q.iter().next() {
+                let eye = DVec3::new(
+                    ptf.translation.x,
+                    ptf.translation.y + 1.62,
+                    ptf.translation.z,
+                );
+                let hydrated_in_reach = (radio.ew_target_jammer_id != 0)
+                    .then(|| world_state.ew_jammers.get(&radio.ew_target_jammer_id))
+                    .flatten()
+                    .filter(|j| {
+                        j.placement_mode != 0
+                            && !j.just_destroyed
+                            && j.hp_ratio > 0.0
+                            && eye.distance(DVec3::from_array(j.pos)) <= EW_WORLD_CONFIG_MAX_DIST_M
+                    })
+                    .map(|j| j.jammer_id);
+                hydrated_in_reach
+                    .or_else(|| {
+                        find_aimed_world_ew_entry(&world_state, ptf, EW_WORLD_CONFIG_MAX_DIST_M)
+                            .map(|j| j.jammer_id)
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             let _ = send_sector0_client_message(
                 &mut conn,
                 &ClientMessage::EwJammerConfig(EwJammerConfigMsg {
@@ -1209,6 +1303,45 @@ fn tick_radio_udp_tx(dt: f32, radio: &mut RadioEwState) {
     }
 }
 
+/// Pushes one decoded RX frame directly into W4A's keyed multi-stream `RadioPcmHandle` mixer.
+fn push_rx_frame_to_stream(handle: &RadioPcmHandle, dec: &DecodedRadioRx, gain: f32) {
+    let stream_key = (dec.receiver_kind as u8, dec.receiver_id, dec.stream_id);
+    let scale = gain.clamp(0.0, 2.0) / 32768.0;
+    let scaled: Vec<f32> = dec.samples.iter().map(|&s| f32::from(s) * scale).collect();
+    handle.push_stream_samples(stream_key, &scaled);
+}
+
+/// Mixes per-speaker `(receiver_kind, receiver_id, stream_id)` queues simultaneously instead of
+/// concatenating concurrent speakers sequentially into one FIFO.
+fn mix_keyed_streams_to_i16(per_stream: &HashMap<(u8, u32, u32), Vec<f32>>) -> Vec<i16> {
+    let max_len = per_stream.values().map(Vec::len).max().unwrap_or(0);
+    if max_len == 0 {
+        return Vec::new();
+    }
+    let mut mixed = vec![0.0_f32; max_len];
+    for samples in per_stream.values() {
+        for (dst, &src) in mixed.iter_mut().zip(samples.iter()) {
+            *dst += src;
+        }
+    }
+    mixed
+        .into_iter()
+        .map(|x| {
+            let clamped = if x.is_finite() {
+                let a = x.abs();
+                if a <= 0.75 {
+                    x
+                } else {
+                    x.signum() * (0.75 + 0.25 * ((a - 0.75) / 0.25).tanh())
+                }
+            } else {
+                0.0
+            };
+            (clamped.clamp(-1.0, 1.0) * 32767.0) as i16
+        })
+        .collect()
+}
+
 fn drain_radio_udp_rx(
     radio: &mut RadioEwState,
     pcm_requests: &mut MessageWriter<PlayPcmFrameRequest>,
@@ -1217,7 +1350,7 @@ fn drain_radio_udp_rx(
         return;
     };
     let mut buf = [0u8; MAX_UDP_AUDIO_PACKET];
-    let mut combined_samples: Vec<i16> = Vec::new();
+    let mut per_stream: HashMap<(u8, u32, u32), Vec<f32>> = HashMap::new();
     let mut rx_any = false;
     for _ in 0..16 {
         let Ok(len) = sock.socket.recv(&mut buf) else {
@@ -1242,26 +1375,41 @@ fn drain_radio_udp_rx(
         if dec.signal_q >= 0.05 {
             radio.rx_voice_packets = radio.rx_voice_packets.saturating_add(1);
         }
-        // The same UDP batch may contain different cabs and a handheld.
-        // Scale each PCM frame independently before the shared playback request.
+        // Route each `(receiver_kind, receiver_id, stream_id)` into its own keyed speaker queue
+        // so concurrent speakers mix simultaneously instead of concatenating sequentially.
         let gain = radio.ui.gain(&dec);
         if gain > 0.01 {
-            combined_samples.extend(dec.samples.iter().map(|s| (f32::from(*s) * gain) as i16));
+            if let Some(handle) = radio.stream_handle.as_ref() {
+                push_rx_frame_to_stream(&handle.0, &dec, gain);
+                radio.rx_samples_played = radio
+                    .rx_samples_played
+                    .saturating_add(dec.samples.len() as u64);
+            } else {
+                let key = (dec.receiver_kind as u8, dec.receiver_id, dec.stream_id);
+                let scale = gain.clamp(0.0, 2.0) / 32768.0;
+                per_stream
+                    .entry(key)
+                    .or_default()
+                    .extend(dec.samples.iter().map(|&s| f32::from(s) * scale));
+            }
             rx_any = true;
         }
     }
     if rx_any {
         radio.rx_active_s = 0.35;
     }
-    if !combined_samples.is_empty() {
-        radio.rx_samples_played = radio
-            .rx_samples_played
-            .saturating_add(combined_samples.len() as u64);
-        pcm_requests.write(PlayPcmFrameRequest {
-            samples: combined_samples,
-            sample_rate_hz: u32::from(AUDIO_SAMPLE_RATE_HZ),
-            gain: 1.,
-        });
+    if !per_stream.is_empty() {
+        let mixed = mix_keyed_streams_to_i16(&per_stream);
+        if !mixed.is_empty() {
+            radio.rx_samples_played = radio
+                .rx_samples_played
+                .saturating_add(mixed.len() as u64);
+            pcm_requests.write(PlayPcmFrameRequest {
+                samples: mixed,
+                sample_rate_hz: u32::from(AUDIO_SAMPLE_RATE_HZ),
+                gain: 1.,
+            });
+        }
     }
 }
 
@@ -1271,6 +1419,8 @@ mod tests {
 
     #[test]
     fn radio_hides_crosshair_until_closed_and_preserves_a_hidden_hud() {
+        use crate::tactical::gear_ui::GearPanelKind;
+
         for before in [HudVisibility::Shown, HudVisibility::Hidden] {
             let mut app = App::new();
             app.insert_resource(before)
@@ -1279,6 +1429,8 @@ mod tests {
                     ..Default::default()
                 })
                 .init_resource::<VehicleControlState>()
+                .init_resource::<GearUiState>()
+                .init_resource::<InfantryControlState>()
                 .add_systems(Update, radio_crosshair);
             app.update();
             app.update();
@@ -1289,6 +1441,34 @@ mod tests {
             app.world_mut()
                 .resource_mut::<RadioEwState>()
                 .radio_panel_open = false;
+            app.update();
+            assert_eq!(*app.world().resource::<HudVisibility>(), before);
+
+            // EW panel, Backpack, PlateCarrier, and med_inspect_open all hide `+` and restore cleanly.
+            app.world_mut().resource_mut::<RadioEwState>().ew_panel_open = true;
+            app.update();
+            assert_eq!(*app.world().resource::<HudVisibility>(), HudVisibility::Hidden);
+            app.world_mut().resource_mut::<RadioEwState>().ew_panel_open = false;
+            app.update();
+            assert_eq!(*app.world().resource::<HudVisibility>(), before);
+
+            for panel in [GearPanelKind::Backpack, GearPanelKind::PlateCarrier] {
+                app.world_mut().resource_mut::<GearUiState>().active_panel = panel;
+                app.update();
+                assert_eq!(*app.world().resource::<HudVisibility>(), HudVisibility::Hidden);
+                app.world_mut().resource_mut::<GearUiState>().active_panel = GearPanelKind::None;
+                app.update();
+                assert_eq!(*app.world().resource::<HudVisibility>(), before);
+            }
+
+            app.world_mut()
+                .resource_mut::<InfantryControlState>()
+                .med_inspect_open = true;
+            app.update();
+            assert_eq!(*app.world().resource::<HudVisibility>(), HudVisibility::Hidden);
+            app.world_mut()
+                .resource_mut::<InfantryControlState>()
+                .med_inspect_open = false;
             app.update();
             assert_eq!(*app.world().resource::<HudVisibility>(), before);
         }
@@ -1401,6 +1581,7 @@ mod tests {
             .init_resource::<ButtonInput<MouseButton>>()
             .add_message::<MouseWheel>()
             .add_message::<WindowFocused>()
+            .add_message::<ConnectionEnded>()
             .add_message::<crate::protocol_bridge::Sector0ServerEvent>()
             .add_message::<PlaySoundRequest>()
             .add_message::<crate::audio::InterfaceCue>()
@@ -1579,5 +1760,120 @@ mod tests {
         let layout = ew_panel_layout(1280.0, 720.0);
         assert!(layout.panel.x >= 0.0 && layout.panel.y >= 0.0);
         assert!(layout.btn_power.w > 40.0 && layout.btn_mode.w > 40.0);
+    }
+
+    #[test]
+    fn ew_panel_hydrates_world_jammer_within_3_6m_and_gates_spectrum_jammer_on_handheld() {
+        use sector0_protocol::messages::EwJammerEntry;
+
+        let mut world = Sector0ClientWorldState::default();
+        // World jammer at 3.2 m (inside 3.6 m reach) with distinct settings from carried defaults.
+        world.ew_jammers.insert(
+            91,
+            EwJammerEntry {
+                jammer_id: 91,
+                owner_entity_id: 99,
+                team_id: 2,
+                placement_mode: 1,
+                active: true,
+                jam_mode: 2,
+                center_freq_khz: 64_500,
+                half_bw_khz: 12_000,
+                pos: [0.0, 1.62, 3.2],
+                yaw_rad: 0.0,
+                attach_vehicle_id: 0,
+                attach_bone: String::new(),
+                attach_local_pos: [0.0; 3],
+                attach_local_normal: [0.0, 1.0, 0.0],
+                radius_m: 120.0,
+                battery_ratio: 0.8,
+                hp_ratio: 1.0,
+                just_destroyed: false,
+            },
+        );
+        // Far jammer at 4.5 m (outside 3.6 m server reach) must NOT be targeted.
+        let ptf = PhysicsTransform::default();
+        let mut radio = RadioEwState::default();
+        hydrate_ew_panel_on_open(&mut radio, &world, Some(&ptf), Some(7));
+        assert_eq!(radio.ew_target_jammer_id, 91);
+        assert!(radio.ew_active);
+        assert_eq!(radio.ew_jam_mode, 2);
+        assert_eq!(radio.ew_center_freq_khz, 64_500);
+        assert_eq!(radio.ew_bandwidth_khz, 24_000);
+
+        world.ew_jammers.get_mut(&91).unwrap().pos = [0.0, 1.62, 4.5];
+        hydrate_ew_panel_on_open(&mut radio, &world, Some(&ptf), Some(7));
+        assert_eq!(radio.ew_target_jammer_id, 0);
+        assert!(!radio.ew_active);
+
+        // Concurrent speaker streams mix simultaneously (len = 640, NOT 1280 concatenated!).
+        let mut streams: HashMap<(u8, u32, u32), Vec<f32>> = HashMap::new();
+        streams.insert((0, 0, 1), vec![0.25; 640]);
+        streams.insert((1, 4, 2), vec![0.25; 640]);
+        let mixed = mix_keyed_streams_to_i16(&streams);
+        assert_eq!(mixed.len(), 640);
+        assert!((f32::from(mixed[0]) / 32767.0 - 0.50).abs() < 0.01);
+
+        // W4A push_stream_samples integration smoke check.
+        let (_, handle) = kira::sound::SoundData::into_sound(
+            crate::audio::radio_stream::RadioPcmStreamData,
+        )
+        .unwrap();
+        let pkt = DecodedRadioRx {
+            samples: vec![8000; 640],
+            gain: 1.0,
+            signal_q: 1.0,
+            jammer_01: 0.0,
+            receiver_kind: ReceiverKind::VehicleCab,
+            receiver_id: 4,
+            stream_id: 2,
+        };
+        push_rx_frame_to_stream(&handle, &pkt, 1.0);
+    }
+
+    #[test]
+    fn spectrum_rx_jammer_gated_on_device_kind_zero_and_disconnect_clears_ew_active() {
+        use mcrs_minecraft_network::client::ConnectionEnd;
+
+        let (mut app, _, _server) = radio_with_test_audio();
+        // Non-handheld spectrum (`device_kind = 2`) must NOT set `rx_jammer_01`.
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .radio_spectrum = Some(sample_qa_radio_spectrum(88_000, true));
+        app.world_mut().resource_mut::<RadioEwState>().ew_active = true;
+        app.update();
+        assert_eq!(app.world().resource::<RadioEwState>().rx_jammer_01, 0.0);
+        // Missing carried EW jammer resets `ew_active = false`.
+        assert!(!app.world().resource::<RadioEwState>().ew_active);
+
+        // Handheld spectrum (`device_kind = 0`) updates `rx_jammer_01` cleanly.
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .radio_spectrum = Some(RadioSpectrumSnapshotMsg {
+            device_kind: 0,
+            signal_q: 0.5,
+            detune_01: 0.0,
+            jammer_01: 0.65,
+            rx_kind: 0,
+            peaks: vec![],
+            jammed_bands: vec![],
+        });
+        app.update();
+        assert!((app.world().resource::<RadioEwState>().rx_jammer_01 - 0.65).abs() < 1e-4);
+
+        // ConnectionEnded resets `ew_active`, `ew_panel_open`, and `rx_jammer_01`.
+        {
+            let mut r = app.world_mut().resource_mut::<RadioEwState>();
+            r.ew_active = true;
+            r.ew_panel_open = true;
+        }
+        app.world_mut().write_message(ConnectionEnded {
+            reason: ConnectionEnd::Left,
+        });
+        app.update();
+        let r = app.world().resource::<RadioEwState>();
+        assert!(!r.ew_active);
+        assert!(!r.ew_panel_open);
+        assert_eq!(r.rx_jammer_01, 0.0);
     }
 }

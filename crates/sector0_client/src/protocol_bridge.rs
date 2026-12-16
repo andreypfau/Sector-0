@@ -544,10 +544,25 @@ impl CabDoorState {
     }
 }
 
+/// Maximum persistent bone-attached armor hit decals retained per vehicle (FIFO).
+pub const MAX_VEHICLE_HIT_DECALS: usize = 24;
+
+/// Bone-attached armor impact decal stored on a `ClientVehicleRecord`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientVehicleHitDecal {
+    pub parent_bone: String,
+    pub local_pos: [f32; 3],
+    pub local_normal: [f32; 3],
+    pub shell_style: u8,
+    pub impact_time_s: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientVehicleRecord {
     pub vehicle_id: u32,
     pub spec_id: String,
+    pub team_id: u8,
+    pub hit_decals: Vec<ClientVehicleHitDecal>,
     pub pos: [f64; 3],
     pub prev_pos: [f64; 3],
     pub vel: [f32; 3],
@@ -636,6 +651,8 @@ impl Default for ClientVehicleRecord {
         Self {
             vehicle_id: 0,
             spec_id: String::new(),
+            team_id: 0,
+            hit_decals: Vec::new(),
             pos: [0.0; 3],
             prev_pos: [0.0; 3],
             vel: [0.0; 3],
@@ -764,6 +781,7 @@ impl From<&VehicleSpawnMsg> for ClientVehicleRecord {
         Self {
             vehicle_id: msg.vehicle_id,
             spec_id: msg.spec_id.clone(),
+            team_id: msg.team_id,
             pos,
             prev_pos: pos,
             yaw_rad: yaw,
@@ -786,6 +804,21 @@ impl From<&VehicleSpawnMsg> for ClientVehicleRecord {
 }
 
 impl ClientVehicleRecord {
+    /// Appends a bone-attached armor hit decal, maintaining a FIFO cap of `MAX_VEHICLE_HIT_DECALS` (`24`).
+    pub fn push_hit_decal(&mut self, decal: ClientVehicleHitDecal) {
+        if !decal.local_pos.iter().all(|v| v.is_finite())
+            || !decal.local_normal.iter().all(|v| v.is_finite())
+            || !decal.impact_time_s.is_finite()
+        {
+            return;
+        }
+        if self.hit_decals.len() >= MAX_VEHICLE_HIT_DECALS {
+            let overflow = self.hit_decals.len() + 1 - MAX_VEHICLE_HIT_DECALS;
+            self.hit_decals.drain(..overflow);
+        }
+        self.hit_decals.push(decal);
+    }
+
     pub fn apply_state(&mut self, msg: &VehicleStateMsg) {
         self.apply_state_at(msg, monotonic_now_ns());
     }
@@ -1673,12 +1706,84 @@ pub fn grenade_drag_coeff_for_id(grenade_id: &str) -> f32 {
     }
 }
 
+/// Maximum lifetime for tracked active grenades if a detonation/despawn packet is missed (s).
+pub const ACTIVE_GRENADE_TTL_S: f32 = 18.0;
+/// Maximum lifetime for falling dropped UAV munitions if a detonation packet is missed (s).
+pub const UAV_DROP_TTL_S: f32 = 20.0;
+/// Capacity of the recently despawned UAV `(uav_id, spec_id)` ring buffer.
+pub const MAX_RECENT_DESPAWNED_UAVS: usize = 32;
+const UAV_DROP_GRAVITY_MPS2: f32 = 9.81;
+
+fn uav_drop_orientation_from_vel(
+    vel: [f32; 3],
+    fallback_yaw: f32,
+    fallback_pitch: f32,
+) -> (f32, f32) {
+    let horiz = vel[0].hypot(vel[2]);
+    let yaw = if horiz > 1e-3 {
+        (-vel[0]).atan2(-vel[2])
+    } else {
+        fallback_yaw
+    };
+    let pitch = if horiz > 1e-3 || vel[1].abs() > 1e-3 {
+        vel[1].atan2(horiz)
+    } else {
+        fallback_pitch
+    };
+    (yaw, pitch)
+}
+
+/// Client-side tracked falling UAV drop munition with ballistic integration and `20 s` TTL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientUavDropRecord {
+    pub drop_id: u32,
+    pub source_uav_id: u32,
+    pub ordnance_id: String,
+    pub event_kind: u8,
+    pub pos: [f64; 3],
+    pub prev_pos: [f64; 3],
+    pub vel: [f32; 3],
+    pub remaining_fuze_s: f32,
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub age_s: f32,
+}
+
+impl From<&UavDropProjectileMsg> for ClientUavDropRecord {
+    fn from(msg: &UavDropProjectileMsg) -> Self {
+        let pos = sanitize_dvec3(msg.pos, [0.0; 3]);
+        let vel = sanitize_vec3(msg.vel);
+        let (yaw_rad, pitch_rad) =
+            uav_drop_orientation_from_vel(vel, 0.0, -std::f32::consts::FRAC_PI_2);
+        Self {
+            drop_id: msg.drop_id,
+            source_uav_id: msg.source_uav_id,
+            ordnance_id: msg.ordnance_id.clone(),
+            event_kind: msg.event_kind,
+            pos,
+            prev_pos: pos,
+            vel,
+            remaining_fuze_s: sanitize_f32(msg.remaining_fuze_s, 0.0).max(0.0),
+            yaw_rad,
+            pitch_rad,
+            age_s: 0.0,
+        }
+    }
+}
+
+impl From<UavDropProjectileMsg> for ClientUavDropRecord {
+    fn from(msg: UavDropProjectileMsg) -> Self {
+        Self::from(&msg)
+    }
+}
+
 /// Client-side tracked in-flight or resting thrown grenade with continuous swept sub-voxel
 /// stepping between authoritative server spawn/bounce events (zero bounce snap or wall teleport).
 #[derive(Debug, Clone)]
 pub struct ClientActiveGrenade {
     pub msg: GrenadeEventMsg,
     pub updated_ns: i64,
+    pub age_s: f32,
     pub pos: [f64; 3],
     pub vel: [f32; 3],
     pub visual_offset: [f64; 3],
@@ -1720,6 +1825,7 @@ impl ClientActiveGrenade {
             in_water: false,
             msg,
             updated_ns: now_ns,
+            age_s: 0.0,
             resting,
         }
     }
@@ -1805,12 +1911,14 @@ pub struct Sector0ClientWorldState {
     pub active_grenades: HashMap<u32, ClientActiveGrenade>,
     /// Live UAVs (`uav_id -> record`).
     pub uavs: HashMap<u32, ClientUavRecord>,
+    /// Recently despawned `(uav_id, spec_id)` ring buffer (capped at `32`) for downstream explosion sizing.
+    pub recent_despawned_uavs: VecDeque<(u32, String)>,
     /// Live UAV launchers (`launcher_id -> state`).
     pub uav_launchers: HashMap<u32, UavLauncherStateMsg>,
     /// Active operator FPV/gimbal telemetry (`uav_id == 0` means detached).
     pub fpv_telemetry: Option<FpvLinkTelemetryMsg>,
-    /// Active dropped UAV ordnance (`drop_id -> msg`).
-    pub uav_drops: HashMap<u32, UavDropProjectileMsg>,
+    /// Active dropped UAV ordnance (`drop_id -> falling record`).
+    pub uav_drops: HashMap<u32, ClientUavDropRecord>,
     /// Active burning fuel patches from downed UAVs/vehicles.
     pub fuel_fire_patches: Vec<FuelFirePatchEntry>,
     /// Fiber-optic spool filaments (`uav_id -> nodes`).
@@ -1882,12 +1990,94 @@ impl Sector0ClientWorldState {
             return;
         }
         self.npc_dimension = dimension.to_owned();
+        self.clear_dimension_world_entities();
+    }
+
+    fn clear_dimension_world_entities(&mut self) {
+        self.vehicles.clear();
+        self.seat_occupancy.clear();
+        self.detached_turrets.clear();
+        self.latest_hit_feedback = None;
+        self.remote_weapon_visuals.clear();
+        self.player_stances.clear();
+        self.player_medical.clear();
+        self.player_medical_detailed.clear();
+        self.peer_medical_visuals.clear();
+        self.medical_timelines.clear();
+        self.motion_poses.clear();
+        self.released_medical_request = None;
+        self.active_grenades.clear();
+        self.uavs.clear();
+        self.recent_despawned_uavs.clear();
+        self.uav_launchers.clear();
+        self.fpv_telemetry = None;
+        self.uav_drops.clear();
+        self.fuel_fire_patches.clear();
+        self.fiber_filaments.clear();
+        self.peer_uav_visuals.clear();
+        self.bench_snapshot = None;
+        self.indirect_solution = None;
+        self.tactical_map = None;
+        self.map_tiles.clear();
+        self.projectiles.clear();
+        self.latest_spot_feedback = None;
+        self.ew_jammers.clear();
+        self.player_gear.clear();
         self.ragdoll_npcs.clear();
         self.removed_npcs.clear();
         self.npc_falls.clear();
-        if matches!(self.expected_medical_inspect, Some((2, _))) {
-            self.expect_medical_inspection(None);
+        self.latest_xray_hit = None;
+        self.latest_impact_in_dir_local.clear();
+        self.expect_medical_inspection(None);
+        self.active_medical_session = None;
+    }
+
+    /// Resolves a recently despawned UAV's `spec_id` (capped ring of `32` entries).
+    #[must_use]
+    pub fn recent_uav_spec_id(&self, uav_id: u32) -> Option<&str> {
+        self.recent_despawned_uavs
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == uav_id)
+            .map(|(_, spec)| spec.as_str())
+    }
+
+    /// Integrates active dropped UAV munitions under `-9.81 m/s^2` gravity, updates orientation
+    /// along velocity, and evicts entries older than `UAV_DROP_TTL_S` (`20 s`).
+    pub fn step_uav_drops(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
         }
+        self.uav_drops.retain(|_, dr| {
+            dr.age_s += dt_s;
+            if !dr.age_s.is_finite()
+                || dr.age_s >= UAV_DROP_TTL_S
+                || !dr.pos.iter().all(|v| v.is_finite())
+                || !dr.vel.iter().all(|v| v.is_finite())
+            {
+                return false;
+            }
+            dr.prev_pos = dr.pos;
+            dr.vel[1] -= UAV_DROP_GRAVITY_MPS2 * dt_s;
+            dr.pos[0] += f64::from(dr.vel[0] * dt_s);
+            dr.pos[1] += f64::from(dr.vel[1] * dt_s);
+            dr.pos[2] += f64::from(dr.vel[2] * dt_s);
+            let (yaw, pitch) = uav_drop_orientation_from_vel(dr.vel, dr.yaw_rad, dr.pitch_rad);
+            dr.yaw_rad = yaw;
+            dr.pitch_rad = pitch;
+            dr.pos.iter().all(|v| v.is_finite()) && dr.vel.iter().all(|v| v.is_finite())
+        });
+    }
+
+    /// Advances `age_s` on active grenades and evicts entries older than `ACTIVE_GRENADE_TTL_S` (`18 s`).
+    pub fn advance_grenade_ttls(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        self.active_grenades.retain(|_, g| {
+            g.age_s += dt_s;
+            g.age_s.is_finite() && g.age_s < ACTIVE_GRENADE_TTL_S
+        });
     }
 
     pub(crate) fn expect_medical_inspection(&mut self, target: Option<(u8, u32)>) {
@@ -2141,6 +2331,18 @@ impl Sector0ClientWorldState {
                     xray.target_vehicle_id, xray.impact_kind
                 );
                 self.latest_xray_hit = Some((xray.clone(), 5.5));
+            }
+            ServerMessage::VehicleHitDecal(hit) => {
+                self.last_message_kind = format!("VehicleHitDecal({})", hit.vehicle_id);
+                if let Some(rec) = self.vehicles.get_mut(&hit.vehicle_id) {
+                    rec.push_hit_decal(ClientVehicleHitDecal {
+                        parent_bone: hit.parent_bone.clone(),
+                        local_pos: hit.local_pos,
+                        local_normal: hit.local_normal,
+                        shell_style: hit.shell_style,
+                        impact_time_s: monotonic_now_ns() as f64 * 1e-9,
+                    });
+                }
             }
             ServerMessage::RagdollNpcBatch(batch) => {
                 self.last_message_kind.clear();
@@ -2410,13 +2612,21 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::UavDespawn(d) => {
                 self.last_message_kind = format!("UavDespawn({}, reason={})", d.uav_id, d.reason);
-                self.uavs.remove(&d.uav_id);
+                if let Some(removed) = self.uavs.remove(&d.uav_id) {
+                    self.recent_despawned_uavs.retain(|(id, _)| *id != d.uav_id);
+                    if self.recent_despawned_uavs.len() >= MAX_RECENT_DESPAWNED_UAVS {
+                        self.recent_despawned_uavs.pop_front();
+                    }
+                    self.recent_despawned_uavs
+                        .push_back((d.uav_id, removed.spec_id));
+                }
                 self.fiber_filaments.remove(&d.uav_id);
             }
             ServerMessage::UavDropProjectile(drop) => {
                 self.last_message_kind = format!("UavDropProjectile({})", drop.drop_id);
                 if drop.event_kind == 0 {
-                    self.uav_drops.insert(drop.drop_id, drop.clone());
+                    self.uav_drops
+                        .insert(drop.drop_id, ClientUavDropRecord::from(drop));
                 } else {
                     self.uav_drops.remove(&drop.drop_id);
                 }
@@ -2435,7 +2645,13 @@ impl Sector0ClientWorldState {
             }
             ServerMessage::FiberFilamentSync(f) => {
                 self.last_message_kind = format!("FiberFilamentSync({})", f.uav_id);
-                self.fiber_filaments.insert(f.uav_id, f.clone());
+                if self.uavs.contains_key(&f.uav_id) {
+                    self.fiber_filaments.insert(f.uav_id, f.clone());
+                } else {
+                    self.fiber_filaments.remove(&f.uav_id);
+                }
+                self.fiber_filaments
+                    .retain(|uid, _| self.uavs.contains_key(uid));
             }
             ServerMessage::BenchSnapshot(s) => self.bench_snapshot = Some(s.clone()),
             ServerMessage::PeerUavVisualSync(sync) => {
@@ -2596,11 +2812,18 @@ fn on_respawn_npc_dimension(
     event: On<Received<ClientboundRespawn>>,
     mut commands: Commands,
     mut world_state: ResMut<Sector0ClientWorldState>,
+    mut smoke_carve: Option<ResMut<SmokeCarveQueue>>,
 ) {
     if let Some(pkt) = event.packet() {
-        world_state.set_npc_dimension(pkt.player_spawn_info.dimension.as_str());
+        let next_dim = pkt.player_spawn_info.dimension.as_str();
+        let changed = world_state.npc_dimension != next_dim;
+        world_state.set_npc_dimension(next_dim);
         world_state.motion_poses.clear();
         world_state.trails = trails::TrailState::default();
+        if changed && let Some(q) = smoke_carve.as_deref_mut() {
+            q.rays.clear();
+            q.spheres.clear();
+        }
         let generation = world_state.environment.begin();
         commands.entity(event.entity).insert((
             aid_pose::Subscribe,
@@ -3533,5 +3756,312 @@ mod tests {
 
         ws.apply_server_message(&ServerMessage::VehicleDespawn(10));
         assert!(!ws.latest_impact_in_dir_local.contains_key(&10));
+    }
+
+    #[test]
+    fn uav_drops_integrate_under_gravity_and_expire_after_20s_ttl() {
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::UavDropProjectile(UavDropProjectileMsg {
+            drop_id: 77,
+            source_uav_id: 5,
+            ordnance_id: "vog_17_drop".to_owned(),
+            event_kind: 0,
+            pos: [10.0, 120.0, -5.0],
+            vel: [2.0, 0.0, -4.0],
+            remaining_fuze_s: 4.0,
+        }));
+        ws.step_uav_drops(1.0);
+        let dr = ws.uav_drops.get(&77).expect("drop active at 1 s");
+        assert!((dr.vel[1] - (-9.81)).abs() < 1e-4);
+        assert!((dr.pos[0] - 12.0).abs() < 1e-4);
+        assert!((dr.pos[1] - (120.0 - 9.81)).abs() < 1e-4);
+        assert!((dr.pos[2] - (-9.0)).abs() < 1e-4);
+        assert!(dr.pitch_rad < -0.5, "drop should pitch nose-down as it falls");
+
+        ws.step_uav_drops(18.5);
+        assert!(ws.uav_drops.contains_key(&77), "drop should remain below 20 s TTL");
+
+        ws.step_uav_drops(0.6);
+        assert!(
+            !ws.uav_drops.contains_key(&77),
+            "drop older than 20 s TTL must be evicted"
+        );
+    }
+
+    #[test]
+    fn recent_despawned_uavs_retains_last_32_for_shahed_and_lancet_lookup() {
+        let mut ws = Sector0ClientWorldState::default();
+        for id in 1..=35_u32 {
+            let spec_id = if id == 34 {
+                "shahed_136"
+            } else if id == 35 {
+                "lancet_3"
+            } else {
+                "fpv_quad_10"
+            };
+            ws.apply_server_message(&ServerMessage::UavSpawn(UavSpawnMsg {
+                uav_id: id,
+                owner_launcher_id: 0,
+                owner_entity_id: 1,
+                team_id: 0,
+                spec_id: spec_id.to_owned(),
+                payload_id: String::new(),
+                flags: 0,
+                pos: [0.0, 60.0, 0.0],
+                vel: [0.0; 3],
+                yaw_rad: 0.0,
+                pitch_rad: 0.0,
+                roll_rad: 0.0,
+                terminal_mode: 0,
+                orbit_radius_m: 80.0,
+                waypoints: vec![],
+                target_pos: [0.0; 3],
+            }));
+            ws.apply_server_message(&ServerMessage::UavDespawn(
+                sector0_protocol::messages::UavDespawnMsg {
+                    uav_id: id,
+                    reason: 0,
+                    pos: [0.0, 0.0, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    hit_vehicle_id: None,
+                    warhead_detonated: true,
+                },
+            ));
+        }
+        assert_eq!(ws.recent_despawned_uavs.len(), MAX_RECENT_DESPAWNED_UAVS);
+        assert_eq!(ws.recent_uav_spec_id(1), None);
+        assert_eq!(ws.recent_uav_spec_id(3), None);
+        assert_eq!(ws.recent_uav_spec_id(4), Some("fpv_quad_10"));
+        assert_eq!(ws.recent_uav_spec_id(34), Some("shahed_136"));
+        assert_eq!(ws.recent_uav_spec_id(35), Some("lancet_3"));
+    }
+
+    #[test]
+    fn active_grenades_expire_after_18s_and_fiber_filaments_gate_on_live_uavs() {
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::GrenadeEvent(GrenadeEventMsg {
+            grenade_entity_id: 901,
+            thrower_entity_id: 1,
+            grenade_id: "m67_frag_grenade".to_owned(),
+            event_kind: 2,
+            pos: [0.0, 2.0, 0.0],
+            vel: [0.0, 1.0, 5.0],
+            normal: [0.0, 1.0, 0.0],
+            remaining_fuze_s: 4.0,
+        }));
+        ws.advance_grenade_ttls(17.5);
+        assert!(ws.active_grenades.contains_key(&901));
+        ws.advance_grenade_ttls(0.6);
+        assert!(!ws.active_grenades.contains_key(&901));
+
+        // Fiber filament for unknown/despawned UAV must not be stored.
+        let mk_fib = |uav_id: u32| {
+            ServerMessage::FiberFilamentSync(FiberFilamentSyncMsg {
+                uav_id,
+                snapped: false,
+                total_length_m: 12.0,
+                nodes: vec![[0.0, 1.0, 0.0], [0.0, 2.0, -10.0]],
+            })
+        };
+        ws.apply_server_message(&mk_fib(50));
+        assert!(!ws.fiber_filaments.contains_key(&50));
+
+        ws.apply_server_message(&ServerMessage::UavSpawn(UavSpawnMsg {
+            uav_id: 50,
+            owner_launcher_id: 0,
+            owner_entity_id: 1,
+            team_id: 0,
+            spec_id: "fpv_quad_10".to_owned(),
+            payload_id: String::new(),
+            flags: sector0_protocol::messages::UAV_FLAG_FIBER_OPTIC,
+            pos: [0.0, 10.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            terminal_mode: 0,
+            orbit_radius_m: 0.0,
+            waypoints: vec![],
+            target_pos: [0.0; 3],
+        }));
+        ws.apply_server_message(&mk_fib(50));
+        assert!(ws.fiber_filaments.contains_key(&50));
+
+        ws.apply_server_message(&ServerMessage::UavDespawn(
+            sector0_protocol::messages::UavDespawnMsg {
+                uav_id: 50,
+                reason: 0,
+                pos: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                hit_vehicle_id: None,
+                warhead_detonated: false,
+            },
+        ));
+        assert!(!ws.fiber_filaments.contains_key(&50));
+        ws.apply_server_message(&mk_fib(50));
+        assert!(!ws.fiber_filaments.contains_key(&50));
+    }
+
+    #[test]
+    fn vehicle_hit_decals_cap_fifo_at_24_and_record_team_id() {
+        let mut ws = Sector0ClientWorldState::default();
+        ws.apply_server_message(&ServerMessage::VehicleSpawn(VehicleSpawnMsg {
+            vehicle_id: 12,
+            spec_id: "m1a2_sepv3_abrams".to_owned(),
+            pos: [0.0, 64.0, 0.0],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            team_id: 2,
+        }));
+        let rec = ws.vehicles.get_mut(&12).expect("vehicle spawned");
+        assert_eq!(rec.team_id, 2);
+
+        for i in 0..30_u32 {
+            rec.push_hit_decal(ClientVehicleHitDecal {
+                parent_bone: format!("turret_{i}"),
+                local_pos: [i as f32, 1.0, 0.0],
+                local_normal: [0.0, 1.0, 0.0],
+                shell_style: (i % 4) as u8,
+                impact_time_s: f64::from(i),
+            });
+        }
+        assert_eq!(rec.hit_decals.len(), MAX_VEHICLE_HIT_DECALS);
+        assert_eq!(rec.hit_decals[0].parent_bone, "turret_6");
+        assert_eq!(rec.hit_decals[23].parent_bone, "turret_29");
+
+        ws.apply_server_message(&ServerMessage::VehicleHitDecal(
+            sector0_protocol::messages::VehicleHitDecalMsg {
+                vehicle_id: 12,
+                parent_bone: "hull".to_owned(),
+                local_pos: [0.5, 1.2, -2.0],
+                local_normal: [0.0, 0.0, -1.0],
+                caliber_mm: 120.0,
+                kind: sector0_protocol::messages::ImpactKind::Penetration,
+                local_dir: [0.0, 0.0, 1.0],
+                shell_style: 1,
+            },
+        ));
+        let rec = ws.vehicles.get(&12).expect("vehicle retained");
+        assert_eq!(rec.hit_decals.len(), MAX_VEHICLE_HIT_DECALS);
+        assert_eq!(rec.hit_decals[0].parent_bone, "turret_7");
+        assert_eq!(rec.hit_decals[23].parent_bone, "hull");
+        assert_eq!(rec.hit_decals[23].shell_style, 1);
+    }
+
+    #[test]
+    fn dimension_change_clears_all_world_entity_maps() {
+        let mut ws = Sector0ClientWorldState::default();
+        ws.set_npc_dimension("minecraft:overworld");
+        ws.apply_server_message(&ServerMessage::VehicleSpawn(VehicleSpawnMsg {
+            vehicle_id: 1,
+            spec_id: "t90m_proryv".to_owned(),
+            pos: [0.0, 64.0, 0.0],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            turret_yaw_rad: 0.0,
+            turret_pitch_rad: 0.0,
+            rcws_yaw_rad: 0.0,
+            rcws_pitch_rad: 0.0,
+            team_id: 1,
+        }));
+        ws.apply_server_message(&ServerMessage::UavSpawn(UavSpawnMsg {
+            uav_id: 2,
+            owner_launcher_id: 0,
+            owner_entity_id: 1,
+            team_id: 1,
+            spec_id: "fpv_quad_10".to_owned(),
+            payload_id: String::new(),
+            flags: 0,
+            pos: [0.0, 80.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            roll_rad: 0.0,
+            terminal_mode: 0,
+            orbit_radius_m: 0.0,
+            waypoints: vec![],
+            target_pos: [0.0; 3],
+        }));
+        ws.apply_server_message(&ServerMessage::FiberFilamentSync(FiberFilamentSyncMsg {
+            uav_id: 2,
+            snapped: false,
+            total_length_m: 5.0,
+            nodes: vec![[0.0; 3]],
+        }));
+        ws.apply_server_message(&ServerMessage::UavDropProjectile(UavDropProjectileMsg {
+            drop_id: 3,
+            source_uav_id: 2,
+            ordnance_id: "vog_17_drop".to_owned(),
+            event_kind: 0,
+            pos: [0.0, 75.0, 0.0],
+            vel: [0.0; 3],
+            remaining_fuze_s: 3.0,
+        }));
+        ws.apply_server_message(&ServerMessage::GrenadeEvent(GrenadeEventMsg {
+            grenade_entity_id: 4,
+            thrower_entity_id: 1,
+            grenade_id: "f1_frag_grenade".to_owned(),
+            event_kind: 2,
+            pos: [1.0, 65.0, 1.0],
+            vel: [0.0; 3],
+            normal: [0.0, 1.0, 0.0],
+            remaining_fuze_s: 3.0,
+        }));
+        ws.apply_server_message(&ServerMessage::UavLauncherState(UavLauncherStateMsg {
+            launcher_id: 5,
+            team_id: 1,
+            spec_id: "lancet_3_catapult".to_owned(),
+            pos: [2.0, 64.0, 2.0],
+            yaw_rad: 0.0,
+            state: 1,
+            reload_progress: 0.0,
+            reserve_drones: 1,
+        }));
+        ws.apply_server_message(&ServerMessage::EwJammerRadioSync(
+            sector0_protocol::messages::EwJammerRadioSyncMsg {
+                jammers: vec![EwJammerEntry {
+                    jammer_id: 6,
+                    owner_entity_id: 1,
+                    team_id: 1,
+                    placement_mode: 1,
+                    active: true,
+                    jam_mode: 0,
+                    center_freq_khz: 2400,
+                    half_bw_khz: 500,
+                    pos: [3.0, 64.0, 3.0],
+                    yaw_rad: 0.0,
+                    attach_vehicle_id: 0,
+                    attach_bone: String::new(),
+                    attach_local_pos: [0.0; 3],
+                    attach_local_normal: [0.0, 1.0, 0.0],
+                    radius_m: 30.0,
+                    battery_ratio: 1.0,
+                    hp_ratio: 1.0,
+                    just_destroyed: false,
+                }],
+            },
+        ));
+
+        // Same-dimension respawn keeps existing world entities.
+        ws.set_npc_dimension("minecraft:overworld");
+        assert_eq!(ws.vehicles.len(), 1);
+        assert_eq!(ws.uavs.len(), 1);
+
+        // Switching dimension wipes all previous-dimension world maps.
+        ws.set_npc_dimension("minecraft:the_nether");
+        assert!(ws.vehicles.is_empty());
+        assert!(ws.uavs.is_empty());
+        assert!(ws.uav_drops.is_empty());
+        assert!(ws.active_grenades.is_empty());
+        assert!(ws.fiber_filaments.is_empty());
+        assert!(ws.uav_launchers.is_empty());
+        assert!(ws.ew_jammers.is_empty());
+        assert!(ws.recent_despawned_uavs.is_empty());
     }
 }

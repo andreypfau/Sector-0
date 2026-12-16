@@ -7,6 +7,7 @@ pub mod audio;
 pub mod creative;
 pub mod geo_mesh;
 pub mod infantry;
+pub mod inventory_gear;
 pub mod item_pack;
 pub mod menu;
 pub mod protocol_bridge;

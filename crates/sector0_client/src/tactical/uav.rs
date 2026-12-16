@@ -2218,6 +2218,11 @@ pub fn sample_qa_uav_preview(
     (uav, tel)
 }
 
+fn is_uav_hard_landing(prev_phase: u8, phase: u8, prev_v: Vec3) -> bool {
+    let grounded = UavFlightPhase::GroundedIdle as u8;
+    prev_phase != grounded && phase == grounded && prev_v.is_finite() && prev_v.length() >= 1.2
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn handle_uav_server_events(
     mut events: MessageReader<Sector0ServerEvent>,
@@ -2248,10 +2253,13 @@ pub fn handle_uav_server_events(
             ServerMessage::UavStateBatch(batch) => {
                 for entry in &batch.entries {
                     let vel = glam::Vec3::from_array(entry.vel);
+                    if !vel.is_finite() {
+                        continue;
+                    }
                     let phase = entry.flight_phase as u8;
                     if let Some((prev_v, prev_phase)) = last_vel.insert(entry.uav_id, (vel, phase)) {
                         let dv = (vel - prev_v).length();
-                        let landed_hard = prev_phase != 0 && phase == 0 && prev_v.length() >= 1.2;
+                        let landed_hard = is_uav_hard_landing(prev_phase, phase, prev_v);
                         if dv >= 2.4 || landed_hard {
                             let impact = dv.max(prev_v.length());
                             let gain = ((impact - 1.0) / 8.0).clamp(0.28, 0.78);
@@ -2261,7 +2269,7 @@ pub fn handle_uav_server_events(
                             {
                                 sp.write(crate::audio::SpatialSound {
                                     npc_fall: None,
-                                    clip: "player/helmet_bump.ogg",
+                                    clip: ("player/helmet_bump.ogg").into(),
                                     pos: glam::DVec3::from_array(entry.pos),
                                     gain,
                                     rate,
@@ -4855,5 +4863,19 @@ mod tests {
             find_aimed_empty_catapult_launcher(&world, eye, look, "shahed_136"),
             None
         );
+    }
+
+    #[test]
+    fn uav_hard_landing_triggers_on_grounded_idle_phase_11_not_rato_boost_0() {
+        let airborne = UavFlightPhase::ManualHoverRecon as u8;
+        let rato = UavFlightPhase::RatoBoost as u8;
+        let grounded = UavFlightPhase::GroundedIdle as u8;
+        assert_eq!(rato, 0);
+        assert_eq!(grounded, 11);
+
+        assert!(!is_uav_hard_landing(airborne, rato, Vec3::new(0.0, -2.5, 0.0)));
+        assert!(is_uav_hard_landing(airborne, grounded, Vec3::new(0.0, -2.0, 0.0)));
+        assert!(!is_uav_hard_landing(grounded, grounded, Vec3::new(0.0, -2.0, 0.0)));
+        assert!(!is_uav_hard_landing(airborne, grounded, Vec3::new(0.0, -0.4, 0.0)));
     }
 }

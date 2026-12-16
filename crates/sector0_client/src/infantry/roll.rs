@@ -82,12 +82,13 @@ impl Roll {
         (std::f32::consts::PI * self.progress()).sin()
     }
     pub fn camera(self, crouching: bool) -> (Quat, f32) {
-        let (pitch, bank, dip) = sector0_medical::body_pose::locomotion::roll_view(
+        let (pitch, bank, dip) = sector0_medical::body_pose::locomotion::roll_view_directed(
             self.progress(),
             self.prone,
             crouching,
             self.lateral(),
-            self.side < 0.,
+            self.forward,
+            self.side,
         );
         (
             Quat::from_rotation_x(pitch) * Quat::from_rotation_z(bank),
@@ -117,6 +118,54 @@ mod tests {
             }
             assert!(Roll::from_input(forward, 0., 0., false).world.dot(forward) > 0.92);
             assert!(Roll::from_input(forward, 0., -1., false).world.dot(forward) < -0.99);
+        }
+    }
+
+    #[test]
+    fn camera_spins_360_with_opposite_signs_for_forward_backward_and_left_right() {
+        let mut fwd = Roll::from_input(Vec3::NEG_Z, 0.0, 1.0, false);
+        let mut bwd = Roll::from_input(Vec3::NEG_Z, 0.0, -1.0, false);
+        fwd.elapsed = Roll::DURATION * 0.25;
+        bwd.elapsed = Roll::DURATION * 0.25;
+        let (q_fwd_25, _) = fwd.camera(false);
+        let (q_bwd_25, _) = bwd.camera(false);
+        // Forward roll pitches nose down (-Y); backward roll pitches nose up (+Y).
+        let fwd_look_y = (q_fwd_25 * Vec3::NEG_Z).y;
+        let bwd_look_y = (q_bwd_25 * Vec3::NEG_Z).y;
+        assert!(
+            fwd_look_y < -0.5 && bwd_look_y > 0.5,
+            "opposite pitch signs expected: fwd={fwd_look_y}, bwd={bwd_look_y}"
+        );
+        // Both pass cleanly through full 180-degree inversion at midpoint and return upright at end.
+        fwd.elapsed = Roll::DURATION * 0.50;
+        bwd.elapsed = Roll::DURATION * 0.50;
+        assert!((fwd.camera(false).0 * Vec3::Y).y < -0.9);
+        assert!((bwd.camera(false).0 * Vec3::Y).y < -0.9);
+        fwd.elapsed = Roll::DURATION;
+        bwd.elapsed = Roll::DURATION;
+        assert!((fwd.camera(false).0 * Vec3::Y).y > 0.99);
+        assert!((bwd.camera(false).0 * Vec3::Y).y > 0.99);
+
+        // Lateral standing and prone rolls spin 360 degrees with opposite bank signs for left vs right.
+        for prone in [false, true] {
+            let mut left = Roll::from_input(Vec3::NEG_Z, -1.0, 0.0, prone);
+            let mut right = Roll::from_input(Vec3::NEG_Z, 1.0, 0.0, prone);
+            left.elapsed = Roll::DURATION * 0.25;
+            right.elapsed = Roll::DURATION * 0.25;
+            let left_right_y = (left.camera(false).0 * Vec3::X).y;
+            let right_right_y = (right.camera(false).0 * Vec3::X).y;
+            assert!(
+                left_right_y > 0.5 && right_right_y < -0.5,
+                "prone={prone}: opposite bank signs expected: left={left_right_y}, right={right_right_y}"
+            );
+            left.elapsed = Roll::DURATION * 0.50;
+            right.elapsed = Roll::DURATION * 0.50;
+            assert!((left.camera(false).0 * Vec3::Y).y < -0.9);
+            assert!((right.camera(false).0 * Vec3::Y).y < -0.9);
+            left.elapsed = Roll::DURATION;
+            right.elapsed = Roll::DURATION;
+            assert!((left.camera(false).0 * Vec3::Y).y > 0.99);
+            assert!((right.camera(false).0 * Vec3::Y).y > 0.99);
         }
     }
 }

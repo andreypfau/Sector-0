@@ -29,7 +29,9 @@ use crate::infantry::anim::{
 };
 use crate::infantry::catalog::{ClientWeaponCatalog, WeaponRenderSpec};
 use crate::infantry::control::active_weapon_state;
-use crate::infantry::state::{InfantryControlState, ViewmodelPose, weapon_1p_scale};
+use crate::infantry::state::{
+    ActiveLaserBeam, InfantryControlState, ViewmodelPose, weapon_1p_scale, weapon_stow_duration_s,
+};
 use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::config::Sector0RenderConfig;
 use crate::render::geo_gbuffer::{Sector0AssetsRoot, draw_geo_forward_off, geo_vertex_layout};
@@ -678,6 +680,57 @@ pub struct LiveMuzzlePoseShare(
     pub std::sync::Arc<std::sync::RwLock<Option<(glam::DVec3, Vec3)>>>,
 );
 
+/// RenderApp resource holding the current frame's 1-frame tactical laser beam.
+/// Extracted from `InfantryControlState::active_laser` and live-patched to the exact
+/// posed 1P weapon tactical rail/muzzle socket before `run_vfx_pass` executes (0-frame lag).
+#[derive(Resource, Clone, Debug, Default)]
+pub struct ExtractedLaserBeam(pub Option<ActiveLaserBeam>);
+
+static LIVE_LASER_BEAM: OnceLock<RwLock<Option<ActiveLaserBeam>>> = OnceLock::new();
+static LIVE_MUZZLE_LOCAL: OnceLock<RwLock<Option<(Vec3, Vec3)>>> = OnceLock::new();
+
+fn live_laser_beam_lock() -> &'static RwLock<Option<ActiveLaserBeam>> {
+    LIVE_LASER_BEAM.get_or_init(|| RwLock::new(None))
+}
+
+fn publish_live_laser_beam(beam: Option<ActiveLaserBeam>) {
+    if let Ok(mut guard) = live_laser_beam_lock().write() {
+        *guard = beam;
+    }
+}
+
+/// Latest live-patched 1-frame tactical laser beam (0-frame lag after `PrepareAssets`).
+#[allow(dead_code)]
+pub(crate) fn latest_live_laser_beam() -> Option<ActiveLaserBeam> {
+    live_laser_beam_lock()
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+fn live_muzzle_local_lock() -> &'static RwLock<Option<(Vec3, Vec3)>> {
+    LIVE_MUZZLE_LOCAL.get_or_init(|| RwLock::new(None))
+}
+
+fn publish_live_muzzle_local(local: Option<(Vec3, Vec3)>) {
+    if let Ok(mut guard) = live_muzzle_local_lock().write() {
+        *guard = local;
+    }
+}
+
+/// Latest camera-space `(offset_m, view_dir)` of the live 1P weapon tactical rail / muzzle socket,
+/// allowing `MainWorld` to transform the emitter by the current frame's `PlayerCamera` with zero flick lag.
+pub(crate) fn latest_live_muzzle_local() -> Option<(Vec3, Vec3)> {
+    live_muzzle_local_lock().read().ok().and_then(|g| *g)
+}
+
+/// Patches the 1-frame tactical laser beam origin onto the exact posed 1P weapon rail/muzzle socket.
+pub(crate) fn patch_laser_to_live_muzzle(beam: &mut ActiveLaserBeam, world_pos: glam::DVec3) {
+    if world_pos.is_finite() {
+        beam.origin = world_pos.to_array();
+    }
+}
+
 static CUSTOMIZE_RAIL_ANCHORS: OnceLock<RwLock<[Option<[f32; 2]>; 5]>> = OnceLock::new();
 
 fn customize_rail_anchors_lock() -> &'static RwLock<[Option<[f32; 2]>; 5]> {
@@ -708,6 +761,7 @@ impl Plugin for Sector0ViewmodelPlugin {
         render_app
             .insert_resource(share)
             .init_resource::<ExtractedViewmodelRes>()
+            .init_resource::<ExtractedLaserBeam>()
             .add_systems(ExtractSchedule, extract_viewmodel_state)
             .add_systems(
                 bevy::render::Render,
@@ -735,6 +789,8 @@ fn patch_flashlight_to_live_muzzle(
     gpu: Option<Res<ViewmodelGpuState>>,
     mut lights: Option<ResMut<crate::render::light_cluster::ExtractedDynamicLights>>,
     share: Option<Res<LiveMuzzlePoseShare>>,
+    mut extracted_laser: Option<ResMut<ExtractedLaserBeam>>,
+    sky: Option<Res<ExtractedSky>>,
 ) {
     let ex = &extracted.0;
     let is_firearm = ex.active
@@ -748,6 +804,24 @@ fn patch_flashlight_to_live_muzzle(
             && let Ok(mut g) = s.0.write()
         {
             *g = None;
+        }
+        publish_live_muzzle_local(None);
+        if let Some(ref mut laser_res) = extracted_laser {
+            if let Some(ref mut beam) = laser_res.0
+                && let Some(sky) = sky.as_deref()
+            {
+                let daylight = super::atmosphere::field_daylight(
+                    sky.uniform.angles[0],
+                    sky.uniform.sky_light[3],
+                );
+                let sky_l = ex.local_sky_light.clamp(0.0, 1.0);
+                let blk_l = ex.local_block_light.clamp(0.0, 1.0);
+                beam.ambient_light_01 =
+                    (daylight * sky_l * sky_l).max(blk_l.powf(1.7) * 0.85).clamp(0.0, 1.0);
+            }
+            publish_live_laser_beam(laser_res.0.clone());
+        } else {
+            publish_live_laser_beam(None);
         }
         return;
     }
@@ -862,8 +936,9 @@ fn patch_flashlight_to_live_muzzle(
     let world_fov = ex.live_world_fov_deg.clamp(8.0, 120.0);
     let fov_ratio =
         ((world_fov * 0.5).to_radians().tan() / 35.0_f32.to_radians().tan()).clamp(0.10, 2.20);
-    let world_offset =
-        ex.cam_rot * Vec3::new(safe_view_pt.x * fov_ratio, safe_view_pt.y * fov_ratio, safe_view_pt.z);
+    let cam_local_offset =
+        Vec3::new(safe_view_pt.x * fov_ratio, safe_view_pt.y * fov_ratio, safe_view_pt.z);
+    let world_offset = ex.cam_rot * cam_local_offset;
     let cam_fwd = (ex.cam_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
     let raw_world_dir = ex.cam_rot * view_dir;
     let world_dir = if raw_world_dir.is_finite() && raw_world_dir.length_squared() > 1e-4 {
@@ -874,6 +949,7 @@ fn patch_flashlight_to_live_muzzle(
     let world_pos = ex.eye_world + world_offset.as_dvec3();
 
     if world_pos.is_finite() && world_dir.is_finite() {
+        publish_live_muzzle_local(Some((cam_local_offset, view_dir)));
         if let Some(ref mut extracted_lights) = lights {
             for light in &mut extracted_lights.raw_lights {
                 if light.exclude_caster_id == crate::infantry::state::LOCAL_PLAYER_CASTER_ID {
@@ -887,6 +963,27 @@ fn patch_flashlight_to_live_muzzle(
         {
             *g = Some((world_pos, world_dir));
         }
+        if let Some(ref mut laser_res) = extracted_laser {
+            if let Some(ref mut beam) = laser_res.0 {
+                patch_laser_to_live_muzzle(beam, world_pos);
+                if let Some(sky) = sky.as_deref() {
+                    let daylight = super::atmosphere::field_daylight(
+                        sky.uniform.angles[0],
+                        sky.uniform.sky_light[3],
+                    );
+                    let sky_l = ex.local_sky_light.clamp(0.0, 1.0);
+                    let blk_l = ex.local_block_light.clamp(0.0, 1.0);
+                    beam.ambient_light_01 =
+                        (daylight * sky_l * sky_l).max(blk_l.powf(1.7) * 0.85).clamp(0.0, 1.0);
+                }
+            }
+            publish_live_laser_beam(laser_res.0.clone());
+        } else {
+            publish_live_laser_beam(None);
+        }
+    } else {
+        publish_live_muzzle_local(None);
+        publish_live_laser_beam(extracted_laser.as_deref().and_then(|l| l.0.clone()));
     }
 }
 
@@ -895,10 +992,12 @@ pub(super) fn extract_viewmodel_state(
     mode: Extract<Query<&PlayerGameMode, With<Player>>>,
     cam_tf: Extract<Query<&Transform, With<PlayerCamera>>>,
     mut out: ResMut<ExtractedViewmodelRes>,
+    mut laser_out: ResMut<ExtractedLaserBeam>,
     mut stow: Local<Option<(ViewmodelPose, f32)>>,
     mut carry: Local<crate::tactical::presentation::Operator>,
     mut adaptation: Local<EyeAdaptation>,
 ) {
+    laser_out.0 = None;
     let mut ex = ExtractedViewmodel::default();
     let frame_dt = main
         .get_resource::<Time>()
@@ -1033,6 +1132,11 @@ pub(super) fn extract_viewmodel_state(
         .get_resource::<CameraMode>()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
     let spectator = mode.single().is_ok_and(|m| m.0 == GameMode::Spectator);
+    if !(seated || tactical_cam_active || spectator || swallow_active) {
+        laser_out.0 = main
+            .get_resource::<InfantryControlState>()
+            .and_then(|inf| inf.active_laser.clone());
+    }
     if seated || tactical_cam_active || !first_person || spectator || body_owns_arms || swallow_active
     {
         *stow = None;
@@ -1105,6 +1209,7 @@ pub(super) fn extract_viewmodel_state(
             landing_dip_m: inf.landing_dip_m,
         };
         ex.display = Some((device, time, motion, *carry));
+        laser_out.0 = None;
         out.0 = ex;
         return;
     }
@@ -1114,6 +1219,7 @@ pub(super) fn extract_viewmodel_state(
         ex.weapon_id = using.kind.id().to_owned();
         ex.item = Some(using);
         ex.pose.anim = using.playback();
+        laser_out.0 = None;
         out.0 = ex;
         return;
     }
@@ -1124,12 +1230,22 @@ pub(super) fn extract_viewmodel_state(
         && out.0.item.is_none()
         && current.is_none_or(|ws| ws.weapon_id != out.0.weapon_id)
     {
+        let stow_weapon_id = current
+            .as_ref()
+            .filter(|ws| !ws.weapon_id.is_empty())
+            .map_or(out.0.weapon_id.as_str(), |ws| ws.weapon_id.as_str());
+        let equip_mult = cat
+            .handling_feel(stow_weapon_id)
+            .equip_speed_mult
+            .clamp(0.4, 2.5);
+        let stow_dur = weapon_stow_duration_s(equip_mult);
         let (initial, elapsed) = stow.get_or_insert((out.0.pose, 0.));
         *elapsed += main
             .get_resource::<Time>()
             .map_or(0.016, |t| t.delta_secs().min(0.1));
-        let t = (*elapsed / 0.19).min(1.);
+        let t = (*elapsed / stow_dur).min(1.);
         if t < 1. {
+            laser_out.0 = None;
             let pose = &mut out.0.pose;
             *pose = *initial;
             pose.muzzle_flash_01 = 0.;
@@ -2226,6 +2342,23 @@ fn place_glove(
     (wrist, roll)
 }
 
+/// Smoothly ramps parkour palm IK reach to zero as the closest palm approaches `v.z = -0.18`,
+/// reaching `0.0` before the `-0.05` near-plane cutoff so 1P hands never snap in one frame.
+pub(crate) fn parkour_palm_release(parkour: f32, palm_cam_z: Option<f32>) -> f32 {
+    let s = (parkour * 5.0).min((1.0 - parkour) * 4.0).clamp(0.0, 1.0);
+    let base = s * s * (3.0 - 2.0 * s);
+    let Some(cam_z) = palm_cam_z else {
+        return base;
+    };
+    if !cam_z.is_finite() {
+        return 0.0;
+    }
+    // Smoothstep fade straddling v.z = -0.18: full reach at <= -0.34, released by >= -0.12 (before -0.05).
+    let u = ((-0.12 - cam_z) / 0.22).clamp(0.0, 1.0);
+    let z_smooth = u * u * (3.0 - 2.0 * u);
+    base * z_smooth
+}
+
 fn animated_left_wrist(
     mesh: &BakedGeoMesh,
     mats: &[Mat4; MAX_WEAPON_BONES],
@@ -2294,8 +2427,7 @@ fn first_person_arms(
     );
 
     let parkour = pose.parkour.unwrap_or(0.);
-    let s = (parkour * 5.).min((1. - parkour) * 4.).clamp(0., 1.);
-    let release = s * s * (3. - 2. * s);
+    let release = parkour_palm_release(parkour, pose.palm_cam_z);
     let reach = |hand: Vec3, side: f32| {
         let edge = pose
             .palms
@@ -4233,5 +4365,53 @@ mod tests {
             .unwrap_or_else(|e| {
                 panic!("viewmodel.wgsl validation failed:\n{}", e.emit_to_string(src))
             });
+    }
+
+    #[test]
+    fn parkour_palm_release_smoothsteps_near_minus_018_without_one_frame_snap() {
+        let mut prev = parkour_palm_release(0.5, Some(-0.45));
+        assert!((prev - 1.0).abs() < 1e-5, "far palm keeps full reach");
+        // Sweep continuously from -0.45 m across -0.18 m past the -0.05 m clip plane in 1 cm steps.
+        for step in 1..=50 {
+            let z = -0.45 + step as f32 * 0.01;
+            let cur = parkour_palm_release(0.5, Some(z));
+            assert!(
+                cur <= prev + 1e-6,
+                "release must decrease monotonically as palm approaches eye: z={z} cur={cur} prev={prev}"
+            );
+            assert!(
+                (prev - cur) < 0.09,
+                "release must not snap in 1 frame near z={z}: delta={}",
+                prev - cur
+            );
+            prev = cur;
+        }
+        // Strictly midway through the fade around v.z = -0.18 (neither 0 nor 1).
+        let mid = parkour_palm_release(0.5, Some(-0.18));
+        assert!(mid > 0.05 && mid < 0.6, "expected smooth partial release at -0.18, got {mid}");
+        // Already zero before -0.05 so `palms = None` transition causes zero hand jump.
+        assert_eq!(parkour_palm_release(0.5, Some(-0.12)), 0.0);
+        assert_eq!(parkour_palm_release(0.5, Some(-0.05)), 0.0);
+        assert_eq!(parkour_palm_release(0.5, Some(0.05)), 0.0);
+        assert_eq!(parkour_palm_release(0.5, Some(f32::NAN)), 0.0);
+        // Without palm Z, preserves pure parkour progress curve.
+        assert!((parkour_palm_release(0.5, None) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn patch_laser_to_live_muzzle_updates_origin_and_guards_nan() {
+        let mut beam = ActiveLaserBeam {
+            origin: [1.0, 2.0, 3.0],
+            end: [10.0, 2.0, 3.0],
+            hit_surface: true,
+            is_ir: false,
+            ambient_light_01: 0.4,
+            max_range_m: 75.0,
+        };
+        patch_laser_to_live_muzzle(&mut beam, glam::DVec3::new(1.25, 2.15, 2.90));
+        assert_eq!(beam.origin, [1.25, 2.15, 2.90]);
+        assert_eq!(beam.end, [10.0, 2.0, 3.0]);
+        patch_laser_to_live_muzzle(&mut beam, glam::DVec3::NAN);
+        assert_eq!(beam.origin, [1.25, 2.15, 2.90]);
     }
 }

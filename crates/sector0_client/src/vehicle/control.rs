@@ -15,7 +15,7 @@ use mcrs_minecraft_engine_item::Selected;
 use mcrs_minecraft_engine_world::entity::physics::{Rotation, Transform as PhysicsTransform};
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_gui_screen::ScreenStack;
-use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_network::client::{ClientConnection, ConnectionEnded};
 use mcrs_minecraft_protocol::WritePacket;
 use mcrs_minecraft_protocol_game::MoveFlags;
 use mcrs_minecraft_protocol_game::serverbound::ServerboundMovePlayerRot;
@@ -23,8 +23,9 @@ use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_data::vehicle::{ChassisKind, SeatRole, VehicleSpec};
 use sector0_protocol::messages::{
-    FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT, FLAG_STABILIZER,
-    LrfPingMsg, OpticMode, SeatActionKind, SeatActionMsg, VehicleInputMsg,
+    CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
+    FLAG_REPAIRING, FLAG_STABILIZER, LrfPingMsg, OpticMode, SeatActionKind, SeatActionMsg,
+    VehicleCueKind, VehicleInputMsg,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 
@@ -1464,6 +1465,7 @@ pub fn send_seat_action(
             ctrl.first_person_optics = false;
             ctrl.sensor_mode = OpticsMode::None;
             ctrl.zoom_index = 0;
+            ctrl.repair_requested = false;
             if let Some(rec) = world_state.vehicles.get(&vehicle_id) {
                 ctrl.seed_toggles_from_vehicle(rec);
                 let aim_fwd = vehicle_hull_quat(rec) * Vec3::NEG_Z;
@@ -1694,12 +1696,14 @@ pub fn compute_aim_world_with_targets(
 #[allow(clippy::too_many_arguments)]
 pub fn reconcile_seat_state(
     time: Res<Time>,
+    mut ended: MessageReader<ConnectionEnded>,
     mut ctrl: ResMut<VehicleControlState>,
     mut world_state: ResMut<Sector0ClientWorldState>,
     catalog: Res<VehicleSpecCatalog>,
     joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut prev_player_feet: Local<Option<DVec3>>,
+    mut prev_repairing: Local<Option<(u32, bool)>>,
     mut sound_requests: MessageWriter<PlaySoundRequest>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
@@ -1744,11 +1748,19 @@ pub fn reconcile_seat_state(
         }
     }
 
-    let Some(local_player_id) = joined
+    let disconnected = ended.read().next().is_some();
+    let local_player_id = joined
         .iter()
         .next()
-        .and_then(|j| u32::try_from(j.player_id).ok())
-    else {
+        .and_then(|j| u32::try_from(j.player_id).ok());
+    if disconnected || local_player_id.is_none() {
+        if ctrl.is_seated() || ctrl.repair_requested || ctrl.pending_confirm_timer_s > 0.0 {
+            ctrl.unseat_and_reset();
+        }
+        *prev_repairing = None;
+        return;
+    }
+    let Some(local_player_id) = local_player_id else {
         return;
     };
 
@@ -1793,9 +1805,23 @@ pub fn reconcile_seat_state(
 
     if let Some(vid) = ctrl.seated_vehicle_id {
         match world_state.vehicles.get(&vid) {
-            None => ctrl.unseat_and_reset(),
-            Some(rec) if rec.is_knocked_out() => ctrl.unseat_and_reset(),
+            None => {
+                ctrl.unseat_and_reset();
+                *prev_repairing = None;
+            }
+            Some(rec) if rec.is_knocked_out() => {
+                ctrl.unseat_and_reset();
+                *prev_repairing = None;
+            }
             Some(rec) => {
+                let repairing_now = (rec.flags & FLAG_REPAIRING) != 0;
+                if let Some((prev_vid, true)) = *prev_repairing
+                    && prev_vid == vid
+                    && !repairing_now
+                {
+                    ctrl.repair_requested = false;
+                }
+                *prev_repairing = Some((vid, repairing_now));
                 let mg_sum: u32 = rec.mg_mag_ammo.iter().map(|&m| u32::from(m)).sum();
                 let roll = rec.smooth_roll_rad();
                 let pitch = rec.smooth_pitch_rad();
@@ -1816,6 +1842,7 @@ pub fn reconcile_seat_state(
             }
         }
     } else {
+        *prev_repairing = None;
         ctrl.sight_dynamics.reset();
     }
 }
@@ -1865,10 +1892,15 @@ pub fn handle_vehicle_feedback_events(
             }
             ServerMessage::VehicleCue(cue)
                 if seated_vid == Some(cue.vehicle_id)
+                    && cue.kind == VehicleCueKind::CrewVoice(CrewVoiceKind::RepairDone) =>
+            {
+                ctrl.repair_requested = false;
+            }
+            ServerMessage::VehicleCue(cue)
+                if seated_vid == Some(cue.vehicle_id)
                     && matches!(
                         cue.kind,
-                        sector0_protocol::messages::VehicleCueKind::ConcussionNonPen
-                            | sector0_protocol::messages::VehicleCueKind::EraDetonate
+                        VehicleCueKind::ConcussionNonPen | VehicleCueKind::EraDetonate
                     ) =>
             {
                 ctrl.camera_shake_trauma = (ctrl.camera_shake_trauma + 0.65).min(1.0);
@@ -3021,5 +3053,88 @@ mod tests {
         assert!(sync_dyn.shot_flash_s > 0.30);
         assert!(!sync_dyn.sync_and_step(7, 1.0 / 60.0, 0.03, 199, 0.1, 0.0, 0.0));
         assert!(sync_dyn.mg_jitter_px[0].hypot(sync_dyn.mg_jitter_px[1]) > 0.1);
+    }
+
+    #[test]
+    fn disconnect_unseats_and_repair_clears_on_done_cue_or_flag_drop() {
+        use mcrs_minecraft_network::client::ConnectionEnd;
+        use sector0_protocol::messages::VehicleCueMsg;
+
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .add_message::<ConnectionEnded>()
+            .add_message::<Sector0ServerEvent>()
+            .add_message::<PlaySoundRequest>()
+            .init_resource::<VehicleSpecCatalog>()
+            .init_resource::<Sector0ClientWorldState>()
+            .init_resource::<VehicleControlState>()
+            .add_systems(Update, (reconcile_seat_state, handle_vehicle_feedback_events).chain());
+
+        app.world_mut().spawn(JoinedGame {
+            player_id: 7,
+            dimensions: vec![],
+        });
+        {
+            let mut ws = app.world_mut().resource_mut::<Sector0ClientWorldState>();
+            ws.vehicles.insert(
+                5,
+                ClientVehicleRecord {
+                    vehicle_id: 5,
+                    spec_id: "m1a2_sepv3_abrams".to_owned(),
+                    flags: FLAG_STABILIZER | FLAG_REPAIRING,
+                    ..ClientVehicleRecord::default()
+                },
+            );
+            ws.seat_occupancy
+                .insert(5, [("driver_main".to_owned(), 7)].into_iter().collect());
+        }
+        {
+            let mut ctrl = app.world_mut().resource_mut::<VehicleControlState>();
+            ctrl.seated_vehicle_id = Some(5);
+            ctrl.seated_seat_id = Some("driver_main".to_owned());
+            ctrl.repair_requested = true;
+        }
+        app.update();
+        assert!(app.world().resource::<VehicleControlState>().repair_requested);
+
+        // 1) FLAG_REPAIRING true -> false clears repair_requested cleanly.
+        app.world_mut()
+            .resource_mut::<Sector0ClientWorldState>()
+            .vehicles
+            .get_mut(&5)
+            .unwrap()
+            .flags &= !FLAG_REPAIRING;
+        app.update();
+        assert!(!app.world().resource::<VehicleControlState>().repair_requested);
+
+        // 2) RepairDone cue also clears repair_requested immediately.
+        app.world_mut()
+            .resource_mut::<VehicleControlState>()
+            .repair_requested = true;
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::VehicleCue(VehicleCueMsg {
+                vehicle_id: 5,
+                kind: VehicleCueKind::CrewVoice(CrewVoiceKind::RepairDone),
+                pos: [0.0; 3],
+                intensity: 1.0,
+            }),
+        });
+        app.update();
+        assert!(!app.world().resource::<VehicleControlState>().repair_requested);
+
+        // 3) ConnectionEnded while seated unseats and resets cleanly (never stuck in menu).
+        {
+            let mut ctrl = app.world_mut().resource_mut::<VehicleControlState>();
+            ctrl.repair_requested = true;
+            ctrl.first_person_optics = true;
+        }
+        app.world_mut().write_message(ConnectionEnded {
+            reason: ConnectionEnd::Left,
+        });
+        app.update();
+        let ctrl = app.world().resource::<VehicleControlState>();
+        assert!(!ctrl.is_seated());
+        assert!(!ctrl.repair_requested);
+        assert!(!ctrl.first_person_optics);
     }
 }

@@ -181,7 +181,7 @@ pub(super) fn emit(
         };
         sounds.write(SpatialSound {
             npc_fall: None,
-            clip,
+            clip: clip.into(),
             pos: feet + DVec3::Y * 0.1,
             gain,
             rate: 1.,

@@ -1528,6 +1528,34 @@ pub(crate) fn close_artillery_map(arty: &mut ArtilleryMapState, conn: Option<&mu
     }
 }
 
+fn resolve_spot_ray(
+    vehicle_ctrl: &VehicleControlState,
+    ptf: &PhysicsTransform,
+) -> ([f64; 3], [f32; 3]) {
+    if vehicle_ctrl.is_seated()
+        && vehicle_ctrl.last_camera_world_pos.is_finite()
+        && vehicle_ctrl.last_camera_forward.is_finite()
+        && vehicle_ctrl.last_camera_forward.length_squared() > 1e-6
+    {
+        let pos = vehicle_ctrl.last_camera_world_pos;
+        let dir = vehicle_ctrl.last_camera_forward.normalize();
+        return ([pos.x, pos.y, pos.z], [dir.x, dir.y, dir.z]);
+    }
+    let dir = if vehicle_ctrl.is_seated() {
+        mc_look_dir(vehicle_ctrl.view_yaw_deg, vehicle_ctrl.view_pitch_deg)
+    } else {
+        mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch())
+    };
+    (
+        [
+            ptf.translation.x,
+            ptf.translation.y + 1.62,
+            ptf.translation.z,
+        ],
+        [dir.x, dir.y, dir.z],
+    )
+}
+
 fn step_salvo_preset(presets: &[u8], current: u8, delta: i32) -> u8 {
     if presets.is_empty() {
         return current.clamp(1, 40);
@@ -1808,16 +1836,12 @@ pub fn poll_artillery_controls(
         && let Some(mut conn) = connections.iter_mut().next()
         && let Some(ptf) = player_q.iter().next()
     {
-        let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
+        let (eye_pos, look_dir) = resolve_spot_ray(&guard.vehicle_ctrl, ptf);
         let _ = send_sector0_client_message(
             &mut conn,
             &ClientMessage::SpotTargetRequest(SpotTargetRequestMsg {
-                eye_pos: [
-                    ptf.translation.x,
-                    ptf.translation.y + 1.62,
-                    ptf.translation.z,
-                ],
-                look_dir: [dir.x, dir.y, dir.z],
+                eye_pos,
+                look_dir,
                 flags: 0,
             }),
         );
@@ -2688,5 +2712,32 @@ mod tests {
             assert!(m.right_card_rect.y + m.right_card_rect.h < m.bottom_dock_rect.y);
             assert!(m.bottom_dock_rect.y + m.bottom_dock_rect.h <= h);
         }
+    }
+
+    #[test]
+    fn seated_spot_target_uses_live_vehicle_camera_ray_not_stale_player_rotation() {
+        use mcrs_minecraft_engine_world::entity::physics::Rotation;
+
+        let ptf = PhysicsTransform {
+            translation: bevy::math::DVec3::new(10.0, 64.0, 20.0),
+            rotation: Rotation::new(0.0, 0.0), // facing +Z
+        };
+        let on_foot = VehicleControlState::default();
+        let (foot_eye, foot_dir) = resolve_spot_ray(&on_foot, &ptf);
+        assert_eq!(foot_eye, [10.0, 65.62, 20.0]);
+        assert!(foot_dir[2] > 0.99);
+
+        let seated = VehicleControlState {
+            seated_vehicle_id: Some(3),
+            last_camera_world_pos: glam::DVec3::new(120.5, 68.25, -44.0),
+            last_camera_forward: glam::Vec3::new(2.0, -0.5, 0.0),
+            ..Default::default()
+        };
+        let (veh_eye, veh_dir) = resolve_spot_ray(&seated, &ptf);
+        assert_eq!(veh_eye, [120.5, 68.25, -44.0]);
+        let expected = glam::Vec3::new(2.0, -0.5, 0.0).normalize();
+        assert!((veh_dir[0] - expected.x).abs() < 1e-5);
+        assert!((veh_dir[1] - expected.y).abs() < 1e-5);
+        assert!((veh_dir[2] - expected.z).abs() < 1e-5);
     }
 }

@@ -119,7 +119,7 @@ impl Fall {
             _ => "player/voice/exertion_breath_5.ogg",
         };
         Some(crate::audio::FallSound {
-            clip,
+            clip: clip.into(),
             pos: origin + self.body.chest().as_dvec3(),
             gain: 0.66 * strength,
             rate: 0.94 + 0.06 * f32::from(self.next_reaction),

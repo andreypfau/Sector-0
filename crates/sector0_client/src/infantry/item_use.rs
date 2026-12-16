@@ -71,11 +71,16 @@ impl Kind {
         self.shared().contact()
     }
     pub fn sounds(self) -> [&'static str; 2] {
+        self.sounds_variant(0)
+    }
+    pub fn sounds_variant(self, variant: usize) -> [&'static str; 2] {
+        let eat = ["med/fx/eat_bite.ogg", "med/fx/eat_bite_2.ogg"][variant & 1];
+        let sip = ["med/fx/drink_sip.ogg", "med/fx/drink_sip_2.ogg"][variant & 1];
         match self {
-            Self::Meal | Self::Can | Self::Bar => ["med/fx/mre_tear.ogg", "med/fx/eat_bite.ogg"],
-            Self::Water | Self::Bottle | Self::Drink => {
-                ["med/fx/canteen_open.ogg", "med/fx/drink_sip.ogg"]
-            }
+            Self::Meal | Self::Bar => ["med/fx/mre_tear.ogg", eat],
+            Self::Can => ["med/fx/can_pop.ogg", eat],
+            Self::Water | Self::Bottle => ["med/fx/canteen_open.ogg", sip],
+            Self::Drink => ["med/fx/can_pop.ogg", sip],
             Self::Syringe => ["med/fx/syringe_cap_pop.ogg", "med/fx/syringe_inject.ogg"],
         }
     }
@@ -261,6 +266,38 @@ mod tests {
                 let clip = &clips.clips[action.playback().clip.clip_name()];
                 assert!(!clip.bones.is_empty());
                 assert!(action.pose(Vec3::ZERO, true).0.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn canned_provisions_use_can_pop_and_alternate_verified_consume_variants() {
+        let sounds_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../client/src/main/resources/assets/sector0/sounds");
+        assert_eq!(Kind::Can.sounds()[0], "med/fx/can_pop.ogg");
+        assert_eq!(Kind::Drink.sounds()[0], "med/fx/can_pop.ogg");
+        assert_eq!(Kind::Meal.sounds()[0], "med/fx/mre_tear.ogg");
+        assert_eq!(Kind::Water.sounds()[0], "med/fx/canteen_open.ogg");
+
+        for kind in [
+            Kind::Meal,
+            Kind::Water,
+            Kind::Syringe,
+            Kind::Bottle,
+            Kind::Drink,
+            Kind::Bar,
+            Kind::Can,
+        ] {
+            let v0 = kind.sounds_variant(0);
+            let v1 = kind.sounds_variant(1);
+            if kind != Kind::Syringe {
+                assert_ne!(v0[1], v1[1], "{kind:?} should alternate _2 consume clip");
+            }
+            for clip in [v0[0], v0[1], v1[0], v1[1]] {
+                assert!(
+                    sounds_root.join(clip).is_file(),
+                    "missing provision sound on disk: {clip}"
+                );
             }
         }
     }

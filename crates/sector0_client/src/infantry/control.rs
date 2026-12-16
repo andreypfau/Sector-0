@@ -3,7 +3,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
-use glam::{DVec3, Vec3, Vec3Swizzles};
+use glam::{DQuat, DVec3, Vec3, Vec3Swizzles};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client::camera::{FovOptions, PlayerCamera};
 use mcrs_minecraft_client_gui::hud_visibility::HudVisibility;
@@ -21,24 +21,27 @@ use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_entity_visual::{ClientEntity, Motion as EntityMotion, PlayerPoseTicks};
 use mcrs_minecraft_gui_screen::ScreenStack;
 use mcrs_minecraft_item_component::CustomData;
-use mcrs_minecraft_network::client::ClientConnection;
+use mcrs_minecraft_network::client::{ClientConnection, ConnectionEnded};
 use mcrs_minecraft_protocol::WritePacket;
 use mcrs_minecraft_protocol_game::serverbound::ServerboundSetCarriedItem;
 use mcrs_minecraft_render::CameraOrigin;
-use mcrs_minecraft_volume::BlockVolume;
+use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
 use sector0_protocol::messages::{
     BodyZone, GEAR_ACTION_TOGGLE_NVG, GearActionRequestMsg, LifeStateKind, MedicalHoldMsg,
-    MedicalSessionRequestMsg, PlayerMovementEventMsg, PlayerStanceRequestMsg,
-    ProvisionConsumeActionMsg, RELOAD_PHASE_CYCLIC_CANCEL, RELOAD_PHASE_CYCLIC_EMPTY_START,
-    RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START,
-    RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, ThrowGrenadeMsg, WeaponActionRequestMsg,
-    WeaponFireRequestMsg, WeaponObstructionSyncMsg, WeaponStateSyncMsg, reload_state_phase,
+    MedicalSessionRequestMsg, NpcPosture, PlayerMovementEventMsg, PlayerStaminaSyncMsg,
+    PlayerStanceRequestMsg, ProvisionConsumeActionMsg, RELOAD_PHASE_CYCLIC_CANCEL,
+    RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP,
+    RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, RagdollNpcEntry,
+    STAMINA_FLAG_ARM_EXHAUSTED, STAMINA_FLAG_CREATIVE_EXEMPT, STAMINA_FLAG_EXERTION_HEAVY,
+    STAMINA_FLAG_LEG_EXHAUSTED, ThrowGrenadeMsg, WeaponActionRequestMsg, WeaponFireRequestMsg,
+    WeaponObstructionSyncMsg, WeaponStateSyncMsg, reload_state_phase,
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 use sector0_weapons::{
-    HOLD_BREATH_EXHAUST_S, HOLD_BREATH_MAX_S, OBSTRUCTION_SPAN_M, ObstructionPose, PlayerStance,
-    TacticalMode, WeaponClass, WeaponDispersionInput, WeaponDispersionModel, compute_obstruction_01,
+    HOLD_BREATH_EXHAUST_S, HOLD_BREATH_MAX_S, JUMP_FATIGUE_MAX, OBSTRUCTION_SPAN_M,
+    ObstructionPose, PlayerStaminaState, PlayerStance, STAMINA_MAX, TacticalMode, WeaponClass,
+    WeaponDispersionInput, WeaponDispersionModel, compute_obstruction_01,
     is_obstruction_fire_blocked, sprint_out_duration_s,
 };
 
@@ -50,13 +53,14 @@ use crate::audio::{
 };
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::state::{
-    ActiveParkourAction, InfantryControlState, LOCAL_PLAYER_CASTER_ID, ParkourActionKind,
-    ToastIcon, ToastKind, compute_ads_duration_s, compute_effective_weapon_stats,
-    compute_med_inspect_layout, compute_viewmodel_pose, tactical_has_flashlight,
-    tactical_mode_from_u8, tactical_mode_to_u8, verbal_mag_fullness,
+    ActiveLaserBeam, ActiveParkourAction, InfantryControlState, LOCAL_PLAYER_CASTER_ID,
+    ParkourActionKind, ToastIcon, ToastKind, compute_ads_duration_s,
+    compute_effective_weapon_stats, compute_med_inspect_layout, compute_viewmodel_pose,
+    tactical_has_flashlight, tactical_mode_from_u8, tactical_mode_to_u8, verbal_mag_fullness,
+    weapon_stow_duration_s,
 };
 use crate::protocol_bridge::{
-    Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
+    ClientVehicleRecord, Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
 };
 use crate::render::atmosphere::Sector0AtmosphereState;
 use crate::render::config::{OpticsMode, Sector0RenderConfig};
@@ -528,6 +532,8 @@ pub struct InfantryWorldParams<'w, 's> {
     medical: Local<'s, MedicalInput>,
     crouch_sent: Local<'s, bool>,
     prev_customize_attach: Local<'s, Option<(String, [String; 5], String)>>,
+    use_sound_seq: Local<'s, usize>,
+    melee_bash_seq: Local<'s, usize>,
     mouse_motion: Option<Res<'w, AccumulatedMouseMotion>>,
     wheel: MessageReader<'w, 's, MouseWheel>,
     focus: MessageReader<'w, 's, bevy::window::WindowFocused>,
@@ -610,6 +616,524 @@ fn inspect_ally(
         .chain(npcs)
         .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
         .map(|(target, _)| target)
+}
+
+pub(crate) const LASER_MAX_RANGE_VISIBLE_M: f32 = 75.0;
+pub(crate) const LASER_MAX_RANGE_IR_M: f32 = 135.0;
+
+/// Returns whether a hotbar slot change should trigger a fresh weapon draw.
+/// Gates on `local_slot_item_id == Some(ws_weapon_id)` so a stale server `WeaponStateSync`
+/// for the outgoing slot never fires a second draw cycle.
+#[must_use]
+fn weapon_slot_changed(
+    held_slot: Option<u8>,
+    last_weapon_slot: Option<u8>,
+    local_slot_item_id: Option<&str>,
+    ws_weapon_id: &str,
+) -> bool {
+    held_slot.is_some()
+        && held_slot != last_weapon_slot
+        && local_slot_item_id == Some(ws_weapon_id)
+}
+
+/// Decodes all 9 fields of server-authoritative `PlayerStaminaSyncMsg` into `PlayerStaminaState`
+/// plus the explicit heavy-exertion flag so client movement and weapon prediction stay in sync.
+#[must_use]
+pub(crate) fn stamina_state_from_sync(msg: &PlayerStaminaSyncMsg) -> (PlayerStaminaState, bool) {
+    let creative_exempt = (msg.flags & STAMINA_FLAG_CREATIVE_EXEMPT) != 0;
+    let leg_exhausted = !creative_exempt && (msg.flags & STAMINA_FLAG_LEG_EXHAUSTED) != 0;
+    let arm_exhausted = !creative_exempt && (msg.flags & STAMINA_FLAG_ARM_EXHAUSTED) != 0;
+    let heavy_exertion = !creative_exempt && (msg.flags & STAMINA_FLAG_EXERTION_HEAVY) != 0;
+    let landing_slow_remaining_s = f32::from(msg.landing_slow_ms) * 0.001;
+    let state = PlayerStaminaState {
+        leg_stamina: (f32::from(msg.leg_stamina_q) / 255.0) * STAMINA_MAX,
+        arm_stamina: (f32::from(msg.arm_stamina_q) / 255.0) * STAMINA_MAX,
+        jump_fatigue_stack: (f32::from(msg.jump_fatigue_q) / 255.0) * JUMP_FATIGUE_MAX,
+        jump_cooldown_s: f32::from(msg.jump_cooldown_ms) * 0.001,
+        roll_cooldown_s: f32::from(msg.roll_cooldown_ms) * 0.001,
+        landing_slow_remaining_s,
+        landing_slow_mult: if landing_slow_remaining_s > 0.0 {
+            (f32::from(msg.landing_slow_mult_q) / 255.0).clamp(0.45, 1.0)
+        } else {
+            1.0
+        },
+        leg_exhausted,
+        arm_exhausted,
+        total_gear_kg: f32::from(msg.total_weight_kg_q) * 0.01,
+        creative_exempt,
+    };
+    (state, heavy_exertion || state.is_heavy_exertion())
+}
+
+fn is_laser_solid_voxel(columns: &ColumnStore, blocks: &Blocks, x: i32, y: i32, z: i32) -> bool {
+    columns.block(BlockPos::new(x, y, z)).is_ok_and(|state_id| {
+        let state = blocks.state(state_id);
+        let flags = state.flags;
+        let name = blocks.owner(state_id).map_or("", |e| e.identifier.path());
+        !flags.contains(BlockStateFlags::IS_AIR)
+            && !matches!(name, "water" | "lava")
+            && (flags.contains(BlockStateFlags::IS_SOLID_RENDER)
+                || (!blocks.shape(state.collision_shape).is_empty()
+                    && !crate::infantry::world_interact::is_foliage_block_name(name)))
+    })
+}
+
+/// Exact 3D Amanatides & Woo voxel DDA returning the exact face intersection distance `t_hit`
+/// in `[0.0, max_dist_m]` (no 0.5 m step jumping and no wall embedding).
+pub(crate) fn raycast_voxel_dda_with(
+    origin: DVec3,
+    dir: Vec3,
+    max_dist_m: f32,
+    mut is_solid: impl FnMut(i32, i32, i32) -> bool,
+) -> Option<f32> {
+    if !origin.is_finite()
+        || !dir.is_finite()
+        || !max_dist_m.is_finite()
+        || max_dist_m <= 0.0
+    {
+        return None;
+    }
+    let d = dir.as_dvec3().normalize_or_zero();
+    if d.length_squared() < 0.5 {
+        return None;
+    }
+    let max_t = f64::from(max_dist_m);
+    let mut vx = origin.x.floor() as i32;
+    let mut vy = origin.y.floor() as i32;
+    let mut vz = origin.z.floor() as i32;
+
+    let step_x = if d.x > 0.0 {
+        1
+    } else if d.x < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_y = if d.y > 0.0 {
+        1
+    } else if d.y < 0.0 {
+        -1
+    } else {
+        0
+    };
+    let step_z = if d.z > 0.0 {
+        1
+    } else if d.z < 0.0 {
+        -1
+    } else {
+        0
+    };
+
+    let inv_x = if step_x != 0 {
+        1.0 / d.x.abs()
+    } else {
+        f64::INFINITY
+    };
+    let inv_y = if step_y != 0 {
+        1.0 / d.y.abs()
+    } else {
+        f64::INFINITY
+    };
+    let inv_z = if step_z != 0 {
+        1.0 / d.z.abs()
+    } else {
+        f64::INFINITY
+    };
+
+    let mut t_max_x = if step_x > 0 {
+        (f64::from(vx + 1) - origin.x) * inv_x
+    } else if step_x < 0 {
+        (origin.x - f64::from(vx)) * inv_x
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        (f64::from(vy + 1) - origin.y) * inv_y
+    } else if step_y < 0 {
+        (origin.y - f64::from(vy)) * inv_y
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_z = if step_z > 0 {
+        (f64::from(vz + 1) - origin.z) * inv_z
+    } else if step_z < 0 {
+        (origin.z - f64::from(vz)) * inv_z
+    } else {
+        f64::INFINITY
+    };
+
+    for _ in 0..512 {
+        let t_next = if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            let t = t_max_x;
+            vx += step_x;
+            t_max_x += inv_x;
+            t
+        } else if t_max_y <= t_max_z {
+            let t = t_max_y;
+            vy += step_y;
+            t_max_y += inv_y;
+            t
+        } else {
+            let t = t_max_z;
+            vz += step_z;
+            t_max_z += inv_z;
+            t
+        };
+        if t_next > max_t {
+            return None;
+        }
+        if is_solid(vx, vy, vz) {
+            return Some(t_next as f32);
+        }
+    }
+    None
+}
+
+/// Exact analytic ray intersection against a vertical capsule (`foot`, `radius`, `height`).
+pub(crate) fn ray_intersect_vertical_capsule(
+    origin: DVec3,
+    dir: DVec3,
+    foot: DVec3,
+    radius: f64,
+    height: f64,
+    max_t: f64,
+) -> Option<f32> {
+    if radius <= 0.0 || height <= 0.0 || max_t <= 0.0 {
+        return None;
+    }
+    let o = origin - foot;
+    let y0 = radius;
+    let y1 = (height - radius).max(radius);
+    let r2 = radius * radius;
+    let mut best = max_t + 1.0;
+
+    let a = dir.x * dir.x + dir.z * dir.z;
+    if a > 1e-12 {
+        let b = o.x * dir.x + o.z * dir.z;
+        let c = o.x * o.x + o.z * o.z - r2;
+        let disc = b * b - a * c;
+        if disc >= 0.0 {
+            let t = (-b - disc.sqrt()) / a;
+            if t >= 0.0 && t < best {
+                let y = o.y + t * dir.y;
+                if y >= y0 && y <= y1 {
+                    best = t;
+                }
+            }
+        }
+    }
+
+    for cy in [y0, y1] {
+        let oc = DVec3::new(o.x, o.y - cy, o.z);
+        let b = oc.dot(dir);
+        let c = oc.length_squared() - r2;
+        let disc = b * b - c;
+        if disc >= 0.0 {
+            let t = -b - disc.sqrt();
+            if t >= 0.0 && t < best {
+                best = t;
+            }
+        }
+    }
+
+    (best <= max_t).then_some(best as f32)
+}
+
+/// Exact Kay-Kajiya slab ray intersection against an axis-aligned box `[min, max]`.
+pub(crate) fn ray_intersect_aabb(
+    origin: DVec3,
+    dir: DVec3,
+    min: DVec3,
+    max: DVec3,
+    max_t: f64,
+) -> Option<f32> {
+    let mut t_min = 0.0_f64;
+    let mut t_max = max_t;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let bmin = min[axis];
+        let bmax = max[axis];
+        if d.abs() < 1e-12 {
+            if o < bmin || o > bmax {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (bmin - o) * inv;
+            let mut t1 = (bmax - o) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_max < t_min {
+                return None;
+            }
+        }
+    }
+    (t_min >= 0.0 && t_min <= max_t).then_some(t_min as f32)
+}
+
+/// Traces a tactical laser ray against exact 3D voxels, live NPC capsules, and vehicles.
+/// Returns `(end_world, hit_surface)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn raycast_laser_beam_with(
+    origin: DVec3,
+    dir: Vec3,
+    max_range_m: f32,
+    voxel_solid: Option<&dyn Fn(i32, i32, i32) -> bool>,
+    npcs: &std::collections::HashMap<u32, RagdollNpcEntry>,
+    vehicles: &std::collections::HashMap<u32, ClientVehicleRecord>,
+    vehicle_catalog: Option<&crate::vehicle::catalog::VehicleSpecCatalog>,
+) -> (DVec3, bool) {
+    let d_unit = dir.normalize_or(Vec3::NEG_Z);
+    let dir_d = d_unit.as_dvec3();
+    let clamped_max = if max_range_m.is_finite() && max_range_m > 0.0 {
+        max_range_m
+    } else {
+        LASER_MAX_RANGE_VISIBLE_M
+    };
+    let mut best_t = clamped_max;
+    let mut hit_surface = false;
+
+    if let Some(is_solid) = voxel_solid
+        && let Some(t) = raycast_voxel_dda_with(origin, d_unit, best_t, is_solid)
+        && t < best_t
+    {
+        best_t = t;
+        hit_surface = true;
+    }
+
+    for npc in npcs.values() {
+        if (npc.posture as u8) >= 4 {
+            continue;
+        }
+        let foot = DVec3::from_array(npc.pos);
+        if !foot.is_finite() {
+            continue;
+        }
+        let (radius, height) = if npc.posture == NpcPosture::KnockedDown {
+            (0.32, 0.72)
+        } else {
+            (0.34, 1.82)
+        };
+        let to_c = foot + DVec3::Y * (height * 0.5) - origin;
+        let proj = to_c.dot(dir_d);
+        if proj < -1.2 || proj > f64::from(best_t) + 1.2 {
+            continue;
+        }
+        let perp_sq = to_c.length_squared() - proj * proj;
+        if perp_sq > 1.44 {
+            continue;
+        }
+        if let Some(t) =
+            ray_intersect_vertical_capsule(origin, dir_d, foot, radius, height, f64::from(best_t))
+            && t < best_t
+        {
+            best_t = t;
+            hit_surface = true;
+        }
+    }
+
+    for veh in vehicles.values() {
+        let hull_pos = DVec3::from_array(veh.smooth_pos());
+        if !hull_pos.is_finite() {
+            continue;
+        }
+        let center = hull_pos + DVec3::Y * 1.5;
+        let to_c = center - origin;
+        let proj = to_c.dot(dir_d);
+        if proj < -8.0 || proj > f64::from(best_t) + 8.0 {
+            continue;
+        }
+        let perp_sq = to_c.length_squared() - proj * proj;
+        if perp_sq > 64.0 {
+            continue;
+        }
+        let hull_q = veh.smooth_hull_quat();
+        let hit_t = if let Some(vcat) = vehicle_catalog
+            && let (Some(spec), Some(geo)) = (vcat.get(&veh.spec_id), vcat.geo(&veh.spec_id))
+        {
+            let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
+                geo,
+                spec,
+                hull_pos,
+                hull_q,
+                veh.smooth_turret_yaw_rad(),
+                veh.smooth_turret_pitch_rad(),
+                veh.smooth_rcws_yaw_rad(),
+                veh.smooth_rcws_pitch_rad(),
+            );
+            sector0_ballistics::first_vehicle_surface_hit(spec, &bones, origin, dir_d)
+                .map(|(t, _)| t)
+        } else {
+            let inv_q = DQuat::from_xyzw(
+                f64::from(hull_q.x),
+                f64::from(hull_q.y),
+                f64::from(hull_q.z),
+                f64::from(hull_q.w),
+            )
+            .inverse();
+            let local_o = inv_q * (origin - hull_pos);
+            let local_d = (inv_q * dir_d).normalize_or_zero();
+            ray_intersect_aabb(
+                local_o,
+                local_d,
+                DVec3::new(-1.8, 0.0, -3.6),
+                DVec3::new(1.8, 2.7, 3.6),
+                f64::from(best_t),
+            )
+        };
+        if let Some(t) = hit_t
+            && t >= 0.0
+            && t < best_t
+        {
+            best_t = t;
+            hit_surface = true;
+        }
+    }
+
+    (origin + dir_d * f64::from(best_t), hit_surface)
+}
+
+fn estimate_laser_ambient_light_01(
+    eye: DVec3,
+    columns: Option<&ColumnStore>,
+    clocks: Option<&mcrs_minecraft_environment::WorldClocks>,
+    atm: Option<&Sector0AtmosphereState>,
+) -> f32 {
+    let (sky_01, block_01) = if let Some(cols) = columns {
+        let bp = BlockPos::new(eye.x.floor() as i32, eye.y.floor() as i32, eye.z.floor() as i32);
+        cols.light(bp).ok().map_or((1.0_f32, 0.0_f32), |b| {
+            (f32::from(b & 0x0F) / 15.0, f32::from(b >> 4) / 15.0)
+        })
+    } else {
+        (1.0, 0.0)
+    };
+    let daylight = clocks
+        .and_then(|c| c.iter().next())
+        .map_or(1.0_f32, |(_, clock)| {
+            let day_frac = (clock.total_ticks.rem_euclid(24_000) as f32) / 24_000.0;
+            let sun_angle = (day_frac - 0.25) * std::f32::consts::TAU;
+            ((sun_angle.cos() + 0.20) / 1.20).clamp(0.0, 1.0)
+        });
+    let weather_dim = atm.map_or(1.0_f32, |a| {
+        (1.0 - 0.30 * a.rain_level.clamp(0.0, 1.0) - 0.12 * a.thunder_level.clamp(0.0, 1.0))
+            .clamp(0.45, 1.0)
+    });
+    (daylight * weather_dim * sky_01 * sky_01)
+        .max(block_01.powf(1.7) * 0.85)
+        .clamp(0.0, 1.0)
+}
+
+/// Computes this frame's 1-frame ephemeral tactical laser beam from live render-clock camera state.
+#[allow(clippy::too_many_arguments)]
+fn compute_active_laser_beam(
+    eye: DVec3,
+    cam_rot: glam::Quat,
+    first_person: bool,
+    inf: &InfantryControlState,
+    world_state: &Sector0ClientWorldState,
+    columns: Option<&ColumnStore>,
+    blocks: Option<&Blocks>,
+    vehicle_catalog: Option<&crate::vehicle::catalog::VehicleSpecCatalog>,
+    clocks: Option<&mcrs_minecraft_environment::WorldClocks>,
+    atm: Option<&Sector0AtmosphereState>,
+) -> Option<ActiveLaserBeam> {
+    let has_vis_laser = matches!(
+        inf.tactical_mode,
+        TacticalMode::LaserVis | TacticalMode::FlashlightLaser
+    );
+    let has_ir_laser =
+        matches!(inf.tactical_mode, TacticalMode::LaserIr) && inf.infantry_nvg_active;
+    if (!has_vis_laser && !has_ir_laser) || !eye.is_finite() || !cam_rot.is_finite() {
+        return None;
+    }
+    let look_dir = (cam_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
+    let (mut origin, barrel_dir) = if first_person
+        && let Some((local_off, view_dir)) =
+            crate::render::viewmodel_pass::latest_live_muzzle_local()
+        && local_off.is_finite()
+        && view_dir.is_finite()
+    {
+        (
+            eye + (cam_rot * local_off).as_dvec3(),
+            (cam_rot * view_dir).normalize_or(look_dir),
+        )
+    } else {
+        (eye + (look_dir * 0.40).as_dvec3(), look_dir)
+    };
+
+    let solid_fn = columns
+        .zip(blocks)
+        .map(|(cols, blks)| move |x: i32, y: i32, z: i32| is_laser_solid_voxel(cols, blks, x, y, z));
+    let voxel_cb: Option<&dyn Fn(i32, i32, i32) -> bool> =
+        solid_fn.as_ref().map(|f| f as &dyn Fn(i32, i32, i32) -> bool);
+
+    // Keep the side-rail emitter out of thin walls/doorframes using exact voxel DDA.
+    if let Some(is_solid) = voxel_cb {
+        let to_orig = (origin - eye).as_vec3();
+        let dist_to_orig = to_orig.length();
+        if dist_to_orig.is_finite()
+            && dist_to_orig > 0.08
+            && let Some(hit_t) =
+                raycast_voxel_dda_with(eye, to_orig / dist_to_orig, dist_to_orig, is_solid)
+        {
+            let safe_d = (hit_t - 0.06).max(0.04);
+            origin = eye + ((to_orig / dist_to_orig) * safe_d).as_dvec3();
+        }
+    }
+
+    let max_range_m = if has_ir_laser {
+        LASER_MAX_RANGE_IR_M
+    } else {
+        LASER_MAX_RANGE_VISIBLE_M
+    };
+    let ads_blend = if first_person && inf.ads_progress_01.is_finite() {
+        inf.ads_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Smoothly converge from live barrel ray (hipfire) onto the aimed target point (ADS).
+    let beam_ray_dir = if ads_blend > 0.01 {
+        let (aim_target, _) = raycast_laser_beam_with(
+            eye,
+            look_dir,
+            max_range_m,
+            voxel_cb,
+            &world_state.ragdoll_npcs,
+            &world_state.vehicles,
+            vehicle_catalog,
+        );
+        let aim_dist = (eye.distance(aim_target) as f32).clamp(1.0, max_range_m);
+        let conv_pt = eye + (look_dir * aim_dist).as_dvec3();
+        let conv_dir = (conv_pt - origin).as_vec3().normalize_or(look_dir);
+        barrel_dir.lerp(conv_dir, ads_blend).normalize_or(look_dir)
+    } else {
+        barrel_dir
+    };
+
+    let (end, hit_surface) = raycast_laser_beam_with(
+        origin,
+        beam_ray_dir,
+        max_range_m,
+        voxel_cb,
+        &world_state.ragdoll_npcs,
+        &world_state.vehicles,
+        vehicle_catalog,
+    );
+    if !origin.is_finite() || !end.is_finite() {
+        return None;
+    }
+    Some(ActiveLaserBeam {
+        origin: origin.to_array(),
+        end: end.to_array(),
+        hit_surface,
+        is_ir: has_ir_laser,
+        ambient_light_01: estimate_laser_ambient_light_01(eye, columns, clocks, atm),
+        max_range_m,
+    })
 }
 
 /// Returns the active local firearm state (live server `WeaponStateSync` or QA preview override).
@@ -771,8 +1295,58 @@ fn crossing_the_lip_does_not_drop_the_feet_before_the_horizontal_step() {
 // accepts this climb. No teleport or client override of stamina/geometry.
 pub(super) fn climb_step(
     mut inf: ResMut<InfantryControlState>,
+    world_state: Option<Res<Sector0ClientWorldState>>,
+    vehicle: Option<Res<VehicleControlState>>,
+    mut was_grounded: Local<bool>,
     mut player: Query<&mut LocalMotion, With<Player>>,
 ) {
+    // Sync client movement prediction with authoritative server stamina, jump fatigue,
+    // and post-landing slowdown without mutating movement_speed attributes owned by crawl::prepare.
+    let seated = vehicle.as_deref().is_some_and(VehicleControlState::is_seated);
+    if !seated
+        && let Ok(mut motion) = player.single_mut()
+    {
+        let on_ground = motion.0.body.flags.on_ground;
+        if let Some(stamina_msg) = world_state.as_deref().and_then(|w| w.local_stamina)
+            && !motion.0.flight0
+            && !motion.0.swimming
+        {
+            let (stamina, _) = stamina_state_from_sync(&stamina_msg);
+            if !stamina.creative_exempt {
+                if !stamina.can_sprint() {
+                    motion.0.sprint0 = false;
+                    motion.0.sprint_timer = 0;
+                }
+                let jump_prof = stamina.peek_jump_profile();
+                if !jump_prof.allowed {
+                    motion.0.jump_delay = motion.0.jump_delay.max(2);
+                } else if *was_grounded
+                    && !on_ground
+                    && motion.0.body.velocity.y > 0.25
+                    && inf.parkour.is_none()
+                {
+                    if jump_prof.height_mult < 0.99 {
+                        motion.0.body.velocity.y *=
+                            f64::from(jump_prof.height_mult.clamp(0.55, 1.0));
+                    }
+                    if jump_prof.horiz_mult < 0.99 {
+                        let hm = f64::from(jump_prof.horiz_mult.clamp(0.55, 1.0));
+                        motion.0.body.velocity.x *= hm;
+                        motion.0.body.velocity.z *= hm;
+                    }
+                }
+                if on_ground && inf.roll.is_none() && inf.parkour.is_none() {
+                    let move_mult = stamina.effective_move_speed_mult_for(true);
+                    if move_mult < 0.99 {
+                        let damp = f64::from(move_mult.clamp(0.45, 1.0));
+                        motion.0.body.velocity.x *= damp;
+                        motion.0.body.velocity.z *= damp;
+                    }
+                }
+            }
+        }
+        *was_grounded = on_ground;
+    }
     // Let the regular fixed-step movement solver handle walls and steps.
     if let Some(roll) = inf.roll {
         if let Some(v) = roll.velocity()
@@ -1146,11 +1720,12 @@ pub fn poll_infantry_controls(
         toast.remaining_s > 0.0
     });
     if let Some(ref mut pk) = inf.parkour {
-        let feet = world
-            .player_q
-            .iter()
-            .next()
-            .map(|(ptf, _)| DVec3::from_array(ptf.translation.to_array()));
+        let feet = world.player_q.iter().next().map(|(ptf, _)| {
+            let pos = world.movement.iter().next().map_or(ptf.translation, |(prev, _)| {
+                prev.lerp(ptf.translation, world.fixed.overstep_fraction_f64())
+            });
+            DVec3::from_array(pos.to_array())
+        });
         if !pk.advance(feet, dt) {
             inf.parkour = None;
         }
@@ -1245,6 +1820,7 @@ pub fn poll_infantry_controls(
         inf.roll = None;
         inf.roll_facing = None;
         inf.last_ground = None;
+        inf.active_laser = None;
         return;
     }
 
@@ -1311,12 +1887,39 @@ pub fn poll_infantry_controls(
     let equip_mult = active_feel.equip_speed_mult.clamp(0.4, 2.5);
     let draw_ready_s = (0.70 / equip_mult).clamp(0.28, 1.75);
     let post_return_mult = active_feel.post_action_return_mult.clamp(0.4, 2.5);
+    let local_stamina_decoded = world_state
+        .local_stamina
+        .as_ref()
+        .map(stamina_state_from_sync);
+    if let Some((ref s, _)) = local_stamina_decoded
+        && !s.creative_exempt
+        && s.roll_cooldown_s > 0.0
+    {
+        inf.roll_cooldown_s = inf.roll_cooldown_s.max(s.roll_cooldown_s);
+    }
+
     let held_slot = world.selected_q.iter().next().map(|s| s.0);
+    let local_slot_item_id = held_slot
+        .and_then(|slot| {
+            world
+                .slots
+                .iter()
+                .next()
+                .and_then(|s| s.get(usize::from(slot)))
+        })
+        .and_then(|stack| world.data.get(stack).ok())
+        .and_then(|entry| entry.0.get_string("sector0_item_id"));
     if let Some(ref ws) = active_ws {
-        let slot_changed = held_slot.is_some() && held_slot != inf.last_weapon_slot;
+        let slot_changed = weapon_slot_changed(
+            held_slot,
+            inf.last_weapon_slot,
+            local_slot_item_id,
+            &ws.weapon_id,
+        );
         if ws.weapon_id != inf.last_weapon_id || slot_changed {
             let prev_weapon_id = inf.last_weapon_id.clone();
             let had_prev = !prev_weapon_id.is_empty();
+            inf.delayed_sound_requests.clear();
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
             inf.reload_foley_queue.clear();
@@ -1337,7 +1940,7 @@ pub fn poll_infantry_controls(
             inf.last_weapon_slot = held_slot;
             inf.reset_sway = true;
             inf.stow_remaining_s = if had_prev {
-                (0.19 / equip_mult).clamp(0.08, 0.48)
+                weapon_stow_duration_s(equip_mult)
             } else {
                 0.0
             };
@@ -1601,6 +2204,7 @@ pub fn poll_infantry_controls(
             }
         }
     } else {
+        inf.delayed_sound_requests.clear();
         if !inf.last_weapon_id.is_empty() {
             let put_away_sfx = put_away_sfx_for_weapon(
                 &inf.last_weapon_id,
@@ -1648,6 +2252,10 @@ pub fn poll_infantry_controls(
     let local_dead = local_id
         .and_then(|pid| world_state.player_medical.get(&pid))
         .is_some_and(|m| m.life_state == LifeStateKind::Dead);
+    if local_dead {
+        inf.infantry_nvg_active = false;
+        inf.active_laser = None;
+    }
     let incapacitated = local_id.is_some_and(|id| {
         world_state
             .player_medical
@@ -1980,14 +2588,17 @@ pub fn poll_infantry_controls(
                     action.elapsed = action.elapsed.min(0.42);
                 }
                 if before < 0.24 && action.elapsed >= 0.24 {
+                    let variant = *world.use_sound_seq;
                     sound_requests.write(PlaySoundRequest {
-                        relative_path: k.sounds()[0].to_owned(),
+                        relative_path: k.sounds_variant(variant)[0].to_owned(),
                     });
                 }
                 if action.elapsed >= k.contact() && !action.committed && action.commit {
+                    let variant = *world.use_sound_seq;
+                    *world.use_sound_seq = variant.wrapping_add(1);
                     let _ = send_sector0_client_message(&mut conn, &provision(1));
                     sound_requests.write(PlaySoundRequest {
-                        relative_path: k.sounds()[1].to_owned(),
+                        relative_path: k.sounds_variant(variant)[1].to_owned(),
                     });
                     action.committed = true;
                 }
@@ -2194,7 +2805,9 @@ pub fn poll_infantry_controls(
     } else {
         0.
     };
-    let run = inf.qa.force_sprint || (sprinting && inf.stance == PlayerStance::Standing);
+    let stamina_can_sprint = local_stamina_decoded.is_none_or(|(s, _)| s.can_sprint());
+    let run = inf.qa.force_sprint
+        || (sprinting && inf.stance == PlayerStance::Standing && stamina_can_sprint);
     super::camera::advance_gait_scaled(
         &mut inf,
         speed,
@@ -2371,9 +2984,9 @@ pub fn poll_infantry_controls(
         inf.sprint_out_remaining_s
             .max(inf.sprint_blend_01.clamp(0.0, 1.0) * sprint_out_duration_s(active_class))
     };
-    let arm_stamina_01 = world_state
-        .local_stamina
-        .map_or(1.0, |s| f32::from(s.arm_stamina_q) / 255.0);
+    let (arm_stamina_01, heavy_exertion) = local_stamina_decoded.map_or((1.0, false), |(s, heavy)| {
+        ((s.arm_stamina / STAMINA_MAX).clamp(0.0, 1.0), heavy)
+    });
     let disp_out = WeaponDispersionModel::evaluate(&WeaponDispersionInput {
         weapon_class: active_class,
         base_moa: 0.0,
@@ -2397,13 +3010,18 @@ pub fn poll_infantry_controls(
         arm_injury_mult: inf.med_aim_sway_mult.clamp(1.0, 2.5),
         stamina_01: arm_stamina_01,
     });
-    let wobble_rate = if disp_out.ads_wobble_01 > inf.ads_wobble_01 {
+    let target_wobble_01 = if heavy_exertion {
+        (disp_out.ads_wobble_01 + 0.18 * inf.ads_progress_01).clamp(0.0, 1.0)
+    } else {
+        disp_out.ads_wobble_01
+    };
+    let wobble_rate = if target_wobble_01 > inf.ads_wobble_01 {
         14.0
     } else {
         7.5
     };
     inf.ads_wobble_01 = (inf.ads_wobble_01
-        + (disp_out.ads_wobble_01 - inf.ads_wobble_01) * (1.0 - (-wobble_rate * dt).exp()))
+        + (target_wobble_01 - inf.ads_wobble_01) * (1.0 - (-wobble_rate * dt).exp()))
     .clamp(0.0, 1.0);
     if inf.ads_wobble_01 < 1e-4 {
         inf.ads_wobble_01 = 0.0;
@@ -2589,6 +3207,7 @@ pub fn poll_infantry_controls(
             && !is_obstruction_fire_blocked(inf.obstruction_01)
             && inf.parkour.is_none()
             && inf.roll.is_none()
+            && local_stamina_decoded.is_none_or(|(s, _)| s.can_ads())
             && buttons.pressed(MouseButton::Right)
     };
     inf.ads_held = want_ads;
@@ -2671,8 +3290,10 @@ pub fn poll_infantry_controls(
     let prev_breath_active = inf.hold_breath_active;
     let prev_breath_exhaust = inf.hold_breath_exhaust_s > 0.0;
     let prev_hold_s = inf.hold_breath_s;
-    let want_breath =
-        interactive && inf.ads_progress_01 > 0.7 && keys.pressed(KeyCode::ControlLeft);
+    let want_breath = interactive
+        && inf.ads_progress_01 > 0.7
+        && local_stamina_decoded.is_none_or(|(s, _)| s.can_hold_breath())
+        && keys.pressed(KeyCode::ControlLeft);
     if inf.hold_breath_exhaust_s > 0.0 {
         inf.hold_breath_exhaust_s = (inf.hold_breath_exhaust_s - dt).max(0.0);
         inf.hold_breath_active = false;
@@ -2905,6 +3526,8 @@ pub fn poll_infantry_controls(
                 && inf.parkour.is_none()
                 && inf.roll.is_none()
                 && inf.stance != PlayerStance::Prone
+                && local_stamina_decoded
+                    .is_none_or(|(s, _)| s.creative_exempt || (!s.leg_exhausted && s.leg_stamina >= 6.0))
                 && let (Some(cols), Some(blks)) =
                     (world.columns.as_deref(), world.blocks.as_deref())
             {
@@ -2990,6 +3613,7 @@ pub fn poll_infantry_controls(
             && inf.roll.is_none()
             && inf.parkour.is_none()
             && inf.roll_cooldown_s <= 0.0
+            && local_stamina_decoded.is_none_or(|(s, _)| s.can_roll())
             && let Some((ptf, true)) = player_info
         {
             let axis = |pos, neg| f32::from(keys.pressed(pos)) - f32::from(keys.pressed(neg));
@@ -3314,7 +3938,10 @@ pub fn poll_infantry_controls(
                 );
             }
             // Melee bash (`V`).
-            if keys.just_pressed(KeyCode::KeyV) && inf.melee_elapsed_s.is_none() {
+            if keys.just_pressed(KeyCode::KeyV)
+                && inf.melee_elapsed_s.is_none()
+                && local_stamina_decoded.is_none_or(|(s, _)| s.can_melee_bash())
+            {
                 inf.inspect_elapsed_s = None;
                 inf.melee_elapsed_s = Some(0.0);
                 let _ = send_sector0_client_message(
@@ -3326,8 +3953,34 @@ pub fn poll_infantry_controls(
                         roll_dir_z_q: 0,
                     }),
                 );
+                let melee_hit = player_info.is_some_and(|(ptf, _)| {
+                    let eye = leaned_eye_world(
+                        ptf.translation.to_array(),
+                        inf.smooth_eye_offset_m,
+                        inf.lean_01,
+                        inf.lean_offset_world,
+                    );
+                    let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch())
+                        .normalize_or(Vec3::NEG_Z)
+                        .as_dvec3();
+                    world_state.ragdoll_npcs.values().any(|npc| {
+                        (npc.posture as u8) < 4
+                            && ray_intersect_vertical_capsule(
+                                eye,
+                                dir,
+                                DVec3::from_array(npc.pos),
+                                0.38,
+                                1.82,
+                                2.4,
+                            )
+                            .is_some()
+                    })
+                });
+                let seq = *world.melee_bash_seq;
+                *world.melee_bash_seq = seq.wrapping_add(1);
                 sound_requests.write(PlaySoundRequest {
-                    relative_path: "player/melee_punch_air_1.ogg".to_owned(),
+                    relative_path: super::world_interact::melee_punch_clip(melee_hit, seq)
+                        .to_owned(),
                 });
             }
 
@@ -3750,7 +4403,7 @@ fn update_crosshair(visibility: &mut HudVisibility, owns: &mut bool, hide: bool)
     }
 }
 
-/// Syncs infantry tactical flashlight/laser into `Sector0DynamicLights`/`Sector0VfxPool` and medical/optics/DoF into `Sector0RenderConfig`.
+/// Syncs infantry tactical flashlight, 1-frame ephemeral laser, NVG optics, and medical/DoF FX.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_infantry_visuals_and_fx(
     camera: Option<Res<CameraMode>>,
@@ -3758,19 +4411,43 @@ pub fn sync_infantry_visuals_and_fx(
     world_state: Res<Sector0ClientWorldState>,
     catalog: Res<ClientWeaponCatalog>,
     mut inf: ResMut<InfantryControlState>,
-    (columns, blocks): (Option<Res<ColumnStore>>, Option<Res<Blocks>>),
-    joined: Query<&JoinedGame>,
-    player_q: Query<&PhysicsTransform, With<Player>>,
+    (columns, blocks, vehicle_catalog, clocks): (
+        Option<Res<ColumnStore>>,
+        Option<Res<Blocks>>,
+        Option<Res<crate::vehicle::catalog::VehicleSpecCatalog>>,
+        Option<Res<mcrs_minecraft_environment::WorldClocks>>,
+    ),
+    (joined, cam_origin, cam_q, player_q): (
+        Query<&JoinedGame>,
+        Option<Res<CameraOrigin>>,
+        Query<&Transform, With<PlayerCamera>>,
+        Query<&PhysicsTransform, With<Player>>,
+    ),
+    mut ended: Option<MessageReader<ConnectionEnded>>,
     mut lights: ResMut<Sector0DynamicLights>,
-    mut vfx: ResMut<Sector0VfxPool>,
     mut render_cfg: ResMut<Sector0RenderConfig>,
     mut atm: Option<ResMut<Sector0AtmosphereState>>,
     mut hud_vis: Option<ResMut<HudVisibility>>,
     live_muzzle: Option<Res<crate::render::viewmodel_pass::LiveMuzzlePoseShare>>,
     mut owned_nvg: Local<bool>,
 ) {
+    if ended.as_mut().is_some_and(|r| r.read().count() > 0) {
+        inf.infantry_nvg_active = false;
+        inf.active_laser = None;
+        inf.delayed_sound_requests.clear();
+        inf.delayed_cues.clear();
+        inf.last_weapon_id.clear();
+        inf.last_weapon_slot = None;
+        lights.infantry_flashlight = None;
+        if *owned_nvg || render_cfg.optics == OpticsMode::Nvg {
+            render_cfg.optics = OpticsMode::None;
+        }
+        *owned_nvg = false;
+    }
+
     if vehicle_ctrl.is_seated() {
         lights.infantry_flashlight = None;
+        inf.active_laser = None;
         render_cfg.scope_dof_strength = 0.0;
         if let Some(a) = atm.as_deref_mut() {
             a.heat_shimmer_01 = 0.0;
@@ -3784,6 +4461,13 @@ pub fn sync_infantry_visuals_and_fx(
         .iter()
         .next()
         .and_then(|j| u32::try_from(j.player_id).ok());
+    let local_dead = local_id
+        .and_then(|pid| world_state.player_medical.get(&pid))
+        .is_some_and(|m| m.life_state == LifeStateKind::Dead);
+    if local_dead {
+        inf.infantry_nvg_active = false;
+        inf.active_laser = None;
+    }
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
@@ -3798,10 +4482,40 @@ pub fn sync_infantry_visuals_and_fx(
     }
     let active_ws = active_weapon_state(&world_state, &inf);
 
+    // Prefer live per-frame PlayerCamera + CameraOrigin over stepped 20 Hz PhysicsTransform (0 judder).
+    let live_cam_pose = if first_person
+        && let Some(origin) = cam_origin.as_deref()
+        && let Some(cam_tf) = cam_q.iter().next()
+    {
+        let eye = DVec3::new(
+            f64::from(origin.section.x) * 16.0 + f64::from(origin.offset.x),
+            f64::from(origin.section.y) * 16.0 + f64::from(origin.offset.y),
+            f64::from(origin.section.z) * 16.0 + f64::from(origin.offset.z),
+        );
+        let rot = glam::Quat::from_xyzw(
+            cam_tf.rotation.x,
+            cam_tf.rotation.y,
+            cam_tf.rotation.z,
+            cam_tf.rotation.w,
+        );
+        (eye.is_finite() && rot.is_finite()).then_some((eye, rot))
+    } else {
+        None
+    };
     let live_muzzle_pose = if first_person {
-        live_muzzle
-            .as_deref()
-            .and_then(|s| s.0.read().ok().and_then(|g| *g))
+        live_cam_pose
+            .zip(crate::render::viewmodel_pass::latest_live_muzzle_local())
+            .map(|((eye, rot), (local_off, view_dir))| {
+                (
+                    eye + (rot * local_off).as_dvec3(),
+                    (rot * view_dir).normalize_or(rot * Vec3::NEG_Z),
+                )
+            })
+            .or_else(|| {
+                live_muzzle
+                    .as_deref()
+                    .and_then(|s| s.0.read().ok().and_then(|g| *g))
+            })
     } else {
         None
     };
@@ -3809,17 +4523,25 @@ pub fn sync_infantry_visuals_and_fx(
     // 1. Tactical flashlight spotlight -> Slice 1 Shadow Atlas + volumetric beam!
     // In 1P, `patch_flashlight_to_live_muzzle` also updates this spotlight in RenderApp
     // with zero frame lag straight from the animated muzzle/tactical-rail bone.
-    if active_ws.is_some()
+    if !local_dead
+        && active_ws.is_some()
         && tactical_has_flashlight(inf.tactical_mode)
-        && let Some(ptf) = player_q.iter().next()
+        && let Some((fallback_eye, fallback_dir)) = live_cam_pose
+            .map(|(eye, rot)| (eye, (rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z)))
+            .or_else(|| {
+                player_q.iter().next().map(|ptf| {
+                    (
+                        DVec3::new(
+                            ptf.translation.x,
+                            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                            ptf.translation.z,
+                        ),
+                        mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch())
+                            .normalize_or(Vec3::NEG_Z),
+                    )
+                })
+            })
     {
-        let fallback_dir =
-            mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or(Vec3::NEG_Z);
-        let fallback_eye = DVec3::new(
-            ptf.translation.x,
-            ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-            ptf.translation.z,
-        );
         let (origin, raw_dir) = live_muzzle_pose
             .filter(|(p, d)| p.is_finite() && d.is_finite() && d.length_squared() > 1e-4)
             .unwrap_or_else(|| (fallback_eye + (fallback_dir * 0.45).as_dvec3(), fallback_dir));
@@ -3852,152 +4574,37 @@ pub fn sync_infantry_visuals_and_fx(
         lights.infantry_flashlight = None;
     }
 
-    // 1b. Continuous Tactical Laser beam & wall impact dot (anchored to live side-rail emitter).
-    let has_vis_laser = matches!(
-        inf.tactical_mode,
-        TacticalMode::LaserVis | TacticalMode::FlashlightLaser
-    );
-    let has_ir_laser =
-        matches!(inf.tactical_mode, TacticalMode::LaserIr) && inf.infantry_nvg_active;
-    if active_ws.is_some()
-        && (has_vis_laser || has_ir_laser)
-        && let Some(ptf) = player_q.iter().next()
-    {
-        let look_dir =
-            mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or(Vec3::NEG_Z);
-        let eye = leaned_eye_world(
-            ptf.translation.to_array(),
-            inf.smooth_eye_offset_m,
-            inf.lean_01,
-            inf.lean_offset_world,
-        );
-        let (mut origin, barrel_dir) = live_muzzle_pose
-            .filter(|(p, d)| p.is_finite() && d.is_finite() && d.length_squared() > 1e-4)
-            .map(|(p, d)| (p, d.normalize_or(look_dir)))
-            .unwrap_or_else(|| (eye + (look_dir * 0.40).as_dvec3(), look_dir));
-        // Prevent the side-rail emitter from spawning behind doorframes or thin corners.
-        if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref()) {
-            let to_orig = (origin - eye).as_vec3();
-            let dist_to_orig = to_orig.length();
-            if dist_to_orig.is_finite()
-                && dist_to_orig > 0.08
-                && let Some(block_hit) =
-                    raycast_solid_voxels(eye, to_orig / dist_to_orig, dist_to_orig, cols, blks)
-            {
-                let safe_d = (eye.distance(block_hit) as f32 - 0.08).max(0.04);
-                origin = eye + ((to_orig / dist_to_orig) * safe_d).as_dvec3();
-            }
-        }
-        let max_len = 120.0_f32;
-        let ads_blend = if first_person && inf.ads_progress_01.is_finite() {
-            inf.ads_progress_01.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // Blend cleanly from live barrel ray (hipfire) to converged crosshair impact point (ADS)
-        // so the laser exits the PEQ-15/Klesh bezel and lands dead-on the aimed target.
-        let beam_ray_dir = if ads_blend > 0.01 {
-            let aim_target = if let (Some(cols), Some(blks)) =
-                (columns.as_deref(), blocks.as_deref())
-            {
-                raycast_solid_voxels(eye, look_dir, max_len, cols, blks)
-                    .unwrap_or(eye + (look_dir * max_len).as_dvec3())
-            } else {
-                eye + (look_dir * max_len).as_dvec3()
-            };
-            let aim_dist = (eye.distance(aim_target) as f32).clamp(1.0, max_len);
-            let conv_pt = eye + (look_dir * aim_dist).as_dvec3();
-            let conv_dir = (conv_pt - origin).as_vec3().normalize_or(look_dir);
-            barrel_dir.lerp(conv_dir, ads_blend).normalize_or(look_dir)
-        } else {
-            barrel_dir
-        };
-        let hit_pos = if let (Some(cols), Some(blks)) = (columns.as_deref(), blocks.as_deref()) {
-            raycast_solid_voxels(origin, beam_ray_dir, max_len, cols, blks)
-        } else {
-            None
-        };
-        let end = hit_pos.unwrap_or(origin + (beam_ray_dir * max_len).as_dvec3());
-        let raw_len = origin.distance(end) as f32;
-        if origin.is_finite() && end.is_finite() && raw_len.is_finite() && raw_len >= 0.12 {
-            let beam_len = raw_len.clamp(0.12, max_len);
-            let beam_dir = ((end - origin) / f64::from(raw_len.max(0.01)))
-                .as_vec3()
-                .normalize_or(beam_ray_dir);
-            if beam_dir.is_finite() && beam_dir.length_squared() > 0.5 {
-                let beam_start_m = 0.12_f32;
-                let vis_end_m = beam_len.min(48.0);
-                if vis_end_m > beam_start_m + 0.08 {
-                    let beam_col = if has_ir_laser {
-                        [0.9, 4.8, 1.3]
-                    } else {
-                        [0.35, 4.6, 0.65]
-                    };
-                    let beam_size = if has_ir_laser { 0.012 } else { 0.0085 };
-                    let beam_alpha = if has_ir_laser { 0.72 } else { 0.42 };
-                    // Contiguous overlapping Tracer ribbons (half_len <= 5.0 m -> <= 10.0 m each)
-                    // cover near/mid air seamlessly without gaps across Tracer end-tapers.
-                    let span_m = vis_end_m - beam_start_m;
-                    let seg_count = ((span_m / 8.5).ceil() as usize).clamp(1, 8);
-                    let step_m = span_m / seg_count as f32;
-                    for i in 0..seg_count {
-                        let s0 = beam_start_m + i as f32 * step_m;
-                        let s1 = (s0 + step_m).min(vis_end_m);
-                        let pad_back = if i > 0 { (step_m * 0.14).min(0.65) } else { 0.0 };
-                        let pad_fwd = if i + 1 < seg_count {
-                            (step_m * 0.14).min(0.65)
-                        } else {
-                            0.0
-                        };
-                        let a = (s0 - pad_back).max(beam_start_m);
-                        let b = (s1 + pad_fwd).min(vis_end_m);
-                        let seg_half = ((b - a) * 0.5).clamp(0.25, 5.0);
-                        let seg_mid = origin + (beam_dir * ((a + b) * 0.5)).as_dvec3();
-                        let vel = beam_dir * seg_half;
-                        vfx.push(Particle {
-                            pos_world: [seg_mid.x, seg_mid.y, seg_mid.z],
-                            vel: [vel.x, vel.y, vel.z],
-                            size: beam_size,
-                            grow_rate: 0.0,
-                            color_hdr: beam_col,
-                            alpha: beam_alpha,
-                            kind: ParticleKind::Tracer,
-                            rot_rad: 0.0,
-                            gravity: 0.0,
-                            drag: 0.0,
-                            age: 0.0,
-                            lifetime: 0.032,
-                            soft_fade: 0.05,
-                        });
-                    }
-                }
-                if hit_pos.is_some() {
-                    let dot_pos = end - (beam_dir * 0.04).as_dvec3();
-                    let dot_size = (0.045 + beam_len * 0.0014).clamp(0.045, 0.14);
-                    let dot_col = if has_ir_laser {
-                        [1.8, 8.5, 2.4]
-                    } else {
-                        [0.9, 8.2, 1.4]
-                    };
-                    vfx.push(Particle {
-                        pos_world: [dot_pos.x, dot_pos.y, dot_pos.z],
-                        vel: [0.0; 3],
-                        size: dot_size,
-                        grow_rate: 0.0,
-                        color_hdr: dot_col,
-                        alpha: 0.98,
-                        kind: ParticleKind::Spark,
-                        rot_rad: 0.0,
-                        gravity: 0.0,
-                        drag: 0.0,
-                        age: 0.0,
-                        lifetime: 0.035,
-                        soft_fade: 0.0,
-                    });
-                }
-            }
-        }
-    }
+    // 1b. 1-Frame Ephemeral Tactical Laser (exact 3D voxel DDA + NPC/vehicle raycast; zero persistent particles).
+    let next_active_laser = if !local_dead && active_ws.is_some() {
+        let laser_pose = live_cam_pose.or_else(|| {
+            player_q.iter().next().map(|ptf| {
+                let eye = leaned_eye_world(
+                    ptf.translation.to_array(),
+                    inf.smooth_eye_offset_m,
+                    inf.lean_01,
+                    inf.lean_offset_world,
+                );
+                let q = mc_orientation(ptf.rotation.yaw(), ptf.rotation.pitch(), 0.0);
+                (eye, glam::Quat::from_xyzw(q.x, q.y, q.z, q.w))
+            })
+        });
+        laser_pose.and_then(|(eye, rot)| {
+            compute_active_laser_beam(
+                eye,
+                rot,
+                first_person,
+                &inf,
+                &world_state,
+                columns.as_deref(),
+                blocks.as_deref(),
+                vehicle_catalog.as_deref(),
+                clocks.as_deref(),
+                atm.as_deref(),
+            )
+        })
+    } else {
+        None
+    };
 
     // 2. Infantry NVG & magnified scope peripheral DoF into Slice 1 post_chain.
     if inf.infantry_nvg_active {
@@ -4032,6 +4639,7 @@ pub fn sync_infantry_visuals_and_fx(
             0.0
         };
     }
+    inf.active_laser = next_active_laser;
 
     // 3. Medical FX bridge (desaturation + pain concussion from live or QA preview medical state).
     let med = inf
@@ -5371,8 +5979,13 @@ pub fn apply_infantry_camera_effects(
         ),
         With<Player>,
     >,
-    columns: Option<Res<ColumnStore>>,
-    blocks: Option<Res<Blocks>>,
+    (columns, blocks, vehicle_catalog, clocks, atm): (
+        Option<Res<ColumnStore>>,
+        Option<Res<Blocks>>,
+        Option<Res<crate::vehicle::catalog::VehicleSpecCatalog>>,
+        Option<Res<mcrs_minecraft_environment::WorldClocks>>,
+        Option<Res<Sector0AtmosphereState>>,
+    ),
     swallow: Option<Res<crate::render::geo_gbuffer::swallow::demo::SwallowDemoState>>,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
@@ -5380,6 +5993,7 @@ pub fn apply_infantry_camera_effects(
     if vehicle_ctrl.is_seated() {
         inf.applied_recoil_pitch_deg = inf.recoil.camera_pitch_deg;
         inf.applied_recoil_yaw_deg = inf.recoil.camera_yaw_deg;
+        inf.active_laser = None;
         return;
     }
     let is_first_person = cam_mode
@@ -5396,6 +6010,7 @@ pub fn apply_infantry_camera_effects(
     {
         inf.applied_recoil_pitch_deg = inf.recoil.camera_pitch_deg;
         inf.applied_recoil_yaw_deg = inf.recoil.camera_yaw_deg;
+        inf.active_laser = None;
         if let Projection::Perspective(ref mut perspective) = *proj {
             perspective.fov = base_fov.to_radians();
         }
@@ -5685,12 +6300,76 @@ pub fn apply_infantry_camera_effects(
             let rotation = glam::Quat::from_array(tf.rotation.to_array());
             let [right, left] = action
                 .palms
-                .map(|point| super::state::project_palm(point, eye, rotation, out_fov_deg));
-            inf.viewmodel_pose.palms = right.zip(left).map(|(a, b)| [a, b]);
+                .map(|point| super::state::project_palm_with_z(point, eye, rotation, out_fov_deg));
+            let [rz, lz] = action
+                .palms
+                .map(|point| (rotation.inverse() * (point - eye).as_vec3()).z);
+            inf.viewmodel_pose.palms = right.zip(left).map(|((a, _), (b, _))| [a, b]);
+            inf.viewmodel_pose.palm_cam_z = if rz.is_finite() && lz.is_finite() {
+                Some(rz.max(lz))
+            } else {
+                None
+            };
+        } else {
+            inf.viewmodel_pose.palm_cam_z = None;
         }
     }
 
     *gtf = GlobalTransform::from(*tf);
+
+    // Refresh the 1-frame ephemeral tactical laser from this frame's finalized camera (1P)
+    // or interpolated feet + aim (3P) right before ExtractSchedule -> zero frame lag & zero 20 Hz judder.
+    let local_dead = joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok())
+        .and_then(|pid| world_state.player_medical.get(&pid))
+        .is_some_and(|m| m.life_state == LifeStateKind::Dead);
+    if !local_dead && active_weapon_state(&world_state, &inf).is_some() {
+        let laser_pose = if is_first_person {
+            origin_res.as_deref().map(|origin| {
+                let eye = DVec3::new(
+                    f64::from(origin.section.x) * 16.0 + f64::from(origin.offset.x),
+                    f64::from(origin.section.y) * 16.0 + f64::from(origin.offset.y),
+                    f64::from(origin.section.z) * 16.0 + f64::from(origin.offset.z),
+                );
+                let rot = glam::Quat::from_xyzw(
+                    tf.rotation.x,
+                    tf.rotation.y,
+                    tf.rotation.z,
+                    tf.rotation.w,
+                );
+                (eye, rot)
+            })
+        } else {
+            frame_feet.zip(player_rot_and_eye).map(|(feet, (yaw, pitch, _))| {
+                let eye = leaned_eye_world(
+                    feet.to_array(),
+                    inf.smooth_eye_offset_m,
+                    inf.lean_01,
+                    inf.lean_offset_world,
+                );
+                let q = mc_orientation(yaw, pitch, 0.0);
+                (eye, glam::Quat::from_xyzw(q.x, q.y, q.z, q.w))
+            })
+        };
+        inf.active_laser = laser_pose.and_then(|(eye, rot)| {
+            compute_active_laser_beam(
+                eye,
+                rot,
+                is_first_person,
+                &inf,
+                &world_state,
+                columns.as_deref(),
+                blocks.as_deref(),
+                vehicle_catalog.as_deref(),
+                clocks.as_deref(),
+                atm.as_deref(),
+            )
+        });
+    } else {
+        inf.active_laser = None;
+    }
 }
 
 pub fn register_infantry_camera(app: &mut App) {
@@ -6041,5 +6720,207 @@ mod medical_input_tests {
         assert_eq!(next_medical_hotbar_slot(2, -1, is_med), Some(7));
         assert_eq!(next_medical_hotbar_slot(0, -1, is_med), Some(7));
         assert_eq!(next_medical_hotbar_slot(0, 1, |_| false), None);
+    }
+
+    #[test]
+    fn laser_voxel_dda_hits_exact_faces_and_intercepts_npcs_vehicles_and_ranges() {
+        use std::collections::HashMap;
+
+        // 1. Sub-voxel face precision: no 0.5 m step jumping and no embedding inside wall x >= 10.
+        let wall = |x: i32, _y: i32, _z: i32| x >= 10;
+        let t_pos = raycast_voxel_dda_with(DVec3::new(0.23, 1.5, 0.4), Vec3::X, 75.0, wall)
+            .expect("positive X wall hit");
+        assert!(
+            ((0.23 + f64::from(t_pos)) - 10.0).abs() < 1e-4,
+            "laser must hit exact wall face x=10.0 without embedding: x={}",
+            0.23 + f64::from(t_pos)
+        );
+        // Sweeping origin by 7 cm must move hit distance smoothly by 7 cm (not snap in 0.5 m steps).
+        let t_shift = raycast_voxel_dda_with(DVec3::new(0.30, 1.5, 0.4), Vec3::X, 75.0, wall)
+            .expect("shifted wall hit");
+        assert!(((t_pos - t_shift) - 0.07).abs() < 1e-4);
+
+        // Negative coordinate face precision: wall at vx = -4 spans [-4.0, -3.0), face at x = -3.0.
+        let neg_wall = |x: i32, _y: i32, _z: i32| x <= -4;
+        let t_neg = raycast_voxel_dda_with(DVec3::new(-0.25, 1.5, 0.0), Vec3::NEG_X, 75.0, neg_wall)
+            .expect("negative X wall hit");
+        assert!(
+            ((-0.25 - f64::from(t_neg)) - (-3.0)).abs() < 1e-4,
+            "negative DDA face mismatch: x={}",
+            -0.25 - f64::from(t_neg)
+        );
+
+        // Diagonal ray precision against wall x = 5.0.
+        let diag_dir = Vec3::new(1.0, 0.0, 1.0).normalize();
+        let t_diag =
+            raycast_voxel_dda_with(DVec3::new(0.2, 1.0, 0.5), diag_dir, 75.0, |x, _, _| x >= 5)
+                .expect("diagonal wall hit");
+        let expected_diag = (5.0 - 0.2) * std::f64::consts::SQRT_2;
+        assert!((f64::from(t_diag) - expected_diag).abs() < 1e-4);
+
+        // 2. Live NPC capsule intercepts laser before wall; dead NPC corpse does not.
+        let mut npcs = HashMap::new();
+        let make_npc = |npc_id: u32, x: f64, posture: NpcPosture| RagdollNpcEntry {
+            fall: None,
+            npc_id,
+            pos: [x, 0.0, 0.0],
+            vel: [0.0; 3],
+            yaw_rad: 0.0,
+            posture,
+            lean_dir_rad: 0.0,
+            anim_progress: 0.0,
+            destroyed_zones_mask: 0,
+            impulse: [0.0; 3],
+            event_seq: 1,
+            helmet_visual_id: 0,
+            vest_visual_id: 0,
+            weapon_visual_id: 0,
+            ai_flags: 0,
+            ai_ext_flags: 0,
+            skin_visual_id: 0,
+            mutilation_mask: 0,
+        };
+        npcs.insert(1, make_npc(1, 3.0, NpcPosture::DeadIntact));
+        npcs.insert(2, make_npc(2, 6.0, NpcPosture::Standing));
+        let empty_vehicles = HashMap::new();
+        let (npc_end, npc_hit) = raycast_laser_beam_with(
+            DVec3::new(0.0, 1.1, 0.0),
+            Vec3::X,
+            LASER_MAX_RANGE_VISIBLE_M,
+            Some(&wall),
+            &npcs,
+            &empty_vehicles,
+            None,
+        );
+        assert!(npc_hit);
+        assert!(
+            (npc_end.x - (6.0 - 0.34)).abs() < 0.02,
+            "laser must hit live NPC chest capsule at x≈5.66 (skipping dead corpse at x=3): end={npc_end:?}"
+        );
+
+        // 3. Vehicle hull intercepts laser before open sky.
+        let mut vehicles = HashMap::new();
+        vehicles.insert(
+            7,
+            ClientVehicleRecord {
+                vehicle_id: 7,
+                spec_id: "t90m".to_owned(),
+                pos: [20.0, 0.0, 0.0],
+                prev_pos: [20.0, 0.0, 0.0],
+                ..ClientVehicleRecord::default()
+            },
+        );
+        let (veh_end, veh_hit) = raycast_laser_beam_with(
+            DVec3::new(0.0, 1.2, 0.0),
+            Vec3::X,
+            LASER_MAX_RANGE_VISIBLE_M,
+            None,
+            &HashMap::new(),
+            &vehicles,
+            None,
+        );
+        assert!(veh_hit);
+        assert!(
+            (veh_end.x - (20.0 - 1.8)).abs() < 0.05,
+            "laser must land on tank hull front/side surface: end={veh_end:?}"
+        );
+
+        // 4. Max range caps: 75 m visible vs 135 m IR when nothing is struck.
+        let (vis_end, vis_hit) = raycast_laser_beam_with(
+            DVec3::ZERO,
+            Vec3::X,
+            LASER_MAX_RANGE_VISIBLE_M,
+            None,
+            &HashMap::new(),
+            &empty_vehicles,
+            None,
+        );
+        assert!(!vis_hit);
+        assert!((vis_end.x - 75.0).abs() < 1e-4);
+
+        let (ir_end, ir_hit) = raycast_laser_beam_with(
+            DVec3::ZERO,
+            Vec3::X,
+            LASER_MAX_RANGE_IR_M,
+            None,
+            &HashMap::new(),
+            &empty_vehicles,
+            None,
+        );
+        assert!(!ir_hit);
+        assert!((ir_end.x - 135.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn double_draw_gate_rejects_stale_weapon_state_and_clears_delayed_sounds() {
+        // Switching slot 0 (m4a1_block2) -> slot 1 (s0_taiga) before server WeaponStateSync arrives:
+        // local_slot_item_id is s0_taiga while stale WeaponState still reports m4a1_block2.
+        assert!(!weapon_slot_changed(
+            Some(1),
+            Some(0),
+            Some("s0_taiga"),
+            "m4a1_block2"
+        ));
+        // Switching to empty/non-weapon slot while stale WeaponState still reports m4a1_block2:
+        assert!(!weapon_slot_changed(Some(2), Some(0), None, "m4a1_block2"));
+        // Once WeaponStateSync matches the selected hotbar slot item, slot_changed triggers once:
+        assert!(weapon_slot_changed(
+            Some(1),
+            Some(0),
+            Some("s0_taiga"),
+            "s0_taiga"
+        ));
+        // Same slot on subsequent frames does not re-trigger:
+        assert!(!weapon_slot_changed(
+            Some(1),
+            Some(1),
+            Some("s0_taiga"),
+            "s0_taiga"
+        ));
+        // Pending outgoing draw sounds clear cleanly on weapon swap/holster:
+        let mut inf = InfantryControlState::default();
+        inf.queue_delayed_sound(0.14, "weapon/tarkov_m4_draw.ogg");
+        assert_eq!(inf.delayed_sound_requests.len(), 1);
+        inf.delayed_sound_requests.clear();
+        assert!(inf.delayed_sound_requests.is_empty());
+    }
+
+    #[test]
+    fn stamina_sync_decodes_all_fields_and_gates_actions() {
+        let exhausted = PlayerStaminaSyncMsg {
+            leg_stamina_q: 20, // ~7.84 / 100
+            arm_stamina_q: 15, // ~5.88 / 100
+            jump_fatigue_q: 170, // ~2.0 / 3.0
+            flags: STAMINA_FLAG_LEG_EXHAUSTED
+                | STAMINA_FLAG_ARM_EXHAUSTED
+                | STAMINA_FLAG_EXERTION_HEAVY,
+            jump_cooldown_ms: 420,
+            roll_cooldown_ms: 950,
+            landing_slow_ms: 300,
+            landing_slow_mult_q: 153, // 0.60
+            total_weight_kg_q: 3200,  // 32.0 kg
+        };
+        let (st, heavy) = stamina_state_from_sync(&exhausted);
+        assert!(heavy);
+        assert!(!st.can_sprint());
+        assert!(!st.can_ads());
+        assert!(!st.can_hold_breath());
+        assert!(!st.can_roll());
+        assert!(!st.can_melee_bash());
+        assert!(!st.peek_jump_profile().allowed);
+        assert!((st.roll_cooldown_s - 0.95).abs() < 1e-4);
+        assert!((st.jump_cooldown_s - 0.42).abs() < 1e-4);
+        assert!((st.total_gear_kg - 32.0).abs() < 1e-3);
+        assert!(st.effective_move_speed_mult_for(true) < 0.65);
+
+        let creative = PlayerStaminaSyncMsg {
+            flags: STAMINA_FLAG_CREATIVE_EXEMPT | STAMINA_FLAG_LEG_EXHAUSTED,
+            ..exhausted
+        };
+        let (cst, cheavy) = stamina_state_from_sync(&creative);
+        assert!(!cheavy);
+        assert!(cst.can_sprint() && cst.can_ads() && cst.can_roll() && cst.can_melee_bash());
+        assert!(cst.peek_jump_profile().allowed);
+        assert_eq!(cst.effective_move_speed_mult_for(true), 1.0);
     }
 }

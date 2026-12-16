@@ -2320,6 +2320,8 @@ pub(crate) fn emit_shell_casings(phys: &SecondaryPhysicsState, out: &mut Vec<Par
             CasingKind::Pistol50Ae => ([1.02, 0.78, 0.26], 0.016, 0.0062),
             CasingKind::Shotgun12g => ([0.82, 0.14, 0.12], 0.028, 0.0085),
             CasingKind::Artillery152 => ([1.08, 0.78, 0.24], 0.24, 0.068),
+            CasingKind::Tank120Stub => ([0.95, 0.72, 0.26], 0.14, 0.062),
+            CasingKind::Mg127Brass => ([1.02, 0.78, 0.25], 0.050, 0.010),
         };
         out.push(Particle {
             pos_world: [c.pos.x, c.pos.y, c.pos.z],

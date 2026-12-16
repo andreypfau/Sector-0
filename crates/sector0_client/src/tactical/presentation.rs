@@ -3,7 +3,10 @@ use crate::geo_mesh::BakedGeoMesh;
 use glam::{Mat4, Quat, Vec3};
 
 use crate::protocol_bridge::ClientUavRecord;
-use sector0_protocol::messages::UavFlightPhase;
+use sector0_protocol::messages::{
+    UAV_FLAG_GIMBAL_DESTROYED, UAV_FLAG_WING_LEFT_DESTROYED, UAV_FLAG_WING_RIGHT_DESTROYED,
+    UavFlightPhase,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Lens {
@@ -46,8 +49,21 @@ pub(crate) struct Motion {
     pub pitch: f32,
     pub flaps: [f32; 2],
     pub speed: f32,
+    pub flags: u16,
 }
 impl Motion {
+    fn hides_bone(self, bone_name: &str) -> bool {
+        ((self.flags & UAV_FLAG_WING_LEFT_DESTROYED) != 0
+            && matches!(bone_name, "wing_left" | "wingtip_left" | "elevon_left"))
+            || ((self.flags & UAV_FLAG_WING_RIGHT_DESTROYED) != 0
+                && matches!(bone_name, "wing_right" | "wingtip_right" | "elevon_right"))
+            || ((self.flags & UAV_FLAG_GIMBAL_DESTROYED) != 0
+                && matches!(
+                    bone_name,
+                    "gimbal_yaw" | "gimbal_pitch" | "fpv_cam" | "camera_nose" | "vtx_antenna"
+                ))
+    }
+
     pub fn advance(&mut self, rec: &ClientUavRecord, dt: f32) {
         let pose = rec.render_pose();
         let rpm = if rec.flight_phase == UavFlightPhase::GroundedIdle {
@@ -66,9 +82,16 @@ impl Motion {
         self.yaw = yaw;
         self.pitch = pitch;
         self.flaps = rec.surface_pose;
+        self.flags = rec.flags;
     }
     pub fn apply(self, mesh: &BakedGeoMesh, matrices: &mut [Mat4]) {
         for (i, bone) in mesh.bones.iter().enumerate() {
+            if self.hides_bone(bone.name.as_str()) {
+                if let Some(m) = matrices.get_mut(i) {
+                    *m = Mat4::ZERO;
+                }
+                continue;
+            }
             let q = match bone.name.as_str() {
                 "rotor_fl" | "rotor_rr" => Quat::from_rotation_y(self.phase),
                 "rotor_fr" | "rotor_rl" => Quat::from_rotation_y(-self.phase),
@@ -77,7 +100,15 @@ impl Motion {
                 "gimbal_pitch" => Quat::from_rotation_x(self.pitch),
                 "elevon_left" => Quat::from_rotation_x(self.flaps[0]),
                 "elevon_right" => Quat::from_rotation_x(self.flaps[1]),
-                _ => continue,
+                _ => {
+                    if let Some(parent_mat) = bone.parent.and_then(|n| matrices.get(n)).copied()
+                        && parent_mat == Mat4::ZERO
+                        && let Some(m) = matrices.get_mut(i)
+                    {
+                        *m = Mat4::ZERO;
+                    }
+                    continue;
+                }
             };
             let parent = bone
                 .parent
@@ -786,7 +817,15 @@ impl Operator {
     }
     pub fn bones(self, mesh: &BakedGeoMesh) -> Vec<Mat4> {
         let mut mats = vec![Mat4::IDENTITY; mesh.bones.len()];
+        let hide_pin = self.grenade_pin || self.grenade_cook || self.grenade_throw > 0.001;
+        let hide_spoon = self.grenade_cook || self.grenade_throw > 0.001;
         for (i, b) in mesh.bones.iter().enumerate() {
+            if (hide_pin && matches!(b.name.as_str(), "pin_ring" | "pin"))
+                || (hide_spoon && matches!(b.name.as_str(), "safety_spoon" | "spoon"))
+            {
+                mats[i] = Mat4::ZERO;
+                continue;
+            }
             let q = match b.name.as_str() {
                 "stick_right" | "stick_left" => {
                     let k = if b.name == "stick_right" { 0 } else { 2 };
@@ -1085,5 +1124,102 @@ mod tests {
             }
         }
         assert!(Device::for_id("unrelated").is_none());
+    }
+
+    #[test]
+    fn uav_motion_hides_broken_wings_and_gimbal_or_vtx_without_touching_rato_booster() {
+        let uav_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/uav");
+        let load = |id: &str| {
+            let raw = std::fs::read_to_string(uav_dir.join(id).join(format!("{id}.geo.json")))
+                .unwrap();
+            crate::geo_mesh::bake_geo_model(&sector0_data::geo::parse_geo_json(&raw).unwrap(), 16.)
+        };
+
+        let shahed = load("shahed_136");
+        let mut mats = vec![Mat4::IDENTITY; shahed.bones.len()];
+        Motion {
+            flags: UAV_FLAG_WING_LEFT_DESTROYED,
+            ..Default::default()
+        }
+        .apply(&shahed, &mut mats);
+        assert_eq!(mats[shahed.bone_by_name["wing_left"]], Mat4::ZERO);
+        assert_eq!(mats[shahed.bone_by_name["wingtip_left"]], Mat4::ZERO);
+        assert_eq!(mats[shahed.bone_by_name["elevon_left"]], Mat4::ZERO);
+        assert_ne!(mats[shahed.bone_by_name["wing_right"]], Mat4::ZERO);
+        assert_ne!(mats[shahed.bone_by_name["rato_booster"]], Mat4::ZERO);
+
+        let mut mats_r = vec![Mat4::IDENTITY; shahed.bones.len()];
+        Motion {
+            flags: UAV_FLAG_WING_RIGHT_DESTROYED,
+            ..Default::default()
+        }
+        .apply(&shahed, &mut mats_r);
+        assert_eq!(mats_r[shahed.bone_by_name["wing_right"]], Mat4::ZERO);
+        assert_eq!(mats_r[shahed.bone_by_name["wingtip_right"]], Mat4::ZERO);
+        assert_eq!(mats_r[shahed.bone_by_name["elevon_right"]], Mat4::ZERO);
+        assert_ne!(mats_r[shahed.bone_by_name["wing_left"]], Mat4::ZERO);
+
+        let quad = load("fpv_quad_10");
+        let mut qmats = vec![Mat4::IDENTITY; quad.bones.len()];
+        Motion {
+            flags: UAV_FLAG_GIMBAL_DESTROYED,
+            ..Default::default()
+        }
+        .apply(&quad, &mut qmats);
+        assert_eq!(qmats[quad.bone_by_name["fpv_cam"]], Mat4::ZERO);
+        assert_eq!(qmats[quad.bone_by_name["vtx_antenna"]], Mat4::ZERO);
+        assert_ne!(qmats[quad.bone_by_name["frame"]], Mat4::ZERO);
+    }
+
+    #[test]
+    fn held_grenade_bones_hide_pin_ring_after_pull_and_safety_spoon_on_release_or_throw() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/ordnance");
+        for id in ["m67_frag_grenade", "f1_frag_grenade"] {
+            let raw = std::fs::read_to_string(dir.join(id).join(format!("{id}.geo.json"))).unwrap();
+            let baked = crate::geo_mesh::bake_geo_model(
+                &sector0_data::geo::parse_geo_json(&raw).unwrap(),
+                54.,
+            );
+            let pin_i = baked.bone_by_name["pin_ring"];
+            let spoon_i = baked.bone_by_name["safety_spoon"];
+            let body_i = baked.bone_by_name["body"];
+
+            // Idle: both pin_ring and safety_spoon visible.
+            let idle = Operator::default().bones(&baked);
+            assert_ne!(idle[pin_i], Mat4::ZERO);
+            assert_ne!(idle[spoon_i], Mat4::ZERO);
+            assert_ne!(idle[body_i], Mat4::ZERO);
+
+            // Pin pulled (spoon still held): pin_ring scaled to 0, safety_spoon still visible.
+            let pulled = Operator {
+                grenade_pin: true,
+                ..Default::default()
+            }
+            .bones(&baked);
+            assert_eq!(pulled[pin_i], Mat4::ZERO);
+            assert_ne!(pulled[spoon_i], Mat4::ZERO);
+            assert_ne!(pulled[body_i], Mat4::ZERO);
+
+            // Spoon popped / cooking: both pin_ring and safety_spoon scaled to 0.
+            let cooking = Operator {
+                grenade_pin: true,
+                grenade_cook: true,
+                ..Default::default()
+            }
+            .bones(&baked);
+            assert_eq!(cooking[pin_i], Mat4::ZERO);
+            assert_eq!(cooking[spoon_i], Mat4::ZERO);
+            assert_ne!(cooking[body_i], Mat4::ZERO);
+
+            // Throw animation after release: both pin_ring and safety_spoon scaled to 0.
+            let thrown = Operator {
+                grenade_throw: 0.75,
+                ..Default::default()
+            }
+            .bones(&baked);
+            assert_eq!(thrown[pin_i], Mat4::ZERO);
+            assert_eq!(thrown[spoon_i], Mat4::ZERO);
+            assert_ne!(thrown[body_i], Mat4::ZERO);
+        }
     }
 }

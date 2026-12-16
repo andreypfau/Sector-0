@@ -932,13 +932,13 @@ mod tests {
             .world_mut()
             .resource_mut::<Messages<FallSound>>()
             .drain()
-            .map(|s| (s.clip, s.pos.to_array()))
+            .map(|s| (s.clip.into_owned(), s.pos.to_array()))
             .collect();
         assert_eq!(
             spatial,
             [
-                ("player/voice/jump_effort_1.ogg", [10., 4., 1.]),
-                ("grenade/bounce.ogg", [9., 3., 1.]),
+                ("player/voice/jump_effort_1.ogg".to_owned(), [10., 4., 1.]),
+                ("grenade/bounce.ogg".to_owned(), [9., 3., 1.]),
             ]
         );
         let dry: Vec<_> = app

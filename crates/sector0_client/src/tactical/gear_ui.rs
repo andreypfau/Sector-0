@@ -29,7 +29,9 @@ use super::bench::tray::{Load, Stock, Tray};
 use crate::audio::PlaySoundRequest;
 use crate::infantry::catalog::WeaponRenderSpec;
 use crate::infantry::control::active_weapon_state;
-use crate::infantry::state::{InfantryControlState, ViewmodelPose, weapon_1p_scale};
+use crate::infantry::state::{
+    InfantryControlState, ToastIcon, ToastKind, ViewmodelPose, weapon_1p_scale,
+};
 use crate::protocol_bridge::{Sector0ClientWorldState, send_sector0_client_message};
 use crate::render::viewmodel_pass::{latest_customize_rail_anchors, reverse_z_perspective_rh};
 use crate::tactical::UiRect;
@@ -78,6 +80,8 @@ pub struct BackpackLayout {
     pub scale: f32,
     pub panel: UiRect,
     pub cell_rects: Vec<UiRect>,
+    /// Full 36-slot player inventory (`9..35` 9×3 main grid + `0..8` 9×1 hotbar row).
+    pub inv_cell_rects: [UiRect; 36],
     pub inspector_rect: UiRect,
     pub open_gear_btn: UiRect,
     pub close_btn: UiRect,
@@ -678,22 +682,30 @@ pub fn compute_customize_hover_stats(
     }
 }
 
-/// Computes the responsive DPI layout for the Backpack (`B`) panel strictly above the 9-slot hotbar dock.
+/// Computes the responsive DPI layout for the Backpack (`B`) panel strictly above the 9-slot hotbar dock,
+/// placing the backpack grid on the left and all 36 player inventory slots (`9..35` + `0..8`) on the right.
 #[must_use]
 pub fn compute_backpack_layout(w: f32, h: f32, capacity: usize, has_backpack: bool) -> BackpackLayout {
     let safe_w = if w.is_finite() { w.max(240.0) } else { 1280.0 };
     let safe_h = if h.is_finite() { h.max(180.0) } else { 720.0 };
     let scale = (safe_h / 720.0).clamp(0.75, 1.45);
     let top_limit = modal_hotbar_clearance_top_y(safe_w, safe_h);
-    let pad = (14.0 * scale).round();
 
     if !has_backpack {
+        let pad = (14.0 * scale).round();
         let pw = (390.0 * scale).round().min((safe_w - 20.0).max(200.0));
         let ph = (138.0 * scale).round().min((top_limit - 20.0).max(100.0));
         let ox = ((safe_w - pw) * 0.5).round();
-        let oy = ((top_limit - ph) * 0.45).clamp(12.0, (top_limit - ph - 8.0).max(12.0)).round();
+        let oy = ((top_limit - ph) * 0.45)
+            .clamp(12.0, (top_limit - ph - 8.0).max(12.0))
+            .round();
         let close_sz = (22.0 * scale).round();
-        let close_btn = UiRect::new(ox + pw - pad - close_sz, oy + (10.0 * scale).round(), close_sz, close_sz);
+        let close_btn = UiRect::new(
+            ox + pw - pad - close_sz,
+            oy + (10.0 * scale).round(),
+            close_sz,
+            close_sz,
+        );
         let btn_w = (230.0 * scale).round().min(pw - pad * 2.0);
         let btn_h = (32.0 * scale).round();
         let open_gear_btn = UiRect::new(
@@ -706,6 +718,7 @@ pub fn compute_backpack_layout(w: f32, h: f32, capacity: usize, has_backpack: bo
             scale,
             panel: UiRect::new(ox, oy, pw, ph),
             cell_rects: Vec::new(),
+            inv_cell_rects: [UiRect::default(); 36],
             inspector_rect: UiRect::default(),
             open_gear_btn,
             close_btn,
@@ -716,63 +729,108 @@ pub fn compute_backpack_layout(w: f32, h: f32, capacity: usize, has_backpack: bo
 
     let cap = capacity.clamp(6, 30);
     let cols = 6usize;
+    let inv_cols = 9usize;
+    let total_cols = cols + inv_cols;
     let rows = cap.div_ceil(cols);
-    let gap = (6.0 * scale).round();
-    let hdr_h = (56.0 * scale).round();
-    let insp_h = (56.0 * scale).round();
-    let max_pw = (safe_w - 24.0).max(190.0);
-    let max_ph = (top_limit - 16.0).max(110.0);
-    let avail_grid_w = (max_pw - pad * 2.0 - gap * (cols.saturating_sub(1)) as f32).max(96.0);
-    let avail_grid_h = (max_ph - pad * 2.0 - hdr_h - insp_h - gap * (rows as f32 + 1.0)).max(48.0);
-    let cell = (64.0 * scale)
-        .min(avail_grid_w / cols as f32)
-        .min(avail_grid_h / rows as f32)
+    let max_pw = (safe_w - 16.0).max(200.0);
+    let max_ph = (top_limit - 12.0).max(110.0);
+    let compact = (max_ph / 380.0).min(max_pw / 760.0).clamp(0.42, 1.0);
+    let pad = (14.0 * scale * compact).round().max(5.0);
+    let gap = (5.0 * scale * compact).round().max(2.0);
+    let div_gap = (16.0 * scale * compact).round().max(6.0);
+    let hotbar_gap = (10.0 * scale * compact).round().max(4.0);
+    let hdr_h = (54.0 * scale * compact).round().max(24.0);
+    let inv_lbl_h = (16.0 * scale * compact).round().max(8.0);
+    let insp_h = (48.0 * scale * compact).round().max(22.0);
+
+    let avail_w = (max_pw - pad * 2.0 - div_gap - gap * (total_cols - 2) as f32).max(120.0);
+    let avail_h = (max_ph - pad * 2.0 - hdr_h - insp_h - gap).max(60.0);
+    let bp_h_cell = (avail_h - gap * rows.saturating_sub(1) as f32) / rows as f32;
+    let inv_h_cell = (avail_h - inv_lbl_h - hotbar_gap - gap * 2.0) / 4.0;
+    let cell = (52.0 * scale)
+        .min(avail_w / total_cols as f32)
+        .min(bp_h_cell)
+        .min(inv_h_cell)
         .floor()
-        .max(24.0);
-    let grid_w = cols as f32 * cell + (cols.saturating_sub(1)) as f32 * gap;
-    let grid_h = rows as f32 * cell + (rows.saturating_sub(1)) as f32 * gap;
-    let pw = (grid_w + pad * 2.0).max((340.0 * scale).min(max_pw));
+        .max(10.0);
+
+    let bp_grid_w = cols as f32 * cell + (cols - 1) as f32 * gap;
+    let inv_grid_w = inv_cols as f32 * cell + (inv_cols - 1) as f32 * gap;
+    let bp_grid_h = rows as f32 * cell + rows.saturating_sub(1) as f32 * gap;
+    let inv_grid_h = inv_lbl_h + 4.0 * cell + 2.0 * gap + hotbar_gap;
+    let grid_h = bp_grid_h.max(inv_grid_h);
+
+    let pw = (pad * 2.0 + bp_grid_w + div_gap + inv_grid_w).min(max_pw);
     let ph = (pad + hdr_h + grid_h + gap + insp_h + pad).min(max_ph);
-    let ox = ((safe_w - pw) * 0.5).round();
+    let ox = ((safe_w - pw) * 0.5)
+        .clamp(4.0, (safe_w - pw - 4.0).max(4.0))
+        .round();
     let oy = ((top_limit - ph) * 0.5)
-        .clamp(12.0, (top_limit - ph - 6.0).max(12.0))
+        .clamp(6.0, (top_limit - ph - 4.0).max(6.0))
         .round();
 
-    let close_sz = (22.0 * scale).round();
-    let close_btn = UiRect::new(ox + pw - pad - close_sz, oy + (10.0 * scale).round(), close_sz, close_sz);
-    let gear_btn_w = (128.0 * scale).round().min((pw * 0.36).max(76.0));
+    let close_sz = (22.0 * scale * compact).round().max(14.0);
+    let hdr_btn_y = oy + (8.0 * scale * compact).round().max(4.0);
+    let close_btn = UiRect::new(ox + pw - pad - close_sz, hdr_btn_y, close_sz, close_sz);
+    let gear_btn_w = (128.0 * scale * compact).round().min((pw * 0.34).max(58.0));
     let open_gear_btn = UiRect::new(
-        close_btn.x - gear_btn_w - (6.0 * scale).round(),
-        oy + (10.0 * scale).round(),
+        close_btn.x - gear_btn_w - (6.0 * scale * compact).round().max(3.0),
+        hdr_btn_y,
         gear_btn_w,
         close_sz,
     );
 
-    let grid_x0 = (ox + (pw - grid_w) * 0.5).round();
+    let bp_x0 = (ox + pad).round();
     let grid_y0 = (oy + pad + hdr_h).round();
     let mut cell_rects = Vec::with_capacity(cap);
     for slot in 0..cap {
         let r = slot / cols;
         let c = slot % cols;
         cell_rects.push(UiRect::new(
-            grid_x0 + c as f32 * (cell + gap),
+            bp_x0 + c as f32 * (cell + gap),
             grid_y0 + r as f32 * (cell + gap),
             cell,
             cell,
         ));
     }
-    let insp_y = (grid_y0 + grid_h + gap).min(oy + ph - pad - 36.0);
+
+    let inv_x0 = (bp_x0 + bp_grid_w + div_gap).round();
+    let inv_y0 = (grid_y0 + inv_lbl_h).round();
+    let mut inv_cell_rects = [UiRect::default(); 36];
+    for slot in 9..36usize {
+        let rel = slot - 9;
+        let r = rel / inv_cols;
+        let c = rel % inv_cols;
+        inv_cell_rects[slot] = UiRect::new(
+            inv_x0 + c as f32 * (cell + gap),
+            inv_y0 + r as f32 * (cell + gap),
+            cell,
+            cell,
+        );
+    }
+    let hotbar_y = inv_y0 + 3.0 * cell + 2.0 * gap + hotbar_gap;
+    for slot in 0..9usize {
+        inv_cell_rects[slot] = UiRect::new(
+            inv_x0 + slot as f32 * (cell + gap),
+            hotbar_y,
+            cell,
+            cell,
+        );
+    }
+
+    let insp_y = (grid_y0 + grid_h + gap).min(oy + ph - pad - insp_h);
     let inspector_rect = UiRect::new(
         ox + pad,
         insp_y,
         (pw - pad * 2.0).max(80.0),
-        (oy + ph - pad - insp_y).max(32.0),
+        (oy + ph - pad - insp_y).max(18.0),
     );
 
     BackpackLayout {
         scale,
         panel: UiRect::new(ox, oy, pw, ph),
         cell_rects,
+        inv_cell_rects,
         inspector_rect,
         open_gear_btn,
         close_btn,
@@ -884,21 +942,196 @@ pub fn compute_mag_pack_layout(w: f32, h: f32) -> MagPackLayout {
     }
 }
 
-/// Slot-appropriate tactile foley sound for equipping/unequipping wearable gear rows (`0..6`).
-fn gear_row_sound(row: usize, equip: bool) -> &'static str {
+const HELMET_BUCKLE_CLIPS: [&str; 3] = [
+    "gear/helmet_buckle_1.ogg",
+    "gear/helmet_buckle_2.ogg",
+    "gear/helmet_buckle_3.ogg",
+];
+const VEST_VELCRO_CLIPS: [&str; 3] = [
+    "gear/vest_velcro_1.ogg",
+    "gear/vest_velcro_2.ogg",
+    "gear/vest_velcro_3.ogg",
+];
+const PLATE_CERAMIC_CLIPS: [&str; 3] = [
+    "gear/plate_slide_ceramic_1.ogg",
+    "gear/plate_slide_ceramic_2.ogg",
+    "gear/plate_slide_ceramic_3.ogg",
+];
+const PLATE_STEEL_CLIPS: [&str; 3] = [
+    "gear/plate_slide_steel_1.ogg",
+    "gear/plate_slide_steel_2.ogg",
+    "gear/plate_slide_steel_3.ogg",
+];
+const PLATE_UHMWPE_CLIPS: [&str; 3] = [
+    "gear/plate_slide_uhmwpe_1.ogg",
+    "gear/plate_slide_uhmwpe_2.ogg",
+    "gear/plate_slide_uhmwpe_3.ogg",
+];
+const BACKPACK_ZIP_OPEN_CLIPS: [&str; 3] = [
+    "gear/backpack_zip_open_1.ogg",
+    "gear/backpack_zip_open_2.ogg",
+    "gear/backpack_zip_open_3.ogg",
+];
+const BACKPACK_ZIP_CLOSE_CLIPS: [&str; 3] = [
+    "gear/backpack_zip_close_1.ogg",
+    "gear/backpack_zip_close_2.ogg",
+    "gear/backpack_zip_close_3.ogg",
+];
+const RATTLE_HEAVY_CLIPS: [&str; 3] = [
+    "gear/rattle_heavy_1.ogg",
+    "gear/rattle_heavy_2.ogg",
+    "gear/rattle_heavy_3.ogg",
+];
+
+#[must_use]
+pub(crate) fn plate_slide_sound_for_item(item_id: &str, variant: u32) -> &'static str {
+    let idx = (variant % 3) as usize;
+    match sector0_medical::armor_hook::lookup_gear_spec(item_id).map(|s| s.material) {
+        Some(sector0_medical::armor_hook::ArmorMaterial::Steel) => PLATE_STEEL_CLIPS[idx],
+        Some(sector0_medical::armor_hook::ArmorMaterial::Uhmwpe) => PLATE_UHMWPE_CLIPS[idx],
+        _ => PLATE_CERAMIC_CLIPS[idx],
+    }
+}
+
+#[must_use]
+pub(crate) fn backpack_zip_sound(open: bool, variant: u32) -> &'static str {
+    let idx = (variant % 3) as usize;
+    if open {
+        BACKPACK_ZIP_OPEN_CLIPS[idx]
+    } else {
+        BACKPACK_ZIP_CLOSE_CLIPS[idx]
+    }
+}
+
+#[must_use]
+pub(crate) fn vest_velcro_sound(variant: u32) -> &'static str {
+    VEST_VELCRO_CLIPS[(variant % 3) as usize]
+}
+
+#[must_use]
+pub(crate) fn gear_rattle_sound(variant: u32) -> &'static str {
+    RATTLE_HEAVY_CLIPS[(variant % 3) as usize]
+}
+
+/// Slot- and material-appropriate tactile foley sound for equipping/unequipping wearable gear rows (`0..6`).
+#[must_use]
+pub(crate) fn gear_row_sound_for_item(
+    row: usize,
+    equip: bool,
+    item_id: &str,
+    variant: u32,
+) -> &'static str {
+    let idx = (variant % 3) as usize;
     match row {
-        0 => "gear/helmet_buckle_1.ogg",
-        1 => "gear/vest_velcro_1.ogg",
-        2 | 3 => "gear/plate_slide_ceramic_1.ogg",
-        4 => {
-            if equip {
-                "gear/backpack_zip_open_1.ogg"
-            } else {
-                "gear/backpack_zip_close_1.ogg"
-            }
-        }
+        0 => HELMET_BUCKLE_CLIPS[idx],
+        1 => VEST_VELCRO_CLIPS[idx],
+        2 | 3 => plate_slide_sound_for_item(item_id, variant),
+        4 => backpack_zip_sound(equip, variant),
         _ => "radio/toggle_clunk.ogg",
     }
+}
+
+fn backpack_transfer_sound(item_id: &str, to_backpack: bool, variant: u32) -> &'static str {
+    if sector0_medical::armor_hook::lookup_gear_spec(item_id).is_some()
+        || item_id.starts_with("ammo_")
+        || item_id.starts_with("mag_")
+    {
+        gear_rattle_sound(variant)
+    } else {
+        backpack_zip_sound(to_backpack, variant)
+    }
+}
+
+/// Reads wearable armor/plate durability (`s0_gear_dur`) from item `CustomData`, falling back to `default_max`.
+#[must_use]
+pub(crate) fn read_gear_durability_from_custom_data(
+    cd: &mcrs_minecraft_item_component::CustomData,
+    default_max: f32,
+) -> f32 {
+    let raw = match cd.0.get("s0_gear_dur") {
+        Some(NbtTag::Float(v)) => *v,
+        Some(NbtTag::Double(v)) => *v as f32,
+        Some(NbtTag::Int(v)) => *v as f32,
+        Some(NbtTag::Short(v)) => f32::from(*v),
+        Some(NbtTag::Byte(v)) => f32::from(*v),
+        _ => default_max,
+    };
+    if raw.is_finite() {
+        raw.clamp(0.0, default_max.max(0.0))
+    } else {
+        default_max.max(0.0)
+    }
+}
+
+/// Picks the highest-durability compatible gear slot across inventory candidates (`0..36`).
+#[must_use]
+pub(crate) fn pick_best_gear_slot(
+    candidates: &[(u8, &str, f32)],
+    expected_kind: sector0_medical::armor_hook::GearItemKind,
+    preferred_slot: Option<u8>,
+) -> Option<(u8, String)> {
+    candidates
+        .iter()
+        .filter(|(_, item_id, _)| {
+            sector0_medical::armor_hook::lookup_gear_spec(item_id)
+                .is_some_and(|spec| spec.kind == expected_kind)
+        })
+        .max_by(|(slot_a, _, dur_a), (slot_b, _, dur_b)| {
+            let da = if dur_a.is_finite() { *dur_a } else { 0.0 };
+            let db = if dur_b.is_finite() { *dur_b } else { 0.0 };
+            da.total_cmp(&db)
+                .then_with(|| (preferred_slot == Some(*slot_a)).cmp(&(preferred_slot == Some(*slot_b))))
+                .then_with(|| slot_b.cmp(slot_a))
+        })
+        .map(|(slot, id, _)| (*slot, (*id).to_owned()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackpackDepositCheck {
+    Allow,
+    EmptySlot,
+    NonSector0Item,
+    NestedBackpack,
+    BackpackFull,
+}
+
+/// Validates depositing an inventory slot into a backpack (rejects vanilla non-Sector0 items and nested backpacks).
+#[must_use]
+pub fn validate_backpack_deposit(
+    has_item: bool,
+    item_id: Option<&str>,
+    bp_has_free_slot: bool,
+) -> BackpackDepositCheck {
+    if !has_item {
+        return BackpackDepositCheck::EmptySlot;
+    }
+    let Some(id) = item_id.filter(|s| !s.is_empty()) else {
+        return BackpackDepositCheck::NonSector0Item;
+    };
+    if sector0_medical::armor_hook::lookup_gear_spec(id)
+        .is_some_and(|spec| spec.kind == sector0_medical::armor_hook::GearItemKind::Backpack)
+    {
+        return BackpackDepositCheck::NestedBackpack;
+    }
+    if !bp_has_free_slot {
+        return BackpackDepositCheck::BackpackFull;
+    }
+    BackpackDepositCheck::Allow
+}
+
+/// Returns the first empty slot index in `0..36` for 1-click backpack-to-inventory transfers.
+#[must_use]
+pub fn find_first_empty_inv_slot(occupied: &[bool; 36]) -> Option<u8> {
+    occupied.iter().position(|&occ| !occ).map(|idx| idx as u8)
+}
+
+/// Returns the first free slot index in `0..capacity` inside a backpack.
+#[must_use]
+pub fn find_first_empty_backpack_slot(bp: &BackpackContentsSyncMsg) -> Option<u8> {
+    let cap = usize::from(bp.capacity.clamp(6, 30));
+    (0..cap)
+        .find(|&slot| !bp.slots.iter().any(|e| usize::from(e.slot_index) == slot))
+        .map(|slot| slot as u8)
 }
 
 /// Russian header title for each weapon customization slot (`0..=4`).
@@ -1343,6 +1576,8 @@ pub struct GearUiState {
     last_panel_kind: GearPanelKind,
     last_hovered_opt: Option<(u8, usize)>,
     last_server_mag_pack_active: bool,
+    pub(crate) pending_open_backpack: bool,
+    pub(crate) sound_seq: u32,
     pub qa: QaGearPreview,
 }
 
@@ -1385,12 +1620,62 @@ impl BenchInventory<'_, '_> {
     pub(crate) fn held_gear_equip_action(
         &self,
         held_slot: u8,
+        shift: bool,
+        variant: u32,
     ) -> Option<(u8, &'static str, &'static str)> {
         let (slots, _, _) = self.player.iter().next()?;
         let entity = slots.get(usize::from(held_slot))?;
         let (cd, _) = self.items.get(entity).ok()?;
         let item_id = cd.0.get_string("sector0_item_id")?;
-        gear_equip_action_for_held_item(item_id)
+        gear_equip_action_for_held_item_ex(item_id, shift, variant)
+    }
+
+    pub(crate) fn find_best_gear_slot(
+        &self,
+        expected_kind: sector0_medical::armor_hook::GearItemKind,
+        preferred_slot: Option<u8>,
+    ) -> Option<(u8, String)> {
+        let (slots, _, _) = self.player.iter().next()?;
+        let mut candidates: Vec<(u8, &str, f32)> = Vec::new();
+        for idx in 0..36usize {
+            let Some(ent) = slots.get(idx) else {
+                continue;
+            };
+            let Ok((cd, _)) = self.items.get(ent) else {
+                continue;
+            };
+            let Some(item_id) = cd.0.get_string("sector0_item_id") else {
+                continue;
+            };
+            let Some(spec) = sector0_medical::armor_hook::lookup_gear_spec(item_id) else {
+                continue;
+            };
+            let dur = read_gear_durability_from_custom_data(cd, spec.max_durability);
+            candidates.push((idx as u8, item_id, dur));
+        }
+        pick_best_gear_slot(&candidates, expected_kind, preferred_slot)
+    }
+
+    pub(crate) fn slot_occupancy_and_item(&self, slot: usize) -> (bool, Option<String>) {
+        let Some((slots, _, _)) = self.player.iter().next() else {
+            return (false, None);
+        };
+        let Some(ent) = slots.get(slot) else {
+            return (false, None);
+        };
+        let item_id = self
+            .items
+            .get(ent)
+            .ok()
+            .and_then(|(cd, _)| cd.0.get_string("sector0_item_id"))
+            .map(str::to_owned);
+        (true, item_id)
+    }
+
+    pub(crate) fn first_empty_inv_slot(&self) -> Option<u8> {
+        let (slots, _, _) = self.player.iter().next()?;
+        let occupied = std::array::from_fn::<bool, 36, _>(|idx| slots.get(idx).is_some());
+        find_first_empty_inv_slot(&occupied)
     }
 
     pub(crate) fn is_creative(&self) -> bool {
@@ -1514,6 +1799,12 @@ impl GearUiState {
     pub fn is_open(&self) -> bool {
         self.bench.is_some() || self.active_panel != GearPanelKind::None
     }
+
+    pub(crate) fn next_sound_seq(&mut self) -> u32 {
+        let seq = self.sound_seq;
+        self.sound_seq = self.sound_seq.wrapping_add(1);
+        seq
+    }
 }
 
 #[must_use]
@@ -1616,31 +1907,53 @@ pub fn sample_qa_gear_preview() -> QaGearPreview {
 }
 
 /// Maps a held `sector0_item_id` to `(gear_action_kind, sound_path, toast_ru)` for direct
-/// on-foot RMB equipping of wearable helmets, vests, and backpacks. Plates and non-gear items
-/// return `None` so weapons, UAVs, medical items, and plate carrier swaps (`G`) stay unaffected.
+/// on-foot RMB equipping of helmets, vests, backpacks, and armor plates (`RMB` front / `Shift+RMB` back).
 #[must_use]
-pub fn gear_equip_action_for_held_item(
+pub fn gear_equip_action_for_held_item_ex(
     item_id: &str,
+    shift: bool,
+    variant: u32,
 ) -> Option<(u8, &'static str, &'static str)> {
     let spec = sector0_medical::armor_hook::lookup_gear_spec(item_id)?;
+    let idx = (variant % 3) as usize;
     match spec.kind {
         sector0_medical::armor_hook::GearItemKind::Helmet => Some((
             GEAR_ACTION_EQUIP_HELMET,
-            "gear/helmet_buckle_1.ogg",
+            HELMET_BUCKLE_CLIPS[idx],
             "НАДЕВАНИЕ ШЛЕМА...",
         )),
         sector0_medical::armor_hook::GearItemKind::Vest => Some((
             GEAR_ACTION_EQUIP_VEST,
-            "gear/vest_velcro_1.ogg",
+            VEST_VELCRO_CLIPS[idx],
             "НАДЕВАНИЕ БРОНЕЖИЛЕТА...",
         )),
         sector0_medical::armor_hook::GearItemKind::Backpack => Some((
             GEAR_ACTION_EQUIP_BACKPACK,
-            "gear/backpack_zip_open_1.ogg",
+            BACKPACK_ZIP_OPEN_CLIPS[idx],
             "НАДЕВАНИЕ РЮКЗАКА...",
         )),
-        sector0_medical::armor_hook::GearItemKind::Plate => None,
+        sector0_medical::armor_hook::GearItemKind::Plate => Some((
+            if shift {
+                GEAR_ACTION_SWAP_BACK_PLATE
+            } else {
+                GEAR_ACTION_SWAP_FRONT_PLATE
+            },
+            plate_slide_sound_for_item(item_id, variant),
+            if shift {
+                "УСТАНОВКА ЗАДНЕЙ ПЛИТЫ..."
+            } else {
+                "УСТАНОВКА ПЕРЕДНЕЙ ПЛИТЫ..."
+            },
+        )),
     }
+}
+
+/// Maps a held `sector0_item_id` to `(gear_action_kind, sound_path, toast_ru)` for default (non-shift) RMB equip.
+#[must_use]
+pub fn gear_equip_action_for_held_item(
+    item_id: &str,
+) -> Option<(u8, &'static str, &'static str)> {
+    gear_equip_action_for_held_item_ex(item_id, false, 0)
 }
 
 fn send_panel_close_packet(panel: GearPanelKind, conn: &mut ClientConnection) {
@@ -1747,6 +2060,7 @@ pub fn poll_gear_ui_controls(
         gear_ui.customize_chip_centers = [None; 5];
         gear_ui.last_hovered_opt = None;
         gear_ui.last_server_mag_pack_active = false;
+        gear_ui.pending_open_backpack = false;
         guard.inf.customize_open = false;
         guard.inf.customize_preview = None;
         clear_customize_hud_snapshot();
@@ -1836,6 +2150,20 @@ pub fn poll_gear_ui_controls(
         || guard.radio.ew_panel_open
         || guard.inf.med_inspect_open
     {
+        // Auto-close B/G/C/MagPack modals whenever an `E` inventory/container/creative screen opens
+        // so Sector-0 panels never linger behind vanilla screens.
+        if screen_open && gear_ui.active_panel != GearPanelKind::None {
+            let prev = gear_ui.active_panel;
+            if let Some(mut conn) = connections.iter_mut().next() {
+                send_panel_close_packet(prev, &mut conn);
+            }
+            gear_ui.active_panel = GearPanelKind::None;
+            gear_ui.last_panel_kind = GearPanelKind::None;
+            gear_ui.panel_open_t = 0.0;
+        }
+        if !screen_open {
+            gear_ui.pending_open_backpack = false;
+        }
         gear_ui.bench = None;
         gear_ui.cursor_px = None;
         gear_ui.customize_hovered_slot = None;
@@ -1846,6 +2174,10 @@ pub fn poll_gear_ui_controls(
         guard.inf.customize_preview = None;
         clear_customize_hud_snapshot();
         return;
+    }
+    if std::mem::take(&mut gear_ui.pending_open_backpack) {
+        gear_ui.active_panel = GearPanelKind::Backpack;
+        gear_ui.panel_open_t = 0.05;
     }
     if gear_ui.active_panel != gear_ui.last_panel_kind {
         gear_ui.last_panel_kind = gear_ui.active_panel;
@@ -2025,8 +2357,9 @@ pub fn poll_gear_ui_controls(
             gear_ui.active_panel = GearPanelKind::PlateCarrier;
             gear_ui.selected_row = 0;
         }
+        let seq = gear_ui.next_sound_seq();
         sound_requests.write(PlaySoundRequest {
-            relative_path: "gear/vest_velcro_1.ogg".to_owned(),
+            relative_path: vest_velcro_sound(seq).to_owned(),
         });
         return;
     }
@@ -2058,12 +2391,9 @@ pub fn poll_gear_ui_controls(
         } else {
             GearPanelKind::None
         };
+        let seq = gear_ui.next_sound_seq();
         sound_requests.write(PlaySoundRequest {
-            relative_path: if opening {
-                "gear/backpack_zip_open_1.ogg".to_owned()
-            } else {
-                "gear/backpack_zip_close_1.ogg".to_owned()
-            },
+            relative_path: backpack_zip_sound(opening, seq).to_owned(),
         });
         return;
     }
@@ -2114,8 +2444,9 @@ pub fn poll_gear_ui_controls(
             .iter()
             .next()
             .is_some_and(|(w, c)| w.focused && c.grab_mode != CursorGrabMode::None);
-        let gear_busy = active_local_gear(&world_state, &gear_ui, local_id)
-            .is_some_and(|g| g.active_action_kind != GEAR_ACTION_NONE);
+        let local_gear = active_local_gear(&world_state, &gear_ui, local_id);
+        let gear_busy = local_gear.is_some_and(|g| g.active_action_kind != GEAR_ACTION_NONE);
+        let has_vest = local_gear.is_some_and(|g| !g.vest_id.is_empty());
         if cursor_grabbed
             && !has_active_weapon
             && !gear_busy
@@ -2124,24 +2455,36 @@ pub fn poll_gear_ui_controls(
             && guard.inf.roll.is_none()
             && buttons.just_pressed(MouseButton::Right)
             && let Some((action_kind, sound_path, toast_ru)) =
-                bag.held_gear_equip_action(held_slot)
+                bag.held_gear_equip_action(held_slot, shift, gear_ui.sound_seq)
             && let Some(mut conn) = connections.iter_mut().next()
         {
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::GearActionRequest(GearActionRequestMsg {
-                    action_kind,
-                    param_a: held_slot,
-                    param_b: 0,
-                    flags: 0,
-                }),
+            let is_plate = matches!(
+                action_kind,
+                GEAR_ACTION_SWAP_FRONT_PLATE | GEAR_ACTION_SWAP_BACK_PLATE
             );
-            sound_requests.write(PlaySoundRequest {
-                relative_path: sound_path.to_owned(),
-            });
-            guard
-                .inf
-                .show_toast(toast_ru, [0.45, 0.92, 0.62, 1.0]);
+            if is_plate && !has_vest {
+                guard.inf.push_toast(
+                    "СНАЧАЛА НАДЕНЬТЕ БРОНЕЖИЛЕТ",
+                    [0.98, 0.72, 0.28, 1.0],
+                    ToastKind::Warning,
+                    ToastIcon::Warning,
+                );
+            } else {
+                let _ = gear_ui.next_sound_seq();
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                        action_kind,
+                        param_a: held_slot,
+                        param_b: 0,
+                        flags: 0,
+                    }),
+                );
+                sound_requests.write(PlaySoundRequest {
+                    relative_path: sound_path.to_owned(),
+                });
+                guard.inf.show_toast(toast_ru, [0.45, 0.92, 0.62, 1.0]);
+            }
         }
         return;
     }
@@ -2243,14 +2586,16 @@ pub fn poll_gear_ui_controls(
     match gear_ui.active_panel {
         GearPanelKind::PlateCarrier => {
             let layout = compute_plate_carrier_layout(win_w, win_h);
+            let local_gear = active_local_gear(&world_state, &gear_ui, local_id).cloned();
             let mut mouse_equip = false;
             let mut mouse_unequip = false;
             if !consumed_dock_click && let Some(cp) = cursor_px {
                 if lmb_just && layout.close_btn.contains(cp) {
                     gear_ui.active_panel = GearPanelKind::None;
                     gear_ui.cursor_px = None;
+                    let seq = gear_ui.next_sound_seq();
                     sound_requests.write(PlaySoundRequest {
-                        relative_path: "gear/vest_velcro_1.ogg".to_owned(),
+                        relative_path: vest_velcro_sound(seq).to_owned(),
                     });
                     return;
                 }
@@ -2265,8 +2610,9 @@ pub fn poll_gear_ui_controls(
                         }),
                     );
                     gear_ui.active_panel = GearPanelKind::Backpack;
+                    let seq = gear_ui.next_sound_seq();
                     sound_requests.write(PlaySoundRequest {
-                        relative_path: "gear/backpack_zip_open_1.ogg".to_owned(),
+                        relative_path: backpack_zip_sound(true, seq).to_owned(),
                     });
                     return;
                 }
@@ -2298,31 +2644,83 @@ pub fn poll_gear_ui_controls(
                 gear_ui.selected_row = (gear_ui.selected_row + 5) % 6;
             } else if keys.just_pressed(KeyCode::Enter) || mouse_equip {
                 let row = gear_ui.selected_row.min(5);
-                let action_kind = match row {
-                    0 => GEAR_ACTION_EQUIP_HELMET,
-                    1 => GEAR_ACTION_EQUIP_VEST,
-                    2 => GEAR_ACTION_SWAP_FRONT_PLATE,
-                    3 => GEAR_ACTION_SWAP_BACK_PLATE,
-                    4 => GEAR_ACTION_EQUIP_BACKPACK,
-                    _ => GEAR_ACTION_TOGGLE_NVG,
-                };
-                let param_a = if action_kind == GEAR_ACTION_TOGGLE_NVG {
-                    0
+                if row == 5 {
+                    let _ = send_sector0_client_message(
+                        &mut conn,
+                        &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                            action_kind: GEAR_ACTION_TOGGLE_NVG,
+                            param_a: 0,
+                            param_b: 0,
+                            flags: 0,
+                        }),
+                    );
+                    let seq = gear_ui.next_sound_seq();
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: gear_row_sound_for_item(5, true, "", seq).to_owned(),
+                    });
                 } else {
-                    held_slot
-                };
-                let _ = send_sector0_client_message(
-                    &mut conn,
-                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
-                        action_kind,
-                        param_a,
-                        param_b: 0,
-                        flags: 0,
-                    }),
-                );
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: gear_row_sound(row, true).to_owned(),
-                });
+                    let (action_kind, expected_kind, missing_toast) = match row {
+                        0 => (
+                            GEAR_ACTION_EQUIP_HELMET,
+                            sector0_medical::armor_hook::GearItemKind::Helmet,
+                            "НЕТ ШЛЕМА В ИНВЕНТАРЕ",
+                        ),
+                        1 => (
+                            GEAR_ACTION_EQUIP_VEST,
+                            sector0_medical::armor_hook::GearItemKind::Vest,
+                            "НЕТ БРОНЕЖИЛЕТА В ИНВЕНТАРЕ",
+                        ),
+                        2 => (
+                            GEAR_ACTION_SWAP_FRONT_PLATE,
+                            sector0_medical::armor_hook::GearItemKind::Plate,
+                            "НЕТ БРОНЕПЛИТЫ В ИНВЕНТАРЕ",
+                        ),
+                        3 => (
+                            GEAR_ACTION_SWAP_BACK_PLATE,
+                            sector0_medical::armor_hook::GearItemKind::Plate,
+                            "НЕТ БРОНЕПЛИТЫ В ИНВЕНТАРЕ",
+                        ),
+                        _ => (
+                            GEAR_ACTION_EQUIP_BACKPACK,
+                            sector0_medical::armor_hook::GearItemKind::Backpack,
+                            "НЕТ РЮКЗАКА В ИНВЕНТАРЕ",
+                        ),
+                    };
+                    if matches!(row, 2 | 3)
+                        && local_gear.as_ref().is_none_or(|g| g.vest_id.is_empty())
+                    {
+                        guard.inf.push_toast(
+                            "СНАЧАЛА НАДЕНЬТЕ БРОНЕЖИЛЕТ",
+                            [0.98, 0.72, 0.28, 1.0],
+                            ToastKind::Warning,
+                            ToastIcon::Warning,
+                        );
+                    } else if let Some((best_slot, best_id)) =
+                        bag.find_best_gear_slot(expected_kind, Some(held_slot))
+                    {
+                        let _ = send_sector0_client_message(
+                            &mut conn,
+                            &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                                action_kind,
+                                param_a: best_slot,
+                                param_b: 0,
+                                flags: 0,
+                            }),
+                        );
+                        let seq = gear_ui.next_sound_seq();
+                        sound_requests.write(PlaySoundRequest {
+                            relative_path: gear_row_sound_for_item(row, true, &best_id, seq)
+                                .to_owned(),
+                        });
+                    } else {
+                        guard.inf.push_toast(
+                            missing_toast,
+                            [0.98, 0.72, 0.28, 1.0],
+                            ToastKind::Warning,
+                            ToastIcon::Warning,
+                        );
+                    }
+                }
             } else if keys.just_pressed(KeyCode::Backspace)
                 || keys.just_pressed(KeyCode::Space)
                 || mouse_unequip
@@ -2336,6 +2734,17 @@ pub fn poll_gear_ui_controls(
                     4 => GEAR_ACTION_UNEQUIP_BACKPACK,
                     _ => GEAR_ACTION_TOGGLE_NVG,
                 };
+                let worn_id = local_gear
+                    .as_ref()
+                    .map(|g| match row {
+                        0 => g.helmet_id.as_str(),
+                        1 => g.vest_id.as_str(),
+                        2 => g.front_plate_id.as_str(),
+                        3 => g.back_plate_id.as_str(),
+                        4 => g.backpack_id.as_str(),
+                        _ => "",
+                    })
+                    .unwrap_or("");
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::GearActionRequest(GearActionRequestMsg {
@@ -2345,29 +2754,33 @@ pub fn poll_gear_ui_controls(
                         flags: 0,
                     }),
                 );
+                let seq = gear_ui.next_sound_seq();
                 sound_requests.write(PlaySoundRequest {
-                    relative_path: gear_row_sound(row, false).to_owned(),
+                    relative_path: gear_row_sound_for_item(row, false, worn_id, seq).to_owned(),
                 });
             }
         }
         GearPanelKind::Backpack => {
-            let bp = active_backpack(&world_state, &gear_ui);
+            let bp = active_backpack(&world_state, &gear_ui).cloned();
             let local_gear = active_local_gear(&world_state, &gear_ui, local_id);
-            let has_backpack = bp.is_some_and(|b| !b.backpack_id.is_empty() && b.capacity > 0)
+            let has_backpack = bp.as_ref().is_some_and(|b| !b.backpack_id.is_empty() && b.capacity > 0)
                 || local_gear.is_some_and(|g| !g.backpack_id.is_empty());
             let cap = bp
+                .as_ref()
                 .map(|b| usize::from(b.capacity.clamp(6, 30)))
                 .unwrap_or(18);
             let layout = compute_backpack_layout(win_w, win_h, cap, has_backpack);
-            let mut mouse_take = false;
-            let mut mouse_deposit = false;
+            let mut mouse_take_bp_slot: Option<usize> = None;
+            let mut mouse_deposit_specific_bp: Option<usize> = None;
+            let mut mouse_deposit_inv_slot: Option<u8> = None;
             if !consumed_dock_click && let Some(cp) = cursor_px {
                 if lmb_just && layout.close_btn.contains(cp) {
                     send_panel_close_packet(GearPanelKind::Backpack, &mut conn);
                     gear_ui.active_panel = GearPanelKind::None;
                     gear_ui.cursor_px = None;
+                    let seq = gear_ui.next_sound_seq();
                     sound_requests.write(PlaySoundRequest {
-                        relative_path: "gear/backpack_zip_close_1.ogg".to_owned(),
+                        relative_path: backpack_zip_sound(false, seq).to_owned(),
                     });
                     return;
                 }
@@ -2375,8 +2788,9 @@ pub fn poll_gear_ui_controls(
                     send_panel_close_packet(GearPanelKind::Backpack, &mut conn);
                     gear_ui.active_panel = GearPanelKind::PlateCarrier;
                     gear_ui.selected_row = 4;
+                    let seq = gear_ui.next_sound_seq();
                     sound_requests.write(PlaySoundRequest {
-                        relative_path: "gear/vest_velcro_1.ogg".to_owned(),
+                        relative_path: vest_velcro_sound(seq).to_owned(),
                     });
                     return;
                 }
@@ -2385,10 +2799,22 @@ pub fn poll_gear_ui_controls(
                         if rect.contains(cp) {
                             if lmb_just {
                                 gear_ui.selected_bp_slot = slot;
-                                mouse_take = true;
+                                mouse_take_bp_slot = Some(slot);
                             } else if rmb_just {
                                 gear_ui.selected_bp_slot = slot;
-                                mouse_deposit = true;
+                                mouse_deposit_specific_bp = Some(slot);
+                            }
+                            break;
+                        }
+                    }
+                    if mouse_take_bp_slot.is_none()
+                        && mouse_deposit_specific_bp.is_none()
+                        && lmb_just
+                    {
+                        for (inv_idx, rect) in layout.inv_cell_rects.iter().enumerate() {
+                            if rect.contains(cp) {
+                                mouse_deposit_inv_slot = Some(inv_idx as u8);
+                                break;
                             }
                         }
                     }
@@ -2405,40 +2831,157 @@ pub fn poll_gear_ui_controls(
                 } else if keys.just_pressed(KeyCode::ArrowUp) {
                     gear_ui.selected_bp_slot =
                         (gear_ui.selected_bp_slot + cap - cols.min(cap)) % cap;
-                } else if (keys.just_pressed(KeyCode::Enter) && shift) || mouse_deposit {
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::GearActionRequest(GearActionRequestMsg {
-                            action_kind: GEAR_ACTION_BACKPACK_MOVE,
-                            param_a: held_slot,
-                            param_b: gear_ui.selected_bp_slot.min(29) as u8,
-                            flags: 0, // inv -> bp
-                        }),
-                    );
-                    gear_ui.transfer_flash_01 = 1.0;
-                    gear_ui.transfer_flash_slot = Some(gear_ui.selected_bp_slot);
-                    cues.write(crate::audio::InterfaceCue {
-                        clip: "gear/backpack_zip_open_1.ogg",
-                        gain: 0.16,
-                        rate: 0.94,
+                } else if let Some(inv_slot) = mouse_deposit_inv_slot {
+                    // 1-click LMB on player inventory cell (0..35) -> auto-deposit into first free backpack slot.
+                    let (has_item, item_id_opt) = bag.slot_occupancy_and_item(usize::from(inv_slot));
+                    let free_bp = bp.as_ref().and_then(find_first_empty_backpack_slot);
+                    match validate_backpack_deposit(has_item, item_id_opt.as_deref(), free_bp.is_some()) {
+                        BackpackDepositCheck::Allow => {
+                            if let Some(dst_bp) = free_bp {
+                                let _ = send_sector0_client_message(
+                                    &mut conn,
+                                    &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                                        action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                                        param_a: inv_slot,
+                                        param_b: dst_bp,
+                                        flags: 0, // inv -> bp
+                                    }),
+                                );
+                                gear_ui.selected_bp_slot = usize::from(dst_bp);
+                                gear_ui.transfer_flash_01 = 1.0;
+                                gear_ui.transfer_flash_slot = Some(usize::from(dst_bp));
+                                let seq = gear_ui.next_sound_seq();
+                                let clip = backpack_transfer_sound(
+                                    item_id_opt.as_deref().unwrap_or(""),
+                                    true,
+                                    seq,
+                                );
+                                cues.write(crate::audio::InterfaceCue {
+                                    clip,
+                                    gain: 0.18,
+                                    rate: 0.96,
+                                });
+                            }
+                        }
+                        BackpackDepositCheck::NestedBackpack => {
+                            guard.inf.push_toast(
+                                "НЕЛЬЗЯ ПОЛОЖИТЬ РЮКЗАК В РЮКЗАК",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        BackpackDepositCheck::NonSector0Item => {
+                            guard.inf.push_toast(
+                                "В РЮКЗАК МОЖНО КЛАСТЬ ТОЛЬКО ПРЕДМЕТЫ SECTOR-0",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        BackpackDepositCheck::BackpackFull => {
+                            guard.inf.push_toast(
+                                "РЮКЗАК ПОЛОН",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        BackpackDepositCheck::EmptySlot => {}
+                    }
+                } else if (keys.just_pressed(KeyCode::Enter) && shift)
+                    || mouse_deposit_specific_bp.is_some()
+                {
+                    let dst_bp = mouse_deposit_specific_bp.unwrap_or(gear_ui.selected_bp_slot);
+                    let bp_slot_free = bp.as_ref().is_none_or(|b| {
+                        !b.slots.iter().any(|e| usize::from(e.slot_index) == dst_bp)
                     });
-                } else if keys.just_pressed(KeyCode::Enter) || mouse_take {
-                    let _ = send_sector0_client_message(
-                        &mut conn,
-                        &ClientMessage::GearActionRequest(GearActionRequestMsg {
-                            action_kind: GEAR_ACTION_BACKPACK_MOVE,
-                            param_a: held_slot,
-                            param_b: gear_ui.selected_bp_slot.min(29) as u8,
-                            flags: 1, // bp -> inv
-                        }),
-                    );
-                    gear_ui.transfer_flash_01 = 1.0;
-                    gear_ui.transfer_flash_slot = Some(gear_ui.selected_bp_slot);
-                    cues.write(crate::audio::InterfaceCue {
-                        clip: "gear/backpack_zip_open_1.ogg",
-                        gain: 0.16,
-                        rate: 1.15,
-                    });
+                    let (has_item, item_id_opt) = bag.slot_occupancy_and_item(usize::from(held_slot));
+                    match validate_backpack_deposit(has_item, item_id_opt.as_deref(), bp_slot_free) {
+                        BackpackDepositCheck::Allow => {
+                            let _ = send_sector0_client_message(
+                                &mut conn,
+                                &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                                    action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                                    param_a: held_slot,
+                                    param_b: dst_bp.min(29) as u8,
+                                    flags: 0, // inv -> bp
+                                }),
+                            );
+                            gear_ui.transfer_flash_01 = 1.0;
+                            gear_ui.transfer_flash_slot = Some(dst_bp);
+                            let seq = gear_ui.next_sound_seq();
+                            let clip = backpack_transfer_sound(
+                                item_id_opt.as_deref().unwrap_or(""),
+                                true,
+                                seq,
+                            );
+                            cues.write(crate::audio::InterfaceCue {
+                                clip,
+                                gain: 0.16,
+                                rate: 0.94,
+                            });
+                        }
+                        BackpackDepositCheck::NestedBackpack => {
+                            guard.inf.push_toast(
+                                "НЕЛЬЗЯ ПОЛОЖИТЬ РЮКЗАК В РЮКЗАК",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        BackpackDepositCheck::NonSector0Item => {
+                            guard.inf.push_toast(
+                                "В РЮКЗАК МОЖНО КЛАСТЬ ТОЛЬКО ПРЕДМЕТЫ SECTOR-0",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        BackpackDepositCheck::BackpackFull => {
+                            guard.inf.push_toast(
+                                "ЯЧЕЙКА РЮКЗАКА ЗАНЯТА",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                        BackpackDepositCheck::EmptySlot => {}
+                    }
+                } else if keys.just_pressed(KeyCode::Enter) || mouse_take_bp_slot.is_some() {
+                    let src_bp = mouse_take_bp_slot.unwrap_or(gear_ui.selected_bp_slot);
+                    let bp_entry = bp
+                        .as_ref()
+                        .and_then(|b| b.slots.iter().find(|e| usize::from(e.slot_index) == src_bp));
+                    if let Some(entry) = bp_entry {
+                        if let Some(dst_inv) = bag.first_empty_inv_slot() {
+                            let _ = send_sector0_client_message(
+                                &mut conn,
+                                &ClientMessage::GearActionRequest(GearActionRequestMsg {
+                                    action_kind: GEAR_ACTION_BACKPACK_MOVE,
+                                    param_a: dst_inv,
+                                    param_b: src_bp.min(29) as u8,
+                                    flags: 1, // bp -> inv
+                                }),
+                            );
+                            gear_ui.transfer_flash_01 = 1.0;
+                            gear_ui.transfer_flash_slot = Some(src_bp);
+                            let seq = gear_ui.next_sound_seq();
+                            let clip = backpack_transfer_sound(&entry.item_id, false, seq);
+                            cues.write(crate::audio::InterfaceCue {
+                                clip,
+                                gain: 0.16,
+                                rate: 1.12,
+                            });
+                        } else {
+                            guard.inf.push_toast(
+                                "ИНВЕНТАРЬ ПОЛОН",
+                                [0.98, 0.72, 0.28, 1.0],
+                                ToastKind::Warning,
+                                ToastIcon::Warning,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2984,7 +3527,7 @@ mod tests {
     }
 
     #[test]
-    fn gear_equip_action_for_held_item_maps_helmet_vest_backpack() {
+    fn gear_equip_action_for_held_item_maps_helmet_vest_backpack_and_plates() {
         let helmet = gear_equip_action_for_held_item("helmet_6b47").expect("helmet_6b47");
         assert_eq!(helmet.0, GEAR_ACTION_EQUIP_HELMET);
         assert_eq!(helmet.1, "gear/helmet_buckle_1.ogg");
@@ -2998,8 +3541,23 @@ mod tests {
         assert_eq!(backpack.0, GEAR_ACTION_EQUIP_BACKPACK);
         assert_eq!(backpack.1, "gear/backpack_zip_open_1.ogg");
 
-        // Plates, weapons, medical items, and empty strings must NOT trigger direct wearable equip.
-        assert_eq!(gear_equip_action_for_held_item("plate_ceramic_4"), None);
+        // Plates equip front on plain RMB and back on Shift+RMB with material-specific slide sounds!
+        let ceramic_front =
+            gear_equip_action_for_held_item_ex("plate_ceramic_4", false, 0).expect("ceramic front");
+        assert_eq!(ceramic_front.0, GEAR_ACTION_SWAP_FRONT_PLATE);
+        assert_eq!(ceramic_front.1, "gear/plate_slide_ceramic_1.ogg");
+
+        let steel_back =
+            gear_equip_action_for_held_item_ex("plate_steel_5", true, 1).expect("steel back");
+        assert_eq!(steel_back.0, GEAR_ACTION_SWAP_BACK_PLATE);
+        assert_eq!(steel_back.1, "gear/plate_slide_steel_2.ogg");
+
+        let uhmwpe_front =
+            gear_equip_action_for_held_item_ex("plate_uhmwpe_3", false, 2).expect("uhmwpe front");
+        assert_eq!(uhmwpe_front.0, GEAR_ACTION_SWAP_FRONT_PLATE);
+        assert_eq!(uhmwpe_front.1, "gear/plate_slide_uhmwpe_3.ogg");
+
+        // Weapons, medical items, and empty strings must NOT trigger wearable/plate equip.
         assert_eq!(gear_equip_action_for_held_item("ak12_2023"), None);
         assert_eq!(gear_equip_action_for_held_item("aseptic_bandage"), None);
         assert_eq!(gear_equip_action_for_held_item(""), None);
@@ -3077,20 +3635,140 @@ mod tests {
 
     #[test]
     fn backpack_and_plate_carrier_layouts_clear_modal_hotbar_dock() {
+        let disjoint = |a: UiRect, b: UiRect| {
+            a.x + a.w <= b.x + 0.01
+                || b.x + b.w <= a.x + 0.01
+                || a.y + a.h <= b.y + 0.01
+                || b.y + b.h <= a.y + 0.01
+        };
         for (w, h) in [(320.0, 240.0), (640.0, 360.0), (1280.0, 720.0), (3440.0, 1440.0)] {
             let dock_y = crate::render::hud_2d::modal_hotbar_slot_rects(w, h, 1)[0].y;
-            let bp = compute_backpack_layout(w, h, 24, true);
+            let bp = compute_backpack_layout(w, h, 30, true);
             assert!(
                 bp.panel.y + bp.panel.h <= dock_y + 1.0,
                 "{w}x{h}: backpack bottom {} overlapped dock top {dock_y}",
                 bp.panel.y + bp.panel.h
             );
+            assert_eq!(bp.cell_rects.len(), 30);
+            assert_eq!(bp.inv_cell_rects.len(), 36);
+            assert!(bp.panel.x >= 0.0 && bp.panel.x + bp.panel.w <= w + 0.5);
+            assert!(bp.panel.y >= 0.0 && bp.panel.y + bp.panel.h <= h + 0.5);
+            for (i, r) in bp.inv_cell_rects.iter().enumerate() {
+                assert!(
+                    r.w > 0.0
+                        && r.h > 0.0
+                        && r.x >= bp.panel.x - 0.5
+                        && r.y >= bp.panel.y - 0.5
+                        && r.x + r.w <= bp.panel.x + bp.panel.w + 0.5
+                        && r.y + r.h <= bp.panel.y + bp.panel.h + 0.5,
+                    "{w}x{h}: inv_cell_rects[{i}] out of panel bounds: {r:?} vs {:?}",
+                    bp.panel
+                );
+                for (j, other) in bp.inv_cell_rects.iter().enumerate().skip(i + 1) {
+                    assert!(
+                        disjoint(*r, *other),
+                        "{w}x{h}: inv cells {i} and {j} overlapped: {r:?} vs {other:?}"
+                    );
+                }
+                for (k, bpr) in bp.cell_rects.iter().enumerate() {
+                    assert!(
+                        disjoint(*r, *bpr),
+                        "{w}x{h}: inv cell {i} overlapped backpack cell {k}: {r:?} vs {bpr:?}"
+                    );
+                }
+            }
+            // Hotbar row (0..9) must sit strictly below the 3x9 main inventory grid (9..36).
+            assert!(bp.inv_cell_rects[0].y > bp.inv_cell_rects[27].y + bp.inv_cell_rects[27].h);
+
+            let empty_bp = compute_backpack_layout(w, h, 0, false);
+            assert!(!empty_bp.has_backpack);
+            assert_eq!(empty_bp.inv_cell_rects.len(), 36);
+
             let pc = compute_plate_carrier_layout(w, h);
             assert!(
                 pc.panel.y + pc.panel.h <= dock_y + 1.0,
                 "{w}x{h}: plate carrier bottom {} overlapped dock top {dock_y}",
                 pc.panel.y + pc.panel.h
             );
+        }
+    }
+
+    #[test]
+    fn backpack_one_click_transfer_and_nested_rejection_and_best_gear_search() {
+        let mut occupied = [false; 36];
+        occupied[0] = true;
+        occupied[1] = true;
+        assert_eq!(find_first_empty_inv_slot(&occupied), Some(2));
+        assert_eq!(find_first_empty_inv_slot(&[true; 36]), None);
+
+        let bp = sample_qa_gear_preview().backpack.unwrap();
+        // Sample preview fills slots 0..4, so first free backpack slot is 4.
+        assert_eq!(find_first_empty_backpack_slot(&bp), Some(4));
+
+        // Nested backpack and vanilla non-Sector0 items are rejected cleanly.
+        assert_eq!(
+            validate_backpack_deposit(true, Some("backpack_raid_large"), true),
+            BackpackDepositCheck::NestedBackpack
+        );
+        assert_eq!(
+            validate_backpack_deposit(true, None, true),
+            BackpackDepositCheck::NonSector0Item
+        );
+        assert_eq!(
+            validate_backpack_deposit(true, Some("mag_ak12_30"), false),
+            BackpackDepositCheck::BackpackFull
+        );
+        assert_eq!(
+            validate_backpack_deposit(false, None, true),
+            BackpackDepositCheck::EmptySlot
+        );
+        assert_eq!(
+            validate_backpack_deposit(true, Some("mag_ak12_30"), true),
+            BackpackDepositCheck::Allow
+        );
+
+        // Best-durability search picks highest durability across slots 0..35 (including non-hotbar!).
+        let candidates = [
+            (2u8, "plate_ceramic_4", 12.0),
+            (19u8, "plate_steel_5", 78.0),
+            (24u8, "plate_uhmwpe_3", 45.0),
+            (5u8, "helmet_6b47", 45.0),
+        ];
+        assert_eq!(
+            pick_best_gear_slot(
+                &candidates,
+                sector0_medical::armor_hook::GearItemKind::Plate,
+                Some(2)
+            ),
+            Some((19, "plate_steel_5".to_owned()))
+        );
+        assert_eq!(
+            pick_best_gear_slot(
+                &candidates,
+                sector0_medical::armor_hook::GearItemKind::Vest,
+                Some(0)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn all_gear_ui_audio_clips_exist_on_disk() {
+        let sounds_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../client/src/main/resources/assets/sector0/sounds");
+        let all_clips = HELMET_BUCKLE_CLIPS
+            .iter()
+            .chain(VEST_VELCRO_CLIPS.iter())
+            .chain(PLATE_CERAMIC_CLIPS.iter())
+            .chain(PLATE_STEEL_CLIPS.iter())
+            .chain(PLATE_UHMWPE_CLIPS.iter())
+            .chain(BACKPACK_ZIP_OPEN_CLIPS.iter())
+            .chain(BACKPACK_ZIP_CLOSE_CLIPS.iter())
+            .chain(RATTLE_HEAVY_CLIPS.iter())
+            .chain(std::iter::once(&"radio/toggle_clunk.ogg"));
+        for rel in all_clips {
+            let full = sounds_root.join(rel);
+            assert!(full.is_file(), "missing gear audio clip on disk: {}", full.display());
         }
     }
 }

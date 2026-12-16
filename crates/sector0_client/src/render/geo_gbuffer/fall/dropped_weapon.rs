@@ -307,7 +307,7 @@ pub(in crate::render::geo_gbuffer) fn step_system(
         let rate = 0.94 + ((pos.x.to_bits() as u32 ^ pos.z.to_bits() as u32) % 13) as f32 * 0.01;
         sounds.write(crate::audio::SpatialSound {
             npc_fall: None,
-            clip,
+            clip: clip.into(),
             pos,
             gain,
             rate,

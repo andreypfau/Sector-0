@@ -65,6 +65,27 @@ pub(crate) struct WorldInteractState {
     pub(crate) latched_attack_down: bool,
     pub(crate) latched_screen_open: bool,
     pub(crate) last_local_break: Option<(BlockPos, f32)>,
+    pub(crate) punch_sound_seq: usize,
+}
+
+/// Verified Sector-0 melee punch clip (`hit_{1..3}` on entity impact, `air_{1..3}` on whiff).
+#[must_use]
+pub(crate) fn melee_punch_clip(hit: bool, variant: usize) -> &'static str {
+    const HIT_CLIPS: [&str; 3] = [
+        "player/melee_punch_hit_1.ogg",
+        "player/melee_punch_hit_2.ogg",
+        "player/melee_punch_hit_3.ogg",
+    ];
+    const AIR_CLIPS: [&str; 3] = [
+        "player/melee_punch_air_1.ogg",
+        "player/melee_punch_air_2.ogg",
+        "player/melee_punch_air_3.ogg",
+    ];
+    if hit {
+        HIT_CLIPS[variant % HIT_CLIPS.len()]
+    } else {
+        AIR_CLIPS[variant % AIR_CLIPS.len()]
+    }
 }
 
 pub(crate) fn reach_for_mode(mode: GameMode) -> Reach {
@@ -445,7 +466,7 @@ pub(crate) fn observe_level_events(
         1006 | 1012 => {
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: "player/feedback/fall_wood.ogg",
+                clip: ("player/feedback/fall_wood.ogg").into(),
                 pos: world_pos,
                 gain: 0.74,
                 rate: if ev.effect == 1006 { 1.18 } else { 0.86 },
@@ -455,7 +476,7 @@ pub(crate) fn observe_level_events(
         1005 | 1011 => {
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: "abrams/hatch_clank.ogg",
+                clip: ("abrams/hatch_clank.ogg").into(),
                 pos: world_pos,
                 gain: 0.80,
                 rate: if ev.effect == 1005 { 1.14 } else { 0.88 },
@@ -465,7 +486,7 @@ pub(crate) fn observe_level_events(
         1007 | 1013 => {
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: "player/steps/wood_2.ogg",
+                clip: ("player/steps/wood_2.ogg").into(),
                 pos: world_pos,
                 gain: 0.78,
                 rate: if ev.effect == 1007 { 1.24 } else { 0.90 },
@@ -475,7 +496,7 @@ pub(crate) fn observe_level_events(
         1037 | 1036 => {
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: "abrams/hatch_clank.ogg",
+                clip: ("abrams/hatch_clank.ogg").into(),
                 pos: world_pos,
                 gain: 0.74,
                 rate: if ev.effect == 1037 { 1.26 } else { 0.96 },
@@ -485,7 +506,7 @@ pub(crate) fn observe_level_events(
         1008 | 1014 => {
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: "player/steps/wood_3.ogg",
+                clip: ("player/steps/wood_3.ogg").into(),
                 pos: world_pos,
                 gain: 0.72,
                 rate: if ev.effect == 1008 { 1.12 } else { 0.84 },
@@ -495,7 +516,7 @@ pub(crate) fn observe_level_events(
         1000 | 1001 => {
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: "weapon/selector_click.ogg",
+                clip: ("weapon/selector_click.ogg").into(),
                 pos: world_pos,
                 gain: 0.76,
                 rate: if ev.effect == 1000 { 1.12 } else { 0.84 },
@@ -526,7 +547,7 @@ pub(crate) fn observe_level_events(
             spawn_block_break_particles(&mut vfx, ev.pos, bstate, bname, 16, seed);
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: crate::audio::steps::block_sound_clip(bname, seed),
+                clip: crate::audio::steps::block_sound_clip(bname, seed).into(),
                 pos: world_pos,
                 gain: 0.68,
                 rate: 0.90,
@@ -586,8 +607,13 @@ pub(crate) fn poll_world_block_interact(
             None => MOVEMENT_EVENT_PUNCH_AIR,
         };
         if matches!(event_kind, MOVEMENT_EVENT_PUNCH_AIR | MOVEMENT_EVENT_PUNCH_HIT) {
+            let clip = melee_punch_clip(
+                event_kind == MOVEMENT_EVENT_PUNCH_HIT,
+                state.punch_sound_seq,
+            );
+            state.punch_sound_seq = state.punch_sound_seq.wrapping_add(1);
             sound_requests.write(PlaySoundRequest {
-                relative_path: "player/melee_punch_air_1.ogg".to_owned(),
+                relative_path: clip.to_owned(),
             });
         }
         if let Some(mut conn) = connections.iter_mut().next() {
@@ -696,7 +722,7 @@ pub(crate) fn poll_world_block_interact(
                 let seed = time.elapsed().subsec_nanos();
                 spatial.write(SpatialSound {
                     npc_fall: None,
-                    clip: crate::audio::steps::block_sound_clip(block_name, seed),
+                    clip: crate::audio::steps::block_sound_clip(block_name, seed).into(),
                     pos: glam::DVec3::new(hit.point.x, hit.point.y, hit.point.z),
                     gain: 0.56,
                     rate: 0.92,
@@ -848,7 +874,7 @@ pub(crate) fn tick_world_block_breaking(
         state.last_local_break = Some((hit.pos, time.elapsed_secs()));
         spatial.write(SpatialSound {
             npc_fall: None,
-            clip: crate::audio::steps::block_sound_clip(broken_name, seed),
+            clip: crate::audio::steps::block_sound_clip(broken_name, seed).into(),
             pos: glam::DVec3::new(
                 f64::from(hit.pos.x) + 0.5,
                 f64::from(hit.pos.y) + 0.5,
@@ -940,7 +966,7 @@ pub(crate) fn tick_world_block_breaking(
             state.last_local_break = Some((hit.pos, time.elapsed_secs()));
             spatial.write(SpatialSound {
                 npc_fall: None,
-                clip: crate::audio::steps::block_sound_clip(broken_name, seed),
+                clip: crate::audio::steps::block_sound_clip(broken_name, seed).into(),
                 pos: glam::DVec3::new(
                     f64::from(hit.pos.x) + 0.5,
                     f64::from(hit.pos.y) + 0.5,
@@ -973,7 +999,7 @@ pub(crate) fn tick_world_block_breaking(
         spawn_block_break_particles(&mut vfx, hit.pos, block_state, mining_name, 4, seed);
         spatial.write(SpatialSound {
             npc_fall: None,
-            clip: crate::audio::steps::block_sound_clip(mining_name, seed),
+            clip: crate::audio::steps::block_sound_clip(mining_name, seed).into(),
             pos: glam::DVec3::new(hit.point.x, hit.point.y, hit.point.z),
             gain: 0.34,
             rate: 1.08,
@@ -1008,7 +1034,7 @@ pub(crate) fn tick_world_block_breaking(
         state.last_local_break = Some((hit.pos, time.elapsed_secs()));
         spatial.write(SpatialSound {
             npc_fall: None,
-            clip: crate::audio::steps::block_sound_clip(mining_name, seed),
+            clip: crate::audio::steps::block_sound_clip(mining_name, seed).into(),
             pos: glam::DVec3::new(
                 f64::from(hit.pos.x) + 0.5,
                 f64::from(hit.pos.y) + 0.5,
@@ -1152,5 +1178,35 @@ mod tests {
             sector0_hand_actions_for_keys(&swap),
             vec![HandAction::SwapHands]
         );
+    }
+
+    #[test]
+    fn melee_punch_clips_split_hit_and_air_and_exist_on_disk() {
+        let sounds_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../client/src/main/resources/assets/sector0/sounds");
+        let hits: Vec<&str> = (0..3).map(|i| melee_punch_clip(true, i)).collect();
+        let airs: Vec<&str> = (0..3).map(|i| melee_punch_clip(false, i)).collect();
+        assert_eq!(
+            hits,
+            vec![
+                "player/melee_punch_hit_1.ogg",
+                "player/melee_punch_hit_2.ogg",
+                "player/melee_punch_hit_3.ogg",
+            ]
+        );
+        assert_eq!(
+            airs,
+            vec![
+                "player/melee_punch_air_1.ogg",
+                "player/melee_punch_air_2.ogg",
+                "player/melee_punch_air_3.ogg",
+            ]
+        );
+        for clip in hits.into_iter().chain(airs) {
+            assert!(
+                sounds_root.join(clip).is_file(),
+                "missing melee punch sound on disk: {clip}"
+            );
+        }
     }
 }

@@ -4,24 +4,23 @@ pub mod control;
 pub mod reticle;
 
 use bevy::prelude::*;
-use glam::{DVec3, Vec3};
 use mcrs_minecraft_block::definition::{BlockStateFlags, Blocks};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 use mcrs_minecraft_client_world::local_player::LocalPlayerTick;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 use sector0_protocol::ServerMessage;
-use sector0_protocol::messages::ImpactKind;
 use sector0_vehicle_physics::{VoxelSolidQuery, step_detached_turret};
 
-use crate::protocol_bridge::{Sector0ClientWorldState, Sector0ServerEvent};
-use crate::render::decal_pass::{DecalEntry, DecalKind, Sector0DecalStore};
+use crate::protocol_bridge::{
+    ClientVehicleHitDecal, Sector0ClientWorldState, Sector0ServerEvent, monotonic_now_ns,
+};
 use crate::vehicle::camera::register_vehicle_camera;
 use crate::vehicle::catalog::{VehicleSpecCatalog, default_assets_root};
 use crate::vehicle::control::{
     VehicleControlState, handle_vehicle_feedback_events, poll_vehicle_controls,
     reconcile_seat_state, suppress_on_foot_inputs_when_seated, sync_vehicle_optics_to_renderer,
-    tick_vehicle_input_sender, vehicle_hull_quat,
+    tick_vehicle_input_sender,
 };
 
 struct ClientVoxelSolid<'a> {
@@ -126,77 +125,94 @@ fn step_client_detached_turrets(
 
 fn project_vehicle_hit_decals(
     mut events: MessageReader<Sector0ServerEvent>,
-    world_state: Res<Sector0ClientWorldState>,
-    catalog: Res<VehicleSpecCatalog>,
-    mut decals: ResMut<Sector0DecalStore>,
+    mut world_state: ResMut<Sector0ClientWorldState>,
 ) {
+    let now_s = monotonic_now_ns() as f64 * 1e-9;
     for ev in events.read() {
         if let ServerMessage::VehicleHitDecal(hit) = &ev.message
-            && let Some(rec) = world_state.vehicles.get(&hit.vehicle_id)
+            && let Some(rec) = world_state.vehicles.get_mut(&hit.vehicle_id)
         {
-            let local = Vec3::from_array(hit.local_pos);
-            if !local.is_finite() {
-                continue;
-            }
-            let rot = vehicle_hull_quat(rec);
-            let hull_pos = DVec3::from_array(rec.smooth_pos());
-            // `VehicleHitDecalMsg::local_pos` is in `parent_bone` GeckoLib rest-pose units (16 u/m).
-            let (world_pos, world_norm) = if let (Some(spec), Some(geo)) =
-                (catalog.get(&rec.spec_id), catalog.geo(&rec.spec_id))
-                && let Some(bone_mat) = sector0_ballistics::BoneWorldTransforms::single_bone_world_mat(
-                    geo,
-                    spec,
-                    &hit.parent_bone,
-                    hull_pos,
-                    rot,
-                    rec.smooth_turret_yaw_rad(),
-                    rec.smooth_turret_pitch_rad(),
-                    rec.smooth_rcws_yaw_rad(),
-                    rec.smooth_rcws_pitch_rad(),
-                    &sector0_ballistics::armor_trace::BonePoseExtras::default(),
-                )
-            {
-                let wp = bone_mat.transform_point3(local);
-                let wn = bone_mat
-                    .transform_vector3(Vec3::from_array(hit.local_normal))
-                    .normalize_or_zero();
-                (DVec3::new(f64::from(wp.x), f64::from(wp.y), f64::from(wp.z)), wn)
-            } else {
-                let u = catalog
-                    .get(&rec.spec_id)
-                    .map(|s| s.units_per_meter)
-                    .filter(|u| u.is_finite() && *u > 0.0)
-                    .unwrap_or(16.0);
-                let local_m = Vec3::new(-local.x / u, local.y / u, local.z / u);
-                let wp = hull_pos + (rot * local_m).as_dvec3();
-                let n = Vec3::from_array(hit.local_normal);
-                let wn = (rot * Vec3::new(-n.x, n.y, n.z)).normalize_or_zero();
-                (wp, wn)
-            };
-            let radius = (hit.caliber_mm / 320.0).clamp(0.14, 0.75);
-            let (kind, color) = match hit.kind {
-                ImpactKind::Ricochet => (DecalKind::BulletHole, [0.35, 0.35, 0.38]),
-                ImpactKind::Penetration | ImpactKind::Blowout | ImpactKind::TurretToss => {
-                    (DecalKind::ScorchCrater, [0.02, 0.018, 0.016])
-                }
-                _ => (DecalKind::BulletHole, [0.06, 0.06, 0.065]),
-            };
-            decals.push(DecalEntry {
-                pos_world: [world_pos.x, world_pos.y, world_pos.z],
-                yaw_rad: rec.yaw_rad,
-                normal: if world_norm.length_squared() > 0.25 {
-                    [world_norm.x, world_norm.y, world_norm.z]
-                } else {
-                    [0.0, 1.0, 0.0]
-                },
-                half_extents: [radius, radius, radius],
-                kind,
-                color,
-                alpha: 0.88,
-                seed: (hit.caliber_mm * 0.13) % 7.0,
-                support_block: None,
-                support_state: None,
+            // Store bone-attached hit decals on `ClientVehicleRecord` (transformed live by the
+            // renderer) instead of baking once to static world decals that float when moving.
+            let already_recorded = rec.hit_decals.last().is_some_and(|prev| {
+                prev.parent_bone == hit.parent_bone
+                    && prev.local_pos == hit.local_pos
+                    && prev.local_normal == hit.local_normal
+                    && prev.shell_style == hit.shell_style
+                    && (now_s - prev.impact_time_s).abs() < 0.1
             });
+            if !already_recorded {
+                rec.push_hit_decal(ClientVehicleHitDecal {
+                    parent_bone: hit.parent_bone.clone(),
+                    local_pos: hit.local_pos,
+                    local_normal: hit.local_normal,
+                    shell_style: hit.shell_style,
+                    impact_time_s: now_s,
+                });
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol_bridge::ClientVehicleRecord;
+    use sector0_protocol::messages::{ImpactKind, VehicleHitDecalMsg};
+
+    #[test]
+    fn vehicle_hit_decal_event_attaches_bone_local_decal_without_duplicating() {
+        let mut app = App::new();
+        let mut ws = Sector0ClientWorldState::default();
+        ws.vehicles.insert(
+            9,
+            ClientVehicleRecord {
+                vehicle_id: 9,
+                spec_id: "m1a2_sepv3_abrams".to_owned(),
+                ..ClientVehicleRecord::default()
+            },
+        );
+        app.insert_resource(ws)
+            .add_message::<Sector0ServerEvent>()
+            .add_systems(Update, project_vehicle_hit_decals);
+
+        let msg = VehicleHitDecalMsg {
+            vehicle_id: 9,
+            parent_bone: "turret".to_owned(),
+            local_pos: [1.5, 2.0, -3.5],
+            local_normal: [0.0, 0.0, -1.0],
+            caliber_mm: 120.0,
+            kind: ImpactKind::Penetration,
+            local_dir: [0.0, 0.0, 1.0],
+            shell_style: 2,
+        };
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::VehicleHitDecal(msg.clone()),
+        });
+        app.update();
+        {
+            let ws = app.world().resource::<Sector0ClientWorldState>();
+            let rec = ws.vehicles.get(&9).unwrap();
+            assert_eq!(rec.hit_decals.len(), 1);
+            assert_eq!(rec.hit_decals[0].parent_bone, "turret");
+            assert_eq!(rec.hit_decals[0].local_pos, [1.5, 2.0, -3.5]);
+            assert_eq!(rec.hit_decals[0].shell_style, 2);
+        }
+
+        // Duplicate same-frame event (e.g. already stored by protocol_bridge) must not double-push.
+        app.world_mut().write_message(Sector0ServerEvent {
+            message: ServerMessage::VehicleHitDecal(msg),
+        });
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<Sector0ClientWorldState>()
+                .vehicles
+                .get(&9)
+                .unwrap()
+                .hit_decals
+                .len(),
+            1
+        );
     }
 }
