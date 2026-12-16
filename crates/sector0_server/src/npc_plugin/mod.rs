@@ -942,6 +942,7 @@ impl RagdollNpc {
                 0
             },
             skin_visual_id: self.skin_visual_id,
+            mutilation_mask: 0,
         }
     }
 }

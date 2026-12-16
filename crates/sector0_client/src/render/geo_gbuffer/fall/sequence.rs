@@ -410,6 +410,8 @@ mod tests {
             destroyed_zones_mask: if removed { 128 } else { 0 },
             impulse: [x, 0., 0.],
             event_seq: seq,
+            mutilation_mask: 0,
+            hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
         })
     }
 
@@ -454,6 +456,7 @@ mod tests {
             prone: false,
             stagger: Some(2),
             destroyed_mask: 0,
+            mutilation_mask: 0,
         });
         let mut b = receive(&[ServerMessage::CorpseRagdoll(c)]);
         assert_eq!(draw(&mut b, "late").len(), 1);
@@ -483,6 +486,7 @@ mod tests {
                 prone: true,
                 stagger: None,
                 destroyed_mask: 0,
+                mutilation_mask: 0,
             });
             ServerMessage::CorpseRagdoll(c)
         };
@@ -522,6 +526,7 @@ mod tests {
                 prone: true,
                 stagger: None,
                 destroyed_mask: 0,
+                mutilation_mask: 0,
             });
             ServerMessage::CorpseRagdoll(c)
         };

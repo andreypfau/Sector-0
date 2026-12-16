@@ -808,7 +808,65 @@ pub struct PlayerFallCueMsg {
     pub upright: bool,
 }
 
-/// Atomic player body identity on wire tag 0x42. Age 0 is a fresh event,
+/// 2-bit per-zone mutilation stage for `mutilation_mask: u16`.
+/// Shifts: `Head=0, Thorax=2, Stomach=4, LeftArm=6, RightArm=8, LeftLeg=10, RightLeg=12`;
+/// bits `14..=15` encode skull-break quadrant or torso entry side (`0..=3`).
+pub const MUTILATION_STAGE_INTACT: u8 = 0;
+pub const MUTILATION_STAGE_PARTIAL: u8 = 1;
+pub const MUTILATION_STAGE_DESTROYED: u8 = 2;
+pub const MUTILATION_STAGE_CRUSHED: u8 = 3;
+pub const CORPSE_HIT_ZONE_UNKNOWN: u8 = 0xFF;
+pub const MAX_STAGGER_VARIANT: u8 = 17;
+pub const STAGGER_COUNT: usize = 18;
+
+pub const fn mutilation_stage(mask: u16, zone: BodyZone) -> u8 {
+    let shift = (zone as u8) * 2;
+    ((mask >> shift) & 0b11) as u8
+}
+
+pub const fn set_mutilation_stage(mask: u16, zone: BodyZone, stage: u8) -> u16 {
+    let shift = (zone as u8) * 2;
+    let clamped = if stage > MUTILATION_STAGE_CRUSHED {
+        MUTILATION_STAGE_CRUSHED
+    } else {
+        stage
+    } as u16;
+    (mask & !(0b11_u16 << shift)) | (clamped << shift)
+}
+
+pub const fn raise_mutilation_stage(mask: u16, zone: BodyZone, stage: u8) -> u16 {
+    let cur = mutilation_stage(mask, zone);
+    if stage > cur {
+        set_mutilation_stage(mask, zone, stage)
+    } else {
+        mask
+    }
+}
+
+pub const fn mutilation_quadrant(mask: u16) -> u8 {
+    ((mask >> 14) & 0b11) as u8
+}
+
+pub const fn set_mutilation_quadrant(mask: u16, quadrant: u8) -> u16 {
+    (mask & 0x3FFF) | (((quadrant & 0b11) as u16) << 14)
+}
+
+/// Synchronizes legacy `destroyed_zones_mask` (`u8`, bit `0x80` = obliterated)
+/// from `mutilation_mask` (`u16`), setting bit `1 << zone` whenever `stage >= 2`.
+pub const fn sync_destroyed_mask_from_mutilation(destroyed_mask: u8, mutilation_mask: u16) -> u8 {
+    let mut out = destroyed_mask;
+    let mut i = 0u8;
+    while i < 7 {
+        let stage = ((mutilation_mask >> (i * 2)) & 0b11) as u8;
+        if stage >= MUTILATION_STAGE_DESTROYED {
+            out |= 1u8 << i;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Atomic player body identity on wire tags `0x42`/`0x43`/`0x47`. Age 0 is a fresh event,
 /// 1..59999 a late snapshot and 60000 a terminal removal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CorpseBinding {
@@ -817,9 +875,10 @@ pub struct CorpseBinding {
     pub event_seq: u16,
     pub yaw_rad: f32,
     pub prone: bool,
-    /// Upright stagger clip, retained for observers who join after the live cue.
+    /// Upright stagger clip (`0..=17`), retained for observers who join after the live cue.
     pub stagger: Option<u8>,
     pub destroyed_mask: u8,
+    pub mutilation_mask: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -920,6 +979,7 @@ pub struct RagdollNpcEntry {
     pub ai_flags: u8,
     pub ai_ext_flags: u8,
     pub skin_visual_id: u8,
+    pub mutilation_mask: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1780,7 +1840,7 @@ pub struct PeerMedicalVisualSyncMsg {
     pub event_seq: u16,
 }
 
-/// Post-mortem corpse crush / dismemberment update for a resting player corpse (`0x2C`).
+/// Post-mortem corpse crush / dismemberment update for a resting player corpse (`0x2C`/`0x48`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CorpsePostMortemUpdateMsg {
     pub corpse_id: u32,
@@ -1789,6 +1849,9 @@ pub struct CorpsePostMortemUpdateMsg {
     pub destroyed_zones_mask: u8,
     pub impulse: [f32; 3],
     pub event_seq: u16,
+    pub mutilation_mask: u16,
+    /// `0..=6` (`BodyZone`) or `CORPSE_HIT_ZONE_UNKNOWN` (`0xFF`).
+    pub hit_zone: u8,
 }
 
 /// Client request to fire the equipped firearm (`0x30`).

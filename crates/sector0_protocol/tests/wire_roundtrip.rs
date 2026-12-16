@@ -494,6 +494,7 @@ fn roundtrips_every_server_message_variant() {
                     ai_flags: NPC_AI_FLAG_AIMING,
                     ai_ext_flags: 0,
                     skin_visual_id: 0,
+                    mutilation_mask: 0,
                 },
                 RagdollNpcEntry {
                     fall: None,
@@ -513,6 +514,7 @@ fn roundtrips_every_server_message_variant() {
                     ai_flags: NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_FIRING,
                     ai_ext_flags: 0,
                     skin_visual_id: 0,
+                    mutilation_mask: 0,
                 },
                 RagdollNpcEntry {
                     fall: None,
@@ -532,6 +534,7 @@ fn roundtrips_every_server_message_variant() {
                     ai_flags: 0,
                     ai_ext_flags: 0,
                     skin_visual_id: 0,
+                    mutilation_mask: 0,
                 },
             ],
         }),
@@ -802,6 +805,7 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
             ai_flags: NPC_AI_FLAG_CROUCHING | NPC_AI_FLAG_AIMING,
             ai_ext_flags: 0,
             skin_visual_id: 0,
+            mutilation_mask: 0,
         }],
     }))
     .unwrap();
@@ -833,11 +837,15 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     extended.extend([0, 7, 0x12, 0x34, 3]);
     let restored = decode_server(&extended).unwrap();
     assert_eq!(encode_server(&restored).unwrap(), extended);
-    for (i, v) in [(77, 0), (80, 12)] {
+    extended[80] = MAX_STAGGER_VARIANT + 1; // stagger = 17 (max valid)
+    let restored_max = decode_server(&extended).unwrap();
+    assert_eq!(encode_server(&restored_max).unwrap(), extended);
+    for (i, v) in [(77, 0), (80, MAX_STAGGER_VARIANT + 2)] {
         let mut bad = extended.clone();
         bad[i] = v;
         assert!(decode_server(&bad).is_err());
     }
+    extended[80] = 3;
     let mut ext_v45 = extended.clone();
     ext_v45[2] = 0x45;
     ext_v45.extend([
@@ -849,6 +857,17 @@ fn golden_bytes_match_big_endian_header_for_java_parity() {
     let mut bad_skin = ext_v45.clone();
     *bad_skin.last_mut().unwrap() = MAX_NPC_SKIN_VISUAL + 1;
     assert!(decode_server(&bad_skin).is_err());
+    // 0x46 v4 RagdollNpcBatch with mutilation_mask: u16
+    let mut ext_v46 = ext_v45.clone();
+    ext_v46[2] = 0x46;
+    ext_v46.extend_from_slice(&0xC5A1_u16.to_be_bytes());
+    let restored_v46 = decode_server(&ext_v46).unwrap();
+    assert_eq!(encode_server(&restored_v46).unwrap(), ext_v46);
+    if let ServerMessage::RagdollNpcBatch(batch) = restored_v46 {
+        assert_eq!(batch.npcs[0].mutilation_mask, 0xC5A1);
+    } else {
+        panic!("expected RagdollNpcBatch");
+    }
 
     // Server VehicleHitDecal(0x0F): version=2, disc=0x0F, vid=9, bone="tu", pos=[1,2,-3], norm=[0,0,-1], cal=120.0, kind=Ricochet(1), local_dir=[0.5,0,-0.866], shell_style=0
     let decal_bytes = encode_server(&ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
@@ -932,6 +951,7 @@ fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
         ai_flags: 0,
         ai_ext_flags: 0,
         skin_visual_id: 0,
+        mutilation_mask: 0,
     };
 
     // Every NpcPosture discriminant 0..=6 roundtrips cleanly
@@ -949,7 +969,7 @@ fn validates_ragdoll_npc_batch_limits_tags_and_floats() {
         e.posture = posture;
         let msg = ServerMessage::RagdollNpcBatch(RagdollNpcBatchMsg { npcs: vec![e] });
         let bytes = encode_server(&msg).unwrap();
-        assert_eq!(decode_server(&bytes), Ok(msg));
+        assert_eq!(decode_server(&bytes), Ok(msg.clone()));
     }
 
     // Count > MAX_RAGDOLL_NPCS rejected on encode and raw wire decode
@@ -1399,7 +1419,7 @@ fn validates_m2a_extended_fields_cues_and_decals() {
             intensity: 0.9,
         });
         let bytes = encode_server(&msg).unwrap();
-        assert_eq!(decode_server(&bytes), Ok(msg));
+        assert_eq!(decode_server(&bytes), Ok(msg.clone()));
         for len in 0..bytes.len() {
             assert!(decode_server(&bytes[..len]).is_err());
         }
@@ -5170,6 +5190,7 @@ fn keyed_corpse_matches_java_and_rejects_bad_age_and_id() {
             prone: true,
             stagger: None,
             destroyed_mask: 0,
+            mutilation_mask: 0,
         }),
         entity_id: 7,
         pos: [0.; 3],
@@ -5184,16 +5205,37 @@ fn keyed_corpse_matches_java_and_rejects_bad_age_and_id() {
     ];
     expected.extend([0; 39]);
     assert_eq!(bytes, expected);
-    assert_eq!(decode_server(&bytes), Ok(msg));
+    assert_eq!(decode_server(&bytes), Ok(msg.clone()));
     let mut stagger = bytes.clone();
     stagger[2] = 0x43;
-    for variant in 0..3 {
+    for variant in 0..=MAX_STAGGER_VARIANT {
         stagger[15] = variant;
         let decoded = decode_server(&stagger).unwrap();
         assert_eq!(encode_server(&decoded).unwrap(), stagger);
     }
-    stagger[15] = 3;
+    stagger[15] = MAX_STAGGER_VARIANT + 1;
     assert!(decode_server(&stagger).is_err());
+    // 0x47 v4 CorpseBinding with mutilation_mask (both stagger and prone variants)
+    let mut mut_msg = msg.clone();
+    if let ServerMessage::CorpseRagdoll(ref mut r) = mut_msg {
+        let b = r.binding.as_mut().unwrap();
+        b.prone = false;
+        b.stagger = Some(MAX_STAGGER_VARIANT);
+        b.mutilation_mask = 0x4155;
+    }
+    let v47_bytes = encode_server(&mut_msg).unwrap();
+    assert_eq!(v47_bytes[2], 0x47);
+    assert_eq!(decode_server(&v47_bytes), Ok(mut_msg));
+    let mut mut_prone = msg.clone();
+    if let ServerMessage::CorpseRagdoll(ref mut r) = mut_prone {
+        let b = r.binding.as_mut().unwrap();
+        b.prone = true;
+        b.stagger = None;
+        b.mutilation_mask = 0x0003;
+    }
+    let v47_prone = encode_server(&mut_prone).unwrap();
+    assert_eq!(v47_prone[2], 0x47);
+    assert_eq!(decode_server(&v47_prone), Ok(mut_prone));
     for (index, value) in [(6, 0), (7, 255), (11, 0x7f), (15, 2)] {
         let mut bad = bytes.clone();
         bad[index] = value;

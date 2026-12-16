@@ -35,12 +35,26 @@ final class MedicalProtocolRoundtripTest {
 		assertEquals(m, Sector0Codec.decodeServer(bytes));
 		var stagger = bytes.clone();
 		stagger[2] = 0x43;
-		for (int k = 0; k < 3; k++) {
+		for (int k = 0; k <= Sector0Messages.MAX_STAGGER_VARIANT; k++) {
 			stagger[15] = (byte) k;
 			assertArrayEquals(stagger, Sector0Codec.encodeServer(Sector0Codec.decodeServer(stagger)));
 		}
-		stagger[15] = 3;
+		stagger[15] = (byte) (Sector0Messages.MAX_STAGGER_VARIANT + 1);
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(stagger));
+		// 0x47 v4 CorpseBinding with mutilationMask
+		var m47 = new Sector0Messages.CorpseRagdoll(7, new double[3], new float[3],
+			DismembermentKind.INTACT_RAGDOLL, java.util.Optional.empty(), false,
+			java.util.Optional.of(new Sector0Messages.CorpseBinding(42, 12500, 2, 1f, false, 0, Sector0Messages.MAX_STAGGER_VARIANT, 0x4155)));
+		var b47 = Sector0Codec.encodeServer(m47);
+		assertEquals(0x47, b47[2] & 0xFF);
+		assertEquals(m47, Sector0Codec.decodeServer(b47));
+		// 0x48 v4 CorpsePostMortemUpdate with mutilationMask + hitZone
+		var pm48 = new CorpsePostMortemUpdate(302, 8, NpcPosture.DEAD_TORN_OPEN, 0x01, new float[]{0.2f, 1.5f, -0.8f}, 3, 0x8001, 0);
+		var b48 = Sector0Codec.encodeServer(pm48);
+		assertEquals(0x48, b48[2] & 0xFF);
+		assertEquals(pm48, Sector0Codec.decodeServer(b48));
+		b48[b48.length - 1] = 7; // invalid hit_zone
+		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(b48));
 		bytes[6] = 0;
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(bytes));
 		bytes[6] = 42;

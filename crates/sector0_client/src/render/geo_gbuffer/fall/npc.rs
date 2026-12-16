@@ -1017,6 +1017,7 @@ mod tests {
             ai_flags: 0,
             ai_ext_flags: 0,
             skin_visual_id: 0,
+            mutilation_mask: 0,
         }
     }
 

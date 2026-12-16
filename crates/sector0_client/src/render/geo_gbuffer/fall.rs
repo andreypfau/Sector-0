@@ -1244,6 +1244,8 @@ mod tests {
                     destroyed_zones_mask: 0,
                     impulse: [1., 2., 0.],
                     event_seq: seq,
+                    mutilation_mask: 0,
+                    hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
                 }),
                 &world,
             );

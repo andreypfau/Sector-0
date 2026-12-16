@@ -959,14 +959,26 @@ public final class Sector0Codec {
 			case CorpseRagdoll m -> {
 				if (m.binding().isPresent()) {
 					var b = checkedBinding(m.binding().orElseThrow());
-					w.writeU8(b.stagger() < 0 ? 0x42 : 0x43);
-					w.writeU32(b.corpseId());
-					w.writeU16(b.ageMs());
-					w.writeU16(b.eventSeq());
-					w.writeF32("corpse_yaw", b.yawRad());
-					if (b.stagger() < 0) w.writeBool(b.prone());
-					else w.writeU8(b.stagger());
-					w.writeU8(b.destroyedMask());
+					if (b.mutilationMask() != 0) {
+						w.writeU8(0x47);
+						w.writeU32(b.corpseId());
+						w.writeU16(b.ageMs());
+						w.writeU16(b.eventSeq());
+						w.writeF32("corpse_yaw", b.yawRad());
+						w.writeBool(b.prone());
+						w.writeU8(b.stagger() + 1);
+						w.writeU8(b.destroyedMask());
+						w.writeU16Checked("mutilation_mask", b.mutilationMask());
+					} else {
+						w.writeU8(b.stagger() < 0 ? 0x42 : 0x43);
+						w.writeU32(b.corpseId());
+						w.writeU16(b.ageMs());
+						w.writeU16(b.eventSeq());
+						w.writeF32("corpse_yaw", b.yawRad());
+						if (b.stagger() < 0) w.writeBool(b.prone());
+						else w.writeU8(b.stagger());
+						w.writeU8(b.destroyedMask());
+					}
 				} else {
 					w.writeU8(0x0B);
 				}
@@ -986,10 +998,11 @@ public final class Sector0Codec {
 				});
 			}
 			case RagdollNpcBatch m -> {
-				boolean hasExt = m.npcs().stream().anyMatch(e -> e.aiExtFlags() != 0 || e.skinVisualId() != 0);
+				boolean hasMutilation = m.npcs().stream().anyMatch(e -> e.mutilationMask() != 0);
+				boolean hasExt = hasMutilation || m.npcs().stream().anyMatch(e -> e.aiExtFlags() != 0 || e.skinVisualId() != 0);
 				boolean hasFall = hasExt || m.npcs().stream().anyMatch(e -> e.fall().isPresent());
-				w.writeU8(hasExt ? 0x45 : (hasFall ? 0x44 : 0x0D));
-				encodeRagdollNpcBatch(w, m, hasFall, hasExt);
+				w.writeU8(hasMutilation ? 0x46 : (hasExt ? 0x45 : (hasFall ? 0x44 : 0x0D)));
+				encodeRagdollNpcBatch(w, m, hasFall, hasExt, hasMutilation);
 			}
 			case RagdollNpcDespawn m -> {
 				w.writeU8(0x0E);
@@ -1222,13 +1235,19 @@ public final class Sector0Codec {
 				w.writeU16Checked("event_seq", m.eventSeq());
 			}
 			case CorpsePostMortemUpdate m -> {
-				w.writeU8(0x2C);
+				int hitZone = validateCorpseHitZone(m.hitZone());
+				boolean v4 = m.mutilationMask() != 0 || hitZone != Sector0Messages.CORPSE_HIT_ZONE_UNKNOWN;
+				w.writeU8(v4 ? 0x48 : 0x2C);
 				w.writeU32(m.corpseId());
 				w.writeU32(m.ownerEntityId());
 				w.writeU8(m.posture().wireTag());
 				w.writeU8Checked("destroyed_zones_mask", m.destroyedZonesMask());
 				w.writeVec3f("impulse", m.impulse());
 				w.writeU16Checked("event_seq", m.eventSeq());
+				if (v4) {
+					w.writeU16Checked("mutilation_mask", m.mutilationMask());
+					w.writeU8(hitZone);
+				}
 			}
 			case WeaponStateSync m -> {
 				w.writeU8(0x30);
@@ -1412,11 +1431,19 @@ public final class Sector0Codec {
 	private static Sector0Messages.CorpseBinding checkedBinding(Sector0Messages.CorpseBinding b)
 			throws Sector0ProtocolException {
 		if (b.corpseId() == 0 || b.ageMs() < 0 || b.ageMs() > 60000
-				|| b.stagger() < -1 || b.stagger() > 2 || (b.stagger() >= 0 && b.prone())
-				|| b.eventSeq() < 0 || b.eventSeq() > 65535 || b.destroyedMask() < 0 || b.destroyedMask() > 255) {
+				|| b.stagger() < -1 || b.stagger() > Sector0Messages.MAX_STAGGER_VARIANT || (b.stagger() >= 0 && b.prone())
+				|| b.eventSeq() < 0 || b.eventSeq() > 65535 || b.destroyedMask() < 0 || b.destroyedMask() > 255
+				|| b.mutilationMask() < 0 || b.mutilationMask() > 65535) {
 			throw new Sector0ProtocolException("invalid corpse_binding");
 		}
 		return b;
+	}
+
+	private static int validateCorpseHitZone(int hitZone) throws Sector0ProtocolException {
+		if ((hitZone >= 0 && hitZone <= 6) || hitZone == Sector0Messages.CORPSE_HIT_ZONE_UNKNOWN) {
+			return hitZone;
+		}
+		throw new Sector0ProtocolException("invalid tag for hit_zone: " + hitZone);
 	}
 
 	public static ServerMessage decodeServer(byte[] bytes) throws Sector0ProtocolException {
@@ -1487,15 +1514,32 @@ public final class Sector0Codec {
 			case 0x41 -> new PlayerImpactCue(r.readU32(), r.readU32(), r.readU16(), BodyZone.fromWire(r.readU8()), r.readU8());
 			case 0x40 -> new PlayerFallCue(r.readU32(), BodyZone.fromWire(r.readU8()), r.readU8(),
 				r.readU8(), r.readU8(), r.readBool("upright"));
-			case 0x0B, 0x42, 0x43 -> {
+			case 0x0B, 0x42, 0x43, 0x47 -> {
 				Optional<Sector0Messages.CorpseBinding> binding = Optional.empty();
 				if (disc != 0x0B) {
 					int corpseId = r.readU32(), age = r.readU16(), seq = r.readU16();
 					float yaw = r.readF32("corpse_yaw");
-					boolean prone = disc == 0x42 && r.readBool("corpse_prone");
-					int stagger = disc == 0x43 ? r.readU8() : -1;
+					boolean prone;
+					int stagger;
+					int destroyedMask;
+					int mutilationMask;
+					if (disc == 0x47) {
+						prone = r.readBool("corpse_prone");
+						int code = r.readU8();
+						if (code > Sector0Messages.MAX_STAGGER_VARIANT + 1) {
+							throw new Sector0ProtocolException("invalid corpse_binding");
+						}
+						stagger = code - 1;
+						destroyedMask = r.readU8();
+						mutilationMask = r.readU16();
+					} else {
+						prone = disc == 0x42 && r.readBool("corpse_prone");
+						stagger = disc == 0x43 ? r.readU8() : -1;
+						destroyedMask = r.readU8();
+						mutilationMask = 0;
+					}
 					binding = Optional.of(checkedBinding(new Sector0Messages.CorpseBinding(
-						corpseId, age, seq, yaw, prone, r.readU8(), stagger)));
+						corpseId, age, seq, yaw, prone, destroyedMask, stagger, mutilationMask)));
 				}
 				yield new CorpseRagdoll(
 					r.readU32(), r.readVec3d("pos"), r.readVec3f("impulse"),
@@ -1510,7 +1554,7 @@ public final class Sector0Codec {
 					reader.readU32()
 				))
 			);
-			case 0x0D, 0x44, 0x45 -> decodeRagdollNpcBatch(r, disc != 0x0D, disc == 0x45);
+			case 0x0D, 0x44, 0x45, 0x46 -> decodeRagdollNpcBatch(r, disc != 0x0D, disc == 0x45 || disc == 0x46, disc == 0x46);
 			case 0x0E -> new RagdollNpcDespawn(r.readU32());
 			case 0x0F -> new VehicleHitDecal(
 				r.readU32(),
@@ -1660,13 +1704,15 @@ public final class Sector0Codec {
 				r.readU8()
 			);
 			case 0x2B -> decodePeerMedicalVisualSync(r);
-			case 0x2C -> new CorpsePostMortemUpdate(
+			case 0x2C, 0x48 -> new CorpsePostMortemUpdate(
 				r.readU32(),
 				r.readU32(),
 				NpcPosture.fromWire(r.readU8()),
 				r.readU8(),
 				r.readVec3f("impulse"),
-				r.readU16()
+				r.readU16(),
+				disc == 0x48 ? r.readU16() : 0,
+				disc == 0x48 ? validateCorpseHitZone(r.readU8()) : Sector0Messages.CORPSE_HIT_ZONE_UNKNOWN
 			);
 			case 0x30 -> new WeaponStateSync(
 				r.readStrMax("weapon_id", Sector0Limits.MAX_WEAPON_ID_LEN),
@@ -2071,7 +2117,7 @@ public final class Sector0Codec {
 		return new MedicalState(entityId, lifeState, bleedoutS, movementSpeedMult, aimSwayMult, zones);
 	}
 
-	private static void encodeRagdollNpcBatch(Writer w, RagdollNpcBatch m, boolean hasFall, boolean hasExt) throws Sector0ProtocolException {
+	private static void encodeRagdollNpcBatch(Writer w, RagdollNpcBatch m, boolean hasFall, boolean hasExt, boolean hasMutilation) throws Sector0ProtocolException {
 		List<RagdollNpcEntry> npcs = m.npcs();
 		if (npcs.size() > MAX_RAGDOLL_NPCS) {
 			throw new Sector0ProtocolException(
@@ -2096,7 +2142,7 @@ public final class Sector0Codec {
 			w.writeU8Checked("ai_flags", e.aiFlags());
 			if (hasFall) {
 				var f = e.fall().orElse(new Sector0Messages.NpcFall(0, 0, -1));
-				if (e.fall().isPresent() && (f.generation() == 0 || f.stagger() < -1 || f.stagger() > 10)) {
+				if (e.fall().isPresent() && (f.generation() == 0 || f.stagger() < -1 || f.stagger() > Sector0Messages.MAX_STAGGER_VARIANT)) {
 					throw new Sector0ProtocolException("invalid npc_fall");
 				}
 				w.writeU16Checked("generation", f.generation());
@@ -2107,19 +2153,22 @@ public final class Sector0Codec {
 				w.writeU8Checked("ai_ext_flags", e.aiExtFlags());
 				w.writeU8(validateTagMax("skin_visual_id", e.skinVisualId(), Sector0Messages.MAX_NPC_SKIN_VISUAL));
 			}
+			if (hasMutilation) {
+				w.writeU16Checked("mutilation_mask", e.mutilationMask());
+			}
 		}
 	}
 
 	private static Optional<Sector0Messages.NpcFall> readNpcFall(Reader r) throws Sector0ProtocolException {
 		int generation = r.readU16(), age = r.readU16(), code = r.readU8();
-		if (code > 11 || (generation == 0 && (age != 0 || code != 0))) {
+		if (code > Sector0Messages.MAX_STAGGER_VARIANT + 1 || (generation == 0 && (age != 0 || code != 0))) {
 			throw new Sector0ProtocolException("invalid npc_fall");
 		}
 		return generation == 0 ? Optional.empty()
 			: Optional.of(new Sector0Messages.NpcFall(generation, age, code - 1));
 	}
 
-	private static RagdollNpcBatch decodeRagdollNpcBatch(Reader r, boolean hasFall, boolean hasExt) throws Sector0ProtocolException {
+	private static RagdollNpcBatch decodeRagdollNpcBatch(Reader r, boolean hasFall, boolean hasExt, boolean hasMutilation) throws Sector0ProtocolException {
 		int count = r.readU8();
 		if (count > MAX_RAGDOLL_NPCS) {
 			throw new Sector0ProtocolException(
@@ -2147,11 +2196,12 @@ public final class Sector0Codec {
 			int skinVisualId = hasExt
 				? validateTagMax("skin_visual_id", r.readU8(), Sector0Messages.MAX_NPC_SKIN_VISUAL)
 				: 0;
+			int mutilationMask = hasMutilation ? r.readU16() : 0;
 			npcs.add(new RagdollNpcEntry(
 				npcId, pos, vel, yawRad, posture, leanDirRad, animProgress,
 				destroyedZonesMask, impulse, eventSeq,
 				helmetVisualId, vestVisualId, weaponVisualId, aiFlags,
-				fall, aiExtFlags, skinVisualId
+				fall, aiExtFlags, skinVisualId, mutilationMask
 			));
 		}
 		return new RagdollNpcBatch(npcs);

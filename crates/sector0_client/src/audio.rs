@@ -4369,6 +4369,7 @@ mod tests {
             ai_flags,
             ai_ext_flags,
             skin_visual_id: NPC_SKIN_VISUAL_RU_RATNIK,
+            mutilation_mask: 0,
         }
     }
 

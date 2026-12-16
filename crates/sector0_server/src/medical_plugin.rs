@@ -807,6 +807,8 @@ pub fn apply_postmortem_corpse_damage(
         destroyed_zones_mask: corpse.destroyed_zones_mask,
         impulse: sanitize_impulse(impulse),
         event_seq: corpse.event_seq,
+        mutilation_mask: 0,
+        hit_zone: zone as u8,
     })
 }
 
@@ -831,6 +833,8 @@ pub fn apply_corpse_kinetic_impulse(
         destroyed_zones_mask: corpse.destroyed_zones_mask,
         impulse: safe,
         event_seq: corpse.event_seq,
+        mutilation_mask: 0,
+        hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
     })
 }
 
@@ -2069,6 +2073,7 @@ fn build_and_broadcast_player_corpse(
         prone,
         stagger: (stagger && !prone).then(|| runtime.next_stagger(owner_entity_id, corpse_id)),
         destroyed_mask: mask,
+        mutilation_mask: 0,
     });
     broadcast_sector0(
         packets,
@@ -2098,6 +2103,8 @@ fn build_and_broadcast_player_corpse(
             destroyed_zones_mask: mask,
             impulse: safe_imp,
             event_seq: 1,
+            mutilation_mask: 0,
+            hit_zone: sector0_protocol::messages::CORPSE_HIT_ZONE_UNKNOWN,
         }),
     );
     corpse
@@ -3356,6 +3363,7 @@ mod fall_threshold_tests {
             prone: true,
             stagger: None,
             destroyed_mask: 0,
+            mutilation_mask: 0,
         });
         let a = corpse.snapshot().unwrap();
         let k = a.binding.unwrap();

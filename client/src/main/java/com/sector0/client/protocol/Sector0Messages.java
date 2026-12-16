@@ -1689,10 +1689,17 @@ public final class Sector0Messages {
 	public record PlayerImpactCue(int entityId, int corpseId, int eventSeq, BodyZone zone, int side) implements ServerMessage {}
 	public record PlayerFallCue(int entityId, BodyZone zone, int side, int u, int v, boolean upright) implements ServerMessage {}
 
+	public static final int CORPSE_HIT_ZONE_UNKNOWN = 0xFF;
+	public static final int MAX_STAGGER_VARIANT = 17;
+	public static final int STAGGER_COUNT = 18;
+
 	/** Snapshot ages are milliseconds. 60000 removes the exact body. */
-	public record CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask, int stagger) {
+	public record CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask, int stagger, int mutilationMask) {
+		public CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask, int stagger) {
+			this(corpseId, ageMs, eventSeq, yawRad, prone, destroyedMask, stagger, 0);
+		}
 		public CorpseBinding(int corpseId, int ageMs, int eventSeq, float yawRad, boolean prone, int destroyedMask) {
-			this(corpseId, ageMs, eventSeq, yawRad, prone, destroyedMask, -1);
+			this(corpseId, ageMs, eventSeq, yawRad, prone, destroyedMask, -1, 0);
 		}
 	}
 
@@ -1820,20 +1827,29 @@ public final class Sector0Messages {
 		int aiFlags,
 		Optional<NpcFall> fall,
 		int aiExtFlags,
-		int skinVisualId
+		int skinVisualId,
+		int mutilationMask
 	) {
+		public RagdollNpcEntry(int npcId, double[] pos, float[] vel, float yawRad, NpcPosture posture,
+				float leanDirRad, float animProgress, int destroyedZonesMask, float[] impulse, int eventSeq,
+				int helmetVisualId, int vestVisualId, int weaponVisualId, int aiFlags, Optional<NpcFall> fall,
+				int aiExtFlags, int skinVisualId) {
+			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask,
+				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, fall, aiExtFlags, skinVisualId, 0);
+		}
+
 		public RagdollNpcEntry(int npcId, double[] pos, float[] vel, float yawRad, NpcPosture posture,
 				float leanDirRad, float animProgress, int destroyedZonesMask, float[] impulse, int eventSeq,
 				int helmetVisualId, int vestVisualId, int weaponVisualId, int aiFlags, Optional<NpcFall> fall) {
 			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask,
-				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, fall, 0, 0);
+				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, fall, 0, 0, 0);
 		}
 
 		public RagdollNpcEntry(int npcId, double[] pos, float[] vel, float yawRad, NpcPosture posture,
 				float leanDirRad, float animProgress, int destroyedZonesMask, float[] impulse, int eventSeq,
 				int helmetVisualId, int vestVisualId, int weaponVisualId, int aiFlags) {
 			this(npcId, pos, vel, yawRad, posture, leanDirRad, animProgress, destroyedZonesMask,
-				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, Optional.empty(), 0, 0);
+				impulse, eventSeq, helmetVisualId, vestVisualId, weaponVisualId, aiFlags, Optional.empty(), 0, 0, 0);
 		}
 
 		public RagdollNpcEntry(
@@ -1895,7 +1911,8 @@ public final class Sector0Messages {
 				&& aiFlags == other.aiFlags
 				&& fall.equals(other.fall)
 				&& aiExtFlags == other.aiExtFlags
-				&& skinVisualId == other.skinVisualId;
+				&& skinVisualId == other.skinVisualId
+				&& mutilationMask == other.mutilationMask;
 		}
 
 		@Override
@@ -1904,7 +1921,7 @@ public final class Sector0Messages {
 				npcId, Arrays.hashCode(pos), Arrays.hashCode(vel), yawRad,
 				posture, leanDirRad, animProgress, destroyedZonesMask,
 				Arrays.hashCode(impulse), eventSeq, helmetVisualId, vestVisualId,
-				weaponVisualId, aiFlags, fall, aiExtFlags, skinVisualId
+				weaponVisualId, aiFlags, fall, aiExtFlags, skinVisualId, mutilationMask
 			);
 		}
 
@@ -3360,8 +3377,21 @@ public final class Sector0Messages {
 		NpcPosture posture,
 		int destroyedZonesMask,
 		float[] impulse,
-		int eventSeq
+		int eventSeq,
+		int mutilationMask,
+		int hitZone
 	) implements ServerMessage {
+		public CorpsePostMortemUpdate(
+			int corpseId,
+			int ownerEntityId,
+			NpcPosture posture,
+			int destroyedZonesMask,
+			float[] impulse,
+			int eventSeq
+		) {
+			this(corpseId, ownerEntityId, posture, destroyedZonesMask, impulse, eventSeq, 0, CORPSE_HIT_ZONE_UNKNOWN);
+		}
+
 		public CorpsePostMortemUpdate {
 			Objects.requireNonNull(posture, "posture");
 			impulse = copyVec3(impulse, "impulse");
@@ -3375,12 +3405,14 @@ public final class Sector0Messages {
 				&& posture == other.posture
 				&& destroyedZonesMask == other.destroyedZonesMask
 				&& Arrays.equals(impulse, other.impulse)
-				&& eventSeq == other.eventSeq;
+				&& eventSeq == other.eventSeq
+				&& mutilationMask == other.mutilationMask
+				&& hitZone == other.hitZone;
 		}
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(corpseId, ownerEntityId, posture, destroyedZonesMask, Arrays.hashCode(impulse), eventSeq);
+			return Objects.hash(corpseId, ownerEntityId, posture, destroyedZonesMask, Arrays.hashCode(impulse), eventSeq, mutilationMask, hitZone);
 		}
 	}
 

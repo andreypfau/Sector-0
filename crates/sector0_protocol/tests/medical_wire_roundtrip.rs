@@ -153,12 +153,55 @@ fn roundtrips_all_medical_server_messages_0x28_to_0x2c_and_crushed_dismember() {
         destroyed_zones_mask: 0x07,
         impulse: [1.0, 0.5, -2.0],
         event_seq: 2,
+        mutilation_mask: 0,
+        hit_zone: CORPSE_HIT_ZONE_UNKNOWN,
     });
+    let pm_v4 = ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+        corpse_id: 302,
+        owner_entity_id: 8,
+        posture: NpcPosture::DeadTornOpen,
+        destroyed_zones_mask: 0x01,
+        impulse: [0.2, 1.5, -0.8],
+        event_seq: 3,
+        mutilation_mask: set_mutilation_quadrant(
+            set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_PARTIAL),
+            2,
+        ),
+        hit_zone: BodyZone::Head as u8,
+    });
+    assert_eq!(encode_server(&pm).unwrap()[2], 0x2C);
+    assert_eq!(encode_server(&pm_v4).unwrap()[2], 0x48);
 
-    for msg in [detailed, inspect, ack, peer, pm] {
+    for msg in [detailed, inspect, ack, peer, pm, pm_v4] {
         let bytes = encode_server(&msg).expect("encode server");
         assert_eq!(decode_server(&bytes), Ok(msg));
     }
+    let mut bad_pm = encode_server(&ServerMessage::CorpsePostMortemUpdate(
+        CorpsePostMortemUpdateMsg {
+            corpse_id: 302,
+            owner_entity_id: 8,
+            posture: NpcPosture::DeadIntact,
+            destroyed_zones_mask: 0,
+            impulse: [0.0; 3],
+            event_seq: 1,
+            mutilation_mask: 1,
+            hit_zone: 0,
+        },
+    ))
+    .unwrap();
+    *bad_pm.last_mut().unwrap() = 7; // invalid hit_zone
+    assert!(decode_server(&bad_pm).is_err());
+
+    let mut mask = set_mutilation_stage(0, BodyZone::Head, MUTILATION_STAGE_PARTIAL);
+    assert_eq!(mutilation_stage(mask, BodyZone::Head), MUTILATION_STAGE_PARTIAL);
+    assert_eq!(sync_destroyed_mask_from_mutilation(0, mask), 0);
+    mask = raise_mutilation_stage(mask, BodyZone::Head, MUTILATION_STAGE_INTACT);
+    assert_eq!(mutilation_stage(mask, BodyZone::Head), MUTILATION_STAGE_PARTIAL);
+    mask = raise_mutilation_stage(mask, BodyZone::RightLeg, MUTILATION_STAGE_CRUSHED);
+    mask = set_mutilation_quadrant(mask, 3);
+    assert_eq!(mutilation_quadrant(mask), 3);
+    assert_eq!(mutilation_stage(mask, BodyZone::RightLeg), MUTILATION_STAGE_CRUSHED);
+    assert_eq!(sync_destroyed_mask_from_mutilation(0x80, mask), 0x80 | (1 << 6));
 }
 
 #[test]

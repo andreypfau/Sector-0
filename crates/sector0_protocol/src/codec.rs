@@ -13,13 +13,26 @@ const MAX_EW_BONE_LEN: usize = 64;
 fn validate_corpse_binding(binding: CorpseBinding) -> Result<CorpseBinding, ProtocolError> {
     if binding.corpse_id == 0
         || binding.age_ms > 60_000
-        || binding.stagger.is_some_and(|k| k > 10 || binding.prone)
+        || binding
+            .stagger
+            .is_some_and(|k| k > MAX_STAGGER_VARIANT || binding.prone)
     {
         return Err(ProtocolError::OutOfRange {
             field: "corpse_binding",
         });
     }
     Ok(binding)
+}
+
+fn validate_corpse_hit_zone(hit_zone: u8) -> Result<u8, ProtocolError> {
+    if hit_zone <= 6 || hit_zone == CORPSE_HIT_ZONE_UNKNOWN {
+        Ok(hit_zone)
+    } else {
+        Err(ProtocolError::InvalidTag {
+            field: "hit_zone",
+            value: hit_zone,
+        })
+    }
 }
 
 /// Errors returned while encoding or decoding `sector0:v1` frames.
@@ -826,13 +839,25 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
         ServerMessage::CorpseRagdoll(m) => {
             if let Some(b) = m.binding {
                 validate_corpse_binding(b)?;
-                w.write_u8(if b.stagger.is_some() { 0x43 } else { 0x42 });
-                w.write_u32(b.corpse_id);
-                w.write_u16(b.age_ms);
-                w.write_u16(b.event_seq);
-                w.write_f32("corpse_yaw", b.yaw_rad)?;
-                w.write_u8(b.stagger.unwrap_or(u8::from(b.prone)));
-                w.write_u8(b.destroyed_mask);
+                if b.mutilation_mask != 0 {
+                    w.write_u8(0x47);
+                    w.write_u32(b.corpse_id);
+                    w.write_u16(b.age_ms);
+                    w.write_u16(b.event_seq);
+                    w.write_f32("corpse_yaw", b.yaw_rad)?;
+                    w.write_bool(b.prone);
+                    w.write_u8(b.stagger.map_or(0, |k| k + 1));
+                    w.write_u8(b.destroyed_mask);
+                    w.write_u16(b.mutilation_mask);
+                } else {
+                    w.write_u8(if b.stagger.is_some() { 0x43 } else { 0x42 });
+                    w.write_u32(b.corpse_id);
+                    w.write_u16(b.age_ms);
+                    w.write_u16(b.event_seq);
+                    w.write_f32("corpse_yaw", b.yaw_rad)?;
+                    w.write_u8(b.stagger.unwrap_or(u8::from(b.prone)));
+                    w.write_u8(b.destroyed_mask);
+                }
             } else {
                 w.write_u8(0x0B);
             }
@@ -856,12 +881,15 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             })?;
         }
         ServerMessage::RagdollNpcBatch(m) => {
-            let has_ext = m
-                .npcs
-                .iter()
-                .any(|e| e.ai_ext_flags != 0 || e.skin_visual_id != 0);
+            let has_mutilation = m.npcs.iter().any(|e| e.mutilation_mask != 0);
+            let has_ext = has_mutilation
+                || m.npcs
+                    .iter()
+                    .any(|e| e.ai_ext_flags != 0 || e.skin_visual_id != 0);
             let has_fall = has_ext || m.npcs.iter().any(|e| e.fall.is_some());
-            let disc = if has_ext {
+            let disc = if has_mutilation {
+                0x46
+            } else if has_ext {
                 0x45
             } else if has_fall {
                 0x44
@@ -869,7 +897,7 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
                 0x0D
             };
             w.write_u8(disc);
-            encode_ragdoll_npc_batch(&mut w, m, has_fall, has_ext)?;
+            encode_ragdoll_npc_batch(&mut w, m, has_fall, has_ext, has_mutilation)?;
         }
         ServerMessage::RagdollNpcDespawn(npc_id) => {
             w.write_u8(0x0E);
@@ -1148,13 +1176,19 @@ pub fn encode_server(msg: &ServerMessage) -> Result<Vec<u8>, ProtocolError> {
             w.write_u16(m.event_seq);
         }
         ServerMessage::CorpsePostMortemUpdate(m) => {
-            w.write_u8(0x2C);
+            let hit_zone = validate_corpse_hit_zone(m.hit_zone)?;
+            let v4 = m.mutilation_mask != 0 || hit_zone != CORPSE_HIT_ZONE_UNKNOWN;
+            w.write_u8(if v4 { 0x48 } else { 0x2C });
             w.write_u32(m.corpse_id);
             w.write_u32(m.owner_entity_id);
             w.write_u8(m.posture as u8);
             w.write_u8(m.destroyed_zones_mask);
             w.write_vec3_f32("impulse", m.impulse)?;
             w.write_u16(m.event_seq);
+            if v4 {
+                w.write_u16(m.mutilation_mask);
+                w.write_u8(hit_zone);
+            }
         }
         ServerMessage::WeaponStateSync(m) => {
             w.write_u8(0x30);
@@ -1455,16 +1489,38 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
             v: r.read_u8()?,
             upright: r.read_bool("upright")?,
         }),
-        0x0B | 0x42 | 0x43 => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
+        0x0B | 0x42 | 0x43 | 0x47 => ServerMessage::CorpseRagdoll(CorpseRagdollMsg {
             binding: if disc != 0x0B {
+                let corpse_id = r.read_u32()?;
+                let age_ms = r.read_u16()?;
+                let event_seq = r.read_u16()?;
+                let yaw_rad = r.read_f32("corpse_yaw")?;
+                let (prone, stagger, destroyed_mask, mutilation_mask) = if disc == 0x47 {
+                    let prone = r.read_bool("corpse_prone")?;
+                    let code = r.read_u8()?;
+                    if code > MAX_STAGGER_VARIANT + 1 {
+                        return Err(ProtocolError::OutOfRange {
+                            field: "corpse_binding",
+                        });
+                    }
+                    (prone, code.checked_sub(1), r.read_u8()?, r.read_u16()?)
+                } else {
+                    (
+                        disc == 0x42 && r.read_bool("corpse_prone")?,
+                        (disc == 0x43).then(|| r.read_u8()).transpose()?,
+                        r.read_u8()?,
+                        0,
+                    )
+                };
                 Some(validate_corpse_binding(CorpseBinding {
-                    corpse_id: r.read_u32()?,
-                    age_ms: r.read_u16()?,
-                    event_seq: r.read_u16()?,
-                    yaw_rad: r.read_f32("corpse_yaw")?,
-                    prone: disc == 0x42 && r.read_bool("corpse_prone")?,
-                    stagger: (disc == 0x43).then(|| r.read_u8()).transpose()?,
-                    destroyed_mask: r.read_u8()?,
+                    corpse_id,
+                    age_ms,
+                    event_seq,
+                    yaw_rad,
+                    prone,
+                    stagger,
+                    destroyed_mask,
+                    mutilation_mask,
                 })?)
             } else {
                 None
@@ -1485,10 +1541,11 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
                 })
             })?,
         }),
-        0x0D | 0x44 | 0x45 => ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(
+        0x0D | 0x44 | 0x45 | 0x46 => ServerMessage::RagdollNpcBatch(decode_ragdoll_npc_batch(
             &mut r,
             disc != 0x0D,
-            disc == 0x45,
+            disc == 0x45 || disc == 0x46,
+            disc == 0x46,
         )?),
         0x0E => ServerMessage::RagdollNpcDespawn(r.read_u32()?),
         0x0F => ServerMessage::VehicleHitDecal(VehicleHitDecalMsg {
@@ -1714,13 +1771,19 @@ pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
                 event_seq,
             })
         }
-        0x2C => ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
+        0x2C | 0x48 => ServerMessage::CorpsePostMortemUpdate(CorpsePostMortemUpdateMsg {
             corpse_id: r.read_u32()?,
             owner_entity_id: r.read_u32()?,
             posture: NpcPosture::try_from(r.read_u8()?)?,
             destroyed_zones_mask: r.read_u8()?,
             impulse: r.read_vec3_f32("impulse")?,
             event_seq: r.read_u16()?,
+            mutilation_mask: if disc == 0x48 { r.read_u16()? } else { 0 },
+            hit_zone: if disc == 0x48 {
+                validate_corpse_hit_zone(r.read_u8()?)?
+            } else {
+                CORPSE_HIT_ZONE_UNKNOWN
+            },
         }),
         0x30 => ServerMessage::WeaponStateSync(WeaponStateSyncMsg {
             weapon_id: r.read_str_max("weapon_id", MAX_WEAPON_ID_LEN)?,
@@ -2965,6 +3028,7 @@ fn encode_ragdoll_npc_batch(
     m: &RagdollNpcBatchMsg,
     has_fall: bool,
     has_ext: bool,
+    has_mutilation: bool,
 ) -> Result<(), ProtocolError> {
     let len = m.npcs.len();
     if len > MAX_RAGDOLL_NPCS {
@@ -3016,7 +3080,7 @@ fn encode_ragdoll_npc_batch(
         w.write_u8(entry.ai_flags);
         if has_fall {
             if let Some(f) = entry.fall {
-                if f.generation == 0 || f.stagger.is_some_and(|k| k > 10) {
+                if f.generation == 0 || f.stagger.is_some_and(|k| k > MAX_STAGGER_VARIANT) {
                     return Err(ProtocolError::OutOfRange { field: "npc_fall" });
                 }
                 w.write_u16(f.generation);
@@ -3038,6 +3102,9 @@ fn encode_ragdoll_npc_batch(
             w.write_u8(entry.ai_ext_flags);
             w.write_u8(entry.skin_visual_id);
         }
+        if has_mutilation {
+            w.write_u16(entry.mutilation_mask);
+        }
     }
     Ok(())
 }
@@ -3046,6 +3113,7 @@ fn decode_ragdoll_npc_batch(
     r: &mut Reader<'_>,
     has_fall: bool,
     has_ext: bool,
+    has_mutilation: bool,
 ) -> Result<RagdollNpcBatchMsg, ProtocolError> {
     let count = usize::from(r.read_u8()?);
     if count > MAX_RAGDOLL_NPCS {
@@ -3093,7 +3161,7 @@ fn decode_ragdoll_npc_batch(
             let generation = r.read_u16()?;
             let age_ms = r.read_u16()?;
             let code = r.read_u8()?;
-            if code > 11 || (generation == 0 && (age_ms != 0 || code != 0)) {
+            if code > MAX_STAGGER_VARIANT + 1 || (generation == 0 && (age_ms != 0 || code != 0)) {
                 return Err(ProtocolError::OutOfRange { field: "npc_fall" });
             }
             (generation != 0).then_some(NpcFall {
@@ -3117,6 +3185,7 @@ fn decode_ragdoll_npc_batch(
         } else {
             (0, 0)
         };
+        let mutilation_mask = if has_mutilation { r.read_u16()? } else { 0 };
         npcs.push(RagdollNpcEntry {
             fall,
             npc_id,
@@ -3135,6 +3204,7 @@ fn decode_ragdoll_npc_batch(
             ai_flags,
             ai_ext_flags,
             skin_visual_id,
+            mutilation_mask,
         });
     }
     Ok(RagdollNpcBatchMsg { npcs })
