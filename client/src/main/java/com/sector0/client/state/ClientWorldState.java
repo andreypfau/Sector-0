@@ -5,7 +5,6 @@ import com.sector0.client.medical.MedicalHoldController;
 import com.sector0.client.model.VehicleAssetRegistry;
 import com.sector0.client.model.VehicleSpec;
 import com.sector0.client.protocol.Sector0Flags;
-import com.sector0.client.protocol.Sector0Limits;
 import com.sector0.client.render.InterpolationMath;
 import com.sector0.client.state.DetachedTurretSim.HullObstacleObb;
 import com.sector0.client.weapon.WeaponClientState;
@@ -117,6 +116,7 @@ public final class ClientWorldState {
 	private static final int MAX_PROJECTILES = 512;
 	private static final int MAX_WEAPON_BULLETS = 256;
 	private static final int MAX_SMOKE_CLOUDS = 256;
+	private static final int MAX_WORLD_NPCS = 256;
 	private static final int MAX_PENDING_EVENTS = 512;
 	private static final int MAX_UAV_LAUNCHERS = 64;
 	private static final int MAX_ACTIVE_UAVS = 64;
@@ -1711,7 +1711,7 @@ public final class ClientWorldState {
 							ragdollNpcs,
 							entry.npcId(),
 							new RagdollNpcClientState(entry, nowMs, nowNs),
-							Sector0Limits.MAX_RAGDOLL_NPCS
+							MAX_WORLD_NPCS
 						);
 					}
 				}

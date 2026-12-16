@@ -94,6 +94,7 @@ pub struct ThreatBelief {
     pub age_s: f32,
     pub confidence: f32,
     pub direct_los: bool,
+    pub last_visual_age_s: f32,
     pub crouching: bool,
     pub speed_mps: f32,
     pub target_session: Option<PlayerSession>,
@@ -131,9 +132,17 @@ impl BeliefMap {
         } else {
             0.0
         };
+        belief.last_visual_age_s = if belief.last_visual_age_s.is_finite() {
+            belief.last_visual_age_s.max(0.0)
+        } else {
+            f32::INFINITY
+        };
         belief.velocity_est = clamp_vec3_len(belief.velocity_est, 12.0);
 
         if let Some(existing) = self.entries.iter_mut().find(|e| e.id == belief.id) {
+            if !belief.last_visual_age_s.is_finite() && existing.last_visual_age_s.is_finite() {
+                belief.last_visual_age_s = existing.last_visual_age_s;
+            }
             // Estimate target velocity from consecutive observations when the caller did not supply one.
             if belief.velocity_est.length_squared() <= 1e-6 {
                 let dt_obs = existing.age_s - belief.age_s;
@@ -179,6 +188,9 @@ impl BeliefMap {
         };
         for entry in &mut self.entries {
             entry.age_s = (entry.age_s + safe_dt).min(99.0);
+            if entry.last_visual_age_s.is_finite() {
+                entry.last_visual_age_s = (entry.last_visual_age_s + safe_dt).min(99.0);
+            }
             entry.direct_los = false;
             entry.confidence = (entry.confidence - safe_dt / safe_mem).max(0.0);
         }
@@ -244,6 +256,7 @@ impl BeliefMap {
             age_s,
             confidence,
             direct_los: false,
+            last_visual_age_s: f32::INFINITY,
             crouching: false,
             speed_mps: 0.0,
             target_session: None,
@@ -315,7 +328,13 @@ fn ray_intersects_aabb_interval(
         let d = dir[axis];
         let o = origin[axis];
         if d.abs() < eps {
-            if o < min_b[axis] || o > max_b[axis] {
+            // Apply strict grazing margin only on sub-voxel faces (e.g. slab y=0.5) so rays along
+            // integer voxel seams (x=5.0, z=3.0) never slip through cracks between adjacent blocks.
+            let lo_sub = (min_b[axis] - min_b[axis].round()).abs() > 1e-4;
+            let hi_sub = (max_b[axis] - max_b[axis].round()).abs() > 1e-4;
+            let outside_lo = if lo_sub { o <= min_b[axis] + 1e-5 } else { o < min_b[axis] };
+            let outside_hi = if hi_sub { o >= max_b[axis] - 1e-5 } else { o >= max_b[axis] };
+            if outside_lo || outside_hi {
                 return false;
             }
             continue;
@@ -765,14 +784,10 @@ pub fn evaluate_acoustic_hearing(
         return None;
     }
 
-    let walls = if dist > 4.0 {
-        if let Some(q) = ctx.voxel_query {
-            let ear = npc_pos + glam::DVec3::new(0.0, 1.50, 0.0);
-            let src = sound.pos + glam::DVec3::new(0.0, 0.50, 0.0);
-            count_occluding_voxels(q, ear, src, 4)
-        } else {
-            0
-        }
+    let walls = if let Some(q) = ctx.voxel_query {
+        let ear = npc_pos + glam::DVec3::new(0.0, 1.50, 0.0);
+        let src = sound.pos + glam::DVec3::new(0.0, 0.50, 0.0);
+        count_occluding_voxels(q, ear, src, 4)
     } else {
         0
     };
@@ -818,6 +833,27 @@ pub fn evaluate_bullet_suppression(
     current_suppression: f32,
     dt: f32,
 ) -> (f32, Option<glam::Vec3>) {
+    let (supp, info) = evaluate_bullet_suppression_with_source(
+        npc_pos,
+        npc_team_id,
+        profile,
+        bullets,
+        current_suppression,
+        dt,
+    );
+    (supp, info.map(|(dir, _)| dir))
+}
+
+/// Same as `evaluate_bullet_suppression`, also returning the closest hostile shooter's `team_id`.
+#[must_use]
+pub(crate) fn evaluate_bullet_suppression_with_source(
+    npc_pos: glam::DVec3,
+    npc_team_id: u8,
+    profile: &NpcBrainProfile,
+    bullets: &[BulletWhizSegment],
+    current_suppression: f32,
+    dt: f32,
+) -> (f32, Option<(glam::Vec3, u8)>) {
     let mut supp = if current_suppression.is_finite() {
         current_suppression.clamp(0.0, 1.0)
     } else {
@@ -856,7 +892,7 @@ pub fn evaluate_bullet_suppression(
         }
     }
 
-    let approx_dir = best_whiz.and_then(|(_, seg)| {
+    let approx_info = best_whiz.and_then(|(_, seg)| {
         let mut to_start = glam::Vec3::new(
             (seg.start.x - npc_pos.x) as f32,
             0.0,
@@ -885,10 +921,10 @@ pub fn evaluate_bullet_suppression(
             -to_start.x * sin_a + to_start.z * cos_a,
         )
         .normalize_or_zero();
-        (rotated.length_squared() > 1e-4).then_some(rotated)
+        (rotated.length_squared() > 1e-4).then_some((rotated, seg.shooter_team_id))
     });
 
-    (supp, approx_dir)
+    (supp, approx_info)
 }
 
 #[cfg(test)]
@@ -911,6 +947,7 @@ mod tests {
             age_s,
             confidence,
             direct_los: false,
+            last_visual_age_s: f32::INFINITY,
             crouching: false,
             speed_mps: 0.0,
             target_session: None,
@@ -1378,5 +1415,130 @@ mod tests {
         };
         assert!(evaluate_acoustic_hearing(&clear_ctx, npc_pos, TEAM_ENEMY, army, &supp_shot).is_some());
         assert!(evaluate_acoustic_hearing(&thunder_ctx, npc_pos, TEAM_ENEMY, army, &supp_shot).is_none());
+    }
+
+    #[test]
+    fn grazing_slab_ray_close_wall_hearing_and_visual_age_tracking() {
+        use bevy_ecs::prelude::Res;
+        use bevy_ecs::system::RunSystemOnce;
+        use bevy_ecs::world::World;
+        use mcrs_minecraft_block::definition::Blocks;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::{Dimension, DimensionTypeConfig};
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_minecraft_engine_world::world::storage::view::WorldView;
+        use mcrs_voxel::{LocalPos, SectionPos};
+
+        // 1) Horizontal ray grazing the exact top face of a bottom half-slab (y = 0.5) must pass cleanly.
+        let slab_min = glam::DVec3::new(2.0, 0.0, 0.0);
+        let slab_max = glam::DVec3::new(3.0, 0.5, 1.0);
+        assert!(
+            !ray_intersects_aabb_interval(
+                glam::DVec3::new(0.5, 0.5, 0.5),
+                glam::DVec3::X,
+                slab_min,
+                slab_max,
+                1.5,
+                2.5,
+            ),
+            "horizontal ray grazing exact slab top face must not be falsely blocked"
+        );
+        assert!(
+            ray_intersects_aabb_interval(
+                glam::DVec3::new(0.5, 0.49, 0.5),
+                glam::DVec3::X,
+                slab_min,
+                slab_max,
+                1.5,
+                2.5,
+            ),
+            "ray strictly inside slab height must still be blocked"
+        );
+
+        // 2) Close-range (<= 4 m) hearing MUST still count solid walls between bot and sound source.
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for z in 0..16 {
+            states.set(LocalPos::new(5, 1, z), stone);
+            states.set(LocalPos::new(5, 2, z), stone);
+        }
+        let mut world = World::new();
+        let spos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = world.spawn_empty().id();
+        index.insert(spos, section);
+        index.land(spos, section, ChunkBlocks::new(states), None, false);
+        let dim = world
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        world.insert_resource(blocks.clone());
+
+        let reg = NpcProfileRegistry::default();
+        let army = reg.get_or_default("army").clone();
+        let npc_pos = glam::DVec3::new(4.2, 1.0, 5.5);
+        // Sound 2.6 m away across the solid stone wall at x=5, with tight range 3.0 m:
+        // Without wall occlusion (eff=3.0 m) it would be heard; with 1 wall (3.0 * 0.72 = 2.16 m) it is blocked!
+        let muffled_step = AiSoundEvent {
+            pos: glam::DVec3::new(6.8, 1.0, 5.5),
+            kind: AiSoundKind::Footstep { sprinting: false },
+            source_team_id: Some(TEAM_FRIENDLY),
+            source_entity: Some(test_entity(55)),
+            base_range_m: 3.0,
+        };
+        let (heard_no_world, heard_through_wall) = world
+            .run_system_once(move |wv: WorldView, blocks: Res<Blocks>| {
+                let view = wv.get(dim).unwrap();
+                let q = McrsWorldVoxelQuery {
+                    view: &view,
+                    blocks: &blocks,
+                    tick_broken: None,
+                };
+                let open_ctx = VisionContext::default();
+                let wall_ctx = VisionContext {
+                    voxel_query: Some(&q),
+                    ..VisionContext::default()
+                };
+                (
+                    evaluate_acoustic_hearing(&open_ctx, npc_pos, TEAM_ENEMY, &army, &muffled_step),
+                    evaluate_acoustic_hearing(&wall_ctx, npc_pos, TEAM_ENEMY, &army, &muffled_step),
+                )
+            })
+            .unwrap();
+        assert!(heard_no_world.is_some());
+        assert!(
+            heard_through_wall.is_none(),
+            "solid wall within <= 4 m must still attenuate acoustic hearing"
+        );
+
+        // 3) ThreatBelief.last_visual_age_s stays INFINITY on ally/sound beliefs, advances when finite.
+        let mut map = BeliefMap::default();
+        let ally_id = ThreatTargetId::Npc(test_entity(77));
+        map.merge_ally_intel(glam::DVec3::new(8.0, 1.0, 5.0), TEAM_FRIENDLY, 0.2, ally_id);
+        map.age_and_prune(0.5, 16.0);
+        assert!(
+            map.entries
+                .iter()
+                .find(|e| e.id == ally_id)
+                .unwrap()
+                .last_visual_age_s
+                .is_infinite()
+        );
+        let vis_id = ThreatTargetId::Player(test_entity(88));
+        map.upsert(ThreatBelief {
+            id: vis_id,
+            direct_los: true,
+            last_visual_age_s: 0.0,
+            ..make_belief(88, glam::DVec3::new(10.0, 1.0, 5.0), 1.0, 0.0)
+        });
+        map.age_and_prune(0.75, 16.0);
+        let vis_age = map
+            .entries
+            .iter()
+            .find(|e| e.id == vis_id)
+            .unwrap()
+            .last_visual_age_s;
+        assert!((vis_age - 0.75).abs() < 1e-4, "expected 0.75, got {vis_age}");
     }
 }

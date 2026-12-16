@@ -245,7 +245,7 @@ pub fn evaluate_spotlight_irradiance(
     if dist_atten <= 0.0 || cone_atten <= 0.0 || gaze_atten <= 0.0 {
         return 0.0;
     }
-    let intensity_scale = (light.intensity / 2.6).clamp(0.0, 1.4);
+    let intensity_scale = (light.intensity / 5.2).clamp(0.0, 1.4);
     let raw = 2.20 * intensity_scale * dist_atten * cone_atten * gaze_atten;
     soft_cap_irradiance(raw)
 }
@@ -777,13 +777,13 @@ mod tests {
     fn test_flashlight(pos: [f64; 3], dir: [f32; 3]) -> DynamicLightInput {
         DynamicLightInput {
             pos_world: pos,
-            radius: 28.0,
+            radius: 36.0,
             dir,
             cos_outer: 26.0_f32.to_radians().cos(),
             cos_inner: 14.0_f32.to_radians().cos(),
             color_hdr: [0.933, 0.961, 1.0],
-            intensity: 2.6,
-            volumetric_strength: 0.45,
+            intensity: 5.2,
+            volumetric_strength: 0.65,
             cast_shadow: true,
             exclude_caster_id: crate::render::shadow_pass::NO_EXCLUDED_CASTER,
             ttl_sec: None,
@@ -974,6 +974,14 @@ mod tests {
 
         let direct = evaluate_spotlight_irradiance(&light, cam_pos, cam_fwd, 28.0, true);
         assert!(direct > 0.80);
+        // Half-intensity (2.6 vs 5.2 baseline) scales down proportionally without saturating.
+        let mut half_light = light.clone();
+        half_light.intensity = 2.6;
+        let half_irr = evaluate_spotlight_irradiance(&half_light, cam_pos, cam_fwd, 28.0, true);
+        assert!(
+            (half_irr - direct * 0.5).abs() < 0.02,
+            "expected half intensity to produce ~half irradiance: full={direct}, half={half_irr}"
+        );
 
         // Occluded by wall/closed door -> zero.
         assert_eq!(

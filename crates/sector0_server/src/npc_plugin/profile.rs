@@ -2,7 +2,7 @@
 //! and multi-faction hostility rules for Sector-0 tactical NPCs.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bevy_ecs::prelude::Resource;
 use sector0_protocol::messages::{
@@ -17,6 +17,22 @@ use super::{NpcAiRole, NpcArmorPreset, NpcWeaponPreset, RagdollNpc};
 
 /// Raised world cap for live tactical NPCs across 10 hotspots (network batches still chunk at 32).
 pub const MAX_WORLD_NPCS: usize = 256;
+
+const EMBEDDED_PROFILE_JSONS: &[(&str, &str)] = &[
+    ("army", include_str!("../../../../assets/ai/profiles/army.json")),
+    (
+        "bandit",
+        include_str!("../../../../assets/ai/profiles/bandit.json"),
+    ),
+    (
+        "specops",
+        include_str!("../../../../assets/ai/profiles/specops.json"),
+    ),
+    (
+        "rusher",
+        include_str!("../../../../assets/ai/profiles/rusher.json"),
+    ),
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PerceptionProfile {
@@ -153,7 +169,7 @@ pub fn team_hostile_mask_default(team_id: u8) -> u32 {
 pub fn parse_team_name(raw: &str) -> Option<u8> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "friendly" | "ally" => Some(TEAM_FRIENDLY),
-        "enemy" | "ru" => Some(TEAM_ENEMY),
+        "enemy" | "hostile" | "ru" => Some(TEAM_ENEMY),
         "bandit" | "scav" => Some(TEAM_BANDIT),
         "pmc" | "nato" | "specops" => Some(TEAM_PMC),
         "neutral" => Some(TEAM_NEUTRAL),
@@ -204,6 +220,7 @@ impl NpcBrainProfile {
     /// Clamps all profile scalars and ranges to finite, safe gameplay bounds.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
+        self.id = self.id.trim().to_ascii_lowercase();
         self.skin_visual_id = self.skin_visual_id.min(MAX_NPC_SKIN_VISUAL);
         self.courage = clamp_finite_f32(self.courage, 0.0, 1.0, 0.55);
         self.aggression = clamp_finite_f32(self.aggression, 0.0, 1.0, 0.55);
@@ -410,15 +427,41 @@ impl Default for NpcProfileRegistry {
             fallback_id: "army".to_owned(),
         };
         for p in builtin_profiles() {
-            reg.profiles.insert(p.id.clone(), p);
+            let clean = p.sanitized();
+            reg.profiles.insert(clean.id.clone(), clean);
         }
         reg
     }
 }
 
 impl NpcProfileRegistry {
-    pub fn load_from_dir(dir: &Path) -> Self {
+    fn from_embedded() -> Self {
         let mut reg = Self::default();
+        for &(name, raw) in EMBEDDED_PROFILE_JSONS {
+            match serde_json::from_str::<NpcBrainProfile>(raw) {
+                Ok(profile) if !profile.id.trim().is_empty() => {
+                    let clean = profile.sanitized();
+                    reg.profiles.insert(clean.id.clone(), clean);
+                }
+                Ok(_) => {
+                    bevy_log::warn!(
+                        profile = name,
+                        "ignoring embedded NPC AI profile JSON with empty id"
+                    );
+                }
+                Err(err) => {
+                    bevy_log::warn!(
+                        profile = name,
+                        %err,
+                        "failed to parse embedded NPC AI profile JSON; keeping built-in fallback"
+                    );
+                }
+            }
+        }
+        reg
+    }
+
+    fn overlay_dir(&mut self, dir: &Path) {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -429,7 +472,7 @@ impl NpcProfileRegistry {
                     Ok(raw) => match serde_json::from_str::<NpcBrainProfile>(&raw) {
                         Ok(profile) if !profile.id.trim().is_empty() => {
                             let clean = profile.sanitized();
-                            reg.profiles.insert(clean.id.clone(), clean);
+                            self.profiles.insert(clean.id.clone(), clean);
                         }
                         Ok(_) => {
                             bevy_log::warn!(?path, "ignoring NPC AI profile JSON with empty id");
@@ -448,18 +491,50 @@ impl NpcProfileRegistry {
                 }
             }
         }
+    }
+
+    pub fn load_default() -> Self {
+        let mut reg = Self::from_embedded();
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+        if let Some(env_dir) = std::env::var_os("SECTOR0_AI_PROFILES_DIR")
+            && !env_dir.is_empty()
+        {
+            candidates.push(PathBuf::from(env_dir));
+        }
+        candidates.push(PathBuf::from("assets/ai/profiles"));
+        candidates.push(PathBuf::from("../assets/ai/profiles"));
+        candidates.push(PathBuf::from("../../assets/ai/profiles"));
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            candidates.push(exe_dir.join("assets/ai/profiles"));
+        }
+        candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/ai/profiles"));
+
+        if let Some(dir) = candidates.into_iter().find(|p| p.is_dir()) {
+            reg.overlay_dir(&dir);
+        } else {
+            bevy_log::warn!("no NPC AI profiles directory found on disk; using embedded defaults");
+        }
+        reg
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let mut reg = Self::from_embedded();
+        reg.overlay_dir(dir);
         reg
     }
 
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&NpcBrainProfile> {
-        self.profiles.get(id)
+        let key = id.trim().to_ascii_lowercase();
+        self.profiles.get(&key)
     }
 
     #[must_use]
     pub fn get_or_default(&self, id: &str) -> &NpcBrainProfile {
-        self.profiles
-            .get(id)
+        self.get(id)
             .or_else(|| self.profiles.get(&self.fallback_id))
             .unwrap_or_else(|| {
                 static FALLBACK: std::sync::OnceLock<NpcBrainProfile> = std::sync::OnceLock::new();
@@ -922,6 +997,8 @@ mod tests {
         assert_eq!(parse_team_name("friendly"), Some(TEAM_FRIENDLY));
         assert_eq!(parse_team_name("ALLY"), Some(TEAM_FRIENDLY));
         assert_eq!(parse_team_name(" enemy "), Some(TEAM_ENEMY));
+        assert_eq!(parse_team_name("hostile"), Some(TEAM_ENEMY));
+        assert_eq!(parse_team_name("HOSTILE"), Some(TEAM_ENEMY));
         assert_eq!(parse_team_name("ru"), Some(TEAM_ENEMY));
         assert_eq!(parse_team_name("bandit"), Some(TEAM_BANDIT));
         assert_eq!(parse_team_name("scav"), Some(TEAM_BANDIT));
@@ -983,5 +1060,43 @@ mod tests {
         assert!(clean.sprint_speed_mps >= clean.walk_speed_mps && clean.sprint_speed_mps <= 8.0);
         assert!(clean.perception.vision_range_m.is_finite());
         assert!(clean.grenades.throw_cooldown_s.is_finite());
+    }
+
+    #[test]
+    fn load_default_parses_all_embedded_profiles_and_supports_case_insensitive_lookup() {
+        for &(expected_id, raw) in EMBEDDED_PROFILE_JSONS {
+            let parsed: NpcBrainProfile =
+                serde_json::from_str(raw).expect("embedded NPC profile JSON must parse cleanly");
+            assert_eq!(parsed.sanitized().id, expected_id);
+        }
+
+        let reg = NpcProfileRegistry::load_default();
+        for id in ["army", "bandit", "specops", "rusher"] {
+            assert!(reg.get(id).is_some(), "load_default must provide `{id}`");
+        }
+        assert_eq!(reg.get("Bandit").expect("Bandit").id, "bandit");
+        assert_eq!(reg.get("SPECOPS").expect("SPECOPS").id, "specops");
+        assert_eq!(reg.get(" Army ").expect("Army").id, "army");
+        assert_eq!(reg.get("RuShEr").expect("RuShEr").id, "rusher");
+        assert_eq!(reg.get_or_default("SPECOPS").id, "specops");
+
+        let mut mixed = reg.get("bandit").expect("bandit").clone();
+        mixed.id = "  Custom_Boss  ".to_owned();
+        assert_eq!(mixed.clone().sanitized().id, "custom_boss");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "sector0_profile_case_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create temp dir");
+        let raw = serde_json::to_string(&mixed).expect("serialize custom profile");
+        std::fs::write(tmp.join("custom_boss.json"), raw).expect("write custom profile");
+        let overlaid = NpcProfileRegistry::load_from_dir(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(
+            overlaid.get("CUSTOM_BOSS").expect("case-insensitive custom").id,
+            "custom_boss"
+        );
     }
 }

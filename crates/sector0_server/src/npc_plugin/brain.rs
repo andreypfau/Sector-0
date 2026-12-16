@@ -70,7 +70,7 @@ use super::perception::{
     AiAcousticBus, AiSoundEvent, AiSoundKind, BeliefMap, BulletWhizSegment,
     MAX_OPTICAL_RAYS_PER_TICK, NpcPerceptionState, TargetVisualSample, ThreatBelief,
     ThreatTargetId, VisionContext, compute_night_darkness_01, evaluate_acoustic_hearing,
-    evaluate_bullet_suppression, evaluate_honest_vision,
+    evaluate_bullet_suppression_with_source, evaluate_honest_vision, trace_voxel_dda,
 };
 use super::profile::{NpcBrainProfile, NpcProfileRegistry};
 use super::utility_actions::{
@@ -139,6 +139,8 @@ pub struct NpcBrainState {
     pub state_commit_s: f32,
     pub flashlight_on: bool,
     pub flashlight_hysteresis_s: f32,
+    pub last_in_dark_env: bool,
+    pub last_attacker_team_id: Option<u8>,
     pub vocal_cooldown_s: f32,
     pub last_announced_state: Option<TacticalState>,
     pub search_waypoints: Vec<glam::DVec3>,
@@ -155,6 +157,7 @@ pub struct UtilityInputs {
     pub has_direct_los: bool,
     pub primary_confidence: f32,
     pub primary_age_s: f32,
+    pub primary_last_visual_age_s: f32,
     pub threat_dist_m: f64,
     pub pref_max_range_m: f64,
     pub has_valid_cover: bool,
@@ -246,12 +249,18 @@ pub fn score_tactical_states(inp: &UtilityInputs) -> [f32; 10] {
     }
 
     // 5) SuppressLkp (5-8 round suppressive burst at disappeared corner < 4.5 s or smoke edge < 4.0 s)
+    let recently_seen =
+        inp.primary_last_visual_age_s.is_finite() && inp.primary_last_visual_age_s < 4.5;
     let can_suppress_corner = !inp.has_direct_los
         && inp.has_weapon_ammo
+        && recently_seen
         && inp.primary_age_s < 4.5
         && inp.primary_confidence >= 0.50;
-    let can_suppress_smoke =
-        !inp.has_direct_los && inp.has_weapon_ammo && inp.behind_smoke && inp.primary_age_s < 4.0;
+    let can_suppress_smoke = !inp.has_direct_los
+        && inp.has_weapon_ammo
+        && recently_seen
+        && inp.behind_smoke
+        && inp.primary_age_s < 4.0;
     if can_suppress_corner || can_suppress_smoke {
         let role_bonus = if inp.is_suppressor_role { 0.18 } else { 0.07 };
         let smoke_bonus = if can_suppress_smoke { 0.12 } else { 0.0 };
@@ -512,7 +521,7 @@ pub(crate) fn fire_npc_bullet(
     crouching: bool,
     suppressed: bool,
     extra_spread_mult: f32,
-    suppressive_blind: bool,
+    _suppressive_blind: bool,
     acoustic_bus: Option<&mut AiAcousticBus>,
 ) -> bool {
     let Some(weapon_id) = npc.weapon_preset.weapon_id() else {
@@ -530,7 +539,7 @@ pub(crate) fn fire_npc_bullet(
         return false;
     };
 
-    let eye_y = if crouching { 1.12 } else { 1.50 };
+    let eye_y = if crouching { 1.16 } else { 1.56 };
     let fwd = glam::DVec3::new(
         f64::from(npc.yaw_rad.sin()),
         0.0,
@@ -542,32 +551,56 @@ pub(crate) fn fire_npc_bullet(
         f64::from(npc.yaw_rad.sin()),
     );
     let eye = npc.pos + glam::DVec3::new(0.0, eye_y, 0.0);
-    let mut muzzle = eye + fwd * 0.45 + right * 0.12;
-    // Aim strictly at lower chest (`1.08 m` standing / `0.76 m` crouching), falling back to upper
-    // chest if a low wall/slab clips lower-chest LOS (NEVER head height — prevents unfair headshots!).
-    let lower_chest_y = if npc.ai.target_crouching { 0.76 } else { 1.08 };
-    let upper_chest_y = if npc.ai.target_crouching { 0.94 } else { 1.24 };
-    let mut aim_target = target_world + glam::DVec3::new(0.0, lower_chest_y, 0.0);
+    let horiz_dist = (target_world.x - npc.pos.x).hypot(target_world.z - npc.pos.z);
+    let muzzle_fwd = if horiz_dist.is_finite() {
+        (horiz_dist * 0.45).min(0.45)
+    } else {
+        0.45
+    };
+    let muzzle_right = 0.12 * (muzzle_fwd / 0.45);
+    let mut muzzle = eye + fwd * muzzle_fwd + right * muzzle_right;
+    // Prefer center-mass chest (`1.08 m` / `1.24 m` standing; `0.76 m` / `0.94 m` crouching);
+    // only escalate to shoulder/head if low cover/half-slabs occlude both chest points.
+    let aim_heights: &[f64] = if npc.ai.target_crouching {
+        &[0.76, 0.94, 1.14]
+    } else {
+        &[1.08, 1.24, 1.48, 1.58]
+    };
+    let mut aim_target = target_world + glam::DVec3::new(0.0, aim_heights[0], 0.0);
     if let Some(q) = voxel_query {
-        if is_point_in_solid_block(q, muzzle) || !has_voxel_los(Some(q), eye, muzzle) {
-            muzzle = eye + fwd * 0.22;
-            if is_point_in_solid_block(q, muzzle) || !has_voxel_los(Some(q), eye, muzzle) {
+        if is_point_in_solid_block(q, muzzle) || !trace_voxel_dda(q, eye, muzzle).clear {
+            muzzle = eye + fwd * muzzle_fwd.min(0.22);
+            if is_point_in_solid_block(q, muzzle) || !trace_voxel_dda(q, eye, muzzle).clear {
                 return false;
             }
         }
-        if !suppressive_blind && !has_voxel_los(Some(q), muzzle, aim_target) {
-            let chest_target = target_world + glam::DVec3::new(0.0, upper_chest_y, 0.0);
-            if has_voxel_los(Some(q), muzzle, chest_target) {
-                aim_target = chest_target;
-            } else {
-                return false;
-            }
-        }
+        // Strictly verify exact 3D DDA clearance even during suppressive fire (smoke does not
+        // occlude voxel DDA, while solid walls must never be shot through).
+        let Some(clear_target) = aim_heights
+            .iter()
+            .map(|&h| target_world + glam::DVec3::new(0.0, h, 0.0))
+            .find(|&cand| trace_voxel_dda(q, muzzle, cand).clear)
+        else {
+            return false;
+        };
+        aim_target = clear_target;
+    }
+    // Never fire backwards or outside ±45 deg of facing (prevents 180 deg point-blank inversion).
+    if (aim_target - muzzle)
+        .with_y(0.0)
+        .normalize_or_zero()
+        .dot(fwd)
+        < 0.70
+    {
+        return false;
     }
     let Some(dir) = sample_npc_shot_dir_scaled(npc, muzzle, aim_target, crouching, extra_spread_mult)
     else {
         return false;
     };
+    if dir.dot(fwd) <= 0.0 {
+        return false;
+    }
 
     let seed = u64::from(npc.ai.next_u32()) ^ (u64::from(npc.npc_id) << 32);
     let barrel_mult = shotgun_barrel_spread_mult(weapon_def.base_barrel_len_m);
@@ -1142,6 +1175,7 @@ struct PendingNpcMeleeHit {
     dir: glam::Vec3,
     damage: f32,
     attacker_pos: glam::DVec3,
+    attacker_team_id: u8,
 }
 
 fn default_profile_registry() -> &'static NpcProfileRegistry {
@@ -1280,7 +1314,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     let run_brain = AiLodTier::should_run(ctx.tick, input.npc_id, input.lod_tier.brain_stride());
 
     // 1) Bullet-whiz suppression (always lightweight, runs every brain step).
-    let (new_supp, whiz_dir) = evaluate_bullet_suppression(
+    let (new_supp, whiz_info) = evaluate_bullet_suppression_with_source(
         input.pos,
         input.team_id,
         profile,
@@ -1289,20 +1323,24 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         ctx.dt,
     );
     suppression_01 = new_supp;
-    if let Some(dir) = whiz_dir {
+    if let Some((dir, shooter_team_id)) = whiz_info {
         last_suppression_dir = dir;
         let approx_pos = input.pos + (dir * 18.0).as_dvec3();
         let synth_id = ThreatTargetId::Npc(input.entity);
-        let has_fresh_los = beliefs.entries.iter().any(|e| e.direct_los);
+        // `age_and_prune` clears `direct_los` before Phase 1, so check recent visual lock too.
+        let has_fresh_los = beliefs.entries.iter().any(|e| {
+            e.direct_los || (e.last_visual_age_s <= 0.25 && e.confidence >= 0.90)
+        });
         if !has_fresh_los {
             beliefs.upsert(ThreatBelief {
                 id: synth_id,
-                team_id: TEAM_FRIENDLY,
+                team_id: shooter_team_id,
                 last_pos: approx_pos,
                 velocity_est: glam::Vec3::ZERO,
                 age_s: 0.5,
                 confidence: 0.45,
                 direct_los: false,
+                last_visual_age_s: f32::INFINITY,
                 crouching: false,
                 speed_mps: 0.0,
                 target_session: None,
@@ -1334,7 +1372,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     }
     if let Some((approx_pos, conf, src_entity, src_team)) = best_sound {
         let target_id = match src_entity {
-            Some(ent) if src_team == TEAM_FRIENDLY => ThreatTargetId::Player(ent),
+            Some(ent) if ctx.players.iter().any(|p| p.entity == ent) => ThreatTargetId::Player(ent),
             Some(ent) => ThreatTargetId::Npc(ent),
             None => ThreatTargetId::Npc(input.entity),
         };
@@ -1351,6 +1389,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                 age_s: 0.25,
                 confidence: conf,
                 direct_los: false,
+                last_visual_age_s: f32::INFINITY,
                 crouching: false,
                 speed_mps: 0.0,
                 target_session: None,
@@ -1377,7 +1416,9 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
             sep.x += (dx / d) * push;
             sep.z += (dz / d) * push;
         }
-        if let Some((shared_pos, shared_team, shared_age)) = other.shared_target {
+        if let Some((shared_pos, shared_team, shared_age)) = other.shared_target
+            && profile.is_hostile_to(input.team_id, shared_team)
+        {
             beliefs.merge_ally_intel(
                 shared_pos,
                 shared_team,
@@ -1460,21 +1501,35 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
 
     for (d2, tid, t_team, t_session, t_vel, sample) in &candidate_threats {
         let dist = d2.sqrt();
-        // Close physical bump detection (< 2.2 m crouched, < 2.5 m standing) even outside FOV.
+        // Close physical bump detection (< 2.2 m crouched, < 2.5 m standing) even outside FOV,
+        // strictly blocked by solid walls and never downgrading a fresher high-confidence visual lock.
         let bump_r = if sample.crouching { 2.2 } else { 2.5 };
         if dist <= bump_r {
-            beliefs.upsert(ThreatBelief {
-                id: *tid,
-                team_id: *t_team,
-                last_pos: sample.pos,
-                velocity_est: *t_vel,
-                age_s: 0.0,
-                confidence: 0.90,
-                direct_los: false,
-                crouching: sample.crouching,
-                speed_mps: sample.speed_mps,
-                target_session: *t_session,
+            let bump_clear = ctx.vision.voxel_query.is_none_or(|q| {
+                let eye = input.pos + glam::DVec3::new(0.0, 1.55, 0.0);
+                let cand_chest = sample.pos
+                    + glam::DVec3::new(0.0, if sample.crouching { 0.76 } else { 1.08 }, 0.0);
+                trace_voxel_dda(q, eye, cand_chest).clear
             });
+            let keep_stronger_belief = beliefs
+                .entries
+                .iter()
+                .any(|e| e.id == *tid && e.confidence > 0.90 && e.age_s <= 0.16);
+            if bump_clear && !keep_stronger_belief {
+                beliefs.upsert(ThreatBelief {
+                    id: *tid,
+                    team_id: *t_team,
+                    last_pos: sample.pos,
+                    velocity_est: *t_vel,
+                    age_s: 0.0,
+                    confidence: 0.90,
+                    direct_los: false,
+                    last_visual_age_s: f32::INFINITY,
+                    crouching: sample.crouching,
+                    speed_mps: sample.speed_mps,
+                    target_session: *t_session,
+                });
+            }
         }
         if !run_los {
             continue;
@@ -1511,6 +1566,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                 age_s: 0.0,
                 confidence: 1.0,
                 direct_los: true,
+                last_visual_age_s: 0.0,
                 crouching: sample.crouching,
                 speed_mps: sample.speed_mps,
                 target_session: *t_session,
@@ -1523,14 +1579,14 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     let has_direct_los = if run_los {
         direct_los_this_tick && primary_threat.is_some_and(|p| p.direct_los)
     } else {
-        primary_threat.is_some_and(|p| p.age_s <= 0.16 && p.confidence >= 0.95)
+        primary_threat.is_some_and(|p| p.age_s <= 0.16 && p.last_visual_age_s <= 0.16 && p.confidence >= 0.95)
     };
 
     // 5) Dark-environment check & 3D-pitch flashlight blinding.
     let in_dark_env = if run_los || !ctx.flashlights.is_empty() {
         is_npc_in_dark_environment(ctx.vision.voxel_query, input.pos, ctx.vision.night_darkness_01)
     } else {
-        ctx.vision.night_darkness_01 >= NIGHT_DARK_ENV_THRESHOLD
+        input.brain.last_in_dark_env
     };
     let mut illuminated_in_dark: Option<bool> = None;
     let mut flash_source_pos: Option<glam::DVec3> = None;
@@ -1606,6 +1662,9 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     }
 
     let exhausted_cover_peeks = cover.slot.is_some_and(|s| {
+        if s.peek_kind == CoverPeekKind::None {
+            return true;
+        }
         let single_side = !matches!(s.peek_kind, CoverPeekKind::Both);
         single_side
             && (cover.hit_while_peeking
@@ -1671,6 +1730,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         has_direct_los,
         primary_confidence: primary_threat.map_or(0.0, |p| p.confidence),
         primary_age_s: primary_threat.map_or(99.0, |p| p.age_s),
+        primary_last_visual_age_s: primary_threat.map_or(f32::INFINITY, |p| p.last_visual_age_s),
         threat_dist_m,
         pref_max_range_m: pref_max,
         has_valid_cover: cover.slot.is_some(),
@@ -1704,7 +1764,10 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     // 8) State-driven goal, posture, peeking, firing, and utility intents.
     let walk_speed = profile.walk_speed_mps.max(input.role.move_speeds_mps().0 * 0.85) * input.med_speed_mult;
     let sprint_speed = profile.sprint_speed_mps.max(input.role.move_speeds_mps().1 * 0.85) * input.med_speed_mult;
-    let allow_sprint = !input.is_limping && input.can_sprint;
+    let close_cqb = threat_pos.is_some() && threat_dist_m <= 5.0;
+    let allow_sprint = !input.is_limping
+        && input.can_sprint
+        && (!close_cqb || next_state == TacticalState::EvadeHazard);
 
     let to_threat_xz = threat_pos.map_or(glam::Vec3::Z, |tp| {
         glam::Vec3::new((tp.x - input.pos.x) as f32, 0.0, (tp.z - input.pos.z) as f32)
@@ -1771,6 +1834,8 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                 if threat_dist_m > stop_dist {
                     nav_goal = Some(tp);
                     move_speed = walk_speed * 0.75;
+                    desired_yaw_rad = desired_aim_yaw;
+                } else if close_cqb {
                     desired_yaw_rad = desired_aim_yaw;
                 } else {
                     // Stopped 6-10 m out: sweep left/right corners cautiously.
@@ -1923,7 +1988,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                 nav_goal = Some(goal);
                 wants_sprint = allow_sprint;
                 move_speed = if wants_sprint { sprint_speed } else { walk_speed };
-                desired_yaw_rad = if has_direct_los {
+                desired_yaw_rad = if has_direct_los || close_cqb {
                     desired_aim_yaw
                 } else {
                     angle_of_xz(glam::Vec3::new(
@@ -1932,10 +1997,15 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                         (goal.z - input.pos.z) as f32,
                     ))
                 };
-                if has_direct_los && input.reload_timer_s <= 0.0 {
+                if (has_direct_los || close_cqb)
+                    && input.weapon_preset != NpcWeaponPreset::None
+                    && input.reload_timer_s <= 0.0
+                {
                     wants_aim = true;
-                    wants_fire = true;
-                    fire_target_pos = Some(tp);
+                    if has_direct_los {
+                        wants_fire = true;
+                        fire_target_pos = Some(tp);
+                    }
                 }
             }
         }
@@ -2078,11 +2148,15 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                 } else {
                     nav_goal = Some(wp);
                     move_speed = walk_speed * 0.80;
-                    desired_yaw_rad = angle_of_xz(glam::Vec3::new(
-                        (wp.x - input.pos.x) as f32,
-                        0.0,
-                        (wp.z - input.pos.z) as f32,
-                    ));
+                    desired_yaw_rad = if close_cqb {
+                        desired_aim_yaw
+                    } else {
+                        angle_of_xz(glam::Vec3::new(
+                            (wp.x - input.pos.x) as f32,
+                            0.0,
+                            (wp.z - input.pos.z) as f32,
+                        ))
+                    };
                 }
             }
         }
@@ -2120,7 +2194,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
             desired_vel_xz = glam::Vec2::new(steer.x, steer.z);
             actively_steering = true;
             if next_state == TacticalState::Patrol
-                || (next_state == TacticalState::FlankReposition && !has_direct_los)
+                || (next_state == TacticalState::FlankReposition && !has_direct_los && !close_cqb)
             {
                 desired_yaw_rad = angle_of_xz(steer);
             }
@@ -2535,7 +2609,10 @@ pub fn step_npc_tactical_ai(
                 npc.ai
                     .last_known_target
                     .filter(|_| npc.ai.last_seen_age_s < 4.5 || npc.ai.hurt_recently_s > 0.5)
-                    .map(|p| (p, TEAM_FRIENDLY, npc.ai.last_seen_age_s))
+                    .and_then(|p| {
+                        let team = npc.brain.last_attacker_team_id.unwrap_or(TEAM_FRIENDLY);
+                        (team != npc.team_id).then_some((p, team, npc.ai.last_seen_age_s))
+                    })
             });
         spatial_entries.push(SpatialNpcRef {
             entity: ent,
@@ -2781,6 +2858,7 @@ pub fn step_npc_tactical_ai(
         npc.lod_tier = dec.lod_tier;
         npc.brain.state = dec.state;
         npc.brain.state_commit_s = dec.state_commit_s;
+        npc.brain.last_in_dark_env = dec.in_dark_env;
         npc.brain.search_waypoints = dec.search_waypoints;
         npc.perception.beliefs = dec.beliefs;
         npc.perception.suppression_01 = dec.suppression_01;
@@ -2809,6 +2887,7 @@ pub fn step_npc_tactical_ai(
             npc.ai.alerted = true;
             npc.ai.last_known_target = Some(beam_foot);
             npc.ai.last_seen_age_s = 0.0;
+            npc.brain.last_attacker_team_id = Some(TEAM_FRIENDLY);
         }
 
         // Sync primary threat & LOS tracking onto legacy NpcAiState fields for full compatibility.
@@ -2844,6 +2923,7 @@ pub fn step_npc_tactical_ai(
             );
             npc.ai.alerted = true;
             npc.ai.last_known_target = Some(primary.last_pos);
+            npc.brain.last_attacker_team_id = Some(primary.team_id);
             npc.ai.target_crouching = primary.crouching;
             npc.ai.target_speed_mps = primary.speed_mps;
             npc.ai.last_seen_age_s = if dec.has_direct_los {
@@ -2859,6 +2939,7 @@ pub fn step_npc_tactical_ai(
             {
                 npc.ai.alerted = false;
                 npc.ai.last_known_target = None;
+                npc.brain.last_attacker_team_id = None;
                 npc.ai.tracked_target_session = None;
                 npc.los_track_s = 0.0;
                 npc.ai.cover_pos = None;
@@ -2967,14 +3048,19 @@ pub fn step_npc_tactical_ai(
             npc.brain.reload_duration_s = 0.0;
             npc.ai.fire_cooldown_s = npc.ai.fire_cooldown_s.max(0.25);
         } else if npc.utility.using_sidearm
-            && (dec.tucked_in_cover || threat_dist > 14.0 || !npc.ai.alerted)
+            && ((dec.tucked_in_cover && threat_dist >= 10.0) || threat_dist > 14.0 || !npc.ai.alerted)
             && npc.utility.primary_preset != NpcWeaponPreset::None
         {
             let primary_w = npc.utility.primary_preset;
+            let reload_dur = (AI_RELOAD_DURATION_S
+                / npc.medical.weapon_mods.reload_speed_mult.clamp(0.35, 1.5))
+                .clamp(1.5, 6.0);
             npc.weapon_preset = primary_w;
             npc.weapon_visual_id = primary_w.visual_id();
             npc.utility.using_sidearm = false;
             npc.ai.mag_rounds = 0;
+            npc.ai.reload_timer_s = reload_dur;
+            npc.brain.reload_duration_s = reload_dur;
         }
 
         // CQB weapon-stock melee bash (<= 2.0 m when unable to shoot).
@@ -3029,6 +3115,7 @@ pub fn step_npc_tactical_ai(
                         dir: bash_dir,
                         damage: dmg,
                         attacker_pos: npc.pos,
+                        attacker_team_id: npc.team_id,
                     });
                 }
             }
@@ -3129,7 +3216,7 @@ pub fn step_npc_tactical_ai(
                     npc.utility.active_med = Some(act);
                 }
             } else {
-                npc.utility.active_med = Some(act);
+                npc.utility.active_med = None;
             }
         }
 
@@ -3451,6 +3538,7 @@ pub fn step_npc_tactical_ai(
             victim.vel += bash_imp;
             victim.sync_posture_from_medical();
             if outcome.life_state == LifeState::Alive {
+                victim.brain.last_attacker_team_id = Some(hit.attacker_team_id);
                 victim.notify_incoming_fire(hit.attacker_pos);
             }
             victim.bump_event();
@@ -4040,6 +4128,739 @@ mod tests {
         assert!(
             avg_ms < 25.0,
             "100-bot parallel Phase 1 average tick exceeded budget: {avg_ms:.2} ms"
+        );
+    }
+
+    fn build_voxel_test_world(
+        states: mcrs_minecraft_engine_world::palette::SectionStates,
+        blocks: Blocks,
+    ) -> (bevy_ecs::world::World, Entity) {
+        use mcrs_minecraft_engine_world::palette::ChunkBlocks;
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::SectionPos;
+
+        let mut world = bevy_ecs::world::World::new();
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = world.spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(states), None, false);
+        let dim = world
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)))
+            .id();
+        world.insert_resource(blocks);
+        world.insert_resource(WeaponServerRegistry::load_default());
+        world.init_resource::<Messages<OutboundPlayerPacket>>();
+        (world, dim)
+    }
+
+    #[test]
+    fn solid_wall_blocks_bump_sound_suppression_and_suppressive_fire() {
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::SectionStates;
+        use mcrs_voxel::{BlockStateId, LocalPos};
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+            for y in 1..=3 {
+                states.set(LocalPos::new(x, y, 6), stone);
+            }
+        }
+        let (mut world, dim) = build_voxel_test_world(states, blocks.clone());
+        let reg = NpcProfileRegistry::default();
+        let army = reg.get_or_default("army").clone();
+
+        let (bump_has_threat, sound_state, sound_wants_fire, sound_vis_age, blind_fired) = world
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut packets: MessageWriter<OutboundPlayerPacket>,
+                      wv: WorldView,
+                      blocks: Res<Blocks>,
+                      weapon_reg: Res<WeaponServerRegistry>| {
+                    let view = wv.get(dim).unwrap();
+                    let q = McrsWorldVoxelQuery {
+                        view: &view,
+                        blocks: &blocks,
+                        tick_broken: None,
+                    };
+                    let spatial = NpcSpatialIndex::default();
+                    let hazards = NavHazardField::default();
+                    let nav_budget = NpcNavBudget::default();
+                    let cover_budget = CoverQueryBudget::default();
+                    let player_ent = test_entity(200);
+                    let players = [PlayerTargetSnap {
+                        entity: player_ent,
+                        session: PlayerSession(1),
+                        pos: glam::DVec3::new(5.5, 1.0, 7.2),
+                        vel: glam::Vec3::ZERO,
+                        crouching: false,
+                        horiz_speed_mps: 0.0,
+                        muzzle_flash_active: false,
+                        flashlight_active: false,
+                    }];
+                    let bot = make_phase1_bot(
+                        1,
+                        TEAM_ENEMY,
+                        glam::DVec3::new(5.5, 1.0, 5.2),
+                        0.0,
+                        AiLodTier::ActiveCqb,
+                        &army,
+                    );
+
+                    // 1) Target 2.0 m away across solid wall (<= bump_r): bump MUST be blocked.
+                    let ctx_silent = Phase1SharedCtx {
+                        tick: 1,
+                        dt: FIXED_TICK_DT_S,
+                        vision: VisionContext {
+                            voxel_query: Some(&q),
+                            ..VisionContext::default()
+                        },
+                        tick_broken: None,
+                        spatial: &spatial,
+                        hazards: &hazards,
+                        sounds: &[],
+                        bullets: &[],
+                        players: &players,
+                        flashlights: &[],
+                        nav_budget: &nav_budget,
+                        cover_budget: &cover_budget,
+                        optical_rays_used: AtomicU32::new(0),
+                        squad_grenade_locked_mask: 0,
+                    };
+                    let dec_silent = evaluate_npc_phase1(&ctx_silent, &bot);
+
+                    // 2) Loud gunshot behind solid wall: heard, but last_visual_age_s is INFINITY
+                    //    so bot MUST NOT enter SuppressLkp or shoot through the wall.
+                    let sounds = [AiSoundEvent {
+                        pos: glam::DVec3::new(5.5, 2.4, 7.2),
+                        kind: AiSoundKind::Gunshot {
+                            suppressed: false,
+                            is_rifle: true,
+                        },
+                        source_team_id: Some(TEAM_FRIENDLY),
+                        source_entity: Some(player_ent),
+                        base_range_m: 75.0,
+                    }];
+                    let ctx_sound = Phase1SharedCtx {
+                        sounds: &sounds,
+                        optical_rays_used: AtomicU32::new(0),
+                        ..ctx_silent
+                    };
+                    let dec_sound = evaluate_npc_phase1(&ctx_sound, &bot);
+
+                    // 3) Even suppressive_blind = true MUST NOT fire through a solid wall.
+                    let mut npc = RagdollNpc::with_loadout(
+                        1,
+                        glam::DVec3::new(5.5, 1.0, 4.5),
+                        0.0,
+                        crate::npc_plugin::NpcArmorPreset::Medium,
+                        NpcWeaponPreset::Ak12,
+                        Some(NpcAiRole::Assault),
+                        true,
+                    );
+                    let fired = fire_npc_bullet(
+                        &mut commands,
+                        &mut packets,
+                        &[],
+                        &weapon_reg,
+                        Some(&q),
+                        test_entity(1),
+                        &mut npc,
+                        glam::DVec3::new(5.5, 1.0, 8.5),
+                        false,
+                        false,
+                        1.0,
+                        true,
+                        None,
+                    );
+                    (
+                        dec_silent.primary_threat.is_some(),
+                        dec_sound.state,
+                        dec_sound.wants_fire,
+                        dec_sound
+                            .primary_threat
+                            .map_or(f32::INFINITY, |p| p.last_visual_age_s),
+                        fired,
+                    )
+                },
+            )
+            .unwrap();
+
+        assert!(!bump_has_threat, "solid wall must block physical proximity bump");
+        assert!(sound_vis_age.is_infinite(), "sound-only belief must have infinite last_visual_age_s");
+        assert_ne!(
+            sound_state,
+            TacticalState::SuppressLkp,
+            "sound-only belief behind wall must NOT trigger SuppressLkp"
+        );
+        assert!(!sound_wants_fire, "bot must not fire at unseen target behind wall");
+        assert!(!blind_fired, "fire_npc_bullet must reject solid wall even with suppressive_blind");
+        let spawned = world.query::<&ActiveSmallArmsBullet>().iter(&world).count();
+        assert_eq!(spawned, 0);
+    }
+
+    #[test]
+    fn point_blank_cqb_no_deadlock_stays_facing_and_opens_fire() {
+        use bevy_app::{App, Update};
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
+
+        let reg = NpcProfileRegistry::default();
+        let army = reg.get_or_default("army");
+        let spatial = NpcSpatialIndex::default();
+        let hazards = NavHazardField::default();
+        let nav_budget = NpcNavBudget::default();
+        let cover_budget = CoverQueryBudget::default();
+        let players = [PlayerTargetSnap {
+            entity: test_entity(300),
+            session: PlayerSession(2),
+            pos: glam::DVec3::new(5.5, 1.0, 6.5),
+            vel: glam::Vec3::ZERO,
+            crouching: false,
+            horiz_speed_mps: 0.0,
+            muzzle_flash_active: false,
+            flashlight_active: false,
+        }];
+
+        // 1) Off-stride !run_los tick at 1.5 m MUST NOT downgrade visual lock (0.90 < 0.95 deadlock).
+        let mut bot = make_phase1_bot(
+            1,
+            TEAM_ENEMY,
+            glam::DVec3::new(5.5, 1.0, 5.0),
+            0.0,
+            AiLodTier::ActiveCqb,
+            army,
+        );
+        let ctx_t1 = Phase1SharedCtx {
+            tick: 1, // (1 + 1) % 2 == 0 -> run_los = true
+            dt: FIXED_TICK_DT_S,
+            vision: VisionContext::default(),
+            tick_broken: None,
+            spatial: &spatial,
+            hazards: &hazards,
+            sounds: &[],
+            bullets: &[],
+            players: &players,
+            flashlights: &[],
+            nav_budget: &nav_budget,
+            cover_budget: &cover_budget,
+            optical_rays_used: AtomicU32::new(0),
+            squad_grenade_locked_mask: 0,
+        };
+        let dec1 = evaluate_npc_phase1(&ctx_t1, &bot);
+        assert!(dec1.has_direct_los);
+        assert!(dec1.wants_fire);
+
+        // Simulate age_and_prune before tick 2 (!run_los).
+        bot.perception.beliefs = dec1.beliefs;
+        bot.perception
+            .beliefs
+            .age_and_prune(FIXED_TICK_DT_S, army.perception.memory_s);
+        let ctx_t2 = Phase1SharedCtx {
+            tick: 2, // (2 + 1) % 2 == 1 -> run_los = false
+            optical_rays_used: AtomicU32::new(0),
+            ..ctx_t1
+        };
+        let dec2 = evaluate_npc_phase1(&ctx_t2, &bot);
+        assert!(
+            dec2.has_direct_los,
+            "bump_r on !run_los tick at 1.5 m must NOT clobber visual lock below 0.95"
+        );
+        assert!(dec2.wants_fire, "bot at 1.5 m must keep firing across !run_los ticks");
+
+        // 2) FlankReposition at <= 5.0 m MUST keep facing target (never turn back or sprint away).
+        let mut flank_bot = make_phase1_bot(
+            1,
+            TEAM_ENEMY,
+            glam::DVec3::new(5.5, 1.0, 5.0),
+            1.4, // initially turned sideways so no visual LOS yet; bump_r detects at 1.5 m
+            AiLodTier::ActiveCqb,
+            army,
+        );
+        flank_bot.brain.state = TacticalState::FlankReposition;
+        flank_bot.brain.state_commit_s = 1.5;
+        let dec_flank = evaluate_npc_phase1(&ctx_t2, &flank_bot);
+        assert_eq!(dec_flank.state, TacticalState::FlankReposition);
+        assert!(
+            wrap_angle_rad(dec_flank.desired_yaw_rad - 0.0).abs() < 0.20,
+            "FlankReposition at 1.5 m must keep facing threat (+Z = 0), got {}",
+            dec_flank.desired_yaw_rad
+        );
+        assert!(
+            !dec_flank.wants_sprint,
+            "CQB FlankReposition at <= 5 m must backpedal/strafe rather than sprinting away"
+        );
+
+        // 3) End-to-end step_npc_tactical_ai over 10 ticks at 1.5 m opens fire cleanly.
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+        }
+        let mut app = App::new();
+        app.add_message::<OutboundPlayerPacket>();
+        app.insert_resource(blocks.clone());
+        app.insert_resource(WeaponServerRegistry::load_default());
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(states), None, false);
+        app.world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)));
+        app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(2)),
+            Transform::from_xyz(5.5, 1.0, 6.5),
+            PlayerGameMode(GameMode::Survival),
+            PlayerMedical::default(),
+        ));
+        let mut npc = RagdollNpc::with_loadout(
+            1,
+            glam::DVec3::new(5.5, 1.0, 5.0),
+            0.0,
+            crate::npc_plugin::NpcArmorPreset::Medium,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        npc.ai.alerted = true;
+        npc.ai.last_seen_age_s = 0.0;
+        npc.ai.reaction_timer_s = 0.0;
+        npc.ai.aim_settle_s = 0.15;
+        npc.ai.fire_cooldown_s = 0.0;
+        npc.ai.burst_pause_s = 0.0;
+        app.world_mut().spawn(npc);
+        app.add_systems(Update, step_npc_tactical_ai);
+        for _ in 0..16 {
+            app.update();
+        }
+        let bullets_fired = app
+            .world_mut()
+            .query::<&ActiveSmallArmsBullet>()
+            .iter(app.world())
+            .count();
+        assert!(
+            bullets_fired >= 1,
+            "bot at 1.5 m point-blank must open fire without aim_settle_s deadlock"
+        );
+    }
+
+    #[test]
+    fn point_blank_under_35cm_never_shoots_backwards() {
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::SectionStates;
+        use mcrs_voxel::{BlockStateId, LocalPos};
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+        }
+        let (mut world, dim) = build_voxel_test_world(states, blocks.clone());
+
+        let (front_fired, back_fired) = world
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut packets: MessageWriter<OutboundPlayerPacket>,
+                      wv: WorldView,
+                      blocks: Res<Blocks>,
+                      weapon_reg: Res<WeaponServerRegistry>| {
+                    let view = wv.get(dim).unwrap();
+                    let q = McrsWorldVoxelQuery {
+                        view: &view,
+                        blocks: &blocks,
+                        tick_broken: None,
+                    };
+                    let mut npc = RagdollNpc::with_loadout(
+                        11,
+                        glam::DVec3::new(5.5, 1.0, 5.0),
+                        0.0, // facing +Z
+                        crate::npc_plugin::NpcArmorPreset::Light,
+                        NpcWeaponPreset::Ak12,
+                        Some(NpcAiRole::Assault),
+                        true,
+                    );
+                    let f_ok = fire_npc_bullet(
+                        &mut commands,
+                        &mut packets,
+                        &[],
+                        &weapon_reg,
+                        Some(&q),
+                        test_entity(11),
+                        &mut npc,
+                        glam::DVec3::new(5.5, 1.0, 5.30), // 0.30 m in front
+                        false,
+                        false,
+                        1.0,
+                        false,
+                        None,
+                    );
+                    let b_ok = fire_npc_bullet(
+                        &mut commands,
+                        &mut packets,
+                        &[],
+                        &weapon_reg,
+                        Some(&q),
+                        test_entity(11),
+                        &mut npc,
+                        glam::DVec3::new(5.5, 1.0, 4.70), // 0.30 m behind back
+                        false,
+                        false,
+                        1.0,
+                        false,
+                        None,
+                    );
+                    (f_ok, b_ok)
+                },
+            )
+            .unwrap();
+
+        assert!(front_fired, "compressed point-blank muzzle at 0.30 m in front must fire forward");
+        assert!(!back_fired, "bot must NEVER shoot behind its own back");
+        let bullets: Vec<glam::DVec3> = world
+            .query::<&ActiveSmallArmsBullet>()
+            .iter(&world)
+            .map(|b| b.state.proj.vel)
+            .collect();
+        assert_eq!(bullets.len(), 1);
+        assert!(
+            bullets[0].z > 0.0,
+            "point-blank 0.30 m bullet must travel forward (+Z), never 180 deg backwards: {:?}",
+            bullets[0]
+        );
+    }
+
+    #[test]
+    fn half_slab_wall_fallback_aim_cover_none_active_med_and_indoor_flashlight() {
+        use bevy_app::{App, Update};
+        use bevy_ecs::system::RunSystemOnce;
+        use mcrs_minecraft_engine_registries::test_corpus;
+        use mcrs_minecraft_engine_world::palette::{ChunkBlocks, SectionStates};
+        use mcrs_minecraft_engine_world::world::dimension::DimensionTypeConfig;
+        use mcrs_minecraft_engine_world::world::storage::section::SectionIndex;
+        use mcrs_voxel::{BlockStateId, LocalPos, SectionPos};
+        use crate::npc_plugin::cover::ActiveCoverSlot;
+        use crate::npc_plugin::utility_actions::NpcMedActionKind;
+
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let slab = blocks.default_state("minecraft:stone_slab").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+                // Solid roof at y=5 above the north side (z <= 5) for indoor daytime test.
+                if z <= 5 {
+                    states.set(LocalPos::new(x, 5, z), stone);
+                }
+            }
+            // 1.5 m wall at z=6: full block y=1 [1..2] + bottom half-slab y=2 [2..2.5].
+            states.set(LocalPos::new(x, 1, 6), stone);
+            states.set(LocalPos::new(x, 2, 6), slab);
+        }
+        let (mut world, dim) = build_voxel_test_world(states, blocks.clone());
+        let reg = NpcProfileRegistry::default();
+        let army = reg.get_or_default("army").clone();
+
+        let (slab_fired, dark_t1, dark_t2) = world
+            .run_system_once(
+                move |mut commands: Commands,
+                      mut packets: MessageWriter<OutboundPlayerPacket>,
+                      wv: WorldView,
+                      blocks: Res<Blocks>,
+                      weapon_reg: Res<WeaponServerRegistry>| {
+                    let view = wv.get(dim).unwrap();
+                    let q = McrsWorldVoxelQuery {
+                        view: &view,
+                        blocks: &blocks,
+                        tick_broken: None,
+                    };
+                    // 1) Bot engages standing target behind 1.5 m half-slab wall via shoulder/head fallback.
+                    let mut npc = RagdollNpc::with_loadout(
+                        21,
+                        glam::DVec3::new(5.5, 1.0, 4.0),
+                        0.0,
+                        crate::npc_plugin::NpcArmorPreset::Light,
+                        NpcWeaponPreset::Ak12,
+                        Some(NpcAiRole::Assault),
+                        true,
+                    );
+                    let fired = fire_npc_bullet(
+                        &mut commands,
+                        &mut packets,
+                        &[],
+                        &weapon_reg,
+                        Some(&q),
+                        test_entity(21),
+                        &mut npc,
+                        glam::DVec3::new(5.5, 1.0, 8.5),
+                        false,
+                        false,
+                        1.0,
+                        false,
+                        None,
+                    );
+
+                    // 2) Indoor daytime flashlight stability: in_dark_env stays true on !run_los tick.
+                    let spatial = NpcSpatialIndex::default();
+                    let hazards = NavHazardField::default();
+                    let nav_budget = NpcNavBudget::default();
+                    let cover_budget = CoverQueryBudget::default();
+                    let mut indoor_bot = make_phase1_bot(
+                        1,
+                        TEAM_ENEMY,
+                        glam::DVec3::new(5.5, 1.0, 3.0),
+                        0.0,
+                        AiLodTier::ActiveCqb,
+                        &army,
+                    );
+                    let ctx_day_t1 = Phase1SharedCtx {
+                        tick: 1, // run_los = true
+                        dt: FIXED_TICK_DT_S,
+                        vision: VisionContext {
+                            voxel_query: Some(&q),
+                            night_darkness_01: 0.0,
+                            ..VisionContext::default()
+                        },
+                        tick_broken: None,
+                        spatial: &spatial,
+                        hazards: &hazards,
+                        sounds: &[],
+                        bullets: &[],
+                        players: &[],
+                        flashlights: &[],
+                        nav_budget: &nav_budget,
+                        cover_budget: &cover_budget,
+                        optical_rays_used: AtomicU32::new(0),
+                        squad_grenade_locked_mask: 0,
+                    };
+                    let d1 = evaluate_npc_phase1(&ctx_day_t1, &indoor_bot);
+                    indoor_bot.brain.last_in_dark_env = d1.in_dark_env;
+                    let ctx_day_t2 = Phase1SharedCtx {
+                        tick: 2, // run_los = false
+                        optical_rays_used: AtomicU32::new(0),
+                        ..ctx_day_t1
+                    };
+                    let d2 = evaluate_npc_phase1(&ctx_day_t2, &indoor_bot);
+                    (fired, d1.in_dark_env, d2.in_dark_env)
+                },
+            )
+            .unwrap();
+
+        assert!(slab_fired, "bot must engage standing target behind 1.5 m half-slab wall");
+        assert!(dark_t1, "roofed indoor bot during daytime must detect dark environment");
+        assert!(dark_t2, "indoor daytime in_dark_env must stay true on !run_los ticks (no flicker)");
+
+        // 3) CoverPeekKind::None counts as exhausted_cover_peeks -> escapes EngageFromCover via FlankReposition.
+        let spatial = NpcSpatialIndex::default();
+        let hazards = NavHazardField::default();
+        let nav_budget = NpcNavBudget::default();
+        let cover_budget = CoverQueryBudget::default();
+        let players = [PlayerTargetSnap {
+            entity: test_entity(400),
+            session: PlayerSession(4),
+            pos: glam::DVec3::new(5.5, 1.0, 14.0),
+            vel: glam::Vec3::ZERO,
+            crouching: false,
+            horiz_speed_mps: 0.0,
+            muzzle_flash_active: false,
+            flashlight_active: false,
+        }];
+        let mut cover_bot = make_phase1_bot(
+            1,
+            TEAM_ENEMY,
+            glam::DVec3::new(5.5, 1.0, 5.0),
+            0.0,
+            AiLodTier::ActiveCqb,
+            reg.get_or_default("army"),
+        );
+        cover_bot.frag_count = 0;
+        cover_bot.smoke_count = 0;
+        cover_bot.brain.state = TacticalState::EngageFromCover;
+        cover_bot.brain.state_commit_s = 0.0;
+        cover_bot.cover.slot = Some(ActiveCoverSlot {
+            stand_pos: glam::DVec3::new(5.5, 1.0, 5.0),
+            cover_block: [5, 1, 6],
+            cover_normal_xz: glam::Vec3::Z,
+            peek_kind: CoverPeekKind::None,
+            peek_left_pos: None,
+            peek_right_pos: None,
+            repeat_peek_count: 0,
+            last_peek_side: 0,
+        });
+        let ctx_cover = Phase1SharedCtx {
+            tick: 1,
+            dt: FIXED_TICK_DT_S,
+            vision: VisionContext::default(),
+            tick_broken: None,
+            spatial: &spatial,
+            hazards: &hazards,
+            sounds: &[],
+            bullets: &[],
+            players: &players,
+            flashlights: &[],
+            nav_budget: &nav_budget,
+            cover_budget: &cover_budget,
+            optical_rays_used: AtomicU32::new(0),
+            squad_grenade_locked_mask: 0,
+        };
+        let dec_cover = evaluate_npc_phase1(&ctx_cover, &cover_bot);
+        assert_eq!(
+            dec_cover.state,
+            TacticalState::FlankReposition,
+            "CoverPeekKind::None must mark cover exhausted and trigger FlankReposition"
+        );
+
+        // 4) Stuck active_med outside RetreatAndHeal / cover is cleared so busy_action never deadlocks.
+        let mut med_states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                med_states.set(LocalPos::new(x, 0, z), stone);
+            }
+        }
+        let mut app = App::new();
+        app.add_message::<OutboundPlayerPacket>();
+        app.insert_resource(blocks.clone());
+        let pos = SectionPos::new(0, 0, 0);
+        let mut index = SectionIndex::new();
+        let section = app.world_mut().spawn_empty().id();
+        index.insert(pos, section);
+        index.land(pos, section, ChunkBlocks::new(med_states), None, false);
+        app.world_mut()
+            .spawn((Dimension, index, DimensionTypeConfig::new(0, 16)));
+        // Spawn a Creative player so T4 EmptyMap doesn't skip the tick while keeping bot unalerted (Patrol).
+        app.world_mut().spawn((
+            Player,
+            Owner(PlayerSession(5)),
+            Transform::from_xyz(5.5, 1.0, 2.0),
+            PlayerGameMode(GameMode::Creative),
+            PlayerMedical::default(),
+        ));
+        let mut med_npc = RagdollNpc::with_loadout(
+            22,
+            glam::DVec3::new(5.5, 1.0, 3.0),
+            0.0,
+            crate::npc_plugin::NpcArmorPreset::Light,
+            NpcWeaponPreset::Ak12,
+            Some(NpcAiRole::Assault),
+            true,
+        );
+        med_npc.utility.active_med = Some(ActiveNpcMedAction {
+            kind: NpcMedActionKind::Bandage,
+            zone: BodyZone::Thorax,
+            elapsed_s: 0.5,
+            duration_s: 3.6,
+        });
+        let med_ent = app.world_mut().spawn(med_npc).id();
+        app.add_systems(Update, step_npc_tactical_ai);
+        app.update();
+        assert!(
+            app.world()
+                .get::<RagdollNpc>(med_ent)
+                .unwrap()
+                .utility
+                .active_med
+                .is_none(),
+            "active_med outside RetreatAndHeal/cover must be cleared to prevent permanent busy_action deadlock"
+        );
+    }
+
+    #[test]
+    fn attacker_team_preserved_on_whiz_and_sound_target_uses_players() {
+        let reg = NpcProfileRegistry::default();
+        let army = reg.get_or_default("army");
+        let spatial = NpcSpatialIndex::default();
+        let hazards = NavHazardField::default();
+        let nav_budget = NpcNavBudget::default();
+        let cover_budget = CoverQueryBudget::default();
+
+        // 1) TEAM_FRIENDLY bot suppressed by TEAM_PMC whiz preserves TEAM_PMC (not TEAM_FRIENDLY).
+        let ally_bot = make_phase1_bot(
+            1,
+            TEAM_FRIENDLY,
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            0.0,
+            AiLodTier::ActiveCqb,
+            army,
+        );
+        let whiz = [BulletWhizSegment {
+            start: glam::DVec3::new(0.6, 1.35, 20.0),
+            end: glam::DVec3::new(0.6, 1.35, -5.0),
+            shooter_team_id: TEAM_PMC,
+            shooter_entity: Some(test_entity(70)),
+        }];
+        let ctx_whiz = Phase1SharedCtx {
+            tick: 2,
+            dt: FIXED_TICK_DT_S,
+            vision: VisionContext::default(),
+            tick_broken: None,
+            spatial: &spatial,
+            hazards: &hazards,
+            sounds: &[],
+            bullets: &whiz,
+            players: &[],
+            flashlights: &[],
+            nav_budget: &nav_budget,
+            cover_budget: &cover_budget,
+            optical_rays_used: AtomicU32::new(0),
+            squad_grenade_locked_mask: 0,
+        };
+        let dec_whiz = evaluate_npc_phase1(&ctx_whiz, &ally_bot);
+        assert_eq!(
+            dec_whiz.primary_threat.map(|p| p.team_id),
+            Some(TEAM_PMC),
+            "whiz synthetic belief must preserve real shooter_team_id"
+        );
+
+        // 2) TEAM_ENEMY bot hearing a TEAM_FRIENDLY NPC (not in ctx.players) classifies it as ThreatTargetId::Npc.
+        let enemy_bot = make_phase1_bot(
+            2,
+            TEAM_ENEMY,
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            0.0,
+            AiLodTier::ActiveCqb,
+            army,
+        );
+        let friendly_npc_ent = test_entity(71);
+        let sounds = [AiSoundEvent {
+            pos: glam::DVec3::new(0.0, 1.4, 15.0),
+            kind: AiSoundKind::Gunshot {
+                suppressed: false,
+                is_rifle: true,
+            },
+            source_team_id: Some(TEAM_FRIENDLY),
+            source_entity: Some(friendly_npc_ent),
+            base_range_m: 75.0,
+        }];
+        let ctx_sound = Phase1SharedCtx {
+            sounds: &sounds,
+            bullets: &[],
+            optical_rays_used: AtomicU32::new(0),
+            ..ctx_whiz
+        };
+        let dec_sound = evaluate_npc_phase1(&ctx_sound, &enemy_bot);
+        assert_eq!(
+            dec_sound.primary_threat.map(|p| p.id),
+            Some(ThreatTargetId::Npc(friendly_npc_ent)),
+            "TEAM_FRIENDLY NPC sound must classify as ThreatTargetId::Npc when not in ctx.players"
         );
     }
 }

@@ -1,6 +1,6 @@
 struct ShadowTileUniforms {
     light_vp: mat4x4<f32>,
-    // x = exclude_caster_id (0 => none)
+    // x = exclude_caster_id (0xffffffffu => none; top byte 0xfe => peer low-24 match)
     exclude: vec4<u32>,
 };
 
@@ -38,7 +38,12 @@ fn is_deco_destroyed(bit: i32, lo: u32, hi: u32) -> bool {
 @vertex
 fn vs_geo(v: GeoVertexIn, @builtin(instance_index) inst_idx: u32) -> @builtin(position) vec4<f32> {
     let inst = instances[inst_idx];
-    if (tile.exclude.x != 0xffffffffu && inst.info.w == tile.exclude.x) {
+    let ex = tile.exclude.x;
+    let ex_exact = (ex != 0xffffffffu) && (inst.info.w == ex);
+    let ex_peer = ((ex >> 24u) == 0xfeu)
+        && ((inst.info.w >> 24u) != 0u)
+        && ((inst.info.w & 0x00ffffffu) == (ex & 0x00ffffffu));
+    if (ex_exact || ex_peer) {
         return vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
     if (v.deco_bit < -1 || is_deco_destroyed(v.deco_bit, inst.info.y, inst.info.z)) {

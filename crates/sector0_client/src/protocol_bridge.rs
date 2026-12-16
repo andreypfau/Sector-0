@@ -1963,7 +1963,8 @@ impl Sector0ClientWorldState {
                 self.ragdoll_npcs.remove(npc_id);
                 self.npc_falls.remove(npc_id);
                 if !self.removed_npcs.contains(npc_id) {
-                    if self.removed_npcs.len() >= 4 * sector0_protocol::limits::MAX_RAGDOLL_NPCS {
+                    const MAX_REMOVED_NPCS: usize = 512;
+                    if self.removed_npcs.len() >= MAX_REMOVED_NPCS {
                         self.removed_npcs.pop_front();
                     }
                     self.removed_npcs.push_back(*npc_id);

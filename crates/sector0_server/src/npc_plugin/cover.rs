@@ -400,6 +400,9 @@ fn find_cover_slot_on_grid<G: CoverVoxelGrid>(
             };
             (kind, left_ok, right_ok)
         };
+        if peek_kind == CoverPeekKind::None {
+            continue;
+        }
 
         // 3. Final score: Both > LeftCorner/RightCorner > OverTop > None.
         let peek_bonus = match peek_kind {
@@ -949,6 +952,21 @@ mod tests {
             (other_slot.stand_pos.x - slot.stand_pos.x)
                 .hypot(other_slot.stand_pos.z - slot.stand_pos.z)
                 >= MIN_ALLY_SPACING_M
+        );
+    }
+
+    #[test]
+    fn unpeekable_solid_tall_wall_is_filtered_out_of_find_cover_slot() {
+        // Endless 3-high wall at z=5 across the full search radius: every candidate behind it
+        // has CoverPeekKind::None and must be rejected so bots never deadlock crouched forever.
+        let mut grid = MockCoverGrid::with_flat_floor(-20..=20, -20..=20, -1);
+        grid.fill_box(-20..=20, 0..=2, 5..=5);
+
+        let origin = glam::DVec3::new(0.5, 0.0, 2.5);
+        let threat = glam::DVec3::new(0.5, 0.0, 12.0);
+        assert!(
+            find_cover_slot_on_grid(&grid, origin, threat, &[], 10.0).is_none(),
+            "find_cover_slot must filter out CoverPeekKind::None candidates"
         );
     }
 }
