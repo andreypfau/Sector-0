@@ -1375,7 +1375,7 @@ fn fpv_detonates_on_first_hard_impact_with_ground_and_vehicle() {
     assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 2, Some(2)));
     assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 2, Some(3)));
     assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(4)));
-    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(5)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, None));
 
     // Subcase A: grazing off-center wall impact (`0.28 m` off block face, `< 0.35 m` radius) at `~2.8 m/s` (`>= 2.0 m/s`).
     for y in (GROUND_SURFACE_Y + 1)..=(GROUND_SURFACE_Y + 6) {
@@ -1536,7 +1536,7 @@ fn fpv_self_destruct_and_shootdown_detonate_payload_warhead() {
     assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, Some(2)));
     assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, Some(3)));
     assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(4)));
-    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(5)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, None));
 
     s.send_sector0(
         op_sess,
@@ -1573,6 +1573,33 @@ fn fpv_self_destruct_and_shootdown_detonate_payload_warhead() {
             _ => None,
         })
         .expect("fpv spawned");
+
+    // Enter FPV feed and lift off before remote AbortSelfDestruct (GroundedIdle quads reject self-destruct).
+    s.send_sector0(
+        op_sess,
+        &ClientMessage::UavCameraSwitch(UavCameraSwitchMsg {
+            action: 0,
+            uav_id: fpv_id,
+        }),
+    );
+    s.ticks_all(1);
+    for seq in 1..=25_u32 {
+        s.send_sector0(
+            op_sess,
+            &ClientMessage::FpvControlInput(FpvControlInputMsg {
+                uav_id: fpv_id,
+                seq,
+                flight_mode: 0,
+                throttle: 0.88,
+                pitch: 0.0,
+                roll: 0.0,
+                yaw: 0.0,
+                cam_tilt_deg: 25.0,
+                flags: FPV_INPUT_FLAG_MOTORS_ARMED,
+            }),
+        );
+        s.ticks_all(1);
+    }
 
     s.send_sector0(
         op_sess,
@@ -2361,7 +2388,7 @@ fn armed_fpv_ground_impact_detonates_even_when_battery_exhausted() {
     assert!(s.give_item(op, ITEM_ID_UAV_BATTERY, 1, Some(2)));
     assert!(s.give_item(op, ITEM_ID_PG7VL_WARHEAD, 1, Some(3)));
     assert!(s.give_item(op, ITEM_ID_FPV_CONTROLLER, 1, Some(4)));
-    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, Some(5)));
+    assert!(s.give_item(op, ITEM_ID_FPV_GOGGLES, 1, None));
 
     s.send_sector0(
         op_sess,

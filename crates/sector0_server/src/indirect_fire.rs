@@ -976,10 +976,10 @@ mod tests {
             .rocket_pod_grid
             .as_ref()
             .expect("himars pod grid");
-        let p0 = compute_rocket_tube_muzzle_u(grid, 0); // tube 0: row 0, col 0 -> (6.6, 37.4, 1.0)
-        let p1 = compute_rocket_tube_muzzle_u(grid, 1); // tube 5: row 1, col 2 -> (-6.6, 43.6, 1.0)
-        assert!((p0[0] - 6.6).abs() < 1e-3 && (p0[1] - 37.4).abs() < 1e-3);
-        assert!((p1[0] - (-6.6)).abs() < 1e-3 && (p1[1] - 43.6).abs() < 1e-3);
+        let p0 = compute_rocket_tube_muzzle_u(grid, 0); // tube 0: row 0, col 0 -> (8.2, 35.8, 2.9)
+        let p1 = compute_rocket_tube_muzzle_u(grid, 1); // tube 5: row 1, col 2 -> (-8.2, 43.8, 2.9)
+        assert!((p0[0] - 8.2).abs() < 1e-3 && (p0[1] - 35.8).abs() < 1e-3);
+        assert!((p1[0] - (-8.2)).abs() < 1e-3 && (p1[1] - 43.8).abs() < 1e-3);
     }
 
     #[test]

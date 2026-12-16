@@ -70,6 +70,7 @@ impl Kind {
     pub fn contact(self) -> f32 {
         self.shared().contact()
     }
+    #[cfg(test)]
     pub fn sounds(self) -> [&'static str; 2] {
         self.sounds_variant(0)
     }

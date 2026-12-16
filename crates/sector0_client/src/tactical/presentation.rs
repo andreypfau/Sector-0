@@ -265,6 +265,7 @@ pub(crate) struct HandMotion {
 }
 
 impl HandMotion {
+    #[cfg(test)]
     pub(crate) fn from_walk(walking: f32) -> Self {
         Self {
             walk_strength: walking,

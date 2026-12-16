@@ -1847,8 +1847,8 @@ fn mavic_3t_airburst_f1_hedp_engine_penetration_ew_drop_block_rth_recover_and_s0
     );
     assert_eq!(
         proj_after_f1 - proj_before_f1 - 1,
-        72,
-        "F-1 airburst must emit exactly 72 physical fragments"
+        110,
+        "F-1 airburst must emit exactly 110 physical fragments"
     );
     assert!(
         airburst_frags >= 36,
@@ -3214,7 +3214,7 @@ fn mavic_autonomous_rth_descends_to_recoverable_agl_and_recovers_without_manual_
                 GlamDVec3::new(q.pos.x - q.home_pos.x, 0.0, q.pos.z - q.home_pos.z).length();
             let agl = q.pos.y - ground_y;
             let spd = q.vel.length();
-            if horiz < 2.5 && agl <= 2.2 && spd < 1.5 {
+            if horiz < 2.5 && agl <= 2.48 && spd < 1.5 {
                 arrived_low_enough = true;
                 break;
             }

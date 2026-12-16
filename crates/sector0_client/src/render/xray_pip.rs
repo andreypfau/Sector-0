@@ -10,8 +10,10 @@ use sector0_data::armor::ModuleKind;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_protocol::messages::{
     BodyZone, DetailedZoneEntry, ImpactKind, LifeStateKind, MedicalDetailedStateMsg,
-    ModuleDamageDelta, ModuleStatusEntry, XRayHitMsg,
+    ModuleStatusEntry, XRayHitMsg,
 };
+#[cfg(test)]
+use sector0_protocol::messages::ModuleDamageDelta;
 
 use crate::geo_mesh::{BakedGeoMesh, MAX_VEHICLE_BONES, evaluate_bone_matrices};
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState};

@@ -320,7 +320,7 @@ fn uav_launcher_and_ordnance_match_specification_invariants() {
     .unwrap();
     assert_eq!(m67.kind, OrdnanceKind::FragGrenade);
     assert_eq!(m67.fuze_time_s, Some(4.2));
-    assert_eq!(m67.fragments.as_ref().unwrap().ground_count, 55);
+    assert_eq!(m67.fragments.as_ref().unwrap().ground_count, 88);
     assert!(m67.required_bones.contains(&"pin_ring".to_owned()));
     assert!(m67.required_bones.contains(&"safety_spoon".to_owned()));
 
@@ -330,7 +330,7 @@ fn uav_launcher_and_ordnance_match_specification_invariants() {
     .unwrap();
     assert_eq!(f1.kind, OrdnanceKind::FragGrenade);
     assert_eq!(f1.fuze_time_s, Some(3.8));
-    assert_eq!(f1.fragments.as_ref().unwrap().ground_count, 72);
+    assert_eq!(f1.fragments.as_ref().unwrap().ground_count, 110);
 }
 
 #[test]

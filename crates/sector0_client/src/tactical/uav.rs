@@ -65,6 +65,7 @@ fn set_launcher_crosshair_hint(code: u8) {
 }
 
 /// Live on-foot crosshair hint when aiming at a deployed Shahed/Lancet launcher.
+#[allow(dead_code)]
 #[must_use]
 pub(crate) fn live_launcher_crosshair_hint() -> Option<&'static str> {
     match LAUNCHER_CROSSHAIR_HINT.load(Ordering::Relaxed) {

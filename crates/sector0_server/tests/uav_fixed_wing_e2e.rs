@@ -110,6 +110,7 @@ use sector0_server::npc_plugin::{RagdollNpc, spawn_ragdoll_npc};
 use sector0_server::proving_ground::GROUND_SURFACE_Y;
 use sector0_server::uav_plugin::{
     UAV_FLAG_GIMBAL_DESTROYED, UavCameraStreamActive, UavCatalog, UavRegistry,
+    uav_laser_spotter_id,
 };
 use sector0_server::vehicle_plugin::{
     NextIds, SmokeCloudEntry, SmokeClouds, StrategicCameraView, Vehicle, VehicleCatalog,
@@ -1937,6 +1938,7 @@ fn lancet_catapult_zero_backblast_and_optical_lock_ew_vs_smoke() {
     );
 
     // Suite 3B (Smoke break test): Reload & launch Lancet #2, lock on fresh Abrams #2, then drop smoke between them!
+    s.dim_world().resource_mut::<SmokeClouds>().0.clear();
     let abrams2_pos = GlamDVec3::new(0.0, ground_y, -210.0);
     let abrams2_id = s.spawn_vehicle("m1a2_sepv3_abrams", abrams2_pos, 0.0, TEAM_ENEMY);
     s.send_sector0(
@@ -3100,7 +3102,7 @@ fn camera_switch_occupancy_isolation_puma_zero_aim_closest_lrf_and_lancet_manual
         let laser_pos = intel
             .laser_spots()
             .iter()
-            .rfind(|l| l.spotter_id == puma_id)
+            .rfind(|l| l.spotter_id == uav_laser_spotter_id(puma_id))
             .expect("LRF hit near vehicle")
             .pos;
         let d_near = laser_pos.distance(near_pos + GlamDVec3::Y * 1.1);
@@ -3152,7 +3154,7 @@ fn camera_switch_occupancy_isolation_puma_zero_aim_closest_lrf_and_lancet_manual
         let hit_pos = intel
             .laser_spots()
             .iter()
-            .find(|l| l.spotter_id == puma_id)
+            .rfind(|l| l.spotter_id == uav_laser_spotter_id(puma_id))
             .expect("LRF strikes smoke cloud surface")
             .pos;
         assert!(

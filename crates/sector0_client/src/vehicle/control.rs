@@ -523,6 +523,7 @@ impl Default for VehicleControlState {
 }
 
 impl VehicleControlState {
+    #[cfg(test)]
     pub(crate) fn view_pitch_limits(&self, commander: bool) -> (f32, f32) {
         self.view_pitch_limits_for_spec(commander, None, false)
     }

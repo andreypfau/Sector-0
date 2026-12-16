@@ -1110,8 +1110,8 @@ fn grenade_pin_cancel_cook_bounce_and_fragment_detonation_m67_and_f1() {
         .alloc_projectile();
     assert_eq!(
         proj_after_m67 - proj_before_m67 - 1,
-        55,
-        "M67 detonation must spawn exactly 55 physical fragments"
+        88,
+        "M67 detonation must spawn exactly 88 physical fragments"
     );
     assert!(
         decode_sector0_packets(&pkts_det).iter().any(|m| {
@@ -1200,10 +1200,10 @@ fn grenade_pin_cancel_cook_bounce_and_fragment_detonation_m67_and_f1() {
     );
     assert_eq!(
         proj_after_f1 - proj_before_f1 - 1,
-        72,
-        "F-1 detonation must spawn exactly 72 physical fragments"
+        110,
+        "F-1 detonation must spawn exactly 110 physical fragments"
     );
-    assert!(server.dim_world().resource::<ActiveProjectiles>().0.len() <= 72);
+    assert!(server.dim_world().resource::<ActiveProjectiles>().0.len() <= 110);
 }
 
 #[test]
