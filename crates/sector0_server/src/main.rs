@@ -258,6 +258,11 @@ fn network(settings: &ServerSettings) -> Result<ServerNetworkPlugin, EmptyForwar
     let mut bind_address = defaults.bind_address;
     #[cfg(debug_assertions)]
     bind_address.set_ip(sector0_server::qa_local::Config::from_env().bind_ip(bind_address.ip()));
+    #[cfg(not(debug_assertions))]
+    if std::env::var("SECTOR0_QA_LOCAL").ok().as_deref() == Some("climate") && !settings.lan_announce
+    {
+        bind_address.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+    }
     if let Some(port) = settings.port {
         bind_address.set_port(port);
     }
