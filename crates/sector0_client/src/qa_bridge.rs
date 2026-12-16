@@ -335,6 +335,17 @@ enum QaCommand {
     SetStance {
         stance: String,
     },
+    SetSwallowDemo {
+        active: bool,
+        #[serde(default)]
+        speed: Option<f32>,
+        #[serde(default)]
+        hold_s: Option<f32>,
+        #[serde(default)]
+        slim: Option<bool>,
+        #[serde(default)]
+        time_s: Option<f32>,
+    },
     SimulateF5Wheel {
         #[serde(default)]
         f5_presses: u32,
@@ -750,6 +761,7 @@ struct QaStateResponse {
     remote_gear_count: usize,
     active_casings: usize,
     delayed_sounds_pending: usize,
+    swallow_demo: Option<crate::render::geo_gbuffer::swallow::demo::SwallowDemoTelemetry>,
 }
 
 struct PendingQaRequest {
@@ -962,6 +974,7 @@ struct QaRenderParams<'w> {
     dropped_weapons: Option<Res<'w, crate::render::geo_gbuffer::DroppedWeapons>>,
     vfx: ResMut<'w, Sector0VfxPool>,
     weather: Res<'w, weather::WeatherProbe>,
+    swallow_demo: Option<ResMut<'w, crate::render::geo_gbuffer::swallow::demo::SwallowDemoState>>,
     visual_events: MessageWriter<'w, crate::protocol_bridge::Sector0ServerEvent>,
     atm: ResMut<'w, Sector0AtmosphereState>,
 }
@@ -1541,6 +1554,10 @@ fn process_qa_requests(
                     remote_gear_count: world_state.player_gear.len(),
                     active_casings: infantry.phys.casings.len(),
                     delayed_sounds_pending: infantry.phys.delayed_sounds.len(),
+                    swallow_demo: render
+                        .swallow_demo
+                        .as_deref()
+                        .map(crate::render::geo_gbuffer::swallow::demo::SwallowDemoState::telemetry),
                 };
                 serde_json::to_string(&resp)
                     .unwrap_or_else(|_| r#"{"ok":false,"error":"serialize"}"#.to_owned())
@@ -2260,6 +2277,24 @@ fn process_qa_requests(
             } => {
                 commands.insert_resource(QaMotion([forward, sprint, jump, crouch, left]));
                 r#"{"ok":true}"#.to_owned()
+            }
+            QaCommand::SetSwallowDemo {
+                active,
+                speed,
+                hold_s,
+                slim,
+                time_s,
+            } => {
+                if let Some(ref mut demo) = render.swallow_demo {
+                    demo.configure(active, speed, hold_s, slim, time_s);
+                    serde_json::json!({
+                        "ok": true,
+                        "swallow_demo": demo.telemetry(),
+                    })
+                    .to_string()
+                } else {
+                    qa_err("swallow demo state unavailable")
+                }
             }
             QaCommand::SetStance { stance } => {
                 let st = match stance.to_ascii_lowercase().as_str() {
@@ -3334,6 +3369,7 @@ mod tests {
             r#"{"op":"spawn_test_spotlight","pos":[0.0,-58.5,10.0],"dir":[0.0,0.0,-1.0],"radius":28.0,"intensity":2.6,"outer_deg":26.0,"inner_deg":14.0,"clear":true}"#,
             r#"{"op":"trigger_blast","pos":[0.0,-60.0,6.0],"radius":5.0}"#,
             r#"{"op":"set_status_fx","concussion":0.5,"medical_desat":0.3,"uav_signal":0.2}"#,
+            r#"{"op":"set_swallow_demo","active":true,"speed":0.5,"hold_s":0.3,"slim":true,"time_s":1.9}"#,
         ];
         for raw in cases {
             let parsed: Result<QaCommand, _> = serde_json::from_str(raw);

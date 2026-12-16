@@ -299,7 +299,12 @@ impl PeerDraw {
         if let Some(bones) = &self.fallen {
             let crushed_bones = apply_per_zone_crush(bones, self.mutilation_mask, self.crushed);
             equipment(&crushed_bones, None);
-            push(&self.skin.key, 0x8c00_0000, root, &crushed_bones);
+            let skin_id = if self.local.is_some() {
+                0x8100_0000
+            } else {
+                0x8c00_0000
+            };
+            push(&self.skin.key, skin_id, root, &crushed_bones);
             return None;
         }
         if let Some(action) = self.pose.treatment {

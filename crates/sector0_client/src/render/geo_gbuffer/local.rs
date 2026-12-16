@@ -126,7 +126,10 @@ pub(super) fn animate(
     vehicle: Option<Res<VehicleControlState>>,
     gear: Option<Res<GearUiState>>,
     uav: Option<Res<UavControlState>>,
-    camera: Option<Res<CameraMode>>,
+    (camera, swallow): (
+        Option<Res<CameraMode>>,
+        Option<Res<super::swallow::demo::SwallowDemoState>>,
+    ),
     joined: Query<&JoinedGame>,
     players: Query<(&SyncedData, Option<&PlayerGameMode>), With<Player>>,
     hosts: Query<
@@ -188,12 +191,16 @@ pub(super) fn animate(
     let treatment = super::medicine::for_entity(&world, id, treatment_ns);
     let balance = super::fall::Stumble::state(&world, id);
     let impaired = balance.0 != 0 || body.stumble.active();
+    let swallow_active = swallow
+        .as_deref()
+        .is_some_and(super::swallow::demo::SwallowDemoState::is_active);
     let first_person = camera
         .as_deref()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
     // Only fall back to mcrs's native body in 3P when holding vanilla Minecraft items;
     // in 1P keep the player's real hand/arm active so vanilla items & block interactions still show & swing the hand!
-    let native_item = !first_person
+    let native_item = !swallow_active
+        && !first_person
         && !impaired
         && treatment.is_none()
         && equipment.is_some_and(|e| *e != Default::default())
@@ -223,7 +230,11 @@ pub(super) fn animate(
         mask_native(dead || seated_vehicle);
         return;
     }
-    let slim = matches!(model, Some(PlayerModel::Slim));
+    let model_slim = matches!(model, Some(PlayerModel::Slim));
+    let slim = swallow
+        .as_deref()
+        .filter(|d| d.is_active())
+        .map_or(model_slim, |d| d.effective_slim(model_slim));
     if body.active != Some(id)
         || body
             .skin
@@ -498,6 +509,35 @@ pub(super) fn extract(
         mutilation_mask: 0,
         crushed: false,
     };
+    if let Some((origin, yaw, bones, _slim)) = main
+        .get_resource::<super::swallow::demo::SwallowDemoState>()
+        .and_then(super::swallow::demo::SwallowDemoState::body_draw_pose)
+    {
+        draw.pos = origin.to_array();
+        draw.yaw = yaw;
+        draw.fallen = Some(Box::new(bones));
+        draw.weapon.clear();
+        draw.attachments = Default::default();
+        draw.flinch = None;
+        draw.pose.treatment = None;
+        draw.pose.operator = Default::default();
+        draw.pose.item = None;
+        draw.pose.dressings = [0; 7];
+        if let Some(local) = &mut draw.local {
+            local.gear = Default::default();
+        }
+        if first {
+            // Keep full-body shadow caster in shadow map only (`View::Shadow`, skipped by camera pass).
+            out.push(draw.clone());
+            if let Some(local) = &mut draw.local {
+                local.view = View::First { arms: true };
+            }
+            // Hide only the head for 1P; Pose.eye already agrees with Pose.body without `rear = 0.39`.
+            draw.skin.key.push_str(":arms");
+        }
+        out.push(draw);
+        return;
+    }
     if let Some(bones) = body.stumble.palette(body.yaw, skin.slim) {
         draw.fallen = Some(bones);
         draw.yaw = 0.;

@@ -17,6 +17,7 @@ mod peer;
 pub(crate) use peer::Rig as PeerRig;
 mod peer_draw;
 mod pose;
+pub(crate) mod swallow;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -225,6 +226,14 @@ struct ExtractedDetachedTurretEntry {
     sky_light_240: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SwallowToyDraw {
+    scene_origin: glam::DVec3,
+    scene_yaw: f32,
+    toy_local: Mat4,
+    light: [f32; 2],
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct ExtractedGeoFrame {
     pub(crate) probe: Option<PoseProbe>,
@@ -234,6 +243,7 @@ pub(crate) struct ExtractedGeoFrame {
     sockets: FxSockets,
     local_fx: Option<(u32, fx::Origins)>,
     peers: Vec<peer_draw::PeerDraw>,
+    swallow_toy: Option<SwallowToyDraw>,
     vehicles: Vec<ExtractedVehicleEntry>,
     detached_turrets: Vec<ExtractedDetachedTurretEntry>,
     assets_root: PathBuf,
@@ -542,7 +552,25 @@ impl Plugin for Sector0GeoGBufferPlugin {
         let sockets = FxSockets::default();
         app.insert_resource(sockets.clone());
         app.init_resource::<fall::DroppedWeapons>()
-            .init_resource::<fall::VehicleBloodSoakQueue>();
+            .init_resource::<fall::VehicleBloodSoakQueue>()
+            .init_resource::<swallow::demo::SwallowDemoState>()
+            .add_systems(
+                PreUpdate,
+                swallow::demo::suppress_swallow_mouse_look.after(bevy::input::InputSystems),
+            )
+            .add_systems(
+                Update,
+                (
+                    swallow::demo::poll_swallow_shortcut,
+                    swallow::demo::advance_swallow_demo,
+                )
+                    .chain()
+                    .after(crate::infantry::control::poll_infantry_controls),
+            )
+            .add_systems(
+                FixedPreUpdate,
+                swallow::demo::suppress_swallow_movement,
+            );
 
         if app.get_sub_app(RenderApp).is_some() {
             app.init_resource::<fall::Bodies>()
@@ -629,6 +657,7 @@ fn extract_geo_frame(
             }));
     }
     extracted.local_fx = None;
+    extracted.swallow_toy = None;
     extracted.vehicles.clear();
     extracted.detached_turrets.clear();
     if let Some(root) = main.get_resource::<Sector0AssetsRoot>() {
@@ -645,6 +674,18 @@ fn extract_geo_frame(
         .get_resource::<UavControlState>()
         .and_then(|u| u.live_feed_uav_id);
     let columns = main.get_resource::<ColumnStore>();
+    if let Some((scene_origin, scene_yaw, toy_local, toy_world)) = main
+        .get_resource::<swallow::demo::SwallowDemoState>()
+        .and_then(swallow::demo::SwallowDemoState::toy_draw_pose)
+    {
+        let (block_l, sky_l) = sample_voxel_light(columns, toy_world);
+        extracted.swallow_toy = Some(SwallowToyDraw {
+            scene_origin,
+            scene_yaw,
+            toy_local,
+            light: [block_l, sky_l],
+        });
+    }
     if let Some(bodies) = main.get_resource::<fall::Bodies>() {
         bodies.extract(columns, &mut extracted.peers);
     }
@@ -1500,6 +1541,8 @@ fn load_geo_asset(
         );
     } else if let Some(id) = spec_id.strip_prefix("dressing:") {
         (assets_root.join("medical/_overlays"), id)
+    } else if spec_id == swallow::demo::TOY_SPEC_ID {
+        (assets_root.join("demo/swallow"), "swallow")
     } else if let Some(id) = spec_id.strip_prefix("item:") {
         let kind = crate::infantry::item_use::Kind::from_id(id)?;
         (assets_root.join(kind.folder()).join(id), id)
@@ -1539,7 +1582,8 @@ fn load_geo_asset(
         54.0
     } else if spec_id.starts_with("medicine:") {
         24.
-    } else if spec_id.starts_with("attach:")
+    } else if spec_id == swallow::demo::TOY_SPEC_ID
+        || spec_id.starts_with("attach:")
         || spec_id.starts_with("item:")
         || spec_id.starts_with("provision:")
         || spec_id.starts_with("ammo:")
@@ -1798,6 +1842,12 @@ fn prepare_geo_gpu_buffers(
                 .map(|t| t.record.spec_id.as_str()),
         )
         .chain(extracted.xray_target_spec_id.as_deref())
+        .chain(
+            extracted
+                .swallow_toy
+                .is_some()
+                .then_some(swallow::demo::TOY_SPEC_ID),
+        )
     {
         if !reg.assets.contains_key(spec_id) {
             let loaded = load_geo_asset(
@@ -1954,6 +2004,51 @@ fn prepare_geo_gpu_buffers(
             cam_sec,
             &extracted.probe_info,
         );
+    }
+    if let Some(toy) = extracted.swallow_toy
+        && let Some(Some(asset)) = reg.assets.get(swallow::demo::TOY_SPEC_ID)
+    {
+        let origin_rel = Vec3::new(
+            (toy.scene_origin.x - f64::from(cam_sec[0]) * 16.0) as f32,
+            (toy.scene_origin.y - f64::from(cam_sec[1]) * 16.0) as f32,
+            (toy.scene_origin.z - f64::from(cam_sec[2]) * 16.0) as f32,
+        );
+        let scene_rot = glam::Quat::from_rotation_y(toy.scene_yaw);
+        let scene_basis = Mat4::from_rotation_translation(scene_rot, origin_rel);
+        let model = scene_basis * toy.toy_local;
+        let world_rot = (scene_rot * glam::Quat::from_mat4(&toy.toy_local)).normalize();
+        let prev = reg
+            .prev_hulls
+            .get(&swallow::demo::TOY_CASTER_ID)
+            .copied()
+            .unwrap_or(model);
+        let bone_offset = bones_flat.len() as u32;
+        let bone_count = asset.baked.bones.len().max(1);
+        bones_flat.resize(
+            bones_flat.len() + bone_count,
+            Mat4::IDENTITY.to_cols_array_2d(),
+        );
+        let inst_idx = instances.len() as u32;
+        let rel_p = model.w_axis.truncate();
+        instances.push(GeoInstanceGpu {
+            hull_from_model: model.to_cols_array_2d(),
+            prev_hull_from_model: prev.to_cols_array_2d(),
+            hull_normal_mat: Mat4::from_quat(world_rot).to_cols_array_2d(),
+            meta: [bone_offset, 0, 0, swallow::demo::TOY_CASTER_ID],
+            light_heat: [
+                toy.light[0].clamp(0.0, 240.0),
+                toy.light[1].clamp(0.0, 240.0),
+                0.45,
+                0.0,
+            ],
+        });
+        batches.push(GeoDrawBatch {
+            spec_id: swallow::demo::TOY_SPEC_ID.to_owned(),
+            instance_index: inst_idx,
+            caster_id: swallow::demo::TOY_CASTER_ID,
+            is_track_links: false,
+            cull_sphere: [rel_p.x, rel_p.y, rel_p.z, 2.0],
+        });
     }
     extracted.sockets.replace(fx);
     // Update previous hull cache directly from packed instances (zero duplicate hull matrix math).
@@ -2404,6 +2499,31 @@ mod tests {
                 assert!(col.iter().all(|v| v.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn demo_swallow_glider_parses_and_bakes_at_32_upm_with_five_bones() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let path = root.join("demo/swallow/swallow.geo.json");
+        let geo_raw = std::fs::read_to_string(&path).expect("read swallow.geo.json");
+        let model = sector0_data::geo::parse_geo_json(&geo_raw).expect("parse swallow.geo.json");
+        let baked = bake_geo_model(&model, 32.0);
+        assert_eq!(baked.bones.len(), 5);
+        assert!(!baked.vertices.is_empty());
+        assert!(!baked.indices.is_empty());
+        assert!(baked.vertices.iter().all(|v| {
+            v.pos.iter().all(|c| c.is_finite()) && v.normal.iter().all(|c| c.is_finite())
+        }));
+        let half_span = baked
+            .vertices
+            .iter()
+            .map(|v| v.pos[0].abs())
+            .fold(0.0_f32, f32::max);
+        // 32 u/block wingspan is ~0.9-1.1m (half-span ~0.45-0.55m), never 2x oversized at 16 u/block.
+        assert!(
+            (0.35..=0.65).contains(&half_span),
+            "unexpected swallow half-span at 32 upm: {half_span}m"
+        );
     }
 
     #[test]

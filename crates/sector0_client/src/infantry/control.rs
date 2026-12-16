@@ -4985,6 +4985,7 @@ pub fn apply_infantry_camera_effects(
     >,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
+    swallow: Option<Res<crate::render::geo_gbuffer::swallow::demo::SwallowDemoState>>,
     mut origin_res: Option<ResMut<CameraOrigin>>,
     mut cam_q: Query<(&mut Transform, &mut GlobalTransform, &mut Projection), With<PlayerCamera>>,
 ) {
@@ -5000,6 +5001,27 @@ pub fn apply_infantry_camera_effects(
     let Some((mut tf, mut gtf, mut proj)) = cam_q.iter_mut().next() else {
         return;
     };
+    if is_first_person
+        && let Some((eye_pos, eye_rot)) = swallow
+            .as_deref()
+            .and_then(crate::render::geo_gbuffer::swallow::demo::SwallowDemoState::eye_world_pose)
+    {
+        inf.applied_recoil_pitch_deg = inf.recoil.camera_pitch_deg;
+        inf.applied_recoil_yaw_deg = inf.recoil.camera_yaw_deg;
+        if let Projection::Perspective(ref mut perspective) = *proj {
+            perspective.fov = base_fov.to_radians();
+        }
+        inf.active_fov_deg = base_fov;
+        tf.translation = bevy::math::Vec3::new(eye_pos.x as f32, eye_pos.y as f32, eye_pos.z as f32);
+        tf.rotation = bevy::math::Quat::from_xyzw(eye_rot.x, eye_rot.y, eye_rot.z, eye_rot.w);
+        if let Some(ref mut origin) = origin_res {
+            origin.set_if_neq(CameraOrigin::of(bevy::math::DVec3::from_array(
+                eye_pos.to_array(),
+            )));
+        }
+        *gtf = GlobalTransform::from(*tf);
+        return;
+    }
 
     // 1. Apply per-frame recoil delta directly to player rotation so mouse pull-down compensates
     // naturally and authoritative `WeaponFireRequest` aim_dir matches the visual camera.

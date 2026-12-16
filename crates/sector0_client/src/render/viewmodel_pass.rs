@@ -892,6 +892,9 @@ pub(super) fn extract_viewmodel_state(
     let body_treating = main
         .get_resource::<super::geo_gbuffer::local::Body>()
         .is_some_and(super::geo_gbuffer::local::Body::is_treating);
+    let swallow_active = main
+        .get_resource::<super::geo_gbuffer::swallow::demo::SwallowDemoState>()
+        .is_some_and(super::geo_gbuffer::swallow::demo::SwallowDemoState::is_active);
     if let Some(origin) = main.get_resource::<CameraOrigin>()
         && let Ok(tf) = cam_tf.single()
     {
@@ -1005,7 +1008,7 @@ pub(super) fn extract_viewmodel_state(
         .get_resource::<CameraMode>()
         .is_none_or(|m| *m == CameraMode::FirstPerson);
     let spectator = mode.single().is_ok_and(|m| m.0 == GameMode::Spectator);
-    if seated || tactical_cam_active || !first_person || spectator || body_treating {
+    if seated || tactical_cam_active || !first_person || spectator || body_treating || swallow_active {
         *stow = None;
         *carry = Default::default();
         out.0 = ex;
