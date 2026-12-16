@@ -116,20 +116,100 @@ impl Default for NpcUtilityState {
 }
 
 const FRAG_MIN_RANGE_M: f64 = 8.0;
+const FRAG_MIN_HORIZ_RANGE_M: f64 = 7.5;
 const FRAG_MAX_RANGE_M: f64 = 28.0;
 const SMOKE_MIN_RANGE_M: f64 = 4.0;
 const SMOKE_MAX_RANGE_M: f64 = 24.0;
 const FRAG_ALLY_SAFETY_RADIUS_M: f64 = 6.5;
-const GRENADE_SOLVER_ANGLES_DEG: [f64; 3] = [28.0, 42.0, 56.0];
+const GRENADE_SOLVER_ANGLES_DEG: [f64; 4] = [16.0, 28.0, 42.0, 56.0];
 const GRENADE_SOLVER_MIN_SPEED_MPS: f64 = 6.0;
 const GRENADE_SOLVER_MAX_SPEED_MPS: f64 = 28.0;
-const GRENADE_SOLVER_SEGMENTS: usize = 12;
+const GRENADE_SOLVER_SEGMENTS: usize = 24;
+const GRENADE_CLEARANCE_RADIUS_M: f64 = 0.24;
 const NPC_IFAK_HEAL_BUDGET_HP: f32 = 90.0;
 const CQB_SIDEARM_MAX_RANGE_M: f64 = 10.0;
 const CQB_MELEE_MAX_RANGE_M: f64 = 2.0;
 
+#[inline]
+fn grenade_envelope_clear(q: &McrsWorldVoxelQuery<'_>, p: glam::DVec3) -> bool {
+    let r = GRENADE_CLEARANCE_RADIUS_M;
+    let probes = [
+        p,
+        p + glam::DVec3::new(r, 0.0, 0.0),
+        p + glam::DVec3::new(-r, 0.0, 0.0),
+        p + glam::DVec3::new(0.0, 0.0, r),
+        p + glam::DVec3::new(0.0, 0.0, -r),
+        p + glam::DVec3::new(0.0, r, 0.0),
+        p + glam::DVec3::new(0.0, -0.14, 0.0),
+    ];
+    !probes.iter().any(|&pt| super::is_point_in_solid_block(q, pt))
+}
+
+/// Validates at actual throw-release time that the live hand origin and initial flight corridor
+/// (`~0.42 s`, `>= 2.8 m`) are completely clear of walls, ceilings, door lintels, and teammates so
+/// a bot that shifted during the throw wind-up never bounces a grenade onto its own feet.
+#[must_use]
+pub fn is_grenade_release_clear(
+    q: Option<&McrsWorldVoxelQuery<'_>>,
+    eye: glam::DVec3,
+    hand_origin: glam::DVec3,
+    launch_vel: glam::DVec3,
+    is_smoke: bool,
+    ally_positions: &[glam::DVec3],
+) -> bool {
+    if !eye.is_finite()
+        || !hand_origin.is_finite()
+        || !launch_vel.is_finite()
+        || launch_vel.length_squared() < 1.0
+    {
+        return false;
+    }
+    if !is_smoke {
+        let dir_xz = glam::DVec3::new(launch_vel.x, 0.0, launch_vel.z).normalize_or_zero();
+        let horiz_speed = launch_vel.x.hypot(launch_vel.z).max(0.1);
+        let g = f64::from(GRENADE_GRAVITY_MPS2);
+        if dir_xz.length_squared() > 0.5 {
+            for &ally in ally_positions {
+                if !ally.is_finite() {
+                    continue;
+                }
+                let rel_xz = glam::DVec3::new(ally.x - hand_origin.x, 0.0, ally.z - hand_origin.z);
+                let along = rel_xz.dot(dir_xz);
+                if (0.0..=3.2).contains(&along) {
+                    let perp_sq = (rel_xz - dir_xz * along).length_squared();
+                    if perp_sq <= 0.85 * 0.85 {
+                        let t = along / horiz_speed;
+                        let arc_y = hand_origin.y + launch_vel.y * t - 0.5 * g * t * t;
+                        if arc_y >= ally.y - 0.15 && arc_y <= ally.y + 2.15 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(q) = q else {
+        return true;
+    };
+    if !super::has_voxel_los(Some(q), eye, hand_origin) || !grenade_envelope_clear(q, hand_origin) {
+        return false;
+    }
+    let g = f64::from(GRENADE_GRAVITY_MPS2);
+    let mut prev = hand_origin;
+    for step in 1..=9 {
+        let t = 0.05 * (step as f64);
+        let curr = hand_origin + launch_vel * t + glam::DVec3::new(0.0, -0.5 * g * t * t, 0.0);
+        if !super::has_voxel_los(Some(q), prev, curr) || !grenade_envelope_clear(q, curr) {
+            return false;
+        }
+        prev = curr;
+    }
+    true
+}
+
 /// Solves a clear parabolic grenade launch velocity from `from` to `target` across
-/// `[28°, 42°, 56°]` elevation angles with 12-segment voxel LOS checks and friendly-fire guards.
+/// `[16°, 28°, 42°, 56°]` elevation angles (low indoor-friendly arc tried first) with 24-segment
+/// 3D-envelope voxel clearance checks, minimum horizontal frag safety, and friendly-fire guards.
 #[must_use]
 pub fn solve_grenade_arc(
     q: Option<&McrsWorldVoxelQuery<'_>>,
@@ -155,6 +235,15 @@ pub fn solve_grenade_arc(
         return None;
     }
 
+    let horiz_dist = delta.x.hypot(delta.z);
+    if !horiz_dist.is_finite() || horiz_dist < 0.5 {
+        return None;
+    }
+    // Never lob a frag nearly vertically up/down a stairwell right onto ourselves.
+    if !is_smoke && horiz_dist < FRAG_MIN_HORIZ_RANGE_M {
+        return None;
+    }
+
     if !is_smoke {
         let safety_sq = FRAG_ALLY_SAFETY_RADIUS_M * FRAG_ALLY_SAFETY_RADIUS_M;
         if ally_positions
@@ -165,10 +254,6 @@ pub fn solve_grenade_arc(
         }
     }
 
-    let horiz_dist = delta.x.hypot(delta.z);
-    if !horiz_dist.is_finite() || horiz_dist < 0.5 {
-        return None;
-    }
     let horiz_dir = glam::DVec3::new(delta.x / horiz_dist, 0.0, delta.z / horiz_dist);
     let g = f64::from(GRENADE_GRAVITY_MPS2);
 
@@ -182,31 +267,41 @@ pub fn solve_grenade_arc(
         if !v0_sq.is_finite() || v0_sq <= 0.0 {
             continue;
         }
-        let v0_raw = v0_sq.sqrt();
-        if !v0_raw.is_finite() || v0_raw > GRENADE_SOLVER_MAX_SPEED_MPS {
+        let v0 = v0_sq.sqrt();
+        // Reject speeds outside physical throw range instead of silently clamping and slamming ceilings.
+        if !v0.is_finite() || !(GRENADE_SOLVER_MIN_SPEED_MPS..=GRENADE_SOLVER_MAX_SPEED_MPS).contains(&v0) {
             continue;
         }
-        let v0 = v0_raw.clamp(GRENADE_SOLVER_MIN_SPEED_MPS, GRENADE_SOLVER_MAX_SPEED_MPS);
         let launch_vel = horiz_dir * (v0 * cos_a) + glam::DVec3::Y * (v0 * sin_a);
         let flight_time = horiz_dist / (v0 * cos_a);
         if !flight_time.is_finite() || flight_time <= 0.0 {
             continue;
         }
 
-        let mut prev = from;
-        let mut clear = true;
-        for step in 1..=GRENADE_SOLVER_SEGMENTS {
-            let t = flight_time * (step as f64) / (GRENADE_SOLVER_SEGMENTS as f64);
-            let curr = from + launch_vel * t + glam::DVec3::new(0.0, -0.5 * g * t * t, 0.0);
-            if !super::has_voxel_los(q, prev, curr) {
-                clear = false;
-                break;
+        if let Some(q_ref) = q {
+            if !grenade_envelope_clear(q_ref, from) {
+                return None;
             }
-            prev = curr;
+            let mut prev = from;
+            let mut clear = true;
+            for step in 1..=GRENADE_SOLVER_SEGMENTS {
+                let t = flight_time * (step as f64) / (GRENADE_SOLVER_SEGMENTS as f64);
+                let curr = from + launch_vel * t + glam::DVec3::new(0.0, -0.5 * g * t * t, 0.0);
+                // Keep full 3D envelope clearance up until final landing approach near target.
+                let check_env = step < GRENADE_SOLVER_SEGMENTS && curr.distance_squared(target) > 1.2 * 1.2;
+                if !super::has_voxel_los(Some(q_ref), prev, curr)
+                    || (check_env && !grenade_envelope_clear(q_ref, curr))
+                {
+                    clear = false;
+                    break;
+                }
+                prev = curr;
+            }
+            if !clear {
+                continue;
+            }
         }
-        if clear {
-            return Some(launch_vel);
-        }
+        return Some(launch_vel);
     }
 
     None
@@ -863,5 +958,26 @@ mod tests {
         let (dmg, flinch) = cqb_melee_damage_and_flinch();
         assert!((dmg - 22.0).abs() < 1e-5);
         assert!((flinch - 0.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn frag_rejects_near_vertical_stairwell_lob_and_release_checks_blocking_ally() {
+        let from = glam::DVec3::new(0.0, 1.4, 0.0);
+        // 3D dist = sqrt(3^2 + 8^2) = 8.54 m >= 8 m, but horizontal dist = 3 m (< 7.5 m) -> reject!
+        let stairwell_above = glam::DVec3::new(3.0, 9.4, 0.0);
+        assert!(
+            solve_grenade_arc(None, from, stairwell_above, &[], false).is_none(),
+            "near-vertical stairwell frag would drop back on thrower and must be rejected"
+        );
+
+        let vel = glam::DVec3::new(12.0, 4.0, 0.0);
+        let hand = glam::DVec3::new(0.3, 1.5, 0.0);
+        // Ally directly in front of throw lane (2 m ahead) blocks frag release, but does not block smoke.
+        let blocking_ally = [glam::DVec3::new(2.0, 0.0, 0.0)];
+        assert!(!is_grenade_release_clear(None, from, hand, vel, false, &blocking_ally));
+        assert!(is_grenade_release_clear(None, from, hand, vel, true, &blocking_ally));
+        // Ally standing behind thrower does not block release.
+        let behind_ally = [glam::DVec3::new(-2.0, 0.0, 0.0)];
+        assert!(is_grenade_release_clear(None, from, hand, vel, false, &behind_ally));
     }
 }

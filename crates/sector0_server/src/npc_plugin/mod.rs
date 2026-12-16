@@ -43,6 +43,7 @@ use sector0_weapons::PlayerStaminaState;
 use crate::add_dimension_scoped_plugin;
 use crate::destruct_plugin::{TickBrokenBlocks, is_block_solid, is_pos_chunk_loaded};
 use crate::intel_plugin::TEAM_ENEMY;
+use crate::interact_plugin::is_openable_door_block;
 use crate::net_bridge::broadcast_sector0;
 use crate::vehicle_plugin::{
     BARREL_COLLISION_RADIUS_M, BARREL_ENTITY_HALF_Y_M, BarrelSweepSegment, McrsWorldVoxelQuery,
@@ -2553,9 +2554,16 @@ impl VehicleFootprint {
     }
 }
 
-/// Returns the exact top collision surface Y (supporting half-slabs at `+0.5`, stairs, and full blocks
-/// at `+1.0`) for a single block `(bx, by, bz)`, or `None` if passable/air.
-pub(crate) fn block_collision_top_y(q: &McrsWorldVoxelQuery<'_>, bx: i32, by: i32, bz: i32) -> Option<f64> {
+/// Exact sub-voxel surface height at `(px, pz)` inside block `(bx, by, bz)` so stair treads return
+/// `+0.5` on the lower step and `+1.0` on the upper step, and open doors return `None` in the opening.
+pub(crate) fn block_surface_y_at(
+    q: &McrsWorldVoxelQuery<'_>,
+    px: f64,
+    by: i32,
+    pz: f64,
+) -> Option<f64> {
+    let bx = px.floor() as i32;
+    let bz = pz.floor() as i32;
     if q.tick_broken
         .is_some_and(|set| !set.is_empty() && set.contains(&[bx, by, bz]))
     {
@@ -2565,14 +2573,25 @@ pub(crate) fn block_collision_top_y(q: &McrsWorldVoxelQuery<'_>, bx: i32, by: i3
     if state_id == BlockStateId::AIR {
         return None;
     }
+    if is_openable_door_block(q.blocks, state_id) == Some(true) {
+        return None;
+    }
     let state = q.blocks.0.state(state_id);
     let boxes = q.blocks.0.shape(state.collision_shape);
     if boxes.is_empty() {
         return None;
     }
+    let lx = (px - f64::from(bx)) as f32;
+    let lz = (pz - f64::from(bz)) as f32;
     let mut max_y = 0.0_f64;
     for b in boxes {
-        max_y = max_y.max(f64::from(b.max.y));
+        if lx >= b.min.x - 1e-3
+            && lx <= b.max.x + 1e-3
+            && lz >= b.min.z - 1e-3
+            && lz <= b.max.z + 1e-3
+        {
+            max_y = max_y.max(f64::from(b.max.y));
+        }
     }
     if max_y > 1e-3 {
         Some(f64::from(by) + max_y)
@@ -2581,8 +2600,8 @@ pub(crate) fn block_collision_top_y(q: &McrsWorldVoxelQuery<'_>, bx: i32, by: i3
     }
 }
 
-/// Scans downward at `(x, z)` and 4 small foot-corner offsets (`±0.20 m`) using exact sub-voxel collision
-/// shapes so bots stand cleanly on half-slabs, stairs, and 1-block-thick floors without falling through.
+/// Scans downward at `(x, z)` and 4 small foot-corner offsets (`±0.18 m`) using exact sub-voxel collision
+/// shapes so bots stand cleanly on half-slabs, stairs, open doorways, and 1-block-thick floors.
 pub fn npc_ground_height_below(
     q: &McrsWorldVoxelQuery<'_>,
     x: f64,
@@ -2595,20 +2614,18 @@ pub fn npc_ground_height_below(
     }
     let probes = [
         (x, z),
-        (x + 0.20, z + 0.20),
-        (x - 0.20, z + 0.20),
-        (x + 0.20, z - 0.20),
-        (x - 0.20, z - 0.20),
+        (x + 0.18, z + 0.18),
+        (x - 0.18, z + 0.18),
+        (x + 0.18, z - 0.18),
+        (x - 0.18, z - 0.18),
     ];
     let top_by = y_start.floor() as i32;
     let min_by = (y_start - max_drop).floor() as i32;
     let mut best_y: Option<f64> = None;
 
     for (px, pz) in probes {
-        let bx = px.floor() as i32;
-        let bz = pz.floor() as i32;
         for by in (min_by..=top_by).rev() {
-            let Some(surf_y) = block_collision_top_y(q, bx, by, bz) else {
+            let Some(surf_y) = block_surface_y_at(q, px, by, pz) else {
                 continue;
             };
             if surf_y > y_start + 0.08 {
@@ -2621,9 +2638,10 @@ pub fn npc_ground_height_below(
             let above_by = (surf_y + 0.25).floor() as i32;
             let head_by = (surf_y + 1.25).floor() as i32;
             let above_blocked = above_by != by
-                && block_collision_top_y(q, bx, above_by, bz)
+                && block_surface_y_at(q, px, above_by, pz)
                     .is_some_and(|ay| ay > surf_y + 0.35);
-            let head_blocked = block_collision_top_y(q, bx, head_by, bz).is_some();
+            let head_blocked = block_surface_y_at(q, px, head_by, pz)
+                .is_some_and(|hy| hy > surf_y + 1.25);
             if above_blocked || head_blocked {
                 continue;
             }
@@ -2701,7 +2719,7 @@ fn integrate_npc_ground_motion(
     let next_y = npc.pos.y + f64::from(npc.vel.y * dt);
 
     if let Some(q) = query {
-        let wall_r = NPC_WALL_CLEARANCE_M;
+        let wall_r = NPC_WALK_RADIUS_M;
         let mut stepped_up = false;
 
         let x_blocked = is_npc_footprint_blocked(q, next_x, npc.pos.y, npc.pos.z, wall_r);
@@ -2769,14 +2787,19 @@ fn clamp_pos_to_ground(npc: &mut RagdollNpc, query: Option<&McrsWorldVoxelQuery<
     }
 }
 
+/// Fallen-body / cover sweep horizontal clearance (`0.44 m`); standing doorway/stair walking uses `NPC_WALK_RADIUS_M`.
 pub(crate) const NPC_WALL_CLEARANCE_M: f64 = 0.44;
+/// Player-matched standing footprint half-width (`0.30 m`) so bots pass smoothly through 1-block doors & stairs.
+pub(crate) const NPC_WALK_RADIUS_M: f64 = 0.30;
+pub(crate) const NPC_BODY_SEPARATION_M: f64 = 0.72;
 pub(crate) const AI_SQUAD_COMMS_RANGE_M: f64 = 48.0;
 pub(crate) const AI_SQUAD_SEPARATION_M: f64 = 2.35;
 pub(crate) const AI_RELOAD_DURATION_S: f32 = 2.35;
 pub(crate) const AI_TURN_RATE_RAD_S: f32 = 6.8;
 
-/// Full horizontal player-width AABB collision probe using exact sub-voxel block shapes so bots
-/// smoothly step onto half-slabs & stairs without wedging into walls or floating on stair edges.
+/// Exact 3D sub-voxel AABB collision probe matching player half-width (`0.30 m`) so bots smoothly
+/// walk through open 1-block doorways, half-slabs, and staircases without snagging on door hinges
+/// or stair treads.
 pub(crate) fn is_npc_footprint_blocked(
     q: &McrsWorldVoxelQuery<'_>,
     x: f64,
@@ -2784,18 +2807,57 @@ pub(crate) fn is_npc_footprint_blocked(
     z: f64,
     radius: f64,
 ) -> bool {
-    let min_bx = (x - radius).floor() as i32;
-    let max_bx = (x + radius).floor() as i32;
-    let min_bz = (z - radius).floor() as i32;
-    let max_bz = (z + radius).floor() as i32;
-    // Start foot probe at y + 0.56 so half-slabs/stairs underfoot never falsely wall-block walking up steps.
-    let probe_ys = [y + 0.56, y + 1.05, y + 1.62];
-    for &py in &probe_ys {
-        let by = py.floor() as i32;
+    let min_x = x - radius;
+    let max_x = x + radius;
+    // Start vertical collision box at y + 0.56 so half-slabs & stair lower treads step smoothly.
+    let min_y = y + 0.56;
+    let max_y = y + 1.75;
+    let min_z = z - radius;
+    let max_z = z + radius;
+
+    let min_bx = min_x.floor() as i32;
+    let max_bx = max_x.floor() as i32;
+    let min_by = min_y.floor() as i32;
+    let max_by = max_y.floor() as i32;
+    let min_bz = min_z.floor() as i32;
+    let max_bz = max_z.floor() as i32;
+    let eps = 1e-4_f64;
+
+    for by in min_by..=max_by {
         for bx in min_bx..=max_bx {
             for bz in min_bz..=max_bz {
-                if block_collision_top_y(q, bx, by, bz).is_some_and(|top_y| top_y > py) {
-                    return true;
+                if q.tick_broken
+                    .is_some_and(|set| !set.is_empty() && set.contains(&[bx, by, bz]))
+                {
+                    continue;
+                }
+                let Ok(state_id) = q.view.block(BlockPos::new(bx, by, bz)) else {
+                    continue;
+                };
+                if state_id == BlockStateId::AIR {
+                    continue;
+                }
+                if is_openable_door_block(q.blocks, state_id) == Some(true) {
+                    continue;
+                }
+                let state = q.blocks.0.state(state_id);
+                let boxes = q.blocks.0.shape(state.collision_shape);
+                for b in boxes {
+                    let b_min_x = f64::from(bx) + f64::from(b.min.x);
+                    let b_max_x = f64::from(bx) + f64::from(b.max.x);
+                    let b_min_y = f64::from(by) + f64::from(b.min.y);
+                    let b_max_y = f64::from(by) + f64::from(b.max.y);
+                    let b_min_z = f64::from(bz) + f64::from(b.min.z);
+                    let b_max_z = f64::from(bz) + f64::from(b.max.z);
+                    if b_max_x > min_x + eps
+                        && b_min_x < max_x - eps
+                        && b_max_y > min_y + eps
+                        && b_min_y < max_y - eps
+                        && b_max_z > min_z + eps
+                        && b_min_z < max_z - eps
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -2803,15 +2865,21 @@ pub(crate) fn is_npc_footprint_blocked(
     false
 }
 
-/// Gently nudges an NPC out of adjacent wall faces whenever its body radius overlaps a neighboring block.
+/// Gently nudges an NPC out of adjacent full wall faces whenever its body radius overlaps a neighboring block.
 fn push_npc_clear_of_walls(q: &McrsWorldVoxelQuery<'_>, pos: &mut glam::DVec3, radius: f64) {
     let bx = pos.x.floor() as i32;
     let bz = pos.z.floor() as i32;
-    let y_levels = [(pos.y + 0.25).floor() as i32, (pos.y + 1.15).floor() as i32];
+    let y_levels = [(pos.y + 0.60).floor() as i32, (pos.y + 1.25).floor() as i32];
     let solid_at = |tx: i32, tz: i32| -> bool {
-        y_levels
-            .iter()
-            .any(|&by| is_block_solid(q.view, q.blocks, q.tick_broken, tx, by, tz))
+        y_levels.iter().any(|&by| {
+            let Ok(sid) = q.view.block(BlockPos::new(tx, by, tz)) else {
+                return false;
+            };
+            if sid == BlockStateId::AIR || is_openable_door_block(q.blocks, sid) == Some(true) {
+                return false;
+            }
+            is_block_solid(q.view, q.blocks, q.tick_broken, tx, by, tz)
+        })
     };
     let fx = pos.x - f64::from(bx);
     let fz = pos.z - f64::from(bz);
@@ -2825,6 +2893,69 @@ fn push_npc_clear_of_walls(q: &McrsWorldVoxelQuery<'_>, pos: &mut glam::DVec3, r
     } else if fz > 1.0 - radius && solid_at(bx, bz + 1) && !solid_at(bx, bz - 1) {
         pos.z = f64::from(bz) + (1.0 - radius);
     }
+}
+
+/// Computes horizontal soft-depenetration nudges for overlapping standing NPCs (`< 0.72 m`,
+/// same floor `|dy| < 1.35 m`) with deterministic hash tie-breaking so identical spawns never deadlock.
+pub(crate) fn compute_npc_separation_nudges(
+    npcs: &[(u32, glam::DVec3)],
+) -> HashMap<u32, glam::DVec2> {
+    let mut nudges: HashMap<u32, glam::DVec2> = HashMap::new();
+    if npcs.len() < 2 {
+        return nudges;
+    }
+    let mut grid: HashMap<(i32, i32), Vec<(u32, glam::DVec3)>> = HashMap::with_capacity(npcs.len());
+    for &(id, pos) in npcs {
+        if !pos.is_finite() {
+            continue;
+        }
+        let cx = (pos.x * 0.5).floor() as i32;
+        let cz = (pos.z * 0.5).floor() as i32;
+        grid.entry((cx, cz)).or_default().push((id, pos));
+    }
+    for &(id, pos) in npcs {
+        if !pos.is_finite() {
+            continue;
+        }
+        let cx = (pos.x * 0.5).floor() as i32;
+        let cz = (pos.z * 0.5).floor() as i32;
+        let mut push = glam::DVec2::ZERO;
+        for dz_c in -1..=1 {
+            for dx_c in -1..=1 {
+                let Some(bucket) = grid.get(&(cx + dx_c, cz + dz_c)) else {
+                    continue;
+                };
+                for &(oid, opos) in bucket {
+                    if oid == id || (pos.y - opos.y).abs() >= 1.35 {
+                        continue;
+                    }
+                    let dx = pos.x - opos.x;
+                    let dz = pos.z - opos.z;
+                    let d = dx.hypot(dz);
+                    if d >= NPC_BODY_SEPARATION_M {
+                        continue;
+                    }
+                    let (nx, nz) = if d > 0.02 {
+                        (dx / d, dz / d)
+                    } else {
+                        let h = id.wrapping_mul(2_654_435_761) ^ oid.wrapping_mul(224_682_251);
+                        let ang = f64::from(h & 0xFF) * (std::f64::consts::TAU / 256.0);
+                        let sign = if id < oid { 1.0 } else { -1.0 };
+                        (ang.cos() * sign, ang.sin() * sign)
+                    };
+                    let mag = ((NPC_BODY_SEPARATION_M - d) * 0.48).min(0.16);
+                    push.x += nx * mag;
+                    push.y += nz * mag;
+                }
+            }
+        }
+        let len = push.length();
+        if len > 1e-4 {
+            let capped = if len > 0.16 { push * (0.16 / len) } else { push };
+            nudges.insert(id, capped);
+        }
+    }
+    nudges
 }
 
 #[inline]
@@ -2939,7 +3070,7 @@ pub(crate) fn is_tile_walkable(
     let foot_by = (gy + 0.25).floor() as i32;
     if is_block_solid(q.view, q.blocks, q.tick_broken, bx, foot_by, bz)
         || is_block_solid(q.view, q.blocks, q.tick_broken, bx, foot_by + 1, bz)
-        || is_npc_footprint_blocked(q, x, gy, z, NPC_WALL_CLEARANCE_M)
+        || is_npc_footprint_blocked(q, x, gy, z, NPC_WALK_RADIUS_M)
     {
         return None;
     }
@@ -2956,19 +3087,33 @@ pub(crate) fn compute_steering_velocity(
 ) -> glam::Vec3 {
     let to_goal = glam::Vec3::new((goal.x - pos.x) as f32, 0.0, (goal.z - pos.z) as f32);
     let dist = to_goal.length();
-    if dist < 0.45 {
+    let base_dir = if dist < 0.45 {
+        if separation_xz.length_squared() < 0.25 {
+            return glam::Vec3::ZERO;
+        }
+        separation_xz.normalize_or_zero()
+    } else {
+        (to_goal / dist + separation_xz * 0.55).normalize_or(to_goal / dist)
+    };
+    if base_dir.length_squared() < 0.25 {
         return glam::Vec3::ZERO;
     }
-    let base_dir = (to_goal / dist + separation_xz * 0.55).normalize_or(to_goal / dist);
     let chosen_dir = if let Some(q) = query {
         let probe_clear = |d: glam::Vec3| -> bool {
-            for step_dist in [0.55_f64, 1.15_f64] {
+            // Probe at 0.45 m (1 step) and 0.90 m (2 steps on 45° stairs) allowing smooth stair ascent.
+            for (step_dist, max_rise) in [(0.45_f64, 1.05_f64), (0.90_f64, 1.55_f64)] {
                 let px = pos.x + f64::from(d.x) * step_dist;
                 let pz = pos.z + f64::from(d.z) * step_dist;
-                let blocked = is_npc_footprint_blocked(q, px, pos.y, pz, NPC_WALL_CLEARANCE_M);
-                if blocked
-                    && is_npc_footprint_blocked(q, px, pos.y + 1.02, pz, NPC_WALL_CLEARANCE_M)
-                {
+                if !is_npc_footprint_blocked(q, px, pos.y, pz, NPC_WALK_RADIUS_M) {
+                    continue;
+                }
+                let can_step = npc_ground_height_below(q, px, pos.y + max_rise + 0.05, pz, max_rise + 0.5)
+                    .is_some_and(|gy| {
+                        gy > pos.y + 0.04
+                            && gy <= pos.y + max_rise
+                            && !is_npc_footprint_blocked(q, px, gy + 0.02, pz, NPC_WALK_RADIUS_M)
+                    });
+                if !can_step {
                     return false;
                 }
             }
@@ -3593,8 +3738,51 @@ pub fn step_ragdoll_npcs(
                 }
             }
         }
+    }
 
-        active_entries.push(npc.to_entry());
+    // Physical soft depenetration so upright NPCs never stack or wedge inside each other in doorways/stairs.
+    let standing_snaps: Vec<(u32, glam::DVec3)> = npcs
+        .iter()
+        .filter(|(_, npc)| {
+            matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
+                && !npc.is_dead()
+                && !npc.npc_is_downed()
+                && view.as_ref().is_some_and(|v| is_pos_chunk_loaded(v, npc.pos))
+        })
+        .map(|(_, npc)| (npc.npc_id, npc.pos))
+        .collect();
+    let sep_nudges = compute_npc_separation_nudges(&standing_snaps);
+    for (_, mut npc) in &mut npcs {
+        if let Some(&nudge) = sep_nudges.get(&npc.npc_id) {
+            let cand_x = npc.pos.x + nudge.x;
+            let cand_z = npc.pos.z + nudge.y;
+            if let Some(q) = voxel_query.as_ref() {
+                let try_move = |tx: f64, tz: f64, cur_y: f64| -> Option<f64> {
+                    if is_npc_footprint_blocked(q, tx, cur_y, tz, NPC_WALK_RADIUS_M) {
+                        return None;
+                    }
+                    npc_ground_height_below(q, tx, cur_y + 0.65, tz, 1.25)
+                        .filter(|&gy| (gy - cur_y).abs() <= 0.65)
+                };
+                if let Some(gy) = try_move(cand_x, cand_z, npc.pos.y) {
+                    npc.pos.x = cand_x;
+                    npc.pos.z = cand_z;
+                    npc.pos.y = gy;
+                } else if let Some(gy) = try_move(cand_x, npc.pos.z, npc.pos.y) {
+                    npc.pos.x = cand_x;
+                    npc.pos.y = gy;
+                } else if let Some(gy) = try_move(npc.pos.x, cand_z, npc.pos.y) {
+                    npc.pos.z = cand_z;
+                    npc.pos.y = gy;
+                }
+            } else {
+                npc.pos.x = cand_x;
+                npc.pos.z = cand_z;
+            }
+        }
+        if !despawned_ids.contains(&npc.npc_id) {
+            active_entries.push(npc.to_entry());
+        }
     }
 
     for npc_id in despawned_ids {
@@ -4998,5 +5186,26 @@ mod tests {
         );
         assert_eq!(rear_zone, BodyZone::Thorax);
         assert_eq!(rear_surf, ArmorSurfaceResult::Unarmored);
+    }
+
+    #[test]
+    fn physical_npc_separation_breaks_identical_overlaps_and_ignores_other_floors() {
+        let same_spot = [
+            (1_u32, glam::DVec3::new(5.0, 10.0, 5.0)),
+            (2_u32, glam::DVec3::new(5.0, 10.0, 5.0)),
+            (3_u32, glam::DVec3::new(5.0, 13.0, 5.0)), // different floor (+3 m Y)
+        ];
+        let nudges = compute_npc_separation_nudges(&same_spot);
+        let n1 = nudges.get(&1).copied().expect("co-located bot 1 must separate");
+        let n2 = nudges.get(&2).copied().expect("co-located bot 2 must separate");
+        assert!(n1.length() > 0.05 && n2.length() > 0.05);
+        assert!(
+            n1.dot(n2) < -1e-4,
+            "identical-spot tie-break must push bots in opposite directions: n1={n1:?} n2={n2:?}"
+        );
+        assert!(
+            !nudges.contains_key(&3),
+            "bot on another floor (+3 m Y) must not receive separation push"
+        );
     }
 }

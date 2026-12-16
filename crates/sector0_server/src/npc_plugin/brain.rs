@@ -46,7 +46,7 @@ use crate::destruct_plugin::{
 };
 use crate::grenade_plugin::{ActiveGrenades, OrdnanceCatalog, spawn_npc_grenade};
 use crate::intel_plugin::TEAM_FRIENDLY;
-use crate::interact_plugin::npc_ensure_door_open;
+use crate::interact_plugin::{is_openable_door_block, npc_ensure_door_open};
 use crate::medical_plugin::{PlayerMedical, PlayerMedicalDamageEvent};
 use crate::net_bridge::environment::EnvironmentClock;
 use crate::net_bridge::send_sector0_to_player;
@@ -75,8 +75,8 @@ use super::perception::{
 use super::profile::{NpcBrainProfile, NpcProfileRegistry};
 use super::utility_actions::{
     ActiveNpcGrenadeThrow, ActiveNpcMedAction, apply_completed_med_action, can_cqb_melee_bash,
-    cqb_melee_damage_and_flinch, select_best_med_action, should_cancel_med_action,
-    should_swap_to_sidearm, solve_grenade_arc, tagged_npc_net_id,
+    cqb_melee_damage_and_flinch, is_grenade_release_clear, select_best_med_action,
+    should_cancel_med_action, should_swap_to_sidearm, solve_grenade_arc, tagged_npc_net_id,
 };
 use super::{
     AI_RELOAD_DURATION_S, AI_SQUAD_COMMS_RANGE_M, AI_SQUAD_SEPARATION_M, AI_TURN_RATE_RAD_S,
@@ -181,6 +181,10 @@ pub struct UtilityInputs {
     pub aggression: f32,
     pub cover_discipline: f32,
     pub flank_willingness: f32,
+    /// Squad-to-hostile ratio (`>= 2.0` signals clear numerical superiority to push/breach).
+    pub outnumber_ratio: f32,
+    /// True when this bot is selected to aggressively breach while squadmates hold overwatch.
+    pub designated_pusher: bool,
 }
 
 /// Evaluates raw utility scores for all 10 tactical states.
@@ -237,15 +241,34 @@ pub fn score_tactical_states(inp: &UtilityInputs) -> [f32; 10] {
         scores[TacticalState::EngageFromCover.index()] = 0.56;
     }
 
-    // 4) FlankReposition
-    let wants_flank = inp.exhausted_cover_peeks
+    // 4) FlankReposition (also serves as coordinated numerical-advantage breach/rush)
+    let numerical_rush = inp.designated_pusher
+        && inp.outnumber_ratio >= 2.0
+        && inp.has_weapon_ammo
+        && !inp.needs_med_action
+        && inp.suppression_01 < 0.45
+        && inp.threat_dist_m.is_finite()
+        && inp.threat_dist_m <= 26.0;
+    let wants_flank = numerical_rush
+        || inp.exhausted_cover_peeks
         || !inp.has_valid_cover
         || (!inp.has_direct_los && inp.primary_age_s >= 2.0 && inp.primary_age_s < 10.0)
         || (inp.threat_dist_m.is_finite() && inp.threat_dist_m > inp.pref_max_range_m * 1.25);
     if wants_flank {
         let peek_push = if inp.exhausted_cover_peeks { 0.25 } else { 0.0 };
-        scores[TacticalState::FlankReposition.index()] =
-            (0.46 + 0.28 * flank_will + 0.14 * aggression + peek_push).clamp(0.0, 0.94);
+        let base = (0.46 + 0.28 * flank_will + 0.14 * aggression + peek_push).clamp(0.0, 0.94);
+        let rush_score = if numerical_rush {
+            let ratio_bonus = ((inp.outnumber_ratio - 2.0) * 0.04).clamp(0.0, 0.08);
+            let close_bonus = if inp.threat_dist_m <= 16.0 || !inp.has_direct_los {
+                0.04
+            } else {
+                0.0
+            };
+            (0.84 + 0.08 * aggression + ratio_bonus + close_bonus).clamp(0.0, 0.97)
+        } else {
+            0.0
+        };
+        scores[TacticalState::FlankReposition.index()] = base.max(rush_score);
     }
 
     // 5) SuppressLkp (5-8 round suppressive burst at disappeared corner < 4.5 s or smoke edge < 4.0 s)
@@ -707,32 +730,51 @@ pub(crate) fn is_visible_flashlight_flags(tactical_flags: u8) -> bool {
     )
 }
 
-fn is_artificial_light_block_name(path: &str) -> bool {
-    path.contains("torch")
-        || path.contains("lantern")
-        || path.contains("glowstone")
-        || path.contains("shroomlight")
-        || path.contains("froglight")
-        || path.contains("campfire")
-        || path.contains("redstone_lamp")
-        || matches!(
-            path,
-            "fire" | "soul_fire" | "lava" | "jack_o_lantern" | "end_rod" | "beacon"
-        )
-}
-
 fn has_nearby_artificial_light(q: &McrsWorldVoxelQuery<'_>, npc_pos: glam::DVec3) -> bool {
     let cx = npc_pos.x.floor() as i32;
     let cy = npc_pos.y.floor() as i32;
     let cz = npc_pos.z.floor() as i32;
-    for dy in 0..=3 {
-        for dz in -3..=3 {
-            for dx in -3..=3 {
-                if let Ok(state) = q.view.block(BlockPos::new(cx + dx, cy + dy, cz + dz))
-                    && let Some(owner) = q.blocks.0.owner(state)
-                    && is_artificial_light_block_name(owner.identifier.path())
-                {
-                    return true;
+    let eye = npc_pos + glam::DVec3::new(0.0, 1.50, 0.0);
+    // Expanding XZ rings so well-lit rooms early-exit on the closest visible ceiling/wall lamp.
+    for ring in 0..=6_i32 {
+        for dy in -1..=5_i32 {
+            for dz in -ring..=ring {
+                for dx in -ring..=ring {
+                    if dx.abs().max(dz.abs()) != ring {
+                        continue;
+                    }
+                    let bx = cx + dx;
+                    let by = cy + dy;
+                    let bz = cz + dz;
+                    let Ok(state_id) = q.view.block(BlockPos::new(bx, by, bz)) else {
+                        continue;
+                    };
+                    if state_id == mcrs_voxel::BlockStateId::AIR {
+                        continue;
+                    }
+                    let emission = q.blocks.0.state(state_id).light_emission;
+                    if emission < 8 {
+                        continue;
+                    }
+                    let manhattan = dx.abs() + (dy - 1).abs() + dz.abs();
+                    if i32::from(emission) - manhattan < 7 {
+                        continue;
+                    }
+                    let light_center = glam::DVec3::new(
+                        f64::from(bx) + 0.5,
+                        f64::from(by) + 0.5,
+                        f64::from(bz) + 0.5,
+                    );
+                    let to_eye = eye - light_center;
+                    let dist = to_eye.length();
+                    let probe = if dist > 0.65 {
+                        light_center + (to_eye / dist) * 0.60
+                    } else {
+                        eye
+                    };
+                    if has_voxel_los(Some(q), eye, probe) {
+                        return true;
+                    }
                 }
             }
         }
@@ -740,8 +782,50 @@ fn has_nearby_artificial_light(q: &McrsWorldVoxelQuery<'_>, npc_pos: glam::DVec3
     false
 }
 
-/// Returns `true` when the NPC is in a dark environment — either indoors under a solid roof OR
-/// outdoors at night (`night_darkness_01 >= 0.70`) — with no artificial light blocks within `±3 m`.
+/// Returns `true` when daytime sunlight reaches an indoor position through nearby windows,
+/// glass panes, open doorways, or an open porch/skylight (`has_voxel_los` passes through glass).
+fn has_daytime_window_or_door_light(q: &McrsWorldVoxelQuery<'_>, npc_pos: glam::DVec3) -> bool {
+    let eye = npc_pos + glam::DVec3::new(0.0, 1.55, 0.0);
+    let dirs: [(f64, f64); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.7071, 0.7071),
+        (0.7071, -0.7071),
+        (-0.7071, 0.7071),
+        (-0.7071, -0.7071),
+    ];
+    for &(dx, dz) in &dirs {
+        // 1) Angled-up sky probe (~35°): catches open doorways, porches, and bright windows.
+        let sky_end = glam::DVec3::new(eye.x + dx * 6.5, eye.y + 4.5, eye.z + dz * 6.5);
+        if is_pos_chunk_loaded(q.view, sky_end)
+            && has_voxel_los(Some(q), eye, sky_end)
+            && has_voxel_los(
+                Some(q),
+                sky_end,
+                glam::DVec3::new(sky_end.x, sky_end.y + 12.0, sky_end.z),
+            )
+        {
+            return true;
+        }
+        // 2) Horizontal probe through glass/doorway out to sunlit exterior within 5.5 m.
+        for dist in [3.0_f64, 5.5_f64] {
+            let out = glam::DVec3::new(eye.x + dx * dist, eye.y, eye.z + dz * dist);
+            if is_pos_chunk_loaded(q.view, out)
+                && has_voxel_los(Some(q), eye, out)
+                && has_voxel_los(Some(q), out, glam::DVec3::new(out.x, out.y + 14.0, out.z))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` ONLY when the NPC is genuinely in a dark environment — either at night
+/// (`night_darkness_01 >= 0.70`) or in an enclosed, windowless interior room — with no visible
+/// emissive blocks (`light_emission - manhattan >= 7`) lighting the space.
 #[must_use]
 pub fn is_npc_in_dark_environment(
     voxel_query: Option<&McrsWorldVoxelQuery<'_>>,
@@ -777,7 +861,10 @@ pub fn is_npc_in_dark_environment(
             roof_hits += 1;
         }
     }
-    roof_hits >= 3
+    if roof_hits < 3 {
+        return false;
+    }
+    !has_daytime_window_or_door_light(q, npc_pos)
 }
 
 /// 3D geometric evaluator for whether a visible weapon flashlight blinds an NPC in a dark
@@ -1397,36 +1484,69 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         }
     }
 
-    // 3) Spatial neighbor scan: squad separation + ally intel sharing (<= 48 m).
+    // 3) Spatial neighbor scan: all-team same-floor separation + squad advantage + ally intel sharing (<= 48 m).
     let mut nearby_buf: Vec<SpatialNpcRef> = Vec::with_capacity(16);
     ctx.spatial
         .query_npcs_within(input.pos, AI_SQUAD_COMMS_RANGE_M, &mut nearby_buf);
     let mut sep = glam::Vec3::ZERO;
     let mut ally_positions: Vec<glam::DVec3> = Vec::with_capacity(12);
+    let mut same_floor_neighbors: Vec<glam::DVec3> = Vec::with_capacity(8);
+    let mut nearby_combat_allies: u32 = 0;
+    let mut nearby_hostiles: u32 = 0;
     for other in &nearby_buf {
-        if !other.alive || other.npc_id == input.npc_id || other.team_id != input.team_id {
+        if !other.alive || other.npc_id == input.npc_id {
             continue;
         }
-        ally_positions.push(other.pos);
+        let dy = (input.pos.y - other.pos.y).abs();
         let dx = (input.pos.x - other.pos.x) as f32;
         let dz = (input.pos.z - other.pos.z) as f32;
         let d = dx.hypot(dz);
-        if d > 1e-3 && f64::from(d) < AI_SQUAD_SEPARATION_M {
-            let push = (1.0 - d / (AI_SQUAD_SEPARATION_M as f32)).clamp(0.0, 1.0);
-            sep.x += (dx / d) * push;
-            sep.z += (dz / d) * push;
+        if dy < 1.35 && f64::from(d) < AI_SQUAD_SEPARATION_M {
+            same_floor_neighbors.push(other.pos);
+            let (nx, nz) = if d > 0.02 {
+                (dx / d, dz / d)
+            } else {
+                let h = input.npc_id.wrapping_mul(2_654_435_761) ^ other.npc_id.wrapping_mul(224_682_251);
+                let ang = (h & 0xFF) as f32 * (std::f32::consts::TAU / 256.0);
+                let sign = if input.npc_id < other.npc_id { 1.0 } else { -1.0 };
+                (ang.cos() * sign, ang.sin() * sign)
+            };
+            let base_push = (1.0 - d / (AI_SQUAD_SEPARATION_M as f32)).clamp(0.0, 1.0);
+            let close_boost = if d < 1.05 { 1.65 } else { 1.0 };
+            sep.x += nx * base_push * close_boost;
+            sep.z += nz * base_push * close_boost;
         }
-        if let Some((shared_pos, shared_team, shared_age)) = other.shared_target
-            && profile.is_hostile_to(input.team_id, shared_team)
-        {
-            beliefs.merge_ally_intel(
-                shared_pos,
-                shared_team,
-                shared_age + 0.35,
-                ThreatTargetId::Npc(other.entity),
-            );
+        if other.team_id == input.team_id {
+            ally_positions.push(other.pos);
+            if f64::from(d) <= 24.0 && (other.alerted || f64::from(d) <= 12.0) {
+                nearby_combat_allies += 1;
+            }
+            if let Some((shared_pos, shared_team, shared_age)) = other.shared_target
+                && profile.is_hostile_to(input.team_id, shared_team)
+            {
+                beliefs.merge_ally_intel(
+                    shared_pos,
+                    shared_team,
+                    shared_age + 0.35,
+                    ThreatTargetId::Npc(other.entity),
+                );
+            }
+        } else if profile.is_hostile_to(input.team_id, other.team_id) && f64::from(d) <= 28.0 {
+            nearby_hostiles += 1;
         }
     }
+    if profile.is_hostile_to(input.team_id, TEAM_FRIENDLY) {
+        for p in ctx.players {
+            if (p.pos - input.pos).length_squared() <= 28.0 * 28.0 {
+                nearby_hostiles += 1;
+            }
+        }
+    }
+    let outnumber_ratio = ((nearby_combat_allies + 1) as f32) / (nearby_hostiles.max(1) as f32);
+    // ~2/3 of the squad aggressively pushes/breaches while ~1/3 holds overwatch/cover fire.
+    let designated_pusher = (input.npc_id.wrapping_add(ctx.tick / 100)) % 3 != 0
+        || profile.aggression >= 0.72
+        || matches!(input.role, NpcAiRole::Assault | NpcAiRole::Flanker);
 
     // 4) Honest optical perception across Survival players AND hostile NPCs (strict ray cap).
     let mut max_smoke_tau_seen = 0.0_f32;
@@ -1754,6 +1874,8 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         aggression: profile.aggression,
         cover_discipline: profile.cover_discipline,
         flank_willingness: profile.flank_willingness,
+        outnumber_ratio,
+        designated_pusher,
     };
     let (next_state, next_commit_s) = if run_brain || utility_inputs.nearest_grenade_m < GRENADE_EVADE_RADIUS_M || in_fire_hazard || in_vehicle_corridor {
         select_tactical_state(&utility_inputs, input.brain.state, input.brain.state_commit_s)
@@ -1829,16 +1951,25 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         }
         TacticalState::Investigate => {
             if let Some(tp) = threat_pos {
-                let stop_dist = 6.0 + f64::from(input.npc_id % 5);
+                let stop_dist = if outnumber_ratio >= 2.0 && threat_dist_m <= 18.0 {
+                    2.5 + f64::from(input.npc_id % 3) * 0.65
+                } else {
+                    6.0 + f64::from(input.npc_id % 5)
+                };
                 wants_aim = input.weapon_preset != NpcWeaponPreset::None;
                 if threat_dist_m > stop_dist {
                     nav_goal = Some(tp);
-                    move_speed = walk_speed * 0.75;
+                    wants_sprint = allow_sprint && outnumber_ratio >= 2.0 && threat_dist_m > 7.5;
+                    move_speed = if wants_sprint {
+                        sprint_speed
+                    } else {
+                        walk_speed * if outnumber_ratio >= 2.0 { 0.95 } else { 0.75 }
+                    };
                     desired_yaw_rad = desired_aim_yaw;
                 } else if close_cqb {
                     desired_yaw_rad = desired_aim_yaw;
                 } else {
-                    // Stopped 6-10 m out: sweep left/right corners cautiously.
+                    // Stopped out: sweep left/right corners cautiously.
                     let scan = ((ctx.tick as f32) * 0.06 + (input.npc_id as f32)).sin() * 0.65;
                     desired_yaw_rad = wrap_angle_rad(desired_aim_yaw + scan);
                     yaw_turn_rate = 3.2;
@@ -1979,16 +2110,28 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                     (input.pos.z - tp.z) as f32,
                 )
                 .normalize_or(glam::Vec3::NEG_Z);
-                // 35°..80° flank arc around target LKP.
-                let flank_angle =
-                    strafe_sign * (0.61 + 0.78 * profile.flank_willingness.clamp(0.0, 1.0));
-                let flank_dir = rotate_xz(to_self, flank_angle);
-                let flank_dist = pref_mid.clamp(8.0, 26.0) as f32;
-                let goal = tp + (flank_dir * flank_dist).as_dvec3();
+                let breach_rush = (outnumber_ratio >= 2.0 && designated_pusher)
+                    || profile.aggression >= 0.78;
+                let goal = if breach_rush {
+                    // Coordinated CQB breach: collapse directly onto target with angular fan so
+                    // multiple rushers pinch from different angles instead of stacking on one voxel.
+                    let fan_slot = ((input.npc_id % 5) as f32) - 2.0;
+                    let fan_angle = fan_slot * 0.38;
+                    let breach_dir = rotate_xz(to_self, fan_angle);
+                    let breach_dist = (2.4 + (input.npc_id % 3) as f32 * 0.85).clamp(2.4, 4.4);
+                    tp + (breach_dir * breach_dist).as_dvec3()
+                } else {
+                    // 35°..80° flank arc around target LKP.
+                    let flank_angle =
+                        strafe_sign * (0.61 + 0.78 * profile.flank_willingness.clamp(0.0, 1.0));
+                    let flank_dir = rotate_xz(to_self, flank_angle);
+                    let flank_dist = pref_mid.clamp(8.0, 26.0) as f32;
+                    tp + (flank_dir * flank_dist).as_dvec3()
+                };
                 nav_goal = Some(goal);
-                wants_sprint = allow_sprint;
+                wants_sprint = allow_sprint && (!breach_rush || threat_dist_m > 5.5);
                 move_speed = if wants_sprint { sprint_speed } else { walk_speed };
-                desired_yaw_rad = if has_direct_los || close_cqb {
+                desired_yaw_rad = if has_direct_los || close_cqb || (breach_rush && threat_dist_m < 9.0) {
                     desired_aim_yaw
                 } else {
                     angle_of_xz(glam::Vec3::new(
@@ -1997,7 +2140,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                         (goal.z - input.pos.z) as f32,
                     ))
                 };
-                if (has_direct_los || close_cqb)
+                if (has_direct_los || close_cqb || (breach_rush && threat_dist_m < 9.0))
                     && input.weapon_preset != NpcWeaponPreset::None
                     && input.reload_timer_s <= 0.0
                 {
@@ -2182,12 +2325,38 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         }
         active_waypoint = advance_nav_path(&mut nav_state, input.pos, ctx.dt);
         let steer_target = active_waypoint.map_or(goal, |wp| wp.pos);
+        // If another bot directly blocks our narrow corridor/doorway path within 1.25 m, add a
+        // deterministic tangent sidestep and ease speed slightly instead of wedging into their back.
+        let to_wp = glam::Vec3::new(
+            (steer_target.x - input.pos.x) as f32,
+            0.0,
+            (steer_target.z - input.pos.z) as f32,
+        )
+        .normalize_or_zero();
+        let mut choke_sep = sep;
+        let mut choke_speed_mult = 1.0_f32;
+        if to_wp.length_squared() > 0.5 {
+            for &npos in &same_floor_neighbors {
+                let rel = glam::Vec3::new(
+                    (npos.x - input.pos.x) as f32,
+                    0.0,
+                    (npos.z - input.pos.z) as f32,
+                );
+                let nd = rel.length();
+                if nd > 0.02 && nd < 1.25 && (rel / nd).dot(to_wp) > 0.62 {
+                    let side_sign = if input.npc_id % 2 == 0 { 1.0 } else { -1.0 };
+                    let tangent = glam::Vec3::new(-to_wp.z * side_sign, 0.0, to_wp.x * side_sign);
+                    choke_sep += tangent * 0.85;
+                    choke_speed_mult = choke_speed_mult.min(0.55);
+                }
+            }
+        }
         let steer = compute_steering_velocity(
             ctx.vision.voxel_query,
             input.pos,
             steer_target,
-            move_speed,
-            sep,
+            move_speed * choke_speed_mult,
+            choke_sep,
             strafe_sign,
         );
         if steer.length_squared() >= 0.04 {
@@ -2202,6 +2371,25 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
             patrol_target = None;
             patrol_wait_s = 0.8;
             strafe_sign = -strafe_sign;
+        }
+    } else if sep.length_squared() >= 0.40
+        && !tucked_in_cover
+        && input.active_med.is_none()
+        && input.active_throw.is_none()
+    {
+        // Step clear when teammates push behind us in a doorway/stairwell choke point.
+        let yield_goal = input.pos + (sep.normalize_or_zero() * 1.4).as_dvec3();
+        let steer = compute_steering_velocity(
+            ctx.vision.voxel_query,
+            input.pos,
+            yield_goal,
+            walk_speed * 0.70,
+            glam::Vec3::ZERO,
+            strafe_sign,
+        );
+        if steer.length_squared() >= 0.04 {
+            desired_vel_xz = glam::Vec2::new(steer.x, steer.z);
+            actively_steering = true;
         }
     }
 
@@ -2962,13 +3150,14 @@ pub fn step_npc_tactical_ai(
         }
         npc.yaw_rad = turn_yaw_toward(npc.yaw_rad, dec.desired_yaw_rad, dec.yaw_turn_rate * dt);
 
-        // Waypoint interaction: OpenDoor & Vault1B / Climb2B parkour with real stamina spend.
+        // Waypoint interaction: proactive OpenDoor (waypoint OR directly ahead) & Vault1B / Climb2B parkour.
+        let mut opened_door_this_tick = false;
         if let Some(wp) = dec.active_waypoint {
             match wp.edge {
                 NavEdgeKind::OpenDoor => {
                     if let Some([dx, dy, dz]) = wp.door_voxel
                         && npc.nav.door_cooldown_s <= 0.0
-                        && (wp.pos.x - npc.pos.x).hypot(wp.pos.z - npc.pos.z) <= 2.2
+                        && (wp.pos.x - npc.pos.x).hypot(wp.pos.z - npc.pos.z) <= 2.4
                         && let (Some(dim_view), Some(blocks), Some(sets)) =
                             (view.as_ref(), blocks_ref, ai_params.block_sets.as_mut())
                     {
@@ -2985,7 +3174,8 @@ pub fn step_npc_tactical_ai(
                             &mut packets,
                             ai_params.acoustic_bus.as_deref_mut(),
                         );
-                        npc.nav.door_cooldown_s = 0.8;
+                        npc.nav.door_cooldown_s = 0.6;
+                        opened_door_this_tick = true;
                     }
                 }
                 NavEdgeKind::Vault1B | NavEdgeKind::Climb2B => {
@@ -3005,6 +3195,43 @@ pub fn step_npc_tactical_ai(
                     }
                 }
                 _ => {}
+            }
+        }
+        // Proactive closed-door detection directly ahead of moving bots (handles look-ahead waypoints & direct chase).
+        if !opened_door_this_tick
+            && dec.actively_steering
+            && npc.nav.door_cooldown_s <= 0.0
+            && dec.desired_vel_xz.length_squared() > 0.04
+            && let (Some(dim_view), Some(blocks), Some(sets)) =
+                (view.as_ref(), blocks_ref, ai_params.block_sets.as_mut())
+        {
+            let dir_xz = dec.desired_vel_xz.normalize();
+            'door_probe: for dist in [0.75_f64, 1.35_f64] {
+                let px = (npc.pos.x + f64::from(dir_xz.x) * dist).floor() as i32;
+                let pz = (npc.pos.z + f64::from(dir_xz.y) * dist).floor() as i32;
+                for y_off in [0.45_f64, 1.25_f64] {
+                    let py = (npc.pos.y + y_off).floor() as i32;
+                    let bpos = BlockPos::new(px, py, pz);
+                    if let Ok(sid) = dim_view.block(bpos)
+                        && is_openable_door_block(blocks, sid) == Some(false)
+                    {
+                        let _ = npc_ensure_door_open(
+                            dim_view,
+                            blocks,
+                            dim_entity,
+                            bpos,
+                            npc.pos,
+                            Some(npc.team_id),
+                            Some(dec.entity),
+                            &peer_positions,
+                            sets,
+                            &mut packets,
+                            ai_params.acoustic_bus.as_deref_mut(),
+                        );
+                        npc.nav.door_cooldown_s = 0.6;
+                        break 'door_probe;
+                    }
+                }
             }
         }
 
@@ -3137,49 +3364,73 @@ pub fn step_npc_tactical_ai(
                     npc.utility.frag_count > 0
                 };
                 if has_stock {
-                    let grenade_id = if th.is_smoke {
-                        npc.utility.smoke_count -= 1;
-                        npc.utility.smoke_id.clone()
-                    } else {
-                        npc.utility.frag_count -= 1;
-                        npc.utility.frag_id.clone()
-                    };
-                    let cd = profile.grenades.throw_cooldown_s.max(12.0);
-                    npc.utility.grenade_cooldown_s = cd;
-                    npc.brain.squad_grenade_lockout_s = cd;
-                    ai_params.squad_grenade_cd.insert(npc.team_id, cd);
-                    if let (Some(active_grens), Some(next_ids)) = (
-                        world_params.active_grenades.as_deref_mut(),
-                        world_params.next_ids.as_deref_mut(),
-                    ) {
-                        let hand_origin = npc.pos + glam::DVec3::new(0.0, 1.45, 0.0);
-                        let _ = spawn_npc_grenade(
-                            active_grens,
-                            world_params.ordnance.as_deref(),
-                            next_ids,
-                            &mut packets,
-                            &peer_sessions,
-                            Some(dec.entity),
-                            npc.npc_id,
-                            npc.team_id,
-                            &grenade_id,
-                            th.is_smoke,
-                            hand_origin,
-                            th.launch_vel,
-                        );
+                    let eye_origin = npc.pos + glam::DVec3::new(0.0, 1.48, 0.0);
+                    let throw_dir = th.launch_vel.normalize_or_zero();
+                    let hand_origin = eye_origin + throw_dir * 0.30;
+                    let mut live_allies: Vec<glam::DVec3> = Vec::new();
+                    let mut ally_refs: Vec<SpatialNpcRef> = Vec::new();
+                    spatial_ref.query_npcs_within(npc.pos, 10.0, &mut ally_refs);
+                    for a in ally_refs {
+                        if a.alive && a.npc_id != npc.npc_id && a.team_id == npc.team_id {
+                            live_allies.push(a.pos);
+                        }
                     }
-                    emit_npc_combat_vocal(
-                        &mut packets,
-                        &peer_positions,
-                        &mut npc,
-                        if th.is_smoke {
-                            VOCAL_COMBAT_SMOKE_OUT
+                    let safe_release = is_grenade_release_clear(
+                        voxel_query.as_ref(),
+                        eye_origin,
+                        hand_origin,
+                        th.launch_vel,
+                        th.is_smoke,
+                        &live_allies,
+                    ) && (th.is_smoke || (th.target_pos.x - npc.pos.x).hypot(th.target_pos.z - npc.pos.z) >= 7.5);
+                    if safe_release {
+                        let grenade_id = if th.is_smoke {
+                            npc.utility.smoke_count -= 1;
+                            npc.utility.smoke_id.clone()
                         } else {
-                            VOCAL_COMBAT_GRENADE_OUT
-                        },
-                        4.0,
-                        230,
-                    );
+                            npc.utility.frag_count -= 1;
+                            npc.utility.frag_id.clone()
+                        };
+                        let cd = profile.grenades.throw_cooldown_s.max(12.0);
+                        npc.utility.grenade_cooldown_s = cd;
+                        npc.brain.squad_grenade_lockout_s = cd;
+                        ai_params.squad_grenade_cd.insert(npc.team_id, cd);
+                        if let (Some(active_grens), Some(next_ids)) = (
+                            world_params.active_grenades.as_deref_mut(),
+                            world_params.next_ids.as_deref_mut(),
+                        ) {
+                            let _ = spawn_npc_grenade(
+                                active_grens,
+                                world_params.ordnance.as_deref(),
+                                next_ids,
+                                &mut packets,
+                                &peer_sessions,
+                                Some(dec.entity),
+                                npc.npc_id,
+                                npc.team_id,
+                                &grenade_id,
+                                th.is_smoke,
+                                hand_origin,
+                                th.launch_vel,
+                            );
+                        }
+                        emit_npc_combat_vocal(
+                            &mut packets,
+                            &peer_positions,
+                            &mut npc,
+                            if th.is_smoke {
+                                VOCAL_COMBAT_SMOKE_OUT
+                            } else {
+                                VOCAL_COMBAT_GRENADE_OUT
+                            },
+                            4.0,
+                            230,
+                        );
+                    } else {
+                        // Abort cleanly if bot drifted behind a doorframe/ceiling or an ally stepped ahead.
+                        npc.utility.grenade_cooldown_s = 2.0;
+                        th.elapsed_s = th.duration_s;
+                    }
                 }
             }
             npc.utility.active_throw = if th.elapsed_s >= th.duration_s {
@@ -4563,6 +4814,7 @@ mod tests {
         let (blocks, _) = test_corpus();
         let stone = blocks.default_state("minecraft:stone").unwrap();
         let slab = blocks.default_state("minecraft:stone_slab").unwrap();
+        let sea_lantern = blocks.default_state("minecraft:sea_lantern").unwrap();
         let mut states = SectionStates::homogeneous(BlockStateId::AIR);
         for x in 0..16 {
             for z in 0..16 {
@@ -4576,11 +4828,32 @@ mod tests {
             states.set(LocalPos::new(x, 1, 6), stone);
             states.set(LocalPos::new(x, 2, 6), slab);
         }
+        // Enclose a windowless dark bunker at x=10..15, z=0..4 (solid walls y=1..4 + roof y=5)
+        // AND a brightly lit room with a ceiling sea_lantern at x=0..4, z=0..4 (lantern at (2,4,2)).
+        for y in 1..=4 {
+            for x in 10..=15 {
+                states.set(LocalPos::new(x, y, 0), stone);
+                states.set(LocalPos::new(x, y, 4), stone);
+            }
+            for z in 0..=4 {
+                states.set(LocalPos::new(10, y, z), stone);
+                states.set(LocalPos::new(15, y, z), stone);
+            }
+            for x in 0..=4 {
+                states.set(LocalPos::new(x, y, 0), stone);
+                states.set(LocalPos::new(x, y, 4), stone);
+            }
+            for z in 0..=4 {
+                states.set(LocalPos::new(0, y, z), stone);
+                states.set(LocalPos::new(4, y, z), stone);
+            }
+        }
+        states.set(LocalPos::new(2, 4, 2), sea_lantern);
         let (mut world, dim) = build_voxel_test_world(states, blocks.clone());
         let reg = NpcProfileRegistry::default();
         let army = reg.get_or_default("army").clone();
 
-        let (slab_fired, dark_t1, dark_t2) = world
+        let (slab_fired, dark_t1, dark_t2, lit_room_dark, day_window_dark) = world
             .run_system_once(
                 move |mut commands: Commands,
                       mut packets: MessageWriter<OutboundPlayerPacket>,
@@ -4619,7 +4892,8 @@ mod tests {
                         None,
                     );
 
-                    // 2) Indoor daytime flashlight stability: in_dark_env stays true on !run_los tick.
+                    // 2) Indoor daytime flashlight stability: windowless bunker is dark & stays true on !run_los;
+                    //    brightly lit room (sea_lantern) and daylit open porch are NOT dark!
                     let spatial = NpcSpatialIndex::default();
                     let hazards = NavHazardField::default();
                     let nav_budget = NpcNavBudget::default();
@@ -4627,7 +4901,7 @@ mod tests {
                     let mut indoor_bot = make_phase1_bot(
                         1,
                         TEAM_ENEMY,
-                        glam::DVec3::new(5.5, 1.0, 3.0),
+                        glam::DVec3::new(12.5, 1.0, 2.5),
                         0.0,
                         AiLodTier::ActiveCqb,
                         &army,
@@ -4660,14 +4934,18 @@ mod tests {
                         ..ctx_day_t1
                     };
                     let d2 = evaluate_npc_phase1(&ctx_day_t2, &indoor_bot);
-                    (fired, d1.in_dark_env, d2.in_dark_env)
+                    let lit_dark = is_npc_in_dark_environment(Some(&q), glam::DVec3::new(2.5, 1.0, 2.5), 0.0);
+                    let porch_dark = is_npc_in_dark_environment(Some(&q), glam::DVec3::new(6.5, 1.0, 3.0), 0.0);
+                    (fired, d1.in_dark_env, d2.in_dark_env, lit_dark, porch_dark)
                 },
             )
             .unwrap();
 
         assert!(slab_fired, "bot must engage standing target behind 1.5 m half-slab wall");
-        assert!(dark_t1, "roofed indoor bot during daytime must detect dark environment");
+        assert!(dark_t1, "windowless enclosed bunker during daytime must detect dark environment");
         assert!(dark_t2, "indoor daytime in_dark_env must stay true on !run_los ticks (no flicker)");
+        assert!(!lit_room_dark, "room lit by ceiling sea_lantern must NOT trigger flashlight");
+        assert!(!day_window_dark, "daylit indoor area open to sunlit exterior must NOT trigger flashlight");
 
         // 3) CoverPeekKind::None counts as exhausted_cover_peeks -> escapes EngageFromCover via FlankReposition.
         let spatial = NpcSpatialIndex::default();
@@ -4861,6 +5139,48 @@ mod tests {
             dec_sound.primary_threat.map(|p| p.id),
             Some(ThreatTargetId::Npc(friendly_npc_ent)),
             "TEAM_FRIENDLY NPC sound must classify as ThreatTargetId::Npc when not in ctx.players"
+        );
+    }
+
+    #[test]
+    fn outnumbered_target_triggers_coordinated_rush_for_pushers_while_overwatch_holds() {
+        let base = UtilityInputs {
+            alerted: true,
+            has_primary: true,
+            has_direct_los: true,
+            primary_confidence: 1.0,
+            primary_age_s: 0.2,
+            primary_last_visual_age_s: 0.0,
+            threat_dist_m: 12.0,
+            pref_max_range_m: 24.0,
+            has_valid_cover: true,
+            has_weapon_ammo: true,
+            courage: 0.7,
+            aggression: 0.65,
+            cover_discipline: 0.7,
+            flank_willingness: 0.6,
+            outnumber_ratio: 3.0,
+            designated_pusher: true,
+            nearest_grenade_m: f64::INFINITY,
+            ..UtilityInputs::default()
+        };
+        let (pusher_state, _) = select_tactical_state(&base, TacticalState::EngageFromCover, 0.0);
+        assert_eq!(
+            pusher_state,
+            TacticalState::FlankReposition,
+            "designated pusher with 3:1 numerical advantage must breach/rush instead of camping cover"
+        );
+
+        let overwatch = UtilityInputs {
+            designated_pusher: false,
+            ..base
+        };
+        let (overwatch_state, _) =
+            select_tactical_state(&overwatch, TacticalState::EngageFromCover, 0.0);
+        assert_eq!(
+            overwatch_state,
+            TacticalState::EngageFromCover,
+            "non-pusher overwatch bot holds cover while pushers breach"
         );
     }
 }

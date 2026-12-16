@@ -161,6 +161,8 @@ pub(crate) struct NavVoxelSample {
     pub door: NavDoorState,
     /// True for fences / cobblestone walls whose collision box rises above `1.0 m` (`~1.5 m`).
     pub is_fence_like: bool,
+    /// True for stepped blocks (stairs) whose lower tread (`<= 0.55 m`) lets bots ascend 3-block stairwells.
+    pub is_stair_like: bool,
 }
 
 impl NavVoxelSample {
@@ -168,6 +170,7 @@ impl NavVoxelSample {
         top_off: -1.0,
         door: NavDoorState::None,
         is_fence_like: false,
+        is_stair_like: false,
     };
 
     #[inline]
@@ -236,8 +239,10 @@ impl NavVoxelGrid for McrsWorldVoxelQuery<'_> {
                 top_off: if is_open { -1.0 } else { 1.0 },
                 door: NavDoorState::Openable(is_open),
                 is_fence_like: false,
+                is_stair_like: false,
             };
         }
+        let mut is_stair_name = false;
         if let Some(owner) = self.blocks.0.owner(state_id) {
             let path = owner.identifier.path();
             if path == "iron_door" {
@@ -248,6 +253,7 @@ impl NavVoxelGrid for McrsWorldVoxelQuery<'_> {
                     top_off: if is_open { -1.0 } else { 1.0 },
                     door: NavDoorState::NonOpenableDoor(is_open),
                     is_fence_like: false,
+                    is_stair_like: false,
                 };
             }
             if path == "water" {
@@ -255,21 +261,29 @@ impl NavVoxelGrid for McrsWorldVoxelQuery<'_> {
                     top_off: -2.0,
                     door: NavDoorState::None,
                     is_fence_like: false,
+                    is_stair_like: false,
                 };
             }
+            is_stair_name = path.ends_with("_stairs");
         }
         let state = self.blocks.0.state(state_id);
         let boxes = self.blocks.0.shape(state.collision_shape);
         if !boxes.is_empty() {
             let mut max_y = 0.0_f32;
+            let mut has_half_step = false;
             for b in boxes {
-                max_y = max_y.max(b.max.y as f32);
+                let by = b.max.y as f32;
+                max_y = max_y.max(by);
+                if by > 0.25 && by <= 0.56 {
+                    has_half_step = true;
+                }
             }
             if max_y > 1e-3 {
                 return NavVoxelSample {
                     top_off: max_y.min(VAULT_FENCE_MAX_HEIGHT_M as f32),
                     door: NavDoorState::None,
                     is_fence_like: max_y > 1.05,
+                    is_stair_like: is_stair_name || (boxes.len() >= 2 && has_half_step && max_y > 0.8),
                 };
             }
         }
@@ -554,7 +568,14 @@ fn expand_horizontal_neighbors(
             };
 
             // Headroom above current column when stepping up > 0.60 m.
-            if dy > WALK_MAX_STEP_M + HEIGHT_EPS_M && !is_voxel_clear(grid, cx, c_stand_y + 2, cz) {
+            // Relaxed on stairs because the lower half-tread sits 0.5 m below the top of the voxel,
+            // allowing bots to walk smoothly up standard 3-block-high indoor stairwells.
+            let cur_floor_stair = grid.sample_voxel(cx, c_stand_y - 1, cz).is_stair_like;
+            let is_stair_step = cur_floor_stair || floor.is_stair_like;
+            if dy > WALK_MAX_STEP_M + HEIGHT_EPS_M
+                && !is_stair_step
+                && !is_voxel_clear(grid, cx, c_stand_y + 2, cz)
+            {
                 continue;
             }
 
@@ -917,9 +938,13 @@ pub fn advance_nav_path(nav: &mut NpcNavState, pos: glam::DVec3, dt: f32) -> Opt
         let dx = wp.pos.x - pos.x;
         let dz = wp.pos.z - pos.z;
         let dy = (wp.pos.y - pos.y).abs();
-        if dx * dx + dz * dz <= NAV_WAYPOINT_REACH_XZ_M * NAV_WAYPOINT_REACH_XZ_M
-            && dy <= NAV_WAYPOINT_REACH_Y_M
-        {
+        // Hold `OpenDoor` waypoints tightly until actually crossing the threshold so Phase 2 never skips opening.
+        let reach_xz = if wp.edge == NavEdgeKind::OpenDoor {
+            0.38
+        } else {
+            NAV_WAYPOINT_REACH_XZ_M
+        };
+        if dx * dx + dz * dz <= reach_xz * reach_xz && dy <= NAV_WAYPOINT_REACH_Y_M {
             path.cursor += 1;
         } else {
             break;
@@ -1007,6 +1032,19 @@ mod tests {
                     top_off: 1.0,
                     door: NavDoorState::None,
                     is_fence_like: false,
+                    is_stair_like: false,
+                },
+            );
+        }
+
+        fn set_stair(&mut self, x: i32, y: i32, z: i32) {
+            self.voxels.insert(
+                [x, y, z],
+                NavVoxelSample {
+                    top_off: 1.0,
+                    door: NavDoorState::None,
+                    is_fence_like: false,
+                    is_stair_like: true,
                 },
             );
         }
@@ -1018,6 +1056,7 @@ mod tests {
                     top_off: 1.5,
                     door: NavDoorState::None,
                     is_fence_like: true,
+                    is_stair_like: false,
                 },
             );
         }
@@ -1029,6 +1068,7 @@ mod tests {
                     top_off: if open { -1.0 } else { 1.0 },
                     door: NavDoorState::Openable(open),
                     is_fence_like: false,
+                    is_stair_like: false,
                 },
             );
         }
@@ -1040,6 +1080,7 @@ mod tests {
                     top_off: if open { -1.0 } else { 1.0 },
                     door: NavDoorState::NonOpenableDoor(open),
                     is_fence_like: false,
+                    is_stair_like: false,
                 },
             );
         }
@@ -1440,5 +1481,57 @@ mod tests {
         );
         assert!(parkour_stamina_cost(NavEdgeKind::Climb2B) > parkour_stamina_cost(NavEdgeKind::Vault1B));
         assert_eq!(parkour_stamina_cost(NavEdgeKind::Walk), 0.0);
+    }
+
+    #[test]
+    fn ascends_three_block_indoor_stairwell_and_holds_open_door_waypoint_until_close() {
+        let mut grid = MockVoxelGrid::new();
+        grid.fill_floor(0, 6, 0, 2, 0);
+        // 3-step indoor staircase ascending +X with a solid ceiling 3 blocks above each stair tread.
+        for step in 0..3 {
+            let x = 2 + step;
+            let stair_y = 1 + step;
+            grid.set_stair(x, stair_y, 1);
+            grid.set_solid(x, stair_y + 3, 1);
+        }
+        grid.set_solid(5, 3, 1);
+        grid.set_solid(5, 6, 1);
+
+        let start = glam::DVec3::new(1.5, 1.0, 1.5);
+        let goal = glam::DVec3::new(5.5, 4.0, 1.5);
+        let (path, _) =
+            solve_voxel_astar_grid(&grid, start, goal, &NavHazardField::default(), MAX_EXPANSIONS_PER_SOLVE)
+                .expect("standard 3-block indoor stairwell must be pathable");
+        assert!((path.waypoints.last().unwrap().pos.y - 4.0).abs() < 0.05);
+
+        // OpenDoor waypoint must NOT be skipped at 0.70 m (before Phase 2 opens the door),
+        // and advances cleanly once within 0.30 m of the doorway center.
+        let mut door_nav = NpcNavState {
+            path: Some(NavPath {
+                waypoints: vec![
+                    NavWaypoint {
+                        pos: glam::DVec3::new(5.5, 1.0, 1.5),
+                        edge: NavEdgeKind::OpenDoor,
+                        door_voxel: Some([5, 1, 1]),
+                    },
+                    NavWaypoint {
+                        pos: glam::DVec3::new(6.5, 1.0, 1.5),
+                        edge: NavEdgeKind::Walk,
+                        door_voxel: None,
+                    },
+                ],
+                cursor: 0,
+                goal: glam::DVec3::new(6.5, 1.0, 1.5),
+                age_s: 0.0,
+                ttl_s: 3.0,
+            }),
+            ..NpcNavState::default()
+        };
+        let approaching = advance_nav_path(&mut door_nav, glam::DVec3::new(4.80, 1.0, 1.5), 0.05)
+            .expect("must retain OpenDoor waypoint at 0.70 m");
+        assert_eq!(approaching.edge, NavEdgeKind::OpenDoor);
+        let inside = advance_nav_path(&mut door_nav, glam::DVec3::new(5.30, 1.0, 1.5), 0.05)
+            .expect("must advance past OpenDoor once inside threshold");
+        assert_eq!(inside.edge, NavEdgeKind::Walk);
     }
 }

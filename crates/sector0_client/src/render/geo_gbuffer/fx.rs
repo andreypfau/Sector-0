@@ -19,6 +19,8 @@ use std::{
 pub(crate) struct Origins {
     pub flash: DVec3,
     pub casing: DVec3,
+    /// Live posed 3P weapon tactical flashlight `(world_bezel_pos, world_forward_dir)`.
+    pub tactical_light: Option<(DVec3, Vec3)>,
 }
 #[derive(Resource, Default, Clone)]
 pub(crate) struct FxSockets(Arc<RwLock<HashMap<u32, Origins>>>);
@@ -39,6 +41,15 @@ impl FxSockets {
                 .distance_squared(DVec3::from_array(shot.muzzle_world))
                 < 9.)
             .then_some(fx)
+    }
+
+    pub(crate) fn tactical_light(&self, entity_key: u32, near_pos: DVec3) -> Option<(DVec3, Vec3)> {
+        let (pos, dir) = self.0.read().ok()?.get(&entity_key)?.tactical_light?;
+        (pos.is_finite()
+            && dir.is_finite()
+            && dir.length_squared() > 0.5
+            && pos.distance_squared(near_pos) < 9.0)
+            .then_some((pos, dir.normalize()))
     }
 }
 
@@ -82,5 +93,6 @@ pub(super) fn local(
     Some(Origins {
         flash: point(cat.visual_tip(spec, &ws.equipped_attachments[1])),
         casing: point(spec.anchors.eject_port),
+        tactical_light: None,
     })
 }

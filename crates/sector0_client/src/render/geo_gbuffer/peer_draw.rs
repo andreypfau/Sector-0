@@ -452,18 +452,30 @@ impl PeerDraw {
         if view == local::View::Shadow {
             return None;
         }
+        let rot_y = Quat::from_rotation_y(self.yaw);
+        let tactical_light = solved.slots[3].or(solved.slots[1]).and_then(|slot_mat| {
+            // Place emitter just past the front bezel of `tac_klesh2ps` / `tac_peq15` along rifle -Z.
+            let local_bezel = slot_mat.transform_point3(Vec3::new(0.0, 0.0, -0.09));
+            let local_dir = slot_mat.transform_vector3(Vec3::NEG_Z);
+            let world_pos = glam::DVec3::from_array(self.pos)
+                + (rot_y * solved.held.transform_point3(local_bezel)).as_dvec3();
+            let world_dir = (rot_y * solved.held.transform_vector3(local_dir)).normalize_or_zero();
+            (world_pos.is_finite() && world_dir.is_finite() && world_dir.length_squared() > 0.5)
+                .then_some((world_pos, world_dir))
+        });
         let world_point = |name: &str| {
             let idx = *gun.baked.bone_by_name.get(name)?;
             let local = solved
                 .bones
                 .get(idx)?
                 .transform_point3(gun.baked.bones.get(idx)?.pivot_m);
-            let delta = Quat::from_rotation_y(self.yaw) * solved.fx_held.transform_point3(local);
+            let delta = rot_y * solved.fx_held.transform_point3(local);
             Some(glam::DVec3::from_array(self.pos) + delta.as_dvec3())
         };
         Some(super::fx::Origins {
             flash: world_point("muzzle_point")?,
             casing: world_point("eject_port")?,
+            tactical_light,
         })
     }
 }

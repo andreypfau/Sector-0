@@ -19,8 +19,8 @@ use crate::vehicle::catalog::VehicleSpecCatalog;
 use crate::vehicle::control::mc_look_dir;
 use sector0_data::vehicle::VehicleSpec;
 use sector0_protocol::messages::{
-    FLAG_IR_SPOTLIGHT, LifeStateKind, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED,
-    NPC_AI_FLAG_FLASHLIGHT, NpcPosture, RagdollNpcEntry,
+    FLAG_IR_SPOTLIGHT, LifeStateKind, NPC_AI_EXT_HEALING, NPC_AI_EXT_THROWING_GRENADE,
+    NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_FLASHLIGHT, NpcPosture, RagdollNpcEntry,
 };
 use sector0_weapons::TacticalMode;
 
@@ -348,11 +348,17 @@ pub fn pack_dynamic_lights(
 }
 
 /// Builds a shadow-casting tactical weapon spotlight for an alive upright NPC with active flashlight.
-/// Spawns right at the weapon bezel (`0.36 m` forward) with slight downward tilt and excludes own peer parts.
+/// Uses the live posed 3P weapon tactical rail socket when available (falling back to chest/handguard
+/// height rather than head/mouth height) and excludes own peer parts from self-shadowing.
 #[must_use]
-pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
+pub fn npc_flashlight_input_with_socket(
+    e: &RagdollNpcEntry,
+    live_socket: Option<(glam::DVec3, Vec3)>,
+) -> Option<DynamicLightInput> {
     if (e.ai_flags & NPC_AI_FLAG_FLASHLIGHT) == 0
         || (e.ai_flags & NPC_AI_FLAG_DOWNED) != 0
+        || (e.ai_ext_flags & (NPC_AI_EXT_HEALING | NPC_AI_EXT_THROWING_GRENADE)) != 0
+        || e.weapon_visual_id == 0
         || (e.destroyed_zones_mask & 128) != 0
         || !matches!(e.posture, NpcPosture::Standing | NpcPosture::Leaning)
         || !e.pos.iter().all(|v| v.is_finite())
@@ -360,22 +366,31 @@ pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
     {
         return None;
     }
-    let fwd = Vec3::new(e.yaw_rad.sin(), 0.0, e.yaw_rad.cos()).normalize_or_zero();
-    if fwd.length_squared() < 0.5 {
-        return None;
-    }
-    let dir = Vec3::new(e.yaw_rad.sin(), -0.06, e.yaw_rad.cos()).normalize();
-    let right = Vec3::new(-e.yaw_rad.cos(), 0.0, e.yaw_rad.sin());
-    let eye_y = if (e.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
-        1.22_f64
+    let (pos_world, dir) = if let Some((bezel_pos, bezel_dir)) = live_socket
+        && bezel_pos.is_finite()
+        && bezel_dir.is_finite()
+        && bezel_dir.length_squared() > 0.5
+    {
+        (bezel_pos.to_array(), bezel_dir.normalize())
     } else {
-        1.50_f64
+        let fwd = Vec3::new(e.yaw_rad.sin(), 0.0, e.yaw_rad.cos()).normalize_or_zero();
+        if fwd.length_squared() < 0.5 {
+            return None;
+        }
+        let dir = Vec3::new(e.yaw_rad.sin(), -0.05, e.yaw_rad.cos()).normalize();
+        let right = Vec3::new(-e.yaw_rad.cos(), 0.0, e.yaw_rad.sin());
+        let rail_y = if (e.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
+            0.98_f64
+        } else {
+            1.24_f64
+        };
+        let pos_world = [
+            e.pos[0] + f64::from(fwd.x * 0.68 + right.x * 0.14),
+            e.pos[1] + rail_y,
+            e.pos[2] + f64::from(fwd.z * 0.68 + right.z * 0.14),
+        ];
+        (pos_world, dir)
     };
-    let pos_world = [
-        e.pos[0] + f64::from(fwd.x * 0.36 + right.x * 0.14),
-        e.pos[1] + eye_y,
-        e.pos[2] + f64::from(fwd.z * 0.36 + right.z * 0.14),
-    ];
     Some(DynamicLightInput {
         pos_world,
         radius: 36.0,
@@ -392,13 +407,20 @@ pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
     })
 }
 
+#[must_use]
+pub fn npc_flashlight_input(e: &RagdollNpcEntry) -> Option<DynamicLightInput> {
+    npc_flashlight_input_with_socket(e, None)
+}
+
 /// Rebuilds `Sector0DynamicLights::remote_flashlights` every frame from remote players
 /// (excluding the local player) and alive upright NPCs with active flashlights.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_remote_and_npc_flashlights(
     world_state: Res<Sector0ClientWorldState>,
     render_cfg: Option<Res<Sector0RenderConfig>>,
     net_entities: Option<Res<NetworkEntities>>,
     entity_clock: Option<Res<EntityClock>>,
+    fx_sockets: Option<Res<super::geo_gbuffer::FxSockets>>,
     joined: Query<&JoinedGame>,
     peer_poses: Query<(
         Option<&EntityMotion>,
@@ -473,17 +495,27 @@ pub fn sync_remote_and_npc_flashlights(
             if dir.length_squared() < 0.5 {
                 continue;
             }
-            let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
-            let eye_y = match world_state.player_stances.get(&eid).map_or(0, |s| s.stance) {
-                1 => 1.22_f64,
-                2 => 0.42_f64,
-                _ => 1.52_f64,
+            let (pos_world, dir) = if let Some((bezel_pos, bezel_dir)) = fx_sockets
+                .as_deref()
+                .and_then(|s| s.tactical_light(eid, glam::DVec3::from_array(base_pos)))
+            {
+                (bezel_pos.to_array(), bezel_dir)
+            } else {
+                let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+                let rail_y = match world_state.player_stances.get(&eid).map_or(0, |s| s.stance) {
+                    1 => 0.98_f64,
+                    2 => 0.38_f64,
+                    _ => 1.24_f64,
+                };
+                (
+                    [
+                        base_pos[0] + f64::from(dir.x * 0.68 + right.x * 0.14),
+                        base_pos[1] + rail_y + f64::from(dir.y * 0.55),
+                        base_pos[2] + f64::from(dir.z * 0.68 + right.z * 0.14),
+                    ],
+                    dir,
+                )
             };
-            let pos_world = [
-                base_pos[0] + f64::from(dir.x * 0.40 + right.x * 0.14),
-                base_pos[1] + eye_y + f64::from(dir.y * 0.40),
-                base_pos[2] + f64::from(dir.z * 0.40 + right.z * 0.14),
-            ];
             lights.remote_flashlights.push(DynamicLightInput {
                 pos_world,
                 radius: 36.0,
@@ -506,7 +538,11 @@ pub fn sync_remote_and_npc_flashlights(
     }
 
     for entry in world_state.ragdoll_npcs.values() {
-        if let Some(spot) = npc_flashlight_input(entry) {
+        let npc_key = 0x0080_0000 | (entry.npc_id & 0x007F_FFFF);
+        let live_socket = fx_sockets
+            .as_deref()
+            .and_then(|s| s.tactical_light(npc_key, glam::DVec3::from_array(entry.pos)));
+        if let Some(spot) = npc_flashlight_input_with_socket(entry, live_socket) {
             lights.remote_flashlights.push(spot);
         }
     }
@@ -985,15 +1021,34 @@ mod tests {
         assert_eq!(spot.volumetric_strength, 0.65);
         assert_eq!(spot.exclude_caster_id, PEER_CASTER_EXCLUDE_TAG | 0x0080_0000 | 42);
         assert_eq!(spot.exclude_caster_id >> 24, 0xFE);
-        // yaw=0 -> fwd=(0,0,1), right=(-1,0,0) -> pos=(10 - 0.14, -60 + 1.50, 20 + 0.36)
+        // yaw=0 -> fwd=(0,0,1), right=(-1,0,0) -> chest/rail fallback pos=(10 - 0.14, -60 + 1.24, 20 + 0.68)
         assert!((spot.pos_world[0] - (10.0 - 0.14)).abs() < 1e-4);
-        assert!((spot.pos_world[1] - (-60.0 + 1.50)).abs() < 1e-4);
-        assert!((spot.pos_world[2] - (20.0 + 0.36)).abs() < 1e-4);
-        let expected_dir = Vec3::new(0.0, -0.06, 1.0).normalize();
+        assert!((spot.pos_world[1] - (-60.0 + 1.24)).abs() < 1e-4);
+        assert!((spot.pos_world[2] - (20.0 + 0.68)).abs() < 1e-4);
+        let expected_dir = Vec3::new(0.0, -0.05, 1.0).normalize();
         assert!((spot.dir[0] - expected_dir.x).abs() < 1e-5);
         assert!((spot.dir[1] - expected_dir.y).abs() < 1e-5);
         assert!((spot.dir[2] - expected_dir.z).abs() < 1e-5);
 
+        // Live posed 3P tactical rail socket overrides fallback cleanly.
+        let bezel = glam::DVec3::new(9.72, -58.82, 20.88);
+        let barrel_dir = Vec3::new(0.25, -0.02, 0.97).normalize();
+        let snapped = npc_flashlight_input_with_socket(&e, Some((bezel, barrel_dir))).unwrap();
+        assert!((snapped.pos_world[0] - bezel.x).abs() < 1e-6);
+        assert!((snapped.pos_world[1] - bezel.y).abs() < 1e-6);
+        assert!((snapped.pos_world[2] - bezel.z).abs() < 1e-6);
+        assert!((snapped.dir[0] - barrel_dir.x).abs() < 1e-5);
+        assert!((snapped.dir[2] - barrel_dir.z).abs() < 1e-5);
+
+        // Unarmed, healing, throwing, dead, or downed NPCs emit no rifle flashlight.
+        e.ai_ext_flags = NPC_AI_EXT_HEALING;
+        assert!(npc_flashlight_input(&e).is_none());
+        e.ai_ext_flags = NPC_AI_EXT_THROWING_GRENADE;
+        assert!(npc_flashlight_input(&e).is_none());
+        e.ai_ext_flags = 0;
+        e.weapon_visual_id = 0;
+        assert!(npc_flashlight_input(&e).is_none());
+        e.weapon_visual_id = 1;
         e.posture = NpcPosture::DeadIntact;
         assert!(npc_flashlight_input(&e).is_none());
         e.posture = NpcPosture::Standing;
