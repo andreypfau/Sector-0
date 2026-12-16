@@ -1566,7 +1566,7 @@ pub fn sample_qa_gear_preview() -> QaGearPreview {
         }),
         backpack: Some(BackpackContentsSyncMsg {
             backpack_id: "backpack_raid_large".to_owned(),
-            capacity: 24,
+            capacity: 30,
             open: true,
             total_weight_kg_q: 840,
             slots: vec![
@@ -2874,7 +2874,9 @@ mod tests {
         let p = sample_qa_gear_preview();
         let g = p.gear.expect("gear");
         assert!((f32::from(g.total_gear_kg_q) * 0.01 - 18.4).abs() < 0.01);
-        assert_eq!(p.backpack.expect("bp").slots.len(), 4);
+        let bp = p.backpack.expect("bp");
+        assert_eq!(bp.capacity, 30);
+        assert_eq!(bp.slots.len(), 4);
         assert_eq!(p.mag_pack.expect("mp").mag_rounds.len(), 19);
     }
 

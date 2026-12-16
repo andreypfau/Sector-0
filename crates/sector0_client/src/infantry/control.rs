@@ -923,26 +923,33 @@ fn capture_customize_digits(
     changed
 }
 
-/// PreUpdate hotbar lock while `GearPanelKind::WeaponCustomize` is open:
-/// consumes `Digit1..Digit5` (mapping directly to rail slots) + `Digit6..Digit9` and pins `Selected`
-/// to `inf.customize_saved_slot` so hotbar switching and scroll-wheel drift never close the menu.
+/// PreUpdate hotbar lock while `GearPanelKind::WeaponCustomize`, UAV live feed/tablet, or
+/// Artillery map is active: pins `Selected` to `inf.customize_saved_slot` so scroll-wheel zoom
+/// never switches held hotbar slots, and captures `Digit1..9` while `WeaponCustomize` is open.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lock_customize_hotbar(
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut inf: ResMut<InfantryControlState>,
     mut gear_ui: Option<ResMut<GearUiState>>,
+    uav: Option<Res<crate::tactical::uav::UavControlState>>,
+    arty: Option<Res<crate::tactical::artillery::ArtilleryMapState>>,
     mut selected_q: Query<&mut Selected, With<Player>>,
     screens: Option<Res<ScreenStack>>,
     screen: Option<Res<Screen>>,
     menu: Option<Res<crate::menu::Sector0MenuState>>,
     window: Query<&Window, With<PrimaryWindow>>,
 ) {
-    let active = gear_ui
+    let customize_active = gear_ui
         .as_deref()
         .map_or(inf.customize_open, |g| {
             g.active_panel == GearPanelKind::WeaponCustomize
         });
-    if !active {
+    let hotbar_locked = customize_active
+        || uav
+            .as_deref()
+            .is_some_and(|u| u.is_live_feed() || u.tablet_open)
+        || arty.as_deref().is_some_and(|a| a.open);
+    if !hotbar_locked {
         if let Some(saved) = inf.customize_saved_slot.take()
             && let Some(mut sel) = selected_q.iter_mut().next()
         {
@@ -953,6 +960,9 @@ pub(super) fn lock_customize_hotbar(
     if let Some(mut sel) = selected_q.iter_mut().next() {
         let saved = *inf.customize_saved_slot.get_or_insert(sel.0.min(8));
         sel.set_if_neq(Selected(saved));
+    }
+    if !customize_active {
+        return;
     }
     let can_capture_digits = !screens.as_ref().is_some_and(|s| !s.is_empty())
         && !screen.as_deref().is_some_and(|s| *s != Screen::None)
@@ -972,10 +982,12 @@ pub(super) fn lock_customize_hotbar(
 }
 
 /// Pins `Selected` across `FixedPreUpdate` / `FixedPostUpdate` so scroll-wheel inputs inside
-/// `WeaponCustomize` never change the held mcrs hotbar slot or desync the server.
+/// `WeaponCustomize`, UAV live feed/tablet, or Artillery map never change the held mcrs hotbar slot.
 pub(super) fn enforce_customize_hotbar_lock(
     mut inf: ResMut<InfantryControlState>,
     gear_ui: Option<Res<GearUiState>>,
+    uav: Option<Res<crate::tactical::uav::UavControlState>>,
+    arty: Option<Res<crate::tactical::artillery::ArtilleryMapState>>,
     mut selected_q: Query<&mut Selected, With<Player>>,
     mut connections: Query<&mut ClientConnection>,
 ) {
@@ -983,7 +995,11 @@ pub(super) fn enforce_customize_hotbar_lock(
         .as_deref()
         .map_or(inf.customize_open, |g| {
             g.active_panel == GearPanelKind::WeaponCustomize
-        });
+        })
+        || uav
+            .as_deref()
+            .is_some_and(|u| u.is_live_feed() || u.tablet_open)
+        || arty.as_deref().is_some_and(|a| a.open);
     if !active {
         return;
     }

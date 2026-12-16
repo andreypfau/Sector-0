@@ -708,16 +708,16 @@ where
         };
         let bone_offset = bones_flat.len() as u32;
         let id_prefix = record.vehicle_id >> 24;
+        let launcher_key = record.vehicle_id & 0x00FF_FFFF;
         let (hull_mat, hull_normal_mat) = if id_prefix == 0x50
-            && let Some(pose) = launcher_poses.get(&(record.vehicle_id & 0x0FFF_FFFF))
+            && let Some(pose) = launcher_poses.get(&launcher_key)
         {
             let child_local = evaluate_launcher_bone_matrices(baked, pose, &mut bone_mats);
             let hmat = vehicle_hull_matrix(record, camera_section);
             if let Some(child_in_launcher) = child_local {
                 let mount_world = hmat * child_in_launcher;
                 let mount_rot = Quat::from_mat4(&mount_world).normalize();
-                launcher_mount_mats
-                    .insert(record.vehicle_id & 0x0FFF_FFFF, (mount_world, mount_rot));
+                launcher_mount_mats.insert(launcher_key, (mount_world, mount_rot));
             }
             (hmat, Mat4::from_quat(record.smooth_hull_quat()))
         } else if id_prefix == 0x58 {
@@ -730,12 +730,10 @@ where
                 &mut bone_mats,
                 &mut computed,
             );
-            if let Some(pose) = launcher_poses.get(&(record.vehicle_id & 0x0FFF_FFFF)) {
+            if let Some(pose) = launcher_poses.get(&launcher_key) {
                 apply_mounted_uav_bone_animation(baked, pose, &mut bone_mats);
             }
-            if let Some(&(mount_world, mount_rot)) =
-                launcher_mount_mats.get(&(record.vehicle_id & 0x0FFF_FFFF))
-            {
+            if let Some(&(mount_world, mount_rot)) = launcher_mount_mats.get(&launcher_key) {
                 (mount_world, Mat4::from_quat(mount_rot))
             } else {
                 (
@@ -1228,7 +1226,7 @@ fn extract_geo_frame(
                 }
             };
             let is_lancet = l.spec_id.contains("lancet");
-            let lid_masked = l.launcher_id & 0x0FFF_FFFF;
+            let lid_masked = l.launcher_id & 0x00FF_FFFF;
             extracted
                 .launcher_poses
                 .insert(lid_masked, anim.to_bone_pose(is_lancet, l.state));

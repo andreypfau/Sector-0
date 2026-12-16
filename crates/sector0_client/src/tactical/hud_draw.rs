@@ -3048,7 +3048,7 @@ fn draw_backpack_panel(b: &mut HudBatch, t: &ExtractedTacticalHud, w: f32, h: f3
         let sub_disp = truncate_to_width(&sub, sfs, tw);
         b.text_shadow(tx, insp.y + insp.h - 16.0 * s, sfs, &sub_disp, TAC_CREAM_MUTED);
     } else {
-        let hint = "[ЛКМ] ВЗЯТЬ · [ПКМ] ПОЛОЖИТЬ В ЯЧЕЙКУ · [1-9 / КЛИК] ВЫБРАТЬ СЛОТ ХОТБАРА";
+        let hint = "[ЛКМ] ВЗЯТЬ · [ПКМ] ПОЛОЖИТЬ · [1-9 / КЛИК] ХОТБАР";
         let hfs = (1.0 * s).max(1.0);
         let disp = truncate_to_width(hint, hfs, (insp.w - 16.0).max(40.0));
         b.text_shadow_centered(insp.x + insp.w * 0.5, insp.y + (insp.h - 7.0 * hfs) * 0.5, hfs, &disp, TAC_CREAM_MUTED);

@@ -296,18 +296,25 @@ fn suppress_foot_input_during_modals(
     }
 }
 
-/// Pins the player's hotbar `Selected` slot to `inf.customize_saved_slot` while `WeaponCustomize`
-/// (`C`) is open so scroll wheel or hotbar keys never switch away from the weapon being customized,
-/// and restores/clears the snapshot when the panel closes.
+/// Pins the player's hotbar `Selected` slot while `WeaponCustomize` (`C`), UAV live feed,
+/// UAV tablet (`P`), or Artillery map (`M`) is active so scroll wheel or hotbar keys never switch
+/// the held item underneath zoom/map controls, and restores/clears the snapshot when closed.
 fn lock_weapon_customize_hotbar(
     gear_ui: Res<GearUiState>,
+    uav: Option<Res<UavControlState>>,
+    arty: Option<Res<ArtilleryMapState>>,
     mut inf: Option<ResMut<InfantryControlState>>,
     mut selected_q: Query<&mut Selected, With<Player>>,
 ) {
     let Some(ref mut inf) = inf else {
         return;
     };
-    if gear_ui.active_panel == GearPanelKind::WeaponCustomize {
+    let locked = gear_ui.active_panel == GearPanelKind::WeaponCustomize
+        || uav
+            .as_deref()
+            .is_some_and(|u| u.is_live_feed() || u.tablet_open)
+        || arty.as_deref().is_some_and(|a| a.open);
+    if locked {
         if let Some(mut sel) = selected_q.iter_mut().next() {
             let saved = *inf.customize_saved_slot.get_or_insert(sel.0);
             sel.set_if_neq(Selected(saved));
@@ -430,7 +437,10 @@ impl Plugin for Sector0TacticalPlugin {
                     .after(sync_infantry_visuals_and_fx)
                     // A consumed Escape/E belongs to the active overlay. The
                     // native pause and inventory handlers run after this set.
-                    .before_ignore_deferred(mcrs_minecraft_gui_screen::close_top_screen),
+                    .before_ignore_deferred(mcrs_minecraft_gui_screen::close_top_screen)
+                    .before_ignore_deferred(
+                        mcrs_minecraft_client_gui::click_state::InventoryClickSystems,
+                    ),
             )
             // Schedule cursor unlock in PostUpdate so it runs strictly AFTER mcrs::input::grab_cursor_on_click.
             .add_systems(

@@ -777,6 +777,7 @@ fn extract_hud_state(
                 inf.med_inspect_open && inf.using.is_none_or(|u| !u.accepted || !u.commit);
             state.infantry_med_inspect = inf
                 .med_inspect_target
+                .filter(|(kind, _)| *kind != 0)
                 .and_then(|target| world_state.medical_inspect_for(target))
                 .cloned();
             state.infantry_med_inspect_waiting =

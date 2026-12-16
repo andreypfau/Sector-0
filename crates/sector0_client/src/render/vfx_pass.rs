@@ -536,7 +536,7 @@ fn probe_soft_track_ground(
         } else if name.contains("mud") || wetness > 0.28 {
             ([0.045, 0.036, 0.026], 0.72)
         } else {
-            ([0.065, 0.050, 0.034], 0.64)
+            ([0.055, 0.042, 0.028], 0.78)
         };
         return Some((IVec3::new(bx, by, bz), surface_y, color, alpha));
     }

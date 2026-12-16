@@ -99,7 +99,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let n = hash2(q * 16.0 + vec2<f32>(d.info.y * 0.73, 4.1));
         let edge_wear = (1.0 - smoothstep(0.30, 0.45, ax) * (0.20 + 0.32 * n))
             * (1.0 - smoothstep(0.36, 0.50, abs(cy)) * 0.38);
-        let valley_press = in_track * (1.0 - tread) * 0.22 * (0.75 + 0.25 * n);
+        let valley_press = in_track * (1.0 - tread) * 0.30 * (0.75 + 0.25 * n);
         mask = clamp((tread * in_track * center_gap * (0.86 + 0.14 * n) + valley_press) * edge_wear, 0.0, 1.0);
         color = color * mix(1.18, 0.82, primary_lug * (0.75 + 0.25 * n));
     } else if (kind == 1u) {

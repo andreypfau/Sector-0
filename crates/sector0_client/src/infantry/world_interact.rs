@@ -641,7 +641,11 @@ pub(crate) fn poll_world_block_interact(
 
     // 2a-bis. Suppress native inventory (`E`) while holding an active firearm so tactical `E` lean
     // never opens the inventory screen (`Q` item-drop is disabled globally and rebound to `Backspace`).
-    if active_weapon {
+    // Preserve `E` when aiming at a UAV launcher or landed UAV so `poll_uav_controls` can consume it.
+    if active_weapon
+        && guard.uav.aimed_launcher.is_none()
+        && guard.uav.aimed_landed_uav.is_none()
+    {
         keys.clear_just_pressed(KeyCode::KeyE);
     }
 
