@@ -186,7 +186,7 @@ fn protocol_constants_match_contract() {
     assert_eq!(MAX_RADIO_JAMMERS, 32);
     assert_eq!(RADIO_FREQ_MIN_KHZ, 30_000);
     assert_eq!(RADIO_FREQ_MAX_KHZ, 108_000);
-    assert_eq!(MAX_MAG_ROUNDS, 60);
+    assert_eq!(MAX_MAG_ROUNDS, 100);
     assert_eq!(MAX_ATTACH_ID_LEN, 48);
     assert_eq!(MAX_WEAPON_ID_LEN, 48);
 }
@@ -4227,7 +4227,7 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
         })
     );
 
-    // 3. Magazine rounds > 60 & mag_count / mag_cap > 60 (encode & wire decode).
+    // 3. Magazine rounds > 100 & mag_count / mag_cap > 100 (encode & wire decode).
     assert_eq!(
         encode_server(&ServerMessage::MagPackSessionSync(MagPackSessionSyncMsg {
             active: true,
@@ -4243,7 +4243,7 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
         })),
         Err(ProtocolError::LimitExceeded {
             field: "mag_rounds",
-            len: 61,
+            len: 101,
             max: MAX_MAG_ROUNDS
         })
     );
@@ -4252,13 +4252,13 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
         0x01, 0x01, 0x02, // active, mag_slot, box_slot
         0x00, 0x01, b'm', // mag_id = "m"
         60,   // mag_cap = 60
-        61,   // mag_rounds len = 61 (> MAX_MAG_ROUNDS)
+        101,   // mag_rounds len = 101 (> MAX_MAG_ROUNDS)
     ];
     assert_eq!(
         decode_server(&raw_over_mag_rounds),
         Err(ProtocolError::LimitExceeded {
             field: "mag_rounds",
-            len: 61,
+            len: 101,
             max: MAX_MAG_ROUNDS
         })
     );
@@ -4268,7 +4268,7 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
             mag_slot: 1,
             box_slot: 2,
             mag_id: "mag".into(),
-            mag_cap: 61,
+            mag_cap: 101,
             mag_rounds: Vec::new(),
             box_ammo_id: 1,
             box_count: 10,
@@ -4277,12 +4277,12 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
         })),
         Err(ProtocolError::LimitExceeded {
             field: "mag_cap",
-            len: 61,
+            len: 101,
             max: MAX_MAG_ROUNDS
         })
     );
 
-    // 4. Overlong weapon_id / mag_id / equipped_attachment (> 48 bytes) & mag_count > 60.
+    // 4. Overlong weapon_id / mag_id / equipped_attachment (> 48 bytes) & mag_count > 100.
     let base_state = WeaponStateSyncMsg {
         weapon_id: "ak12_2023".into(),
         chamber_ammo_id: 1,
@@ -4305,12 +4305,12 @@ fn rejects_malformed_firearms_and_stance_frames_0x30_to_0x37() {
         reject_reason: 0,
     };
     let mut s = base_state.clone();
-    s.mag_count = 61;
+    s.mag_count = 101;
     assert_eq!(
         encode_server(&ServerMessage::WeaponStateSync(s)),
         Err(ProtocolError::LimitExceeded {
             field: "mag_count",
-            len: 61,
+            len: 101,
             max: MAX_MAG_ROUNDS
         })
     );

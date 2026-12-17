@@ -14,13 +14,30 @@ fn load_catalog() -> WeaponCatalog {
 }
 
 #[test]
-fn catalog_loads_all_15_weapons_17_ammo_types_and_29_attachments() {
+fn catalog_loads_all_weapon_and_ammunition_types() {
     let catalog = load_catalog();
-    assert_eq!(catalog.weapons.len(), 15);
-    assert_eq!(catalog.ammo.len(), 17);
-    assert_eq!(catalog.attachments.len(), 29);
-    assert_eq!(catalog.ammo_boxes.len(), 7);
+    assert_eq!(catalog.weapons.len(), 22);
+    assert_eq!(catalog.ammo.len(), 19);
+    assert_eq!(catalog.attachments.len(), 36);
+    assert_eq!(catalog.ammo_boxes.len(), 9);
     assert_eq!(catalog.material_ballistics.len(), 8);
+
+    for (weapon, magazine, capacity, ammo) in [
+        ("s0_pkm", "mag_pkm_100", 100, 10),
+        ("s0_m249", "mag_m249_100", 100, 5),
+        ("s0_m240b", "mag_m240b_100", 100, 18),
+        ("s0_rpk74", "mag_rpk74_45", 45, 1),
+        ("s0_sv98", "mag_sv98_10", 10, 10),
+        ("s0_m24", "mag_m24_5", 5, 18),
+        ("s0_m82", "mag_m82_10", 10, 19),
+    ] {
+        let w = catalog.weapon(weapon).unwrap();
+        assert_eq!(w.default_attachments.mag.as_deref(), Some(magazine));
+        assert_eq!(catalog.attachment(magazine).unwrap().capacity, capacity);
+        assert!(catalog.mag_accepts_ammo(magazine, ammo));
+    }
+    assert!(!catalog.mag_accepts_ammo("mag_m82_10", 8));
+    assert!(!catalog.mag_accepts_ammo("mag_m24_5", 10));
 
     let ak12 = catalog.weapon("ak12_2023").expect("ak12_2023 present");
     assert!((ak12.rpm - 650.0).abs() < 1e-3);

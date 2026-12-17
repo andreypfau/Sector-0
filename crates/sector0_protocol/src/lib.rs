@@ -4,6 +4,7 @@
 )]
 
 pub mod aid_pose;
+pub mod arsenal;
 pub mod codec;
 pub mod limits;
 pub mod messages;

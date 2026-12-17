@@ -79,6 +79,26 @@ fn creative_stacks_match_authoritative_prototypes() {
     let table = ItemTable::leak([]);
     let mut stacks = items::build_weapons_loadout_stacks(&catalog, &table);
     for &key in items::ALL_WEAPON_SYSTEM_ITEM_IDS {
+        // The kit only contains one loading per caliber. Creative exposes each
+        // supported cartridge as a distinct, fully populated stack.
+        if items::is_ammo_box_id(key) {
+            let box_def = catalog
+                .ammo_box(key)
+                .unwrap_or_else(|| panic!("missing ammo box {key}"));
+            assert!(!box_def.supported_ammo_ids.is_empty(), "{key}");
+            for &ammo_id in &box_def.supported_ammo_ids {
+                assert_eq!(items::ammo_box_id_for_ammo(ammo_id), Some(key));
+                let box_stack = sector0_weapons::AmmoBoxStack {
+                    ammo_id,
+                    count: box_def.capacity,
+                    capacity: box_def.capacity,
+                };
+                let stack = items::build_ammo_box_stack_catalog(key, box_stack, 1, &catalog, &table)
+                    .unwrap_or_else(|| panic!("failed to build ammo box stack {key}"));
+                add("weapons", stack, items::weapon_proxy_item_resource(key).unwrap());
+            }
+            continue;
+        }
         let item = if let Some(i) = stacks.iter().position(|s| id(s) == key) {
             stacks.remove(i)
         } else if items::is_weapon_id(key) {
@@ -111,22 +131,6 @@ fn creative_stacks_match_authoritative_prototypes() {
             let mag = sector0_weapons::MagazineStack::new_filled(key, att.capacity, default_ammo);
             items::build_magazine_stack_catalog(&mag, 1, &catalog, &table)
                 .unwrap_or_else(|| panic!("failed to build mag stack {key}"))
-        } else if items::is_ammo_box_id(key) {
-            let box_def = catalog
-                .ammo_box(key)
-                .unwrap_or_else(|| panic!("missing ammo box {key}"));
-            let ammo_id = box_def
-                .supported_ammo_ids
-                .first()
-                .copied()
-                .unwrap_or(items::AMMO_ID_545_PP);
-            let box_stack = sector0_weapons::AmmoBoxStack {
-                ammo_id,
-                count: box_def.capacity,
-                capacity: box_def.capacity,
-            };
-            items::build_ammo_box_stack_catalog(key, box_stack, 1, &catalog, &table)
-                .unwrap_or_else(|| panic!("failed to build ammo box stack {key}"))
         } else {
             items::build_attachment_stack_offline(key, 1).unwrap_or_else(|| panic!("{key}"))
         };

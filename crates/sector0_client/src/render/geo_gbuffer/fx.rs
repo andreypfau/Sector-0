@@ -15,17 +15,68 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Origins {
     pub flash: DVec3,
     pub casing: DVec3,
     /// Live posed 3P weapon tactical flashlight `(world_bezel_pos, world_forward_dir)`.
     pub tactical_light: Option<(DVec3, Vec3)>,
+    /// Local F5 count label, paired with the exact presentation clock.
+    pub check: Option<(f32, DVec3)>,
 }
-#[derive(Resource, Default, Clone)]
+#[derive(Resource, Default, Clone, Debug)]
 pub(crate) struct FxSockets(Arc<RwLock<HashMap<u32, Origins>>>);
 
+#[cfg(test)]
+#[test]
+fn check_anchor_is_local_to_this_player_and_this_frame() {
+    let sockets = FxSockets::default();
+    let pin = DVec3::new(1_000_000.12, 12.31, -894.3);
+    sockets.replace(HashMap::from([(
+        19,
+        Origins {
+            flash: pin,
+            casing: pin,
+            tactical_light: None,
+            check: Some((0.93, pin)),
+        },
+    )]));
+    assert_eq!(sockets.check_anchor(19, 0.93), Some(pin));
+    assert_eq!(sockets.check_anchor(18, 0.93), None);
+    assert_eq!(sockets.check_anchor(19, 0.97), None);
+    sockets.replace(HashMap::new());
+    assert_eq!(sockets.check_anchor(19, 0.93), None);
+}
+
+#[cfg(test)]
+#[test]
+fn presentation_fx_f5_uses_matching_world_socket_and_rejects_stale_frames() {
+    let sockets = FxSockets::default();
+    let flash = DVec3::new(1_000_000.01, 4.0, -30.0);
+    let casing = flash + DVec3::X * 0.2;
+    sockets.replace(HashMap::from([(
+        71,
+        Origins {
+            flash,
+            casing,
+            tactical_light: None,
+            check: None,
+        },
+    )]));
+    let local = sockets.get_near(71, flash + DVec3::Z).unwrap();
+    assert_eq!(local.flash, flash);
+    assert_eq!(local.casing, casing);
+    assert!(sockets.get_near(72, flash).is_none());
+    assert!(sockets.get_near(71, DVec3::ZERO).is_none());
+    assert!(sockets.get_near(71, DVec3::NAN).is_none());
+}
+
 impl FxSockets {
+    pub(crate) fn check_anchor(&self, entity: u32, elapsed: f32) -> Option<DVec3> {
+        let (time, point) = self.0.read().ok()?.get(&entity)?.check?;
+        (time == elapsed && point.is_finite()).then_some(point)
+    }
+
     pub(super) fn replace(&self, frame: HashMap<u32, Origins>) {
         if let Ok(mut slots) = self.0.write() {
             *slots = frame;
@@ -33,14 +84,13 @@ impl FxSockets {
     }
 
     pub(crate) fn get(&self, shot: &WeaponShotBroadcastMsg) -> Option<Origins> {
-        let fx = *self.0.read().ok()?.get(&shot.shooter_entity_id)?;
+        self.get_near(shot.shooter_entity_id, DVec3::from_array(shot.muzzle_world))
+    }
+
+    pub(crate) fn get_near(&self, entity: u32, near: DVec3) -> Option<Origins> {
+        let fx = *self.0.read().ok()?.get(&entity)?;
         // Ignore an old pose across a teleport or a world change.
-        (fx.casing.is_finite()
-            && fx
-                .flash
-                .distance_squared(DVec3::from_array(shot.muzzle_world))
-                < 9.)
-            .then_some(fx)
+        (fx.casing.is_finite() && fx.flash.distance_squared(near) < 9.0).then_some(fx)
     }
 
     pub(crate) fn tactical_light(&self, entity_key: u32, near_pos: DVec3) -> Option<(DVec3, Vec3)> {
@@ -87,12 +137,27 @@ pub(super) fn local(
         r.z.to_radians(),
     );
     let scale = weapon_1p_scale(&ws.weapon_id, cat) / spec.units_per_meter.max(1.);
-    let point = |[x, y, z]: [f32; 3]| {
-        eye + (view * (pose.pos_m + local * Vec3::new(-x, y, z) * scale)).as_dvec3()
-    };
+    use crate::render::viewmodel_pass::{imported_fx, project_foreground, viewmodel_degrees};
+    let point = |[x, y, z]: [f32; 3]| pose.pos_m + local * Vec3::new(-x, y, z) * scale;
+    let elapsed = main
+        .get_resource::<bevy::prelude::Time>()
+        .map_or(0., |t| t.elapsed_secs());
+    let (flash, casing) = imported_fx(cat, inf, ws, elapsed).unwrap_or_else(|| {
+        (
+            point(cat.visual_tip(spec, &ws.equipped_attachments[1])),
+            point(spec.anchors.eject_port),
+        )
+    });
+    let magnified = cat
+        .attachment_def(cat.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]))
+        .is_some_and(|o| o.magnification > 1.5);
+    let fov = viewmodel_degrees(pose.ads_t, 0., magnified);
+    let world_point =
+        |p| eye + (view * project_foreground(p, inf.active_fov_deg, fov, 2.5)).as_dvec3();
     Some(Origins {
-        flash: point(cat.visual_tip(spec, &ws.equipped_attachments[1])),
-        casing: point(spec.anchors.eject_port),
+        flash: world_point(flash),
+        casing: world_point(casing),
         tactical_light: None,
+        check: None,
     })
 }

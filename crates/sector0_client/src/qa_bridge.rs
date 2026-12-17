@@ -696,6 +696,9 @@ struct QaStateResponse {
     hotbar_slot: u8,
     hotbar_items: Vec<QaHotbarSlotSummary>,
     active_weapon_id: Option<String>,
+    bipod_action: u8,
+    bipod_confirmed: bool,
+    aim_angles: Option<[f32; 2]>,
     held_lag_deg: [f32; 3],
     weapon_mag_count: u16,
     weapon_chamber: u8,
@@ -1387,6 +1390,9 @@ fn process_qa_requests(
                     hotbar_slot: infantry.selected_q.iter().next().map(|s| s.0).unwrap_or(0),
                     hotbar_items,
                     active_weapon_id: active_ws.map(|w| w.weapon_id.clone()),
+                    bipod_action: infantry.inf.bipod.action,
+                    bipod_confirmed: infantry.inf.bipod_confirmed,
+                    aim_angles: player_q.iter().next().map(|p| [p.rotation.yaw(), p.rotation.pitch()]),
                     held_lag_deg: [
                         infantry.inf.sway_lag_yaw_deg,
                         infantry.inf.sway_lag_pitch_deg,
@@ -1780,6 +1786,7 @@ fn process_qa_requests(
             }
             QaCommand::Look { yaw, pitch } => {
                 if yaw.is_finite() && pitch.is_finite() {
+                    let (yaw, pitch) = infantry.inf.bipod.limit_look(yaw, pitch);
                     commands.insert_resource(LookOverride { yaw, pitch });
                     if let Some(mut ptf) = player_q.iter_mut().next() {
                         ptf.rotation = Rotation::new(yaw, pitch);
@@ -3081,6 +3088,7 @@ fn process_qa_requests(
                     "C" => Some(KeyCode::KeyC),
                     "I" => Some(KeyCode::KeyI),
                     "K" => Some(KeyCode::KeyK),
+                    "L" => Some(KeyCode::KeyL),
                     "NUMPAD4" => Some(KeyCode::Numpad4),
                     "LALT" => Some(KeyCode::AltLeft),
                     "R" => Some(KeyCode::KeyR),

@@ -35,6 +35,13 @@ pub const ITEM_ID_S0_SLATE: &str = "s0_slate";
 pub const ITEM_ID_S0_EMBER: &str = "s0_ember";
 pub const ITEM_ID_S0_DUNE: &str = "s0_dune";
 pub const ITEM_ID_S0_OCHRE: &str = "s0_ochre";
+pub const ITEM_ID_S0_PKM: &str = "s0_pkm";
+pub const ITEM_ID_S0_M249: &str = "s0_m249";
+pub const ITEM_ID_S0_M240B: &str = "s0_m240b";
+pub const ITEM_ID_S0_RPK74: &str = "s0_rpk74";
+pub const ITEM_ID_S0_SV98: &str = "s0_sv98";
+pub const ITEM_ID_S0_M24: &str = "s0_m24";
+pub const ITEM_ID_S0_M82: &str = "s0_m82";
 
 pub const ITEM_ID_OPTIC_1P87: &str = "optic_1p87";
 pub const ITEM_ID_OPTIC_EOTECH_EXPS3: &str = "optic_eotech_exps3";
@@ -69,6 +76,13 @@ pub const ITEM_ID_MAG_GLOCK_17: &str = "mag_glock_17";
 pub const ITEM_ID_MAG_DEAGLE_7: &str = "mag_deagle_7";
 pub const ITEM_ID_MAG_SHOTGUN_TUBE_8: &str = "mag_shotgun_tube_8";
 pub const ITEM_ID_MAG_SAIGA12_8: &str = "mag_saiga12_8";
+pub const ITEM_ID_MAG_PKM_100: &str = "mag_pkm_100";
+pub const ITEM_ID_MAG_M249_100: &str = "mag_m249_100";
+pub const ITEM_ID_MAG_M240B_100: &str = "mag_m240b_100";
+pub const ITEM_ID_MAG_RPK74_45: &str = "mag_rpk74_45";
+pub const ITEM_ID_MAG_SV98_10: &str = "mag_sv98_10";
+pub const ITEM_ID_MAG_M24_5: &str = "mag_m24_5";
+pub const ITEM_ID_MAG_M82_10: &str = "mag_m82_10";
 
 pub const ITEM_ID_AMMO_BOX_545: &str = "ammo_box_545";
 pub const ITEM_ID_AMMO_BOX_556: &str = "ammo_box_556";
@@ -77,6 +91,8 @@ pub const ITEM_ID_AMMO_BOX_762X54: &str = "ammo_box_762x54";
 pub const ITEM_ID_AMMO_BOX_9X19: &str = "ammo_box_9x19";
 pub const ITEM_ID_AMMO_BOX_50AE: &str = "ammo_box_50ae";
 pub const ITEM_ID_AMMO_BOX_12G: &str = "ammo_box_12g";
+pub const ITEM_ID_AMMO_BOX_762X51: &str = "ammo_box_762x51";
+pub const ITEM_ID_AMMO_BOX_127X99: &str = "ammo_box_127x99";
 
 pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_AK12_2023,
@@ -94,6 +110,13 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_S0_EMBER,
     ITEM_ID_S0_DUNE,
     ITEM_ID_S0_OCHRE,
+    ITEM_ID_S0_PKM,
+    ITEM_ID_S0_M249,
+    ITEM_ID_S0_M240B,
+    ITEM_ID_S0_RPK74,
+    ITEM_ID_S0_SV98,
+    ITEM_ID_S0_M24,
+    ITEM_ID_S0_M82,
     ITEM_ID_OPTIC_1P87,
     ITEM_ID_OPTIC_EOTECH_EXPS3,
     ITEM_ID_OPTIC_1P78_KASHTAN,
@@ -123,6 +146,13 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_MAG_DEAGLE_7,
     ITEM_ID_MAG_SHOTGUN_TUBE_8,
     ITEM_ID_MAG_SAIGA12_8,
+    ITEM_ID_MAG_PKM_100,
+    ITEM_ID_MAG_M249_100,
+    ITEM_ID_MAG_M240B_100,
+    ITEM_ID_MAG_RPK74_45,
+    ITEM_ID_MAG_SV98_10,
+    ITEM_ID_MAG_M24_5,
+    ITEM_ID_MAG_M82_10,
     ITEM_ID_AMMO_BOX_545,
     ITEM_ID_AMMO_BOX_556,
     ITEM_ID_AMMO_BOX_338,
@@ -130,6 +160,8 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_AMMO_BOX_9X19,
     ITEM_ID_AMMO_BOX_50AE,
     ITEM_ID_AMMO_BOX_12G,
+    ITEM_ID_AMMO_BOX_762X51,
+    ITEM_ID_AMMO_BOX_127X99,
 ];
 
 pub const SECTOR0_NONCE_KEY: &str = "sector0_nonce";
@@ -164,6 +196,8 @@ pub const AMMO_ID_50AE_JHP: u8 = 14;
 pub const AMMO_ID_50AE_FMJ: u8 = 15;
 pub const AMMO_ID_12G_BUCK: u8 = 16;
 pub const AMMO_ID_12G_SLUG: u8 = 17;
+pub const AMMO_ID_762X51_FMJ: u8 = 18;
+pub const AMMO_ID_127X99_FMJ: u8 = 19;
 
 const MAIN_INVENTORY_SLOTS: u16 = 36;
 const DEFAULT_AMMO_BOX_CAPACITY: u8 = 30;
@@ -203,6 +237,13 @@ pub fn is_weapon_id(item_id: &str) -> bool {
             | ITEM_ID_S0_EMBER
             | ITEM_ID_S0_DUNE
             | ITEM_ID_S0_OCHRE
+            | ITEM_ID_S0_PKM
+            | ITEM_ID_S0_M249
+            | ITEM_ID_S0_M240B
+            | ITEM_ID_S0_RPK74
+            | ITEM_ID_S0_SV98
+            | ITEM_ID_S0_M24
+            | ITEM_ID_S0_M82
     )
 }
 
@@ -219,6 +260,13 @@ pub fn is_magazine_id(item_id: &str) -> bool {
             | ITEM_ID_MAG_DEAGLE_7
             | ITEM_ID_MAG_SHOTGUN_TUBE_8
             | ITEM_ID_MAG_SAIGA12_8
+            | ITEM_ID_MAG_PKM_100
+            | ITEM_ID_MAG_M249_100
+            | ITEM_ID_MAG_M240B_100
+            | ITEM_ID_MAG_RPK74_45
+            | ITEM_ID_MAG_SV98_10
+            | ITEM_ID_MAG_M24_5
+            | ITEM_ID_MAG_M82_10
     )
 }
 
@@ -232,6 +280,8 @@ pub fn is_ammo_box_id(item_id: &str) -> bool {
             | ITEM_ID_AMMO_BOX_9X19
             | ITEM_ID_AMMO_BOX_50AE
             | ITEM_ID_AMMO_BOX_12G
+            | ITEM_ID_AMMO_BOX_762X51
+            | ITEM_ID_AMMO_BOX_127X99
     )
 }
 
@@ -277,6 +327,13 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_S0_EMBER => "item.sector0.s0_ember",
         ITEM_ID_S0_DUNE => "item.sector0.s0_dune",
         ITEM_ID_S0_OCHRE => "item.sector0.s0_ochre",
+        ITEM_ID_S0_PKM => "item.sector0.s0_pkm",
+        ITEM_ID_S0_M249 => "item.sector0.s0_m249",
+        ITEM_ID_S0_M240B => "item.sector0.s0_m240b",
+        ITEM_ID_S0_RPK74 => "item.sector0.s0_rpk74",
+        ITEM_ID_S0_SV98 => "item.sector0.s0_sv98",
+        ITEM_ID_S0_M24 => "item.sector0.s0_m24",
+        ITEM_ID_S0_M82 => "item.sector0.s0_m82",
         ITEM_ID_OPTIC_1P87 => "item.sector0.optic_1p87",
         ITEM_ID_OPTIC_EOTECH_EXPS3 => "item.sector0.optic_eotech_exps3",
         ITEM_ID_OPTIC_1P78_KASHTAN => "item.sector0.optic_1p78_kashtan",
@@ -306,6 +363,13 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_MAG_DEAGLE_7 => "item.sector0.mag_deagle_7",
         ITEM_ID_MAG_SHOTGUN_TUBE_8 => "item.sector0.mag_shotgun_tube_8",
         ITEM_ID_MAG_SAIGA12_8 => "item.sector0.mag_saiga12_8",
+        ITEM_ID_MAG_PKM_100 => "item.sector0.mag_pkm_100",
+        ITEM_ID_MAG_M249_100 => "item.sector0.mag_m249_100",
+        ITEM_ID_MAG_M240B_100 => "item.sector0.mag_m240b_100",
+        ITEM_ID_MAG_RPK74_45 => "item.sector0.mag_rpk74_45",
+        ITEM_ID_MAG_SV98_10 => "item.sector0.mag_sv98_10",
+        ITEM_ID_MAG_M24_5 => "item.sector0.mag_m24_5",
+        ITEM_ID_MAG_M82_10 => "item.sector0.mag_m82_10",
         ITEM_ID_AMMO_BOX_545 => "item.sector0.ammo_box_545",
         ITEM_ID_AMMO_BOX_556 => "item.sector0.ammo_box_556",
         ITEM_ID_AMMO_BOX_338 => "item.sector0.ammo_box_338",
@@ -313,6 +377,8 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_AMMO_BOX_9X19 => "item.sector0.ammo_box_9x19",
         ITEM_ID_AMMO_BOX_50AE => "item.sector0.ammo_box_50ae",
         ITEM_ID_AMMO_BOX_12G => "item.sector0.ammo_box_12g",
+        ITEM_ID_AMMO_BOX_762X51 => "item.sector0.ammo_box_762x51",
+        ITEM_ID_AMMO_BOX_127X99 => "item.sector0.ammo_box_127x99",
         _ => "item.sector0.ak12_2023",
     }
 }
@@ -336,6 +402,8 @@ pub fn ammo_translation_key(ammo_id: u8) -> Option<&'static str> {
         AMMO_ID_50AE_FMJ => Some("ammo.sector0.50ae_fmj"),
         AMMO_ID_12G_BUCK => Some("ammo.sector0.12g_buck"),
         AMMO_ID_12G_SLUG => Some("ammo.sector0.12g_slug"),
+        AMMO_ID_762X51_FMJ => Some("ammo.sector0.762x51_fmj"),
+        AMMO_ID_127X99_FMJ => Some("ammo.sector0.127x99_fmj"),
         _ => None,
     }
 }
@@ -351,6 +419,8 @@ pub fn ammo_box_id_for_ammo(ammo_id: u8) -> Option<&'static str> {
         AMMO_ID_9X19_PST | AMMO_ID_9X19_AP63 => Some(ITEM_ID_AMMO_BOX_9X19),
         AMMO_ID_50AE_JHP | AMMO_ID_50AE_FMJ => Some(ITEM_ID_AMMO_BOX_50AE),
         AMMO_ID_12G_BUCK | AMMO_ID_12G_SLUG => Some(ITEM_ID_AMMO_BOX_12G),
+        AMMO_ID_762X51_FMJ => Some(ITEM_ID_AMMO_BOX_762X51),
+        AMMO_ID_127X99_FMJ => Some(ITEM_ID_AMMO_BOX_127X99),
         _ => None,
     }
 }
@@ -372,6 +442,13 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_S0_EMBER => rl!("sector0:s0_ember"),
         ITEM_ID_S0_DUNE => rl!("sector0:s0_dune"),
         ITEM_ID_S0_OCHRE => rl!("sector0:s0_ochre"),
+        ITEM_ID_S0_PKM => rl!("sector0:s0_pkm"),
+        ITEM_ID_S0_M249 => rl!("sector0:s0_m249"),
+        ITEM_ID_S0_M240B => rl!("sector0:s0_m240b"),
+        ITEM_ID_S0_RPK74 => rl!("sector0:s0_rpk74"),
+        ITEM_ID_S0_SV98 => rl!("sector0:s0_sv98"),
+        ITEM_ID_S0_M24 => rl!("sector0:s0_m24"),
+        ITEM_ID_S0_M82 => rl!("sector0:s0_m82"),
         ITEM_ID_OPTIC_1P87 => rl!("sector0:optic_1p87"),
         ITEM_ID_OPTIC_EOTECH_EXPS3 => rl!("sector0:optic_eotech_exps3"),
         ITEM_ID_OPTIC_1P78_KASHTAN => rl!("sector0:optic_1p78_kashtan"),
@@ -401,6 +478,13 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_MAG_DEAGLE_7 => rl!("sector0:mag_deagle_7"),
         ITEM_ID_MAG_SHOTGUN_TUBE_8 => rl!("sector0:mag_shotgun_tube_8"),
         ITEM_ID_MAG_SAIGA12_8 => rl!("sector0:mag_saiga12_8"),
+        ITEM_ID_MAG_PKM_100 => rl!("sector0:mag_pkm_100"),
+        ITEM_ID_MAG_M249_100 => rl!("sector0:mag_m249_100"),
+        ITEM_ID_MAG_M240B_100 => rl!("sector0:mag_m240b_100"),
+        ITEM_ID_MAG_RPK74_45 => rl!("sector0:mag_rpk74_45"),
+        ITEM_ID_MAG_SV98_10 => rl!("sector0:mag_sv98_10"),
+        ITEM_ID_MAG_M24_5 => rl!("sector0:mag_m24_5"),
+        ITEM_ID_MAG_M82_10 => rl!("sector0:mag_m82_10"),
         ITEM_ID_AMMO_BOX_545 => rl!("sector0:ammo_box_545"),
         ITEM_ID_AMMO_BOX_556 => rl!("sector0:ammo_box_556"),
         ITEM_ID_AMMO_BOX_338 => rl!("sector0:ammo_box_338"),
@@ -408,6 +492,8 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_AMMO_BOX_9X19 => rl!("sector0:ammo_box_9x19"),
         ITEM_ID_AMMO_BOX_50AE => rl!("sector0:ammo_box_50ae"),
         ITEM_ID_AMMO_BOX_12G => rl!("sector0:ammo_box_12g"),
+        ITEM_ID_AMMO_BOX_762X51 => rl!("sector0:ammo_box_762x51"),
+        ITEM_ID_AMMO_BOX_127X99 => rl!("sector0:ammo_box_127x99"),
         _ => rl!("sector0:ak12_2023"),
     }
 }
@@ -419,6 +505,12 @@ pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'sta
             Some(rl!("minecraft:golden_hoe"))
         }
         ITEM_ID_AWM_338 => Some(rl!("minecraft:diamond_hoe")),
+        ITEM_ID_S0_PKM | ITEM_ID_S0_M249 | ITEM_ID_S0_M240B | ITEM_ID_S0_RPK74 => {
+            Some(rl!("minecraft:iron_hoe"))
+        }
+        ITEM_ID_S0_SV98 | ITEM_ID_S0_M24 | ITEM_ID_S0_M82 => {
+            Some(rl!("minecraft:diamond_hoe"))
+        }
         ITEM_ID_SVDS | ITEM_ID_S0_OCHRE => Some(rl!("minecraft:netherite_hoe")),
         ITEM_ID_GLOCK17 => Some(rl!("minecraft:stone_hoe")),
         ITEM_ID_DEAGLE_50 => Some(rl!("minecraft:wooden_hoe")),
@@ -453,8 +545,19 @@ pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'sta
         | ITEM_ID_MAG_GLOCK_17
         | ITEM_ID_MAG_DEAGLE_7
         | ITEM_ID_MAG_SHOTGUN_TUBE_8
+        | ITEM_ID_MAG_PKM_100
+        | ITEM_ID_MAG_M249_100
+        | ITEM_ID_MAG_M240B_100
+        | ITEM_ID_MAG_RPK74_45
+        | ITEM_ID_MAG_SV98_10
+        | ITEM_ID_MAG_M24_5
+        | ITEM_ID_MAG_M82_10
         | ITEM_ID_MAG_SAIGA12_8 => Some(rl!("minecraft:flint")),
-        ITEM_ID_AMMO_BOX_545 | ITEM_ID_AMMO_BOX_762X54 | ITEM_ID_AMMO_BOX_12G => {
+        ITEM_ID_AMMO_BOX_545
+        | ITEM_ID_AMMO_BOX_762X54
+        | ITEM_ID_AMMO_BOX_12G
+        | ITEM_ID_AMMO_BOX_762X51
+        | ITEM_ID_AMMO_BOX_127X99 => {
             Some(rl!("minecraft:brick"))
         }
         ITEM_ID_AMMO_BOX_556
@@ -1289,6 +1392,62 @@ pub fn build_single_weapon_kit_stacks(
             ITEM_ID_AMMO_BOX_545,
             Some(ITEM_ID_MUZZLE_AK12_SUPPRESSOR),
         ),
+        ITEM_ID_S0_PKM => (
+            AMMO_ID_762X54_LPS,
+            AMMO_ID_762X54_SNB,
+            ITEM_ID_MAG_PKM_100,
+            100,
+            ITEM_ID_AMMO_BOX_762X54,
+            None,
+        ),
+        ITEM_ID_S0_M249 => (
+            AMMO_ID_556_M855A1,
+            AMMO_ID_556_M995,
+            ITEM_ID_MAG_M249_100,
+            100,
+            ITEM_ID_AMMO_BOX_556,
+            None,
+        ),
+        ITEM_ID_S0_M240B => (
+            AMMO_ID_762X51_FMJ,
+            AMMO_ID_762X51_FMJ,
+            ITEM_ID_MAG_M240B_100,
+            100,
+            ITEM_ID_AMMO_BOX_762X51,
+            None,
+        ),
+        ITEM_ID_S0_RPK74 => (
+            AMMO_ID_545_PP,
+            AMMO_ID_545_BS,
+            ITEM_ID_MAG_RPK74_45,
+            45,
+            ITEM_ID_AMMO_BOX_545,
+            None,
+        ),
+        ITEM_ID_S0_SV98 => (
+            AMMO_ID_762X54_LPS,
+            AMMO_ID_762X54_SNB,
+            ITEM_ID_MAG_SV98_10,
+            10,
+            ITEM_ID_AMMO_BOX_762X54,
+            None,
+        ),
+        ITEM_ID_S0_M24 => (
+            AMMO_ID_762X51_FMJ,
+            AMMO_ID_762X51_FMJ,
+            ITEM_ID_MAG_M24_5,
+            5,
+            ITEM_ID_AMMO_BOX_762X51,
+            None,
+        ),
+        ITEM_ID_S0_M82 => (
+            AMMO_ID_127X99_FMJ,
+            AMMO_ID_127X99_FMJ,
+            ITEM_ID_MAG_M82_10,
+            10,
+            ITEM_ID_AMMO_BOX_127X99,
+            None,
+        ),
         ITEM_ID_S0_OCHRE => (
             AMMO_ID_762X54_LPS,
             AMMO_ID_762X54_SNB,
@@ -1506,9 +1665,9 @@ mod tests {
     }
 
     #[test]
-    fn all_51_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
+    fn all_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
         let catalog = test_catalog();
-        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 51);
+        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 67);
         for &id in ALL_WEAPON_SYSTEM_ITEM_IDS {
             assert_eq!(canonical_weapon_item_id(id), Some(id));
             assert!(
@@ -1562,9 +1721,21 @@ mod tests {
             ITEM_ID_S0_EMBER,
             ITEM_ID_S0_DUNE,
             ITEM_ID_S0_OCHRE,
+            ITEM_ID_S0_PKM,
+            ITEM_ID_S0_M249,
+            ITEM_ID_S0_M240B,
+            ITEM_ID_S0_RPK74,
+            ITEM_ID_S0_SV98,
+            ITEM_ID_S0_M24,
+            ITEM_ID_S0_M82,
         ] {
             let kit = build_single_weapon_kit_stacks(w_id, &catalog, &empty_table);
             assert!(kit.len() >= 4, "expected full combat kit for {w_id}");
+            let (weapon, _) =
+                read_weapon_from_custom_data(extract_custom_data(&kit[0]), &catalog).unwrap();
+            let mag = weapon.mag.as_ref().unwrap();
+            assert_eq!(mag.len(), usize::from(mag.capacity));
+            assert!(catalog.mag_accepts_ammo(&mag.mag_id, weapon.chamber_ammo.unwrap()));
         }
 
         // Loadout stays cleanly within the 36-slot main inventory.

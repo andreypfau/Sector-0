@@ -27,6 +27,11 @@ use mcrs_minecraft_protocol_game::serverbound::ServerboundSetCarriedItem;
 use mcrs_minecraft_render::CameraOrigin;
 use mcrs_minecraft_volume::{BlockVolume, LightVolume};
 use mcrs_voxel::BlockPos;
+use sector0_protocol::arsenal::{BipodState, bipod_supported, bipod_timing, cycle_s};
+use sector0_protocol::messages::{
+    BODY_ACTION_BIPOD_DEPLOY, BODY_ACTION_BIPOD_FOLD, BODY_ACTION_BIPOD_REST,
+    MOVEMENT_EVENT_BIPOD_DEPLOY, MOVEMENT_EVENT_BIPOD_FOLD,
+};
 use sector0_protocol::messages::{
     BodyZone, GEAR_ACTION_TOGGLE_NVG, GearActionRequestMsg, LifeStateKind, MedicalHoldMsg,
     MedicalSessionRequestMsg, NpcPosture, PlayerMovementEventMsg, PlayerStaminaSyncMsg,
@@ -49,15 +54,14 @@ use super::item_use::{Kind, Use};
 use super::roll::Roll;
 use crate::audio::{
     InterfaceCue, LocalShotAudioDedupe, PlaySoundRequest, ballistics as audio_ballistics,
-    infantry_shot_clip, weapon_kind_for_client,
+    weapon_kind_for_client,
 };
 use crate::infantry::catalog::ClientWeaponCatalog;
 use crate::infantry::state::{
     ActiveLaserBeam, ActiveParkourAction, InfantryControlState, LOCAL_PLAYER_CASTER_ID,
     ParkourActionKind, ToastIcon, ToastKind, compute_ads_duration_s,
     compute_effective_weapon_stats, compute_med_inspect_layout, compute_viewmodel_pose,
-    tactical_has_flashlight, tactical_mode_from_u8, tactical_mode_to_u8, verbal_mag_fullness,
-    weapon_stow_duration_s,
+    tactical_has_flashlight, tactical_mode_from_u8, tactical_mode_to_u8, weapon_stow_duration_s,
 };
 use crate::protocol_bridge::{
     ClientVehicleRecord, Sector0ClientWorldState, Sector0ServerEvent, send_sector0_client_message,
@@ -553,6 +557,7 @@ fn sample_impact_support_block(
 
 #[derive(SystemParam)]
 pub struct InfantryShotFxParams<'w> {
+    sockets: Option<Res<'w, crate::render::geo_gbuffer::FxSockets>>,
     phys: Option<ResMut<'w, SecondaryPhysicsState>>,
     vfx: Option<ResMut<'w, Sector0VfxPool>>,
     lights: Option<ResMut<'w, Sector0DynamicLights>>,
@@ -752,6 +757,248 @@ fn weapon_slot_changed(
     held_slot.is_some()
         && held_slot != last_weapon_slot
         && local_slot_item_id == Some(ws_weapon_id)
+}
+
+pub(crate) fn empty_stow_duration_s(catalog: &ClientWeaponCatalog, id: &str) -> f32 {
+    catalog.range_durations.get(id).map_or_else(
+        || {
+            sector0_protocol::arsenal::stow_s(id).unwrap_or_else(|| {
+                weapon_stow_duration_s(catalog.handling_feel(id).equip_speed_mult.clamp(0.4, 2.5))
+            })
+        },
+        |clips| clips.holster_s,
+    )
+}
+
+// Scrolling through more slots changes the queued draw, not the outgoing
+// weapon already in the hands. Keep its original deadline across updates.
+fn begin_stow(inf: &mut InfantryControlState, catalog: &ClientWeaponCatalog) {
+    if inf.stow_remaining_s <= 0. && !inf.last_weapon_id.is_empty() {
+        inf.stow_remaining_s = empty_stow_duration_s(catalog, &inf.last_weapon_id);
+    }
+}
+
+fn advance_draw_clock(inf: &mut InfantryControlState, dt: f32) {
+    if inf.stow_remaining_s > 0.0 {
+        inf.stow_remaining_s = (inf.stow_remaining_s - dt).max(0.0);
+        // The handoff frame presents the incoming model at exactly phase zero.
+    } else {
+        inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
+    }
+}
+
+/// Commit model, magazine and attachments together on the first frame of
+/// draw. A network observer can update local_weapon after this system ran.
+/// Neither render pass can safely take its own snapshot from that resource.
+pub(crate) fn advance_weapon_handoff(
+    inf: &mut InfantryControlState,
+    catalog: &ClientWeaponCatalog,
+    current: Option<&WeaponStateSyncMsg>,
+    slot: Option<u8>,
+    slot_id: Option<&str>,
+    dt: f32,
+) -> Option<String> {
+    let already_stowing = inf.stow_remaining_s > 0.;
+    advance_draw_clock(inf, dt);
+    let id = current.map_or("", |ws| ws.weapon_id.as_str());
+    let repeat = !id.is_empty()
+        && inf.last_weapon_slot.is_some()
+        && weapon_slot_changed(slot, inf.last_weapon_slot, slot_id, id);
+    let changed = id != inf.last_weapon_id || repeat;
+    let previous = changed.then(|| {
+        // A final scroll exactly on the handoff frame must not stow an
+        // intermediate weapon which never appeared in the player's hands.
+        if !already_stowing {
+            begin_stow(inf, catalog);
+        }
+        inf.last_weapon_slot =
+            slot.filter(|_| !id.is_empty() && slot_id.is_none_or(|key| key == id));
+        inf.draw_elapsed_s = 0.;
+        std::mem::replace(&mut inf.last_weapon_id, id.to_owned())
+    });
+    // When the server leads the hotbar, bind the slot once it catches up.
+    // This is the same switch, not a second draw of the same model.
+    if !id.is_empty() && inf.last_weapon_slot.is_none() && slot_id == Some(id) {
+        inf.last_weapon_slot = slot;
+    }
+    if inf.stow_remaining_s <= 0. && inf.displayed_weapon.as_ref() != current {
+        inf.displayed_weapon = current.cloned();
+    }
+    previous
+}
+
+#[derive(Default)]
+struct HandInputs {
+    ready: bool,
+    primary: bool,
+    primary_pressed: bool,
+    secondary: bool,
+    reload: bool,
+    melee: bool,
+    check: bool,
+    inspect: bool,
+}
+
+const RAISE_FROM_SPRINT: f32 = 0.20;
+fn step_fire_presentation(
+    inf: &mut InfantryControlState,
+    can_raise: bool,
+    hands: &HandInputs,
+    dt: f32,
+) {
+    let dt = if dt.is_finite() {
+        dt.clamp(0., 0.15)
+    } else {
+        0.
+    };
+    if !can_raise || hands.check || hands.inspect || hands.reload || hands.melee {
+        inf.sprint_trigger_s = 0.;
+    } else if hands.primary_pressed
+        && inf.carry_sprint > RAISE_FROM_SPRINT
+        && inf.fire_cooldown_s <= 0.
+    {
+        // A tap queues one shot even in auto. Holding it never queues a burst.
+        inf.sprint_trigger_s = 0.19;
+    } else {
+        inf.sprint_trigger_s = (inf.sprint_trigger_s - dt).max(0.);
+    }
+    let raising = can_raise && (hands.primary || inf.sprint_trigger_s > 0.);
+    let shooting = (inf.fire_anim_s < 0.24 && inf.bipod.action == 0) || raising;
+    let rate = if shooting {
+        if inf.carry_sprint > RAISE_FROM_SPRINT {
+            18.
+        } else {
+            27.
+        }
+    } else {
+        6.5
+    };
+    inf.fire_ready += (f32::from(shooting) - inf.fire_ready) * (1. - (-dt * rate).exp());
+}
+
+#[cfg(test)]
+#[test]
+fn sprint_tap_waits_for_the_barrel_and_never_survives_another_action() {
+    for fps in [24, 60, 144] {
+        let dt = 1. / fps as f32;
+        for sprint in [0.21, 1.] {
+            let mut s = InfantryControlState {
+                carry_sprint: sprint,
+                fire_anim_s: 5.,
+                ..Default::default()
+            };
+            let tap = HandInputs {
+                primary: true,
+                primary_pressed: true,
+                ..Default::default()
+            };
+            step_fire_presentation(&mut s, true, &tap, dt);
+            assert!(s.fire_ready < 0.87 && s.sprint_trigger_s > 0.);
+            let mut t = dt;
+            while s.fire_ready < 0.87 && t < 0.19 {
+                step_fire_presentation(&mut s, true, &HandInputs::default(), dt);
+                t += dt;
+            }
+            assert!(s.fire_ready >= 0.87 && s.sprint_trigger_s > 0.);
+            let inspect = HandInputs {
+                inspect: true,
+                ..Default::default()
+            };
+            step_fire_presentation(&mut s, true, &inspect, dt);
+            assert_eq!(s.sprint_trigger_s, 0.);
+            step_fire_presentation(&mut s, true, &tap, dt);
+            step_fire_presentation(&mut s, false, &HandInputs::default(), dt);
+            assert_eq!(s.sprint_trigger_s, 0.);
+        }
+    }
+}
+
+fn start_melee_pose(inf: &mut InfantryControlState) {
+    inf.release_gesture();
+    inf.melee_elapsed_s = Some(0.0);
+}
+
+fn clear_weapon_motion(inf: &mut InfantryControlState) {
+    inf.fire_anim_s = 5.0;
+    inf.fire_ready = 0.;
+    inf.sprint_trigger_s = 0.;
+    inf.bipod = BipodState::default();
+    inf.bipod_confirmed = false;
+    inf.bipod_reload_queued = false;
+    inf.mounted = false;
+}
+
+// The last submitted socket belongs to the visible frame, including F5.
+// Reject stale poses after a teleport, a fast turn, or an occluded switch.
+fn shot_origin(eye: DVec3, dir: Vec3, live: Option<DVec3>, fallback: DVec3) -> DVec3 {
+    live.filter(|p| {
+        let v = *p - eye;
+        v.is_finite() && v.length_squared() < 1.85 * 1.85 && v.dot(dir.as_dvec3()) > 0.035
+    })
+    .unwrap_or(fallback)
+}
+
+#[cfg(test)]
+#[test]
+fn shot_origin_uses_live_barrel_and_discards_a_stale_camera() {
+    let eye = DVec3::new(8., 1.62, 121.);
+    let muzzle = eye + DVec3::new(0.23, -0.17, -1.02);
+    let fallback = eye - DVec3::Z * 0.65;
+    assert_eq!(
+        shot_origin(eye, Vec3::NEG_Z, Some(muzzle), fallback),
+        muzzle
+    );
+    for stale in [eye + DVec3::Z, eye - DVec3::Z * 4., DVec3::NAN] {
+        assert_eq!(
+            shot_origin(eye, Vec3::NEG_Z, Some(stale), fallback),
+            fallback
+        );
+    }
+}
+
+fn hand_inputs(
+    inf: &InfantryControlState,
+    draw_s: f32,
+    buttons: &ButtonInput<MouseButton>,
+    keys: &ButtonInput<KeyCode>,
+) -> HandInputs {
+    // Let the pose settle at the end of Draw for one frame before accepting
+    // held input. A button held through the transition is never a new click.
+    if inf.stow_remaining_s > 0.0
+        || inf.bipod.busy()
+        || inf.parkour.is_some()
+        || inf.roll.is_some()
+        || inf.draw_elapsed_s < draw_s
+        || inf.viewmodel_pose.anim.clip == super::anim::ActiveWeaponClip::Draw
+    {
+        return HandInputs::default();
+    }
+    let primary = buttons.pressed(MouseButton::Left);
+    let secondary = buttons.pressed(MouseButton::Right);
+    let cycling = cycle_s(&inf.last_weapon_id).is_some_and(|s| inf.fire_anim_s < s);
+    let hands_free = !inf.bipod.resting() && !cycling;
+    let reload = hands_free && keys.just_pressed(KeyCode::KeyR);
+    let melee = hands_free && keys.just_pressed(KeyCode::KeyV);
+    let free = hands_free
+        && !primary
+        && !secondary
+        && !reload
+        && !melee
+        && inf.inspect_elapsed_s.is_none()
+        && inf.mag_check_elapsed_s.is_none()
+        && inf.hand_return.is_none()
+        && inf.melee_elapsed_s.is_none();
+    let check = free && inf.bolt_cycle_elapsed_s.is_none() && keys.just_pressed(KeyCode::KeyJ);
+    HandInputs {
+        ready: true,
+        primary: !cycling && primary,
+        primary_pressed: !cycling && buttons.just_pressed(MouseButton::Left),
+        secondary,
+        reload,
+        melee,
+        check,
+        inspect: free && !check && keys.just_pressed(KeyCode::KeyY),
+    }
 }
 
 /// Decodes all 9 fields of server-authoritative `PlayerStaminaSyncMsg` into `PlayerStaminaState`
@@ -1378,6 +1625,29 @@ fn low_takeoff(feet: DVec3, previous: Option<DVec3>) -> Option<DVec3> {
     })
 }
 
+fn track_climb_jump(
+    inf: &mut InfantryControlState,
+    grounded: bool,
+    just_left_ground: bool,
+    hands_empty: bool,
+    down: bool,
+    pressed: bool,
+) {
+    if grounded {
+        inf.air_space_released = false;
+    } else if !down && inf.was_space_pressed {
+        inf.air_space_released = true;
+    }
+    // A render tick can observe Space before FixedUpdate consumes the jump.
+    // Preserve the first press across those grounded frames, but losing either
+    // hand in the air invalidates the jump until the next takeoff.
+    if !hands_empty || inf.stow_remaining_s > 0. || (grounded && !down) {
+        inf.free_hands_takeoff = false;
+    } else if pressed && (grounded || (just_left_ground && !inf.air_space_released)) {
+        inf.free_hands_takeoff = true;
+    }
+}
+
 #[test]
 fn first_jump_tick_keeps_the_takeoff_for_the_low_ledge_probe() {
     let feet = DVec3::new(0.5, -59.58, 0.65);
@@ -1386,6 +1656,33 @@ fn first_jump_tick_keeps_the_takeoff_for_the_low_ledge_probe() {
     assert_eq!(low_takeoff(feet, None), None);
     assert_eq!(low_takeoff(feet + 0.4 * DVec3::Y, Some(ground)), None);
     assert_eq!(low_takeoff(feet, Some(ground + DVec3::X)), None);
+}
+
+#[test]
+fn climb_needs_two_presses_with_free_hands_after_stow() {
+    let mut inf = InfantryControlState::default();
+    let step = |inf: &mut InfantryControlState, grounded, empty, down, pressed| {
+        track_climb_jump(inf, grounded, false, empty, down, pressed);
+        inf.was_space_pressed = down;
+    };
+    // The handoff can finish in mid-air. Only a fresh takeoff can arm a climb.
+    inf.stow_remaining_s = 0.02;
+    step(&mut inf, true, true, true, true);
+    inf.stow_remaining_s = 0.;
+    step(&mut inf, false, true, false, false);
+    step(&mut inf, false, true, true, true);
+    assert!(!inf.free_hands_takeoff);
+    step(&mut inf, true, true, false, false);
+    step(&mut inf, true, true, true, true);
+    // Several render frames can elapse before the first physics tick.
+    step(&mut inf, true, true, true, false);
+    step(&mut inf, false, true, true, false);
+    assert!(inf.free_hands_takeoff && !inf.air_space_released);
+    step(&mut inf, false, true, false, false);
+    step(&mut inf, false, true, true, true);
+    assert!(inf.free_hands_takeoff && inf.air_space_released);
+    step(&mut inf, false, false, true, false);
+    assert!(!inf.free_hands_takeoff);
 }
 
 fn climb_velocity(remaining: f64, vertical: f64, distance: f64) -> f64 {
@@ -1747,8 +2044,9 @@ pub fn poll_infantry_controls(
     mut inf: ResMut<InfantryControlState>,
     mut world: InfantryWorldParams,
     tactical: TacticalInputGuard,
-    (mut sound_requests, mut ballistic_sounds, mut cues, mut local_shot_dedupe): (
+    (mut sound_requests, mut reload_audio, mut ballistic_sounds, mut cues, mut local_shot_dedupe): (
         MessageWriter<PlaySoundRequest>,
+        Option<MessageWriter<crate::audio::LocalReloadAudio>>,
         Option<MessageWriter<audio_ballistics::BallisticSound>>,
         Option<MessageWriter<InterfaceCue>>,
         Option<ResMut<LocalShotAudioDedupe>>,
@@ -1787,11 +2085,18 @@ pub fn poll_infantry_controls(
             inf.dry_fire_anim_s = None;
         }
     }
-    if let Some(ref mut mc) = inf.mag_check_elapsed_s {
-        *mc += dt;
-        if *mc >= 0.90 {
-            inf.mag_check_elapsed_s = None;
-        }
+    if let Some(mut exit) = inf.hand_return {
+        exit.age += dt;
+        inf.hand_return = (exit.weight() > 0.).then_some(exit);
+    }
+    let previous_check = inf.mag_check_elapsed_s;
+    if let Some(mc) = previous_check {
+        // The badge, hand return, pose and foley share one normalized clock.
+        // Keep their phase convention while sampling each model at native speed.
+        let period = super::state::COUNT_GESTURE_S;
+        let clip_s = sector0_protocol::arsenal::check_s(&inf.last_weapon_id).unwrap_or(period);
+        let next = mc + dt * period / clip_s;
+        inf.mag_check_elapsed_s = (next < period).then_some(next);
     }
     if !inf.delayed_cues.is_empty() {
         let mut due_cues = Vec::new();
@@ -1928,8 +2233,13 @@ pub fn poll_infantry_controls(
         inf.obstruction_stage2_01 = 0.0;
         inf.obstruction_side_tuck_01 = 0.0;
         inf.bolt_locked_open = false;
+        clear_weapon_motion(&mut inf);
         inf.dry_fire_anim_s = None;
         inf.mag_check_elapsed_s = None;
+        inf.inspect_elapsed_s = None;
+        inf.hand_return = None;
+        inf.stow_remaining_s = 0.;
+        inf.displayed_weapon = None;
         inf.delayed_cues.clear();
         inf.delayed_sound_requests.clear();
         inf.pending_bolt_cycle_delay_s = 0.0;
@@ -1940,6 +2250,9 @@ pub fn poll_infantry_controls(
         inf.roll = None;
         inf.roll_facing = None;
         inf.last_ground = None;
+        inf.free_hands_takeoff = false;
+        inf.air_space_released = false;
+        inf.was_space_pressed = false;
         inf.active_laser = None;
         return;
     }
@@ -1964,36 +2277,59 @@ pub fn poll_infantry_controls(
             _ => PlayerStance::Standing,
         };
     }
-    let eye_target = inf.stance_eye_offset_target_m();
+    let mut eye_target = inf.stance_eye_offset_target_m();
+    if inf.bipod.action != 0
+        && let Some(surface) = catalog
+            .imported_motion
+            .get(&inf.last_weapon_id)
+            .and_then(|m| m.support_height())
+    {
+        let u = if inf.bipod.action == BODY_ACTION_BIPOD_FOLD {
+            1. - inf.bipod.progress
+        } else {
+            inf.bipod.progress
+        };
+        let plant = super::traversal::smooth((u - 0.31) / 0.55);
+        let height = inf.bipod.height_m - surface - 0.01
+            + 0.091 * (1. - super::traversal::smooth(inf.ads_progress_01));
+        eye_target += (height - eye_target) * plant;
+    }
     inf.smooth_eye_offset_m += (eye_target - inf.smooth_eye_offset_m) * (1.0 - (-12.0 * dt).exp());
 
     if inf.tactical_optimistic_s > 0.0 {
         inf.tactical_optimistic_s = (inf.tactical_optimistic_s - dt).max(0.0);
     }
     let active_ws = active_weapon_state(&world_state, &inf).cloned();
+    let studio_audio = active_ws
+        .as_ref()
+        .and_then(|ws| crate::audio::arsenal::bank(&ws.weapon_id));
     if let Some(elapsed) = inf.inspect_elapsed_s {
         let next = elapsed + dt;
         let keep = active_ws.as_ref().is_some_and(|ws| {
-            ws.weapon_id == inf.last_weapon_id
-                && ws.reload_state == 0
-                && next
-                    < catalog
-                        .authored_inspections
-                        .get(&ws.weapon_id)
-                        .copied()
-                        .unwrap_or(1.8)
+            let inspect_dur = catalog.inspection_duration_s(&ws.weapon_id).unwrap_or(1.8);
+            ws.weapon_id == inf.last_weapon_id && ws.reload_state == 0 && next < inspect_dur
         });
-        inf.inspect_elapsed_s = keep.then_some(next);
+        if !keep
+            && active_ws
+                .as_ref()
+                .is_some_and(|ws| ws.weapon_id == inf.last_weapon_id && ws.reload_state != 0)
+        {
+            inf.release_gesture();
+        } else {
+            inf.inspect_elapsed_s = keep.then_some(next);
+        }
     }
     // Weapon draw & reload foley audio + animation timelines on authoritative transitions.
-    if inf.stow_remaining_s > 0.0 {
-        inf.stow_remaining_s = (inf.stow_remaining_s - dt).max(0.0);
-    } else {
-        inf.draw_elapsed_s = (inf.draw_elapsed_s + dt).min(5.0);
-    }
+    let previous_fire = inf.fire_anim_s;
     inf.fire_anim_s = (inf.fire_anim_s + dt).min(5.0);
+    // Resolve ready weight after input gating, before the muzzle is sampled.
     inf.punch_swing_s = (inf.punch_swing_s - dt).max(0.0);
-    inf.fov_punch_deg *= (-16.0 * dt).exp();
+    // Integrate a short drive and a slower optical recovery analytically.
+    // The trigger frame retains the last projection, including during bursts.
+    let decay = (-16. * dt).exp();
+    let attack = (-54. * dt).exp();
+    inf.fov_punch_deg = inf.fov_punch_deg * decay + inf.shot_zoom_drive * (decay - attack);
+    inf.shot_zoom_drive *= attack;
     inf.landing_sound_cd_s = (inf.landing_sound_cd_s - dt).max(0.0);
     if let Some((heavy, mut elapsed)) = inf.land_anim_s {
         elapsed += dt;
@@ -2004,8 +2340,9 @@ pub fn poll_infantry_controls(
         .as_ref()
         .map(|ws| catalog.handling_feel(&ws.weapon_id))
         .unwrap_or_default();
-    let equip_mult = active_feel.equip_speed_mult.clamp(0.4, 2.5);
-    let draw_ready_s = (0.70 / equip_mult).clamp(0.28, 1.75);
+    let draw_ready_s = active_ws
+        .as_ref()
+        .map_or(0.0, |ws| catalog.draw_timing(&ws.weapon_id).duration_s);
     let post_return_mult = active_feel.post_action_return_mult.clamp(0.4, 2.5);
     let local_stamina_decoded = world_state
         .local_stamina
@@ -2029,17 +2366,26 @@ pub fn poll_infantry_controls(
         })
         .and_then(|stack| world.data.get(stack).ok())
         .and_then(|entry| entry.0.get_string("sector0_item_id"));
+    // The local hotbar can lead WeaponStateSync by several render frames.
+    // Keep the old pose during that interval but never predict a shot,
+    // magazine check or other hand action on behalf of the new slot.
+    let awaiting_weapon_sync = inf.qa.weapon_override.is_none()
+        && active_ws.as_ref().is_some_and(|ws| {
+            local_slot_item_id.is_some_and(|id| id != ws.weapon_id)
+                || (held_slot != inf.last_weapon_slot && local_slot_item_id.is_none())
+        });
+    let already_stowing = inf.stow_remaining_s > 0.;
+    let previous_weapon = advance_weapon_handoff(
+        &mut inf, &catalog, active_ws.as_ref(), held_slot, local_slot_item_id, dt,
+    );
     if let Some(ref ws) = active_ws {
-        let slot_changed = weapon_slot_changed(
-            held_slot,
-            inf.last_weapon_slot,
-            local_slot_item_id,
-            &ws.weapon_id,
-        );
-        if ws.weapon_id != inf.last_weapon_id || slot_changed {
-            let prev_weapon_id = inf.last_weapon_id.clone();
-            let had_prev = !prev_weapon_id.is_empty();
+        if let Some(prev_weapon_id) = previous_weapon {
             inf.delayed_sound_requests.clear();
+            if inf.last_reload_state != 0
+                && let Some(rw) = reload_audio.as_mut()
+            {
+                rw.write(crate::audio::LocalReloadAudio::Stop { fade_ms: 60 });
+            }
             inf.last_reload_state = 0;
             inf.reload_elapsed_s = 0.;
             inf.reload_foley_queue.clear();
@@ -2047,8 +2393,10 @@ pub fn poll_infantry_controls(
             inf.fire_anim_is_last_round = false;
             inf.bolt_locked_open = ws.bolt_locked_open;
             inf.bolt_lock_optimistic_s = 0.0;
+            clear_weapon_motion(&mut inf);
             inf.dry_fire_anim_s = None;
             inf.mag_check_elapsed_s = None;
+            inf.hand_return = None;
             inf.hot_barrel_tick_cd_s = 0.0;
             inf.fire_selector_target = if ws.fire_mode == 1 { 1.0 } else { 0.0 };
             inf.fire_selector_t = inf.fire_selector_target;
@@ -2056,15 +2404,8 @@ pub fn poll_infantry_controls(
             inf.pending_bolt_cycle_delay_s = 0.0;
             inf.bolt_cycle_elapsed_s = None;
             inf.pending_bolt_casing_eject = false;
-            inf.last_weapon_id = ws.weapon_id.clone();
-            inf.last_weapon_slot = held_slot;
             inf.reset_sway = true;
-            inf.stow_remaining_s = if had_prev {
-                weapon_stow_duration_s(equip_mult)
-            } else {
-                0.0
-            };
-            inf.draw_elapsed_s = 0.0;
+            inf.inspect_elapsed_s = None;
             let draw_sfx = if ws.weapon_id.starts_with("ak") {
                 "weapon/tarkov_ak_draw.ogg"
             } else if ws.weapon_id.starts_with("m4") || ws.weapon_id.starts_with("mk18") {
@@ -2082,7 +2423,7 @@ pub fn poll_infantry_controls(
             } else {
                 "weapon/tarkov_ak_draw.ogg"
             };
-            if had_prev {
+            if !already_stowing && !prev_weapon_id.is_empty() {
                 let put_away_sfx = put_away_sfx_for_weapon(
                     &prev_weapon_id,
                     &catalog,
@@ -2091,7 +2432,9 @@ pub fn poll_infantry_controls(
                 sound_requests.write(PlaySoundRequest {
                     relative_path: put_away_sfx.to_owned(),
                 });
-                let stow_delay_s = inf.stow_remaining_s * 0.70;
+            }
+            if inf.stow_remaining_s > 0. {
+                let stow_delay_s = inf.stow_remaining_s;
                 inf.queue_delayed_sound(stow_delay_s, draw_sfx);
             } else {
                 sound_requests.write(PlaySoundRequest {
@@ -2103,9 +2446,10 @@ pub fn poll_infantry_controls(
         let cur_phase = reload_state_phase(ws.reload_state);
         let prev_phase = reload_state_phase(inf.last_reload_state);
         if cur_phase != RELOAD_PHASE_IDLE {
+            inf.fire_anim_is_last_round = false;
             inf.bolt_locked_open = false;
             inf.bolt_lock_optimistic_s = 0.0;
-            inf.mag_check_elapsed_s = None;
+            inf.release_gesture();
         } else if inf.bolt_lock_optimistic_s > 0.0 {
             inf.bolt_locked_open |= ws.bolt_locked_open;
         } else {
@@ -2125,14 +2469,32 @@ pub fn poll_infantry_controls(
             _ => "reload_tactical",
         };
         let actor_id = local_id.unwrap_or(0);
+        if let (Some(model), Some(from), Some(to)) =
+            (studio_audio, previous_check, inf.mag_check_elapsed_s)
+        {
+            let duration = super::state::COUNT_GESTURE_S;
+            crate::audio::arsenal::emit(
+                model.check(),
+                from / duration,
+                to / duration,
+                &mut cues,
+                &mut sound_requests,
+            );
+        }
         if cur_phase != RELOAD_PHASE_IDLE {
             inf.pending_bolt_cycle_delay_s = 0.0;
             inf.bolt_cycle_elapsed_s = None;
             inf.reload_exit_dip_01 = 0.0;
             if inf.last_reload_state != ws.reload_state {
                 inf.reload_elapsed_s = 0.0;
-                inf.reload_is_empty =
-                    matches!(cur_phase, RELOAD_PHASE_DRY | RELOAD_PHASE_CYCLIC_EMPTY_START);
+                // Retain the initial state across individual shell insertions.
+                // Only an empty tube needs a rack at the end.
+                if prev_phase == RELOAD_PHASE_IDLE || cur_phase <= RELOAD_PHASE_CYCLIC_EMPTY_START {
+                    inf.reload_is_empty = matches!(
+                        cur_phase,
+                        RELOAD_PHASE_DRY | RELOAD_PHASE_CYCLIC_EMPTY_START
+                    );
+                }
                 // Snapshot the server's stage duration once. Client clips and sound
                 // markers then advance continuously on the same render clock.
                 let clip_dur = catalog.reload_stage_duration(&ws.weapon_id, cur_phase);
@@ -2148,7 +2510,24 @@ pub fn poll_infantry_controls(
                     1.
                 };
                 let clip_name = clip_name_for_phase(cur_phase, inf.reload_is_empty);
-                inf.schedule_clip_foley(actor_id, &ws.weapon_id, clip_name, &catalog, true);
+                if studio_audio.is_some() {
+                    inf.reload_foley_queue.clear();
+                    inf.action_foley_queue.clear();
+                } else if let Some(premixed) =
+                    crate::audio::premixed_reload_clip(&ws.weapon_id, cur_phase)
+                {
+                    // Keep the posed track and the premixed track on the same clock.
+                    inf.reload_playback_rate = inf.reload_playback_rate.min(1.);
+                    inf.reload_foley_queue.clear();
+                    if let Some(rw) = reload_audio.as_mut() {
+                        rw.write(crate::audio::LocalReloadAudio::Start {
+                            relative_path: premixed,
+                            rate: inf.reload_playback_rate,
+                        });
+                    }
+                } else {
+                    inf.schedule_clip_foley(actor_id, &ws.weapon_id, clip_name, &catalog, true);
+                }
             } else {
                 inf.reload_elapsed_s =
                     (inf.reload_elapsed_s + dt * inf.reload_playback_rate).min(8.0);
@@ -2167,6 +2546,24 @@ pub fn poll_infantry_controls(
                 inf.reload_foley_queue.clear();
                 let prev_dur = catalog.reload_stage_duration(&ws.weapon_id, prev_phase);
                 let prev_prog = (previous / prev_dur).clamp(0.0, 1.0);
+                if prev_prog < 0.99 && catalog.imported_motion.contains_key(&ws.weapon_id) {
+                    inf.hand_return = Some(super::state::HandReturn {
+                        from: super::state::ReturnPose::Reload {
+                            phase: prev_prog,
+                            empty: inf.reload_is_empty,
+                            stage: prev_phase,
+                        },
+                        age: 0.,
+                    });
+                }
+                // Smoothly stop tracked pre-mixed reload audio if canceled early; let normal completion finish.
+                if studio_audio.is_none()
+                    && crate::audio::premixed_reload_clip(&ws.weapon_id, prev_phase).is_some()
+                    && prev_prog < 0.94
+                    && let Some(rw) = reload_audio.as_mut()
+                {
+                    rw.write(crate::audio::LocalReloadAudio::Stop { fade_ms: 60 });
+                }
                 inf.reload_exit_dip_01 = match prev_phase {
                     RELOAD_PHASE_CYCLIC_LOOP => 1.0,
                     RELOAD_PHASE_CYCLIC_END | RELOAD_PHASE_CYCLIC_CANCEL => {
@@ -2187,7 +2584,20 @@ pub fn poll_infantry_controls(
             inf.reload_elapsed_s = 0.0;
         }
         // Dispatch scheduled profile/clip reload cues (with peak-window offsets and per-actor/model/event alternation).
-        if cur_phase != RELOAD_PHASE_IDLE && !inf.reload_foley_queue.is_empty() {
+        if let Some(model) = studio_audio {
+            if cur_phase != RELOAD_PHASE_IDLE && inf.last_reload_state == ws.reload_state {
+                let duration = catalog
+                    .reload_stage_duration(&ws.weapon_id, cur_phase)
+                    .max(0.001);
+                crate::audio::arsenal::emit(
+                    model.reload(ws.reload_state, inf.reload_is_empty),
+                    previous / duration,
+                    inf.reload_elapsed_s / duration,
+                    &mut cues,
+                    &mut sound_requests,
+                );
+            }
+        } else if cur_phase != RELOAD_PHASE_IDLE && !inf.reload_foley_queue.is_empty() {
             let rel_t = inf.reload_elapsed_s;
             for path in inf.collect_due_foley(rel_t, true, &catalog.sounds_root, true)
             {
@@ -2197,6 +2607,8 @@ pub fn poll_infantry_controls(
             }
         } else if ws.reload_state != inf.last_reload_state
             && inf.reload_foley_queue.is_empty()
+            && crate::audio::premixed_reload_clip(&ws.weapon_id, cur_phase).is_none()
+            && crate::audio::premixed_reload_clip(&ws.weapon_id, prev_phase).is_none()
             && catalog
                 .clip_cues(&ws.weapon_id, clip_name_for_phase(cur_phase, inf.reload_is_empty))
                 .is_empty()
@@ -2268,7 +2680,22 @@ pub fn poll_infantry_controls(
             }
         }
         // Dispatch due non-reload action cues (e.g., s0_rift pump cues rift_a / rift_b on fire / fire_ads / fire_last_round).
-        if !inf.action_foley_queue.is_empty() {
+        if let Some(model) = studio_audio {
+            if cur_phase == RELOAD_PHASE_IDLE
+                && prev_phase == RELOAD_PHASE_IDLE
+                && inf.fire_anim_s < 2.0
+                && let Some(duration) = sector0_protocol::arsenal::cycle_s(&ws.weapon_id)
+            {
+                let (from, to) = (previous_fire / duration, inf.fire_anim_s / duration);
+                crate::audio::arsenal::emit(
+                    model.cycle(),
+                    from,
+                    to,
+                    &mut cues,
+                    &mut sound_requests,
+                );
+            }
+        } else if !inf.action_foley_queue.is_empty() {
             let fire_t = inf.fire_anim_s;
             for path in inf.collect_due_foley(fire_t, false, &catalog.sounds_root, true) {
                 sound_requests.write(PlaySoundRequest {
@@ -2299,7 +2726,9 @@ pub fn poll_infantry_controls(
                 let next_bt = prev_bt + dt;
                 let dur = catalog.bolt_cycle_duration(&ws.weapon_id);
                 let from = if prev_bt <= 0.0 { -1.0 } else { prev_bt };
-                if let Some((_, bc_cues)) = catalog.bolt_cycle_clips.get(&ws.weapon_id) {
+                if studio_audio.is_none()
+                    && let Some((_, bc_cues)) = catalog.bolt_cycle_clips.get(&ws.weapon_id)
+                {
                     for (at, name) in bc_cues {
                         if *at > from && *at <= next_bt {
                             match name.as_str() {
@@ -2324,18 +2753,18 @@ pub fn poll_infantry_controls(
         }
     } else {
         inf.delayed_sound_requests.clear();
-        if !inf.last_weapon_id.is_empty() {
-            let put_away_sfx = put_away_sfx_for_weapon(
-                &inf.last_weapon_id,
-                &catalog,
-                inf.shot_seq as usize,
-            );
+        if !already_stowing && let Some(previous_id) = previous_weapon {
+            let put_away_sfx =
+                put_away_sfx_for_weapon(&previous_id, &catalog, inf.shot_seq as usize);
             sound_requests.write(PlaySoundRequest {
                 relative_path: put_away_sfx.to_owned(),
             });
         }
-        inf.last_weapon_id.clear();
-        inf.last_weapon_slot = None;
+        if inf.last_reload_state != 0
+            && let Some(rw) = reload_audio.as_mut()
+        {
+            rw.write(crate::audio::LocalReloadAudio::Stop { fade_ms: 60 });
+        }
         inf.last_reload_state = 0;
         inf.reload_elapsed_s = 0.0;
         inf.reload_foley_queue.clear();
@@ -2343,8 +2772,10 @@ pub fn poll_infantry_controls(
         inf.fire_anim_is_last_round = false;
         inf.bolt_locked_open = false;
         inf.bolt_lock_optimistic_s = 0.0;
+        clear_weapon_motion(&mut inf);
         inf.dry_fire_anim_s = None;
         inf.mag_check_elapsed_s = None;
+        inf.hand_return = None;
         inf.mounted = false;
         inf.reload_exit_dip_01 *= (-dt * 18.0).exp();
         if inf.reload_exit_dip_01 < 1e-4 {
@@ -3063,6 +3494,24 @@ pub fn poll_infantry_controls(
     let (arm_stamina_01, heavy_exertion) = local_stamina_decoded.map_or((1.0, false), |(s, heavy)| {
         ((s.arm_stamina / STAMINA_MAX).clamp(0.0, 1.0), heavy)
     });
+    let load = (1. - arm_stamina_01).max(if heavy_exertion {
+        1.
+    } else if run {
+        0.92
+    } else {
+        0.
+    });
+    let rate = if load > inf.respiration_load {
+        1.08
+    } else {
+        0.48
+    };
+    inf.respiration_load += (load - inf.respiration_load) * (1. - (-dt * rate).exp());
+    inf.respiration_phase = (inf.respiration_phase
+        + dt * std::f32::consts::TAU * (0.24 + 0.31 * inf.respiration_load))
+        .rem_euclid(4. * std::f32::consts::PI);
+    inf.breath_settle +=
+        (f32::from(inf.hold_breath_active) - inf.breath_settle) * (1. - (-dt * 8.).exp());
     let disp_out = WeaponDispersionModel::evaluate(&WeaponDispersionInput {
         weapon_class: active_class,
         base_moa: 0.0,
@@ -3223,7 +3672,13 @@ pub fn poll_infantry_controls(
     // `eye_y + 0.05 m` clear for `>= 1.1 m`).
     let reloading = active_ws.as_ref().is_some_and(|w| w.reload_state != 0);
     let prev_mounted = inf.mounted;
-    let can_mount = if active_ws.is_some()
+    let prev_bipod = inf.bipod;
+    let bipod_id = active_ws
+        .as_ref()
+        .map(|w| w.weapon_id.as_str())
+        .filter(|id| bipod_timing(id).is_some());
+    let can_mount = if bipod_id.is_none()
+        && active_ws.is_some()
         && !reloading
         && inf.parkour.is_none()
         && inf.roll.is_none()
@@ -3252,8 +3707,119 @@ pub fn poll_infantry_controls(
     } else {
         false
     };
-    inf.mounted = can_mount;
-    if !prev_mounted && inf.mounted && inf.mount_sound_cd_s <= 0.0 {
+    if let Some(id) = bipod_id {
+        let toggle = interactive && !awaiting_weapon_sync && keys.just_pressed(KeyCode::KeyL);
+        let reload = interactive && keys.just_pressed(KeyCode::KeyR);
+        let mut event = None;
+        // Full deployment is a two-hand action, never an incidental effect
+        // of walking past a chest-high wall. Once seated, RMB stays live.
+        let contact = if (toggle || prev_bipod.action != 0)
+            && !run
+            && horiz_speed_mps < 0.35
+            && inf.stance != PlayerStance::Prone
+            && inf.parkour.is_none()
+            && inf.roll.is_none()
+            && inf.using.is_none()
+            && !inf.customize_open
+            && (prev_bipod.action != 0 || !is_obstruction_fire_blocked(inf.obstruction_01))
+            && let (Some((ptf, true)), Some(cols), Some(blks)) = (
+                player_info,
+                world.columns.as_deref(),
+                world.blocks.as_deref(),
+            ) {
+            let pos = ptf.translation.to_array();
+            let yaw = ptf.rotation.yaw();
+            let solid = |[x, y, z]: [f64; 3]| {
+                is_solid_voxel(
+                    cols,
+                    blks,
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    z.floor() as i32,
+                )
+            };
+            let seated = prev_bipod.action != 0;
+            if seated {
+                prev_bipod.has_support(id, solid)
+            } else {
+                bipod_supported(id, pos, yaw, ptf.rotation.pitch(), solid)
+            }
+            .then_some((pos, yaw))
+        } else {
+            None
+        };
+        let cycling = cycle_s(id).is_some_and(|s| inf.fire_anim_s < s);
+        if prev_bipod.action != 0 {
+            let lost = !contact.is_some_and(|(pos, yaw)| prev_bipod.at_anchor(pos, yaw));
+            let denied = !inf.bipod_confirmed
+                && prev_bipod.action == BODY_ACTION_BIPOD_DEPLOY
+                && prev_bipod.progress >= 0.80;
+            if reload {
+                inf.bipod_reload_queued = true;
+            }
+            if (lost || denied || reloading || (!cycling && (toggle || inf.bipod_reload_queued)))
+                && inf.bipod.fold()
+            {
+                event = Some(MOVEMENT_EVENT_BIPOD_FOLD);
+            }
+        } else if toggle
+            && !reloading
+            && !reload
+            && !cycling
+            && inf.inspect_elapsed_s.is_none()
+            && inf.mag_check_elapsed_s.is_none()
+            && inf.hand_return.is_none()
+            && inf.melee_elapsed_s.is_none()
+            && !buttons.pressed(MouseButton::Left)
+            && hand_inputs(&inf, draw_ready_s, &buttons, &keys).ready
+        {
+            if let Some((pos, yaw)) = contact {
+                inf.bipod = BipodState::deploy(pos, yaw);
+                inf.bipod_confirmed = inf.qa.weapon_override.is_some();
+                event = Some(MOVEMENT_EVENT_BIPOD_DEPLOY);
+            } else {
+                inf.push_toast(
+                    "СОШКИ · НУЖНА ОПОРА В ОДИН БЛОК",
+                    [0.95, 0.72, 0.28, 1.0],
+                    ToastKind::Warning,
+                    ToastIcon::Warning,
+                );
+            }
+        }
+        if let Some(event_kind) = event
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
+                    movement_flags: 0,
+                    event_kind,
+                    roll_dir_x_q: 0,
+                    roll_dir_z_q: 0,
+                }),
+            );
+        }
+        inf.bipod.advance(id, dt);
+        inf.mounted = inf.bipod.resting() && inf.bipod_confirmed;
+    } else {
+        inf.mounted = can_mount;
+    }
+    if bipod_id.is_some() {
+        let from = if prev_bipod.action == inf.bipod.action {
+            prev_bipod.progress
+        } else if inf.bipod.action == BODY_ACTION_BIPOD_FOLD {
+            1. - prev_bipod.progress
+        } else {
+            0.0
+        };
+        crate::audio::arsenal::emit(
+            crate::audio::arsenal::bipod(inf.bipod.action),
+            from,
+            inf.bipod.progress,
+            &mut cues,
+            &mut sound_requests,
+        );
+    } else if !prev_mounted && inf.mounted && inf.mount_sound_cd_s <= 0.0 {
         inf.mount_sound_cd_s = 0.40;
         if let Some(cw) = cues.as_mut() {
             cw.write(InterfaceCue {
@@ -3271,13 +3837,53 @@ pub fn poll_infantry_controls(
     // ADS interpolation (QA force_ads overrides RMB; severe barrel obstruction cancels ADS).
     let bolt_cycling_break_scope = active_ws.as_ref().is_some_and(|ws| {
         let mag = catalog
-            .attachment_def(&ws.equipped_attachments[0])
+            .attachment_def(catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]))
             .is_some_and(|a| a.magnification > 1.5);
         mag && inf
             .bolt_cycle_elapsed_s
             .is_some_and(|t| t < catalog.bolt_cycle_duration(&ws.weapon_id) - 0.24)
     });
-    let want_ads = if let Some(forced) = inf.qa.force_ads {
+    let mut hands = if awaiting_weapon_sync {
+        HandInputs::default()
+    } else {
+        hand_inputs(&inf, draw_ready_s, &buttons, &keys)
+    };
+    if inf.bipod_reload_queued && inf.bipod.action == 0 && hands.ready && interactive {
+        inf.bipod_reload_queued = false;
+        hands.reload = !reloading;
+        hands.primary = false;
+        hands.primary_pressed = false;
+    }
+    let server_crawling = world
+        .joined
+        .iter()
+        .next()
+        .and_then(|j| u32::try_from(j.player_id).ok())
+        .and_then(|pid| world_state.player_stances.get(&pid))
+        .is_some_and(|s| s.crawling);
+    let can_raise = interactive
+        && hands.ready
+        && !reloading
+        && inf.bipod.action == 0
+        && !server_crawling
+        && !hands.check
+        && !hands.inspect
+        && !hands.melee
+        && !keys.just_pressed(KeyCode::KeyH)
+        && inf.dive_fire_lockout_s <= 0.
+        && inf.melee_elapsed_s.is_none()
+        && inf.inspect_elapsed_s.is_none()
+        && inf.mag_check_elapsed_s.is_none()
+        && !inf.customize_open
+        && !is_obstruction_fire_blocked(inf.obstruction_01)
+        && inf.using.is_none()
+        && inf.hand_return.is_none()
+        && !hands.reload
+        && active_ws.as_ref().is_some_and(|ws| ws.chamber_ammo_id != 0);
+    step_fire_presentation(&mut inf, can_raise, &hands, dt);
+    let want_ads = if !hands.ready {
+        false
+    } else if let Some(forced) = inf.qa.force_ads {
         forced && active_ws.is_some()
     } else {
         interactive
@@ -3288,12 +3894,15 @@ pub fn poll_infantry_controls(
             && inf.parkour.is_none()
             && inf.roll.is_none()
             && local_stamina_decoded.is_none_or(|(s, _)| s.can_ads())
-            && buttons.pressed(MouseButton::Right)
+            && hands.secondary
     };
     inf.ads_held = want_ads;
-    if want_ads || (interactive && buttons.pressed(MouseButton::Left)) || inf.parkour.is_some() {
-        inf.inspect_elapsed_s = None;
-        inf.mag_check_elapsed_s = None;
+    if want_ads
+        || (interactive && (hands.primary || hands.reload))
+        || inf.parkour.is_some()
+        || inf.roll.is_some()
+    {
+        inf.release_gesture();
     }
     let det_med = local_id.and_then(|pid| world_state.player_medical_detailed.get(&pid));
     let arm_ads_mult = det_med
@@ -3444,7 +4053,7 @@ pub fn poll_infantry_controls(
                 );
                 raycast_solid_voxels(eye, Vec3::Y, 16.0, cols, blks).is_none()
             });
-    inf.recoil.step(dt, ads_aiming, breath_held, in_rain, false);
+    inf.step_weapon_recoil(dt, ads_aiming, breath_held, in_rain, false);
     inf.camera_shock_pitch_deg = if inf.recoil.camera_shock_pitch_deg.is_finite() {
         inf.recoil.camera_shock_pitch_deg.clamp(-6.0, 6.0)
     } else {
@@ -3596,11 +4205,17 @@ pub fn poll_infantry_controls(
         let space_now = keys.pressed(KeyCode::Space);
         let space_just = keys.just_pressed(KeyCode::Space);
         if let Some((ptf, on_ground)) = player_info {
-            if on_ground {
-                inf.air_space_released = false;
-            } else if !space_now && inf.was_space_pressed {
-                inf.air_space_released = true;
-            }
+            let hands_empty = active_ws.is_none() && stack.is_none() && inf.using.is_none();
+            let feet = DVec3::from_array(ptf.translation.to_array());
+            let takeoff = low_takeoff(feet, previous_ground);
+            track_climb_jump(
+                &mut inf,
+                on_ground,
+                takeoff.is_some(),
+                hands_empty,
+                space_now,
+                space_just,
+            );
             if space_just
                 && keys.pressed(KeyCode::KeyW)
                 && inf.parkour.is_none()
@@ -3611,12 +4226,7 @@ pub fn poll_infantry_controls(
                 && let (Some(cols), Some(blks)) =
                     (world.columns.as_deref(), world.blocks.as_deref())
             {
-                let feet = DVec3::new(ptf.translation.x, ptf.translation.y, ptf.translation.z);
-                let takeoff = if !on_ground && !inf.air_space_released {
-                    low_takeoff(feet, previous_ground)
-                } else {
-                    None
-                };
+                let takeoff = takeoff.filter(|_| !on_ground && !inf.air_space_released);
                 let feet = takeoff.unwrap_or(feet);
                 let fwd = mc_look_dir(ptf.rotation.yaw(), 0.0);
                 if let Some(pk_kind) = detect_parkour_action(
@@ -3626,7 +4236,23 @@ pub fn poll_infantry_controls(
                     inf.air_space_released,
                     cols,
                     blks,
-                ) {
+                )
+                .filter(|kind| {
+                    if *kind != ParkourActionKind::Climb2B {
+                        return true;
+                    }
+                    if !inf.free_hands_takeoff {
+                        inf.push_toast(
+                            "ОСВОБОДИ РУКИ · ДВА ПРЫЖКА",
+                            [1., 0.74, 0.42, 1.],
+                            ToastKind::Info,
+                            ToastIcon::None,
+                        );
+                        return false;
+                    }
+                    inf.free_hands_takeoff = false;
+                    true
+                }) {
                     let probe = feet + (fwd * 0.68).as_dvec3();
                     let ledge = if pk_kind == ParkourActionKind::Climb2B {
                         climb_top(feet.y, |y| {
@@ -3715,6 +4341,17 @@ pub fn poll_infantry_controls(
                     roll_dir_z_q: (127. * roll.world.z).round() as i8,
                 }),
             );
+        }
+
+        // Movement was accepted after the ADS pass. Invalidate the input
+        // sampled earlier this frame before consuming any weapon actions.
+        if inf.parkour.is_some()
+            || inf.roll.is_some()
+            || inf.roll_facing.is_some() && keys.just_pressed(KeyCode::CapsLock)
+        {
+            hands = HandInputs::default();
+            inf.ads_held = false;
+            inf.release_gesture();
         }
 
         // Infantry NVG (`K`) — syncs local optics + authoritative server helmet NVG flip state.
@@ -3895,8 +4532,8 @@ pub fn poll_infantry_controls(
 
         // Weapon actions when holding a firearm.
         if let Some(ref ws) = active_ws {
-            // Reload (`R` always reloads a held firearm, even while crouching/holding Shift).
-            if keys.just_pressed(KeyCode::KeyR) {
+            // Reload (`R`, including while crouching/holding Shift) once draw has finished.
+            if hands.reload {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
@@ -3976,8 +4613,10 @@ pub fn poll_infantry_controls(
                     });
                 }
             }
-            // Mag check (`J`) — diegetic verbal toast + procedural receiver left-up tilt (~0.90 s).
-            if keys.just_pressed(KeyCode::KeyJ) {
+            // J and Y share the hands. The HUD follows the check animation.
+            if hands.check && !reloading && !want_ads && ws.mag_cap > 0 {
+                // Owner-only readback. The gesture is visual and keeps the
+                // mounted item, inventory and authoritative counts untouched.
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
@@ -3985,27 +4624,15 @@ pub fn poll_infantry_controls(
                         preferred_mag_slot: -1,
                     }),
                 );
-                if !reloading && inf.parkour.is_none() && inf.melee_elapsed_s.is_none() {
-                    inf.mag_check_elapsed_s = Some(0.0);
+                inf.mag_check_elapsed_s = Some(0.0);
+                if studio_audio.is_none() {
+                    sound_requests.write(PlaySoundRequest {
+                        relative_path: "weapon/mag_check.ogg".to_owned(),
+                    });
                 }
-                let txt = verbal_mag_fullness(ws.mag_count, ws.mag_cap, ws.chamber_ammo_id != 0);
-                inf.push_toast(
-                    txt,
-                    [0.92, 0.96, 0.90, 1.0],
-                    ToastKind::Info,
-                    ToastIcon::Ammo,
-                );
-                sound_requests.write(PlaySoundRequest {
-                    relative_path: "weapon/mag_check.ogg".to_owned(),
-                });
             }
             // Inspect (`Y`).
-            if keys.just_pressed(KeyCode::KeyY)
-                && !reloading
-                && !want_ads
-                && !buttons.pressed(MouseButton::Left)
-                && inf.parkour.is_none()
-            {
+            if hands.inspect && !reloading && !want_ads {
                 inf.inspect_elapsed_s = Some(0.0);
                 let _ = send_sector0_client_message(
                     &mut conn,
@@ -4018,12 +4645,11 @@ pub fn poll_infantry_controls(
                 );
             }
             // Melee bash (`V`).
-            if keys.just_pressed(KeyCode::KeyV)
+            if hands.melee
                 && inf.melee_elapsed_s.is_none()
                 && local_stamina_decoded.is_none_or(|(s, _)| s.can_melee_bash())
             {
-                inf.inspect_elapsed_s = None;
-                inf.melee_elapsed_s = Some(0.0);
+                start_melee_pose(&mut inf);
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::PlayerMovementEvent(PlayerMovementEventMsg {
@@ -4069,18 +4695,18 @@ pub fn poll_infantry_controls(
                 inf.dry_fire_latched = false;
             }
             let auto_fire = ws.fire_mode == 1;
-            let trigger_fire = if auto_fire {
-                buttons.pressed(MouseButton::Left)
-            } else {
-                buttons.just_pressed(MouseButton::Left)
-            };
-            let server_crawling = world
-                .joined
-                .iter()
-                .next()
-                .and_then(|j| u32::try_from(j.player_id).ok())
-                .and_then(|pid| world_state.player_stances.get(&pid))
-                .is_some_and(|s| s.crawling);
+            let presenting = inf.carry_sprint > RAISE_FROM_SPRINT
+                && inf.fire_ready < 0.87
+                && ws.chamber_ammo_id != 0
+                && !reloading
+                && inf.bipod.action == 0;
+            let trigger_fire = !presenting
+                && (inf.sprint_trigger_s > 0.
+                    || if auto_fire {
+                        hands.primary
+                    } else {
+                        hands.primary_pressed
+                    });
             let cur_reload_phase = reload_state_phase(ws.reload_state);
             let cyclic_interruptible = matches!(
                 cur_reload_phase,
@@ -4088,7 +4714,7 @@ pub fn poll_infantry_controls(
                     | RELOAD_PHASE_CYCLIC_EMPTY_START
                     | RELOAD_PHASE_CYCLIC_LOOP
             );
-            if buttons.just_pressed(MouseButton::Left) && cyclic_interruptible {
+            if hands.primary_pressed && cyclic_interruptible {
                 let _ = send_sector0_client_message(
                     &mut conn,
                     &ClientMessage::WeaponActionRequest(WeaponActionRequestMsg {
@@ -4100,14 +4726,15 @@ pub fn poll_infantry_controls(
             if trigger_fire
                 && inf.fire_cooldown_s <= 0.0
                 && inf.dive_fire_lockout_s <= 0.0
-                && inf.stow_remaining_s <= 0.0
-                && inf.draw_elapsed_s >= draw_ready_s
+                && hands.ready
+                && inf.hand_return.is_none()
                 && !reloading
                 && !server_crawling
                 && !is_obstruction_fire_blocked(inf.obstruction_01)
                 && let Some((ptf, _)) = player_info
             {
                 inf.mag_check_elapsed_s = None;
+                inf.sprint_trigger_s = 0.;
                 if ws.chamber_ammo_id == 0 {
                     if !inf.dry_fire_latched {
                         inf.dry_fire_latched = true;
@@ -4128,7 +4755,7 @@ pub fn poll_infantry_controls(
                         .weapon_def(&ws.weapon_id)
                         .map(|d| d.rpm.max(30.0))
                         .unwrap_or(600.0);
-                    inf.fire_cooldown_s = 60.0 / rpm;
+                    inf.fire_cooldown_s = (60.0 / rpm).max(cycle_s(&ws.weapon_id).unwrap_or(0.0));
                     inf.shot_seq = inf.shot_seq.wrapping_add(1);
                     let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
                     let eye = leaned_eye_world(
@@ -4151,13 +4778,49 @@ pub fn poll_infantry_controls(
                         .and_then(|(cols, blks)| raycast_solid_voxels(eye, dir, max_muzzle, cols, blks))
                         .map(|hit| ((hit.distance(eye) as f32) - 0.04).clamp(0.05, max_muzzle))
                         .unwrap_or(max_muzzle);
-                    let muzzle = eye + (dir * muzzle_dist).as_dvec3();
+                    let fallback = eye + (dir * muzzle_dist).as_dvec3();
+                    let first_person = world
+                        .camera_mode
+                        .as_deref()
+                        .is_none_or(|m| *m == CameraMode::FirstPerson);
+                    let world_fx = if first_person {
+                        None
+                    } else {
+                        local_id.and_then(|id| shot_fx.sockets.as_deref()?.get_near(id, fallback))
+                    };
+                    let live_pose = if first_person {
+                        shot_fx
+                            .live_muzzle
+                            .as_deref()
+                            .and_then(|s| s.0.read().ok().and_then(|g| *g))
+                            .filter(|(p, d)| {
+                                p.is_finite() && d.is_finite() && d.length_squared() > 1e-4
+                            })
+                    } else {
+                        None
+                    };
+                    let socket = live_pose
+                        .map(|(p, _)| p)
+                        .or_else(|| world_fx.map(|s| s.flash));
+                    let muzzle = shot_origin(eye, dir, socket, fallback);
+                    // Converge on the world crosshair. Only the server validates
+                    // the muzzle path and decides whether a block stops a shot.
+                    let target = world
+                        .columns
+                        .as_deref()
+                        .zip(world.blocks.as_deref())
+                        .and_then(|(cols, blocks)| {
+                            raycast_solid_voxels(eye, dir, 64., cols, blocks)
+                        })
+                        .filter(|p| (*p - muzzle).dot(dir.as_dvec3()) > 0.5)
+                        .unwrap_or(eye + dir.as_dvec3() * 64.);
+                    let shot_dir = (target - muzzle).as_vec3().normalize_or(dir);
                     let _ = send_sector0_client_message(
                         &mut conn,
                         &ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
                             shot_seq: inf.shot_seq,
                             muzzle_world: [muzzle.x, muzzle.y, muzzle.z],
-                            aim_dir: [dir.x, dir.y, dir.z],
+                            aim_dir: shot_dir.to_array(),
                             ads_active: inf.ads_progress_01 > 0.5,
                             mounted: inf.mounted,
                             obstruction_q: (inf.obstruction_01 * 255.0).round() as u8,
@@ -4189,10 +4852,22 @@ pub fn poll_infantry_controls(
                     );
                     let shot_hash = inf.shot_seq.wrapping_mul(73856093)
                         ^ (time.elapsed_secs() * 1000.0) as u32;
-                    let shot_clip =
-                        infantry_shot_clip(weapon_kind, suppressed, true, (shot_hash & 1) as usize);
+                    let shot_clip = crate::audio::infantry_shot_clip_for_weapon(
+                        Some(&ws.weapon_id),
+                        weapon_kind,
+                        suppressed,
+                        true,
+                        (shot_hash & 1) as usize,
+                    );
+                    let studio_shot = studio_audio.filter(|_| !suppressed);
+                    let authored =
+                        studio_shot.is_some() || crate::audio::is_premixed_pd3_shot(shot_clip);
                     let shot_jitter = ((shot_hash >> 4) & 31) as f32 / 31.0;
-                    let shot_rate = 0.965 + shot_jitter * 0.07;
+                    let shot_rate = if authored {
+                        1.0
+                    } else {
+                        0.965 + shot_jitter * 0.07
+                    };
                     let shot_range_m =
                         audio_ballistics::infantry_shot_range_m(weapon_kind, suppressed);
                     if let Some(bw) = ballistic_sounds.as_mut() {
@@ -4200,45 +4875,48 @@ pub fn poll_infantry_controls(
                             clip: shot_clip,
                             pos: muzzle,
                             max_range_m: shot_range_m,
-                            base_gain: 1.0,
+                            base_gain: studio_shot.map_or(1.0, |model| model.gain),
                             rate: shot_rate,
                             enclosure_01,
                             is_local: true,
                         });
-                        let sup_tail_mult = if suppressed { 0.36 } else { 1.0 };
-                        let tail_idx = ((shot_hash >> 2) as usize) % 3;
-                        if enclosure_01 > 0.08 {
-                            const INDOOR_TAILS: [&str; 3] = [
-                                "weapon/shot_tail_indoor_1.ogg",
-                                "weapon/shot_tail_indoor_2.ogg",
-                                "weapon/shot_tail_indoor_3.ogg",
-                            ];
-                            bw.write(audio_ballistics::BallisticSound {
-                                clip: INDOOR_TAILS[tail_idx],
-                                pos: muzzle,
-                                max_range_m: shot_range_m,
-                                base_gain: (0.48 * enclosure_01 * sup_tail_mult).clamp(0.04, 0.55),
-                                rate: 0.96 + shot_jitter * 0.08,
-                                enclosure_01,
-                                is_local: true,
-                            });
-                        }
-                        let outdoor_w = 1.0 - enclosure_01;
-                        if outdoor_w > 0.08 {
-                            const OUTDOOR_TAILS: [&str; 3] = [
-                                "weapon/shot_tail_outdoor_1.ogg",
-                                "weapon/shot_tail_outdoor_2.ogg",
-                                "weapon/shot_tail_outdoor_3.ogg",
-                            ];
-                            bw.write(audio_ballistics::BallisticSound {
-                                clip: OUTDOOR_TAILS[tail_idx],
-                                pos: muzzle,
-                                max_range_m: shot_range_m,
-                                base_gain: (0.44 * outdoor_w * sup_tail_mult).clamp(0.04, 0.50),
-                                rate: 0.96 + shot_jitter * 0.08,
-                                enclosure_01,
-                                is_local: true,
-                            });
+                        if !authored {
+                            let sup_tail_mult = if suppressed { 0.36 } else { 1.0 };
+                            let tail_idx = ((shot_hash >> 2) as usize) % 3;
+                            if enclosure_01 > 0.08 {
+                                const INDOOR_TAILS: [&str; 3] = [
+                                    "weapon/shot_tail_indoor_1.ogg",
+                                    "weapon/shot_tail_indoor_2.ogg",
+                                    "weapon/shot_tail_indoor_3.ogg",
+                                ];
+                                bw.write(audio_ballistics::BallisticSound {
+                                    clip: INDOOR_TAILS[tail_idx],
+                                    pos: muzzle,
+                                    max_range_m: shot_range_m,
+                                    base_gain: (0.48 * enclosure_01 * sup_tail_mult)
+                                        .clamp(0.04, 0.55),
+                                    rate: 0.96 + shot_jitter * 0.08,
+                                    enclosure_01,
+                                    is_local: true,
+                                });
+                            }
+                            let outdoor_w = 1.0 - enclosure_01;
+                            if outdoor_w > 0.08 {
+                                const OUTDOOR_TAILS: [&str; 3] = [
+                                    "weapon/shot_tail_outdoor_1.ogg",
+                                    "weapon/shot_tail_outdoor_2.ogg",
+                                    "weapon/shot_tail_outdoor_3.ogg",
+                                ];
+                                bw.write(audio_ballistics::BallisticSound {
+                                    clip: OUTDOOR_TAILS[tail_idx],
+                                    pos: muzzle,
+                                    max_range_m: shot_range_m,
+                                    base_gain: (0.44 * outdoor_w * sup_tail_mult).clamp(0.04, 0.50),
+                                    rate: 0.96 + shot_jitter * 0.08,
+                                    enclosure_01,
+                                    is_local: true,
+                                });
+                            }
                         }
                         if let Some(dedupe) = local_shot_dedupe.as_deref_mut() {
                             dedupe.record(time.elapsed_secs());
@@ -4246,10 +4924,10 @@ pub fn poll_infantry_controls(
                     }
 
                     // 25–40 ms delayed bolt clack with subtle +8..+15% pitch lift on final 3 rounds
-                    // (skipped on manual bolt-action `awm_338` and pump-action `s0_rift`).
+                    // (skipped on manual bolt-action `awm_338`, pump-action `s0_rift`, and pre-mixed PD3 shots).
                     let is_bolt_action = catalog.is_bolt_action(&ws.weapon_id);
                     let skip_bolt_clack =
-                        weapon_kind == 2 || is_bolt_action || ws.weapon_id == "s0_rift";
+                        authored || weapon_kind == 2 || is_bolt_action || ws.weapon_id == "s0_rift";
                     let has_bho = catalog
                         .weapon_def(&ws.weapon_id)
                         .is_some_and(|w| w.has_bolt_hold_open);
@@ -4284,29 +4962,16 @@ pub fn poll_infantry_controls(
                         );
                     }
 
-                    // 0 ms local 1P muzzle dynamic light, muzzle smoke puff & ejected brass shell
-                    // (recorded in dedupe caches so server `WeaponShotBroadcast` echo never doubles them!).
-                    let first_person = world
-                        .camera_mode
-                        .as_deref()
-                        .is_none_or(|m| *m == CameraMode::FirstPerson);
+                    // F5 uses the submitted world model. If the mesh is not ready yet,
+                    // let the broadcast resolve its sockets instead of caching a guess.
                     let now_s = time.elapsed_secs_f64();
-                    let live_pose = if first_person {
-                        shot_fx
-                            .live_muzzle
-                            .as_deref()
-                            .and_then(|s| s.0.read().ok().and_then(|g| *g))
-                            .filter(|(p, d)| p.is_finite() && d.is_finite() && d.length_squared() > 1e-4)
-                    } else {
-                        None
-                    };
-                    let (fx_muzzle_pos, fx_muzzle_dir) = live_pose
-                        .map(|(p, d)| (p, d.normalize_or(dir)))
-                        .unwrap_or((muzzle, dir));
+                    let (fx_muzzle_pos, fx_muzzle_dir) = (muzzle, shot_dir);
                     let muzzle_kind = crate::render::vfx_pass::gunfire::muzzle_kind_from_attachment(
                         &ws.equipped_attachments[1],
                     );
-                    if let Some(vfx) = shot_fx.vfx.as_deref_mut() {
+                    if (first_person || world_fx.is_some())
+                        && let Some(vfx) = shot_fx.vfx.as_deref_mut()
+                    {
                         crate::render::vfx_pass::gunfire::spawn_infantry_muzzle_vfx(
                             vfx,
                             [fx_muzzle_pos.x, fx_muzzle_pos.y, fx_muzzle_pos.z],
@@ -4317,9 +4982,31 @@ pub fn poll_infantry_controls(
                             first_person,
                             shot_fx.lights.as_deref_mut(),
                         );
-                        vfx.record_local_1p_muzzle_vfx(inf.shot_seq, now_s);
+                        if !suppressed {
+                            use crate::render::vfx_pass::gunfire::{
+                                disturb_surface, probe_ground_below,
+                            };
+                            let (wet, rain, snow) = shot_fx
+                                .atm
+                                .as_deref()
+                                .map_or((0., 0., 0.), |a| (a.wetness, a.rain_level, a.snow_cover));
+                            let tip = fx_muzzle_pos.to_array();
+                            if let Some((height, kind)) = probe_ground_below(
+                                world.columns.as_deref(),
+                                world.blocks.as_deref(),
+                                tip,
+                                1,
+                                wet,
+                                rain,
+                                snow,
+                            ) {
+                                disturb_surface(vfx, tip, fx_muzzle_dir, height, kind);
+                            }
+                        }
+                        vfx.record_local_muzzle_at(inf.shot_seq, now_s, fx_muzzle_pos.to_array());
                     }
-                    if !is_bolt_action
+                    if (!is_bolt_action || studio_audio.is_some())
+                        && (first_person || world_fx.is_some())
                         && let Some(phys) = shot_fx.phys.as_deref_mut()
                     {
                         let fwd = fx_muzzle_dir.normalize_or(dir);
@@ -4331,7 +5018,9 @@ pub fn poll_infantry_controls(
                         } else {
                             eye + (fwd * 0.34 + right * 0.16 - up * 0.12).as_dvec3()
                         };
-                        let eject_origin = if (port_base - eye).dot(fwd.as_dvec3()) < 0.22 {
+                        let eject_origin = if let Some(fx) = world_fx {
+                            fx.casing
+                        } else if (port_base - eye).dot(fwd.as_dvec3()) < 0.22 {
                             eye + (fwd * 0.28 + right * 0.14 - up * 0.10).as_dvec3()
                         } else {
                             port_base
@@ -4372,9 +5061,29 @@ pub fn poll_infantry_controls(
                                     + fwd * (0.70 + jf * 0.38)
                             }
                         };
-                        phys.spawn_casing(eject_origin, eject_vel, kind);
+                        let delay_s =
+                            crate::tactical::physics::extraction_delay(Some(&ws.weapon_id), kind);
+                        let delayed = delay_s > 0.0
+                            && phys.pending_casings.len()
+                                < crate::tactical::physics::MAX_SHELL_CASINGS;
+                        if delayed {
+                            phys.pending_casings
+                                .push(crate::tactical::physics::PendingCasing {
+                                    shooter_entity_id: local_id.unwrap_or(0),
+                                    pos: eject_origin,
+                                    vel: eject_vel,
+                                    smoke_vel: right * 0.55 + up * 0.38 + fwd * 0.12,
+                                    kind,
+                                    suppressed,
+                                    fired_at_s: now_s,
+                                    delay_s,
+                                    predicted: true,
+                                });
+                        } else {
+                            phys.spawn_casing(eject_origin, eject_vel, kind);
+                        }
                         phys.record_local_1p_shell(inf.shot_seq, now_s);
-                        if let Some(vfx) = shot_fx.vfx.as_deref_mut() {
+                        if !delayed && let Some(vfx) = shot_fx.vfx.as_deref_mut() {
                             let smoke_vel = right * 0.55 + up * 0.38 + fwd * 0.12;
                             vfx.push(Particle {
                                 pos_world: [eject_origin.x, eject_origin.y, eject_origin.z],
@@ -4419,13 +5128,15 @@ pub fn poll_infantry_controls(
                     } else {
                         "fire"
                     };
-                    inf.schedule_clip_foley(
-                        local_id.unwrap_or(0),
-                        &ws.weapon_id,
-                        fire_clip,
-                        &catalog,
-                        false,
-                    );
+                    if studio_audio.is_none() {
+                        inf.schedule_clip_foley(
+                            local_id.unwrap_or(0),
+                            &ws.weapon_id,
+                            fire_clip,
+                            &catalog,
+                            false,
+                        );
+                    }
                     if is_bolt_action && (ws.mag_count > 0 || ws.chamber_ammo_id != 0) {
                         inf.pending_bolt_cycle_delay_s = 0.22;
                         inf.bolt_cycle_elapsed_s = None;
@@ -4466,19 +5177,24 @@ pub fn poll_infantry_controls(
     }
 
     // Evaluate 1P viewmodel pose for rendering.
-    let action = reloading
-        || inf.stow_remaining_s > 0.0
-        || inf.draw_elapsed_s < draw_ready_s
-        || inf.inspect_elapsed_s.is_some()
+    // Studio reload and inspection clips supply their own hand pose and
+    // still need the live stride to meet the current run at the exit.
+    let walking_action = active_ws
+        .as_ref()
+        .and_then(|ws| catalog.imported_motion.get(&ws.weapon_id))
+        .is_some_and(|motion| motion.studio());
+    let action = (!walking_action && (reloading || inf.inspect_elapsed_s.is_some()))
+        || (active_ws.is_some() && !hands.ready)
         || inf.bolt_cycle_elapsed_s.is_some()
         || inf.pending_bolt_cycle_delay_s > 0.0
         || inf.fire_anim_s < 0.36
-        || (interactive && buttons.pressed(MouseButton::Left));
+        || (interactive && hands.primary)
+        || inf.sprint_trigger_s > 0.;
     inf.blend_carry_for_class(action, dt, pose_trans_mult, active_class);
     if let Some(ref ws) = active_ws {
         let mut pose = compute_viewmodel_pose(
             &ws.weapon_id,
-            &ws.equipped_attachments[0],
+            catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]),
             ws.reload_state,
             &inf,
             &catalog,
@@ -4526,12 +5242,18 @@ pub fn sync_infantry_visuals_and_fx(
     mut owned_nvg: Local<bool>,
 ) {
     if ended.as_mut().is_some_and(|r| r.read().count() > 0) {
+        clear_weapon_motion(&mut inf);
         inf.infantry_nvg_active = false;
         inf.active_laser = None;
         inf.delayed_sound_requests.clear();
         inf.delayed_cues.clear();
         inf.last_weapon_id.clear();
         inf.last_weapon_slot = None;
+        inf.displayed_weapon = None;
+        inf.mag_check_elapsed_s = None;
+        inf.inspect_elapsed_s = None;
+        inf.hand_return = None;
+        inf.stow_remaining_s = 0.;
         lights.infantry_flashlight = None;
         if *owned_nvg || render_cfg.optics == OpticsMode::Nvg {
             render_cfg.optics = OpticsMode::None;
@@ -4710,7 +5432,9 @@ pub fn sync_infantry_visuals_and_fx(
     }
 
     let optic_mag = active_ws
-        .and_then(|ws| catalog.attachment_def(&ws.equipped_attachments[0]))
+        .and_then(|ws| {
+            catalog.attachment_def(catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]))
+        })
         .map(|a| a.magnification)
         .unwrap_or(1.0);
     render_cfg.scope_dof_strength = if first_person && optic_mag > 1.5 {
@@ -4727,8 +5451,14 @@ pub fn sync_infantry_visuals_and_fx(
             } else {
                 0.0
             };
-            let heat_01 = (f32::from(ws.heat_q) / 255.0).max(local_heat).clamp(0.0, 1.0);
-            ((heat_01 - 0.45) / 0.55).clamp(0.0, 1.0)
+            let heat_01 = (f32::from(ws.heat_q) / 255.0)
+                .max(local_heat)
+                .clamp(0.0, 1.0);
+            // Visual warmth is separate from the gameplay overheat limit.
+            let hot = super::traversal::smooth((heat_01 - 0.058) / 0.24);
+            hot * (1. - 0.68 * inf.ads_progress_01)
+                * (1. - inf.carry_sprint)
+                * f32::from(ws.reload_state == 0)
         } else {
             0.0
         };
@@ -4894,6 +5624,27 @@ pub fn handle_infantry_server_events(
                     .iter()
                     .any(|j| u32::try_from(j.player_id).ok() == Some(s.entity_id)) =>
             {
+                // Only reconcile an active local attempt. A stale echo from
+                // another slot must not resurrect its folded bipod.
+                if matches!(
+                    inf.bipod.action,
+                    BODY_ACTION_BIPOD_DEPLOY | BODY_ACTION_BIPOD_REST
+                ) {
+                    match s.action_kind {
+                        BODY_ACTION_BIPOD_DEPLOY | BODY_ACTION_BIPOD_REST => {
+                            inf.bipod_confirmed = true;
+                        }
+                        BODY_ACTION_BIPOD_FOLD => {
+                            inf.bipod.fold();
+                            inf.mounted = false;
+                        }
+                        _ if inf.bipod_confirmed => {
+                            inf.bipod.fold();
+                            inf.mounted = false;
+                        }
+                        _ => {}
+                    }
+                }
                 // Use the heading at the key press, even if the player turned
                 // while waiting for the server to accept the movement.
                 if let Some(facing) = inf.roll_facing {
@@ -6129,13 +6880,14 @@ pub fn apply_infantry_camera_effects(
     let mut frame_feet = None;
     let mut player_rot_and_eye: Option<(f32, f32, f32)> = None;
     if let Some((mut ptf, lm, prev)) = player_q.iter_mut().next() {
-        if d_pitch.is_finite() && d_yaw.is_finite() && (d_pitch.abs() > 1e-4 || d_yaw.abs() > 1e-4)
-        {
-            let new_yaw = ptf.rotation.yaw() + d_yaw;
-            let new_pitch = (ptf.rotation.pitch() - d_pitch).clamp(-89.0, 89.0);
-            ptf.rotation = Rotation::new(new_yaw, new_pitch);
-            inf.recoil_look_delta_deg[0] += d_yaw;
-            inf.recoil_look_delta_deg[1] -= d_pitch;
+        if d_pitch.is_finite() && d_yaw.is_finite() {
+            let (y, p) = (ptf.rotation.yaw(), ptf.rotation.pitch());
+            let (new_yaw, new_pitch) = inf.bipod.limit_look(y + d_yaw, (p - d_pitch).clamp(-89., 89.));
+            if new_pitch != p || new_yaw != y {
+                ptf.rotation = Rotation::new(new_yaw, new_pitch);
+                inf.recoil_look_delta_deg[0] += new_yaw - y;
+                inf.recoil_look_delta_deg[1] += new_pitch - p;
+            }
         }
         // The base camera smooths eye height over several ticks. Subtract the
         // rendered height instead of applying the current crouch step twice.
@@ -6161,14 +6913,14 @@ pub fn apply_infantry_camera_effects(
     });
     let magnified_optic = active_ws.is_some_and(|ws| {
         catalog
-            .attachment_def(&ws.equipped_attachments[0])
+            .attachment_def(catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]))
             .is_some_and(|a| a.magnification > 1.5)
     });
     let target_mult = if is_first_person && let Some(ws) = active_ws {
         catalog
-            .attachment_def(&ws.equipped_attachments[0])
+            .attachment_def(catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]))
             .map(|a| a.ads_fov_mult.clamp(0.12, 1.0))
-            .unwrap_or(0.86)
+            .unwrap_or(0.80)
     } else {
         1.0
     };
@@ -6373,7 +7125,8 @@ pub fn apply_infantry_camera_effects(
             + inf.recoil.camera_shock_roll_deg * 1.35)
             .to_radians();
         let extra_yaw = inf.flinch_yaw_deg;
-        if extra_pitch.abs() > 1e-3
+        if inf.bipod.action != 0
+            || extra_pitch.abs() > 1e-3
             || extra_yaw.abs() > 1e-3
             || extra_roll_rad.abs() > 1e-4
             || d_pitch.abs() > 1e-4
@@ -6383,6 +7136,27 @@ pub fn apply_infantry_camera_effects(
             tf.rotation = mc_orientation(yaw + extra_yaw, final_pitch, extra_roll_rad);
         }
         tf.rotation *= Quat::from_array(turn.to_array());
+        // Orbit the sight around the deployed footprint. Locking only the
+        // weapon matrix still leaves the entire foreground riding the eye.
+        if inf.bipod.action != 0
+            && let Some(ws) = active_weapon_state(&world_state, &inf)
+            && let Some(point) = inf.bipod.foot_center(&ws.weapon_id)
+            && let Some(origin) = origin_res.as_mut()
+            && let Some((offset, weight)) = crate::render::viewmodel_pass::planted_sight(
+                &catalog, &inf, &ws.weapon_id, &ws.equipped_attachments[0], out_fov_deg,
+            )
+        {
+            let current = origin.section.as_dvec3() * 16. + origin.offset.as_dvec3();
+            // Cancel roll with the same seating curve as the legs.
+            tf.rotation *= Quat::from_rotation_z(-weight * extra_roll_rad);
+            let boom = tf.rotation * bevy::math::Vec3::from_array(offset.to_array());
+            let target = bevy::math::DVec3::from_array(point) - boom.as_dvec3();
+            let next = current.lerp(target, f64::from(weight));
+            if next.is_finite() && next.distance_squared(current) < 2.25 {
+                tf.translation += (next - current).as_vec3();
+                origin.set_if_neq(CameraOrigin::of(next));
+            }
+        }
         if let Some(action) = &inf.parkour
             && let Some(origin) = origin_res.as_deref()
         {
@@ -6398,6 +7172,12 @@ pub fn apply_infantry_camera_effects(
             let [rz, lz] = action
                 .palms
                 .map(|point| (rotation.inverse() * (point - eye).as_vec3()).z);
+            let scale = 35_f32.to_radians().tan() / (0.5 * out_fov_deg.to_radians()).tan();
+            let up = rotation.inverse() * Vec3::Y;
+            inf.viewmodel_pose.left_surface = left.map(|(l, z)| {
+                let normal = (up / Vec3::new(scale, scale, 1.)).normalize_or(Vec3::Y);
+                (l * (-z / 0.43), normal)
+            });
             inf.viewmodel_pose.palms = right.zip(left).map(|((a, _), (b, _))| [a, b]);
             inf.viewmodel_pose.palm_cam_z = if rz.is_finite() && lz.is_finite() {
                 Some(rz.max(lz))
@@ -6406,6 +7186,7 @@ pub fn apply_infantry_camera_effects(
             };
         } else {
             inf.viewmodel_pose.palm_cam_z = None;
+            inf.viewmodel_pose.left_surface = None;
         }
     }
 
@@ -6943,6 +7724,224 @@ mod medical_input_tests {
         );
         assert!(!ir_hit);
         assert!((ir_end.x - 135.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn presentation_clock_held_buttons_wait_for_the_draw_endpoint() {
+        use crate::infantry::anim::ActiveWeaponClip;
+        use crate::vehicle::catalog::default_assets_root;
+
+        let catalog = ClientWeaponCatalog::load_from_assets(&default_assets_root());
+        let mut buttons = ButtonInput::default();
+        buttons.press(MouseButton::Left);
+        buttons.press(MouseButton::Right);
+        buttons.clear();
+        let keys = ButtonInput::default();
+        for id in [
+            "ak12_2023",
+            "s0_ember",
+            "m4a1_block2",
+            "s0_cinder",
+            "s0_taiga",
+        ] {
+            let timing = catalog.draw_timing(id);
+            let expected = match id {
+                "ak12_2023" => 0.84,
+                "s0_ember" => 0.821779,
+                "m4a1_block2" => 0.803399,
+                "s0_cinder" => 0.747241,
+                "s0_taiga" => 0.861066,
+                _ => unreachable!(),
+            };
+            assert!((timing.duration_s - expected).abs() < 1e-5, "{id}");
+            for fps in [30, 60, 120] {
+                let dt = 1.0 / fps as f32;
+                let mut inf = InfantryControlState {
+                    stow_remaining_s: 0.19,
+                    draw_elapsed_s: 0.0,
+                    ..Default::default()
+                };
+                while inf.stow_remaining_s > 0.0 {
+                    assert!(!hand_inputs(&inf, timing.duration_s, &buttons, &keys).ready);
+                    advance_draw_clock(&mut inf, dt);
+                }
+                assert_eq!(inf.draw_elapsed_s, 0.0);
+                for _ in 0..fps * 2 {
+                    let input = hand_inputs(&inf, timing.duration_s, &buttons, &keys);
+                    assert!(!input.primary && !input.secondary, "{id} {fps} fps");
+                    inf.viewmodel_pose = compute_viewmodel_pose(id, "", 0, &inf, &catalog);
+                    if inf.draw_elapsed_s >= timing.duration_s {
+                        assert_ne!(inf.viewmodel_pose.anim.clip, ActiveWeaponClip::Draw);
+                        break;
+                    }
+                    assert_eq!(inf.viewmodel_pose.anim.clip, ActiveWeaponClip::Draw);
+                    advance_draw_clock(&mut inf, dt);
+                }
+                let input = hand_inputs(&inf, timing.duration_s, &buttons, &keys);
+                assert!(input.ready && input.primary && input.secondary);
+                assert!(
+                    !input.primary_pressed,
+                    "holding must not synthesize a click"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn presentation_clock_fast_scroll_keeps_the_first_outgoing_clip() {
+        let catalog = ClientWeaponCatalog::default();
+        let mut inf = InfantryControlState {
+            last_weapon_id: "s0_m82".to_owned(),
+            draw_elapsed_s: 0.,
+            ..Default::default()
+        };
+        begin_stow(&mut inf, &catalog);
+        let duration = inf.stow_remaining_s;
+        assert!(duration > 1.);
+        advance_draw_clock(&mut inf, 0.4);
+        inf.last_weapon_id = "glock17".to_owned();
+        begin_stow(&mut inf, &catalog);
+        assert!((inf.stow_remaining_s - (duration - 0.4)).abs() < 0.0001);
+        advance_draw_clock(&mut inf, duration);
+        assert_eq!(inf.draw_elapsed_s, 0.);
+        advance_draw_clock(&mut inf, 0.03);
+        assert_eq!(inf.draw_elapsed_s, 0.03);
+    }
+
+    #[test]
+    fn presentation_clock_manual_actions_hold_the_hands_until_the_cycle_ends() {
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyJ);
+        for id in ["s0_m24", "s0_sv98", "s0_rift", "awm_338"] {
+            let mut buttons = ButtonInput::default();
+            let mut inf = InfantryControlState {
+                last_weapon_id: id.into(),
+                draw_elapsed_s: 2.,
+                ..Default::default()
+            };
+            assert!(inf.fire_anim_s >= 3.);
+            let cycle = cycle_s(id).unwrap();
+            inf.fire_anim_s = cycle - 0.001;
+            assert!(!hand_inputs(&inf, 1., &buttons, &keys).check);
+            buttons.press(MouseButton::Left);
+            let blocked = hand_inputs(&inf, 1., &buttons, &keys);
+            assert!(!blocked.primary && !blocked.primary_pressed);
+            inf.fire_anim_s = cycle;
+            assert!(hand_inputs(&inf, 1., &buttons, &keys).primary);
+            clear_weapon_motion(&mut inf);
+            assert!(inf.fire_anim_s >= 3.);
+        }
+    }
+
+    #[test]
+    fn presentation_clock_bipod_rest_accepts_ads_and_fire_only_after_deployment() {
+        let mut buttons = ButtonInput::default();
+        buttons.press(MouseButton::Left);
+        buttons.press(MouseButton::Right);
+        let keys = ButtonInput::default();
+        let mut inf = InfantryControlState {
+            last_weapon_id: "s0_m249".into(),
+            draw_elapsed_s: 2.,
+            bipod: BipodState::deploy([0.; 3], 0.),
+            ..Default::default()
+        };
+        assert!(!hand_inputs(&inf, 1., &buttons, &keys).ready);
+        inf.bipod.advance("s0_m249", 2.37);
+        let resting = hand_inputs(&inf, 1., &buttons, &keys);
+        assert!(resting.ready && resting.primary && resting.secondary);
+        inf.bipod.fold();
+        assert!(!hand_inputs(&inf, 1., &buttons, &keys).ready);
+    }
+
+    #[test]
+    fn presentation_clock_parkour_owns_both_hands_until_recovery() {
+        let mut buttons = ButtonInput::default();
+        buttons.press(MouseButton::Left);
+        buttons.press(MouseButton::Right);
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyR);
+        for kind in [
+            ParkourActionKind::Climb2B,
+            ParkourActionKind::Mantle1B,
+            ParkourActionKind::Vault1B,
+        ] {
+            let inf = InfantryControlState {
+                parkour: Some(ActiveParkourAction {
+                    kind,
+                    elapsed_s: 0.2,
+                    duration_s: kind.duration_s(),
+                    palms: [DVec3::ZERO; 2],
+                    ledge: None,
+                    confirmed: true,
+                }),
+                draw_elapsed_s: 5.,
+                ..Default::default()
+            };
+            let input = hand_inputs(&inf, 0.4, &buttons, &keys);
+            assert!(!input.ready && !input.primary && !input.secondary && !input.reload);
+        }
+    }
+
+    #[test]
+    fn presentation_clock_draw_blocks_r_and_v_and_melee_releases_the_check() {
+        let buttons = ButtonInput::default();
+        let mut keys = ButtonInput::default();
+        let mut inf = InfantryControlState {
+            draw_elapsed_s: 0.3,
+            ..Default::default()
+        };
+        keys.press(KeyCode::KeyV);
+        keys.press(KeyCode::KeyJ);
+        keys.press(KeyCode::KeyY);
+        keys.press(KeyCode::KeyR);
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(!input.reload && !input.melee && !input.check && !input.inspect);
+        inf.draw_elapsed_s = 1.;
+        keys.release(KeyCode::KeyV);
+        keys.clear_just_pressed(KeyCode::KeyV);
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(input.reload && !input.check && !input.inspect);
+        keys.release(KeyCode::KeyR);
+        keys.clear_just_pressed(KeyCode::KeyR);
+        keys.press(KeyCode::KeyV);
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(input.melee && !input.check && !input.inspect);
+        inf.mag_check_elapsed_s = Some(0.35);
+        assert!(hand_inputs(&inf, 0.85, &buttons, &keys).melee);
+        start_melee_pose(&mut inf);
+        assert_eq!(inf.melee_elapsed_s, Some(0.));
+        assert!(inf.mag_check_elapsed_s.is_none());
+    }
+
+    #[test]
+    fn presentation_clock_j_and_y_are_exclusive_and_wait_for_draw() {
+        let buttons = ButtonInput::default();
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::KeyJ);
+        keys.press(KeyCode::KeyY);
+        let mut inf = InfantryControlState {
+            draw_elapsed_s: 0.8,
+            ..Default::default()
+        };
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(!input.check && !input.inspect);
+        inf.draw_elapsed_s = 0.9;
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(input.check && !input.inspect);
+        inf.mag_check_elapsed_s = Some(0.1);
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(!input.check && !input.inspect);
+        inf.mag_check_elapsed_s = None;
+        inf.inspect_elapsed_s = Some(0.1);
+        let input = hand_inputs(&inf, 0.85, &buttons, &keys);
+        assert!(!input.check && !input.inspect);
+        inf.inspect_elapsed_s = None;
+        keys.clear_just_pressed(KeyCode::KeyJ);
+        assert!(hand_inputs(&inf, 0.85, &buttons, &keys).inspect);
+        keys.release(KeyCode::KeyJ);
+        keys.press(KeyCode::KeyJ);
+        inf.bolt_cycle_elapsed_s = Some(0.1);
+        assert!(!hand_inputs(&inf, 0.85, &buttons, &keys).check);
     }
 
     #[test]

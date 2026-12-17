@@ -833,7 +833,9 @@ public final class Sector0Messages {
 	public static final int MOVEMENT_EVENT_GRENADE_PIN = 13;
 	public static final int MOVEMENT_EVENT_GRENADE_COOK = 14;
 	public static final int MOVEMENT_EVENT_GRENADE_CANCEL = 15;
-	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_GRENADE_CANCEL;
+	public static final int MOVEMENT_EVENT_BIPOD_DEPLOY = 16;
+	public static final int MOVEMENT_EVENT_BIPOD_FOLD = 17;
+	public static final int MAX_MOVEMENT_EVENT_KIND = MOVEMENT_EVENT_BIPOD_FOLD;
 
 	public static final int GEAR_ACTION_EQUIP_HELMET = 0;
 	public static final int GEAR_ACTION_UNEQUIP_HELMET = 1;
@@ -3760,7 +3762,10 @@ public final class Sector0Messages {
 	public static final int BODY_ACTION_RELOAD_LOOP = 29;
 	public static final int BODY_ACTION_RELOAD_END = 30;
 	public static final int BODY_ACTION_RELOAD_CANCEL = 31;
-	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_RELOAD_CANCEL;
+	public static final int BODY_ACTION_BIPOD_DEPLOY = 32;
+	public static final int BODY_ACTION_BIPOD_REST = 33;
+	public static final int BODY_ACTION_BIPOD_FOLD = 34;
+	public static final int MAX_BODY_ACTION_KIND = BODY_ACTION_BIPOD_FOLD;
 
 	public record PlayerBodyAnimSync(
 		int entityId,

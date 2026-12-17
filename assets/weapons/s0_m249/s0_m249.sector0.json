@@ -1,0 +1,76 @@
+{
+  "id": "s0_m249",
+  "display_name": "M249",
+  "units_per_meter": 32,
+  "render_scale": 1,
+  "length_m": 1.17471,
+  "base_barrel_len_m": 0.77679,
+  "ads_iron_eye_offset_u": [
+    -0.0,
+    5.79184,
+    0.7208
+  ],
+  "ads_iron_eye_relief_m": 0.24,
+  "anchors": {
+    "muzzle_point": [
+      -0.0,
+      2.91712,
+      -24.85742
+    ],
+    "eject_port": [
+      -1.03456,
+      2.91712,
+      -6.46176
+    ],
+    "hand_right_ik": [
+      0,
+      0,
+      0
+    ],
+    "hand_left_ik": [
+      -0.0,
+      0.64448,
+      -10.8968
+    ],
+    "slot_optic": [
+      -0.0,
+      4.30784,
+      -2.1624
+    ],
+    "slot_muzzle": [
+      -0.0,
+      2.91712,
+      -24.85742
+    ],
+    "slot_underbarrel": [
+      -0.0,
+      0.64448,
+      -10.8968
+    ],
+    "slot_tactical_side": [
+      -0.9752,
+      2.91712,
+      -11.4056
+    ],
+    "slot_mag": [
+      -0.0,
+      1.484,
+      -5.70704
+    ],
+    "slot_mag_extra": [
+      -0.0,
+      1.484,
+      -5.70704
+    ]
+  },
+  "view_offset_m": [
+    -0.015,
+    -0.008,
+    -0.052
+  ],
+  "view_rotation_deg": [
+    0,
+    0.25,
+    -0.45
+  ]
+}

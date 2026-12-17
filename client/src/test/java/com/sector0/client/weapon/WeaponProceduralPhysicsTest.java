@@ -234,13 +234,16 @@ class WeaponProceduralPhysicsTest {
 		WeaponAssetRegistry reg = new WeaponAssetRegistry();
 		WeaponCatalog catalog = reg.catalog();
 		assertEquals(32.0f, catalog.unitsPerMeter(), 1e-4f);
-		assertEquals(15, catalog.weapons().size());
-		assertEquals(17, catalog.ammoTypes().size());
-		assertEquals(29, catalog.attachments().size());
-		assertEquals(7, catalog.ammoBoxes().size());
+		assertEquals(22, catalog.weapons().size());
+		assertEquals(19, catalog.ammoTypes().size());
+		assertEquals(36, catalog.attachments().size());
+		assertEquals(9, catalog.ammoBoxes().size());
 
 		for (String weaponId : WeaponAssetRegistry.WEAPON_IDS) {
 			var wa = reg.getWeapon(weaponId);
+			WeaponDef def = catalog.weapon(weaponId).orElseThrow();
+			assertEquals(def.reloadTacticalS(), wa.animations().findClip("reload_tactical").orElseThrow().lengthSec(), 1e-4f, weaponId);
+			assertEquals(def.reloadDryS(), wa.animations().findClip("reload_empty").orElseThrow().lengthSec(), 1e-4f, weaponId);
 			assertEquals(32.0f, wa.unitsPerMeter(), 1e-4f);
 			int minCubes = WeaponAssetRegistry.isPistolId(weaponId) ? 20 : 35;
 			assertTrue(wa.geo().totalCubes() >= minCubes && wa.geo().totalCubes() <= 95,

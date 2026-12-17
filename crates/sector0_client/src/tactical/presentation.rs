@@ -247,6 +247,13 @@ const HELD_PROPS: &[HeldProp] = &[
     prop("mag_surefire_60", "weapons/attachments", "attach", true, -32, 14, -32, 940, 32),
     prop("mag_awm_5", "weapons/attachments", "attach", true, -22, 12, -22, 1020, 32),
     prop("mag_svds_10", "weapons/attachments", "attach", true, -28, 12, -28, 980, 32),
+    prop("mag_pkm_100", "weapons/attachments", "attach", true, -26, 12, -26, 895, 32),
+    prop("mag_m249_100", "weapons/attachments", "attach", true, -25, 12, -25, 890, 32),
+    prop("mag_m240b_100", "weapons/attachments", "attach", true, -28, 12, -28, 890, 32),
+    prop("mag_rpk74_45", "weapons/attachments", "attach", true, -42, 12, -42, 820, 32),
+    prop("mag_m24_5", "weapons/attachments", "attach", true, -12, 12, -12, 1030, 32),
+    prop("mag_sv98_10", "weapons/attachments", "attach", true, -21, 12, -21, 1010, 32),
+    prop("mag_m82_10", "weapons/attachments", "attach", true, -24, 12, -24, 970, 32),
     prop("mag_glock_17", "weapons/attachments", "attach", true, -22, 10, -22, 1050, 32),
     prop("mag_deagle_7", "weapons/attachments", "attach", true, -24, 11, -24, 1020, 32),
 ];
@@ -336,7 +343,10 @@ impl Device {
             // 12g shotgun mags & ammo box reuse existing mag/box geo assets as held creative props.
             "mag_shotgun_tube_8" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "mag_svds_10")?),
             "mag_saiga12_8" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "mag_ak12_30")?),
-            "ammo_box_12g" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "ammo_box_762x54")?),
+            "ammo_box_12g" | "ammo_box_762x51" => {
+                Self::Prop(HELD_PROPS.iter().find(|p| p.id == "ammo_box_762x54")?)
+            }
+            "ammo_box_127x99" => Self::Prop(HELD_PROPS.iter().find(|p| p.id == "ammo_box_338")?),
             other => Self::Prop(HELD_PROPS.iter().find(|p| p.id == other)?),
         })
     }
@@ -1293,6 +1303,13 @@ mod tests {
             "s0_ember",
             "s0_dune",
             "s0_ochre",
+            "s0_pkm",
+            "s0_m249",
+            "s0_m240b",
+            "s0_rpk74",
+            "s0_sv98",
+            "s0_m24",
+            "s0_m82",
         ];
         let mut count = 0;
         for (_, list) in data.as_object().unwrap() {
@@ -1317,7 +1334,7 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 83);
+        assert_eq!(count, 102);
         assert!(Device::for_id("mag_shotgun_tube_8").is_some());
         assert!(Device::for_id("mag_saiga12_8").is_some());
         assert!(Device::for_id("ammo_box_12g").is_some());

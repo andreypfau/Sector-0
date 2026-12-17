@@ -1,16 +1,88 @@
-//! Apply the Sector-0 prone pace for the duration of a native walk tick.
+//! Apply stance, injury and weapon pace for the duration of a native walk tick.
 //! The collision solver retains ownership of position, gravity and friction.
-use super::state::InfantryControlState;
+use super::{catalog::ClientWeaponCatalog, state::InfantryControlState, traversal::Carry};
 use crate::{protocol_bridge::Sector0ClientWorldState, vehicle::control::VehicleControlState};
 use bevy::prelude::*;
 use mcrs_minecraft_client_world::{
     joined_game::JoinedGame, local_motion::LocalMotion, player::Player,
 };
 use mcrs_minecraft_pose::Pose;
+use sector0_protocol::messages::{RELOAD_PHASE_IDLE, reload_state_phase};
 use sector0_weapons::{PlayerStance, StanceControllerState};
 
+#[cfg(test)]
+mod weapon_pace_tests;
+
 #[derive(Default, Resource)]
-pub(super) struct Override(Option<(Entity, Pace)>);
+pub(super) struct Override {
+    stance: Option<(Entity, Pace)>,
+    weapon: Option<(Entity, WeaponStep)>,
+    reduction: f32,
+}
+
+/// During FixedUpdate mcrs can recompute movement_speed and sprint_speed
+/// from attributes immediately before walking. The native use multiplier
+/// survives that refresh and applies to input, never to external velocity.
+struct WeaponStep {
+    old_multiplier: f32,
+    old_permit: bool,
+    applied: f32,
+}
+
+impl WeaponStep {
+    fn apply(motion: &mut LocalMotion, reduction: f32, diagonal: bool) -> Self {
+        let p = &mut motion.0;
+        // The native square projection boosts a diagonal by sqrt(2).
+        let applied = (1. - reduction)
+            * if diagonal && !p.crouching && !p.shift0 {
+                std::f32::consts::FRAC_1_SQRT_2
+            } else {
+                1.
+            };
+        let saved = Self {
+            old_multiplier: p.item_use.speed_multiplier,
+            old_permit: p.item_use.permits_sprint,
+            applied,
+        };
+        // Cancel an existing sprint as well as a fresh Ctrl/double-tap.
+        p.sprint0 = false;
+        p.sprint_timer = 0;
+        p.item_use.using = true;
+        p.item_use.permits_sprint = false;
+        p.item_use.speed_multiplier = applied;
+        saved
+    }
+
+    fn restore(self, motion: &mut LocalMotion) {
+        let item = &mut motion.0.item_use;
+        if item.using && !item.permits_sprint && item.speed_multiplier == self.applied {
+            item.using = false;
+            item.permits_sprint = self.old_permit;
+            item.speed_multiplier = self.old_multiplier;
+        }
+    }
+}
+
+fn weapon_reduction(state: &InfantryControlState, catalog: &ClientWeaponCatalog) -> f32 {
+    // fire_anim_s is reset only by an accepted shot, never by a dry click.
+    let id = state.last_weapon_id.as_str();
+    let (fire, reload, hold) = match Carry::from_item(catalog, id) {
+        Carry::Sidearm => (0.82, 0.87, 0.14),
+        Carry::Compact => (0.63, 0.72, 0.18),
+        Carry::Standard if id == "s0_rpk74" => (0.43, 0.52, 0.24),
+        Carry::Standard => (0.55, 0.64, 0.20),
+        Carry::Wide => (0.48, 0.59, 0.24),
+        Carry::Long => (0.42, 0.51, 0.26),
+        Carry::Heavy => (0.32, 0.41, 0.27),
+    };
+    if state.fire_anim_s < hold {
+        1. - fire
+    } else if reload_state_phase(state.last_reload_state) != RELOAD_PHASE_IDLE {
+        1. - reload
+    } else {
+        0.
+    }
+}
 
 struct Pace {
     previous_sneak: f64,
@@ -133,6 +205,8 @@ impl Pace {
 
 pub(super) fn prepare(
     state: Res<InfantryControlState>,
+    catalog: Res<ClientWeaponCatalog>,
+    fixed: Res<Time<Fixed>>,
     vehicle: Res<VehicleControlState>,
     world: Res<Sector0ClientWorldState>,
     joined: Query<&JoinedGame>,
@@ -140,6 +214,7 @@ pub(super) fn prepare(
     mut player: Query<(Entity, &mut LocalMotion), With<Player>>,
     mut backup: ResMut<Override>,
 ) {
+    let previous = std::mem::take(&mut backup.reduction);
     if state.parkour.is_some() || vehicle.is_seated() {
         return;
     }
@@ -170,10 +245,10 @@ pub(super) fn prepare(
                 .map(|m| m.movement_speed_mult)
         })
         .unwrap_or(1.0);
+    let diagonal = (keys.pressed(KeyCode::KeyW) != keys.pressed(KeyCode::KeyS))
+        && (keys.pressed(KeyCode::KeyA) != keys.pressed(KeyCode::KeyD));
     if state.stance == PlayerStance::Prone {
-        let diagonal = (keys.pressed(KeyCode::KeyW) != keys.pressed(KeyCode::KeyS))
-            && (keys.pressed(KeyCode::KeyA) != keys.pressed(KeyCode::KeyD));
-        backup.0 = Some((entity, Pace::apply(&mut motion, health, diagonal)));
+        backup.stance = Some((entity, Pace::apply(&mut motion, health, diagonal)));
         return;
     }
     let limp_mode = if pk_suppressed {
@@ -187,7 +262,22 @@ pub(super) fn prepare(
         health
     };
     if limp_mode > 0 || effective_mult < 0.98 {
-        backup.0 = Some((entity, Pace::apply_limp(&mut motion, effective_mult, limp_mode)));
+        backup.stance = Some((entity, Pace::apply_limp(&mut motion, effective_mult, limp_mode)));
+    }
+    if state.last_weapon_id.is_empty() || state.stow_remaining_s > 0.
+        || state.roll.is_some() || state.using.is_some() || motion.0.item_use.using
+        || motion.0.pose == Pose::Swimming
+    {
+        return;
+    }
+    let target = weapon_reduction(&state, &catalog);
+    let rate = if target > previous { 23. } else { 10. };
+    let next = target + (previous - target) * (-rate * fixed.timestep().as_secs_f32()).exp();
+    if next > 0.012 {
+        backup.reduction = next;
+        if motion.0.body.flags.on_ground {
+            backup.weapon = Some((entity, WeaponStep::apply(&mut motion, next, diagonal)));
+        }
     }
 }
 
@@ -195,7 +285,12 @@ pub(super) fn finish(
     mut player: Query<&mut LocalMotion, With<Player>>,
     mut backup: ResMut<Override>,
 ) {
-    if let Some((id, edit)) = backup.0.take()
+    if let Some((id, edit)) = backup.weapon.take()
+        && let Ok(mut motion) = player.get_mut(id)
+    {
+        edit.restore(&mut motion);
+    }
+    if let Some((id, edit)) = backup.stance.take()
         && let Ok(mut motion) = player.get_mut(id)
     {
         edit.restore(&mut motion);

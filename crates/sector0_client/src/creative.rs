@@ -305,7 +305,7 @@ mod tests {
         for kind in [ListKind::TabList, ListKind::SearchList] {
             for (key, _, count) in [
                 ("tools_and_utilities", "equipment", 31),
-                ("combat", "weapons", 51),
+                ("combat", "weapons", 77),
                 ("food_and_drinks", "medical", 16),
             ] {
                 let tab = tab_for(key).unwrap().tab();

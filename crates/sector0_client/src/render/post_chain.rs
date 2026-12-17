@@ -126,6 +126,28 @@ pub(crate) struct ExtractedPostFrame {
     sharpness_01: f32,
     pub glare: FlashlightGlareState,
     pub tank_fire_fx: [f32; 4],
+    shot_optics: [f32; 2],
+}
+
+/// Lens motion crests after the flash. A softer, longer negative lobe
+/// follows it as exposure recovers. No accumulating full-screen whiteout.
+fn shot_optics(age: f32, suppressed: bool, ads: f32, planted: bool) -> [f32; 2] {
+    if !(0.0..0.155).contains(&age) || !ads.is_finite() {
+        return [0.; 2];
+    }
+    let smooth = |t: f32| {
+        let t = t.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let weight = if suppressed { 0.32 } else { 1. };
+    let hold = if planted { 0.52 } else { 1. };
+    let impact = smooth(age / 0.018) * (1. - smooth((age - 0.018) / 0.091));
+    let flash = 1. - smooth(age / 0.048);
+    let iris = smooth((age - 0.015) / 0.042) * (1. - smooth((age - 0.057) / 0.098));
+    [
+        impact * weight * hold * (1. - 0.28 * ads.clamp(0., 1.)),
+        weight * (flash * 0.21 - iris * 0.075),
+    ]
 }
 
 impl ExtractedPostFrame {
@@ -145,6 +167,7 @@ impl ExtractedPostFrame {
             && (self.config.resolve().run_post_chain
                 || self.feed[0] != 0.0
                 || self.glare_active()
+                || self.shot_optics != [0.; 2]
                 || fire_fx_active)
     }
 }
@@ -167,6 +190,7 @@ impl Default for ExtractedPostFrame {
             sharpness_01: 0.5,
             glare: FlashlightGlareState::default(),
             tank_fire_fx: [0.0; 4],
+            shot_optics: [0.; 2],
         }
     }
 }
@@ -898,6 +922,13 @@ fn extract_post_frame(
     let first_person = main
         .get_resource::<mcrs_minecraft_entity_visual::CameraMode>()
         .is_none_or(|m| *m == mcrs_minecraft_entity_visual::CameraMode::FirstPerson);
+    extracted.shot_optics = main
+        .get_resource::<crate::infantry::state::InfantryControlState>()
+        .filter(|s| first_person && !uav_live && !seated && !extracted.strategic_map_active
+            && !s.last_weapon_id.is_empty() && extracted.config.optics == OpticsMode::None)
+        .map_or([0.; 2], |s| shot_optics(
+            s.fire_anim_s, s.muzzle_flash_dur_s < 0.08, s.ads_progress_01, s.bipod.resting(),
+        ));
     let outdoor_visor_ok = extracted.config.sun_rays_and_weather
         && extracted.config.preset != Sector0ShaderPreset::Off
         && extracted.config.optics == OpticsMode::None
@@ -1718,7 +1749,11 @@ pub(super) fn run_post_chain(
         ],
         sun_screen_dir,
         sun_shape,
-        feed_horizon: super::hdr_lighting::feed_horizon(extracted.view_distance_chunks),
+        feed_horizon: {
+            let [near, far, ..] = super::hdr_lighting::feed_horizon(extracted.view_distance_chunks);
+            let [impact, exposure] = extracted.shot_optics;
+            [near, far, impact, exposure]
+        },
         weather_combat: [
             extracted.atm.rain_level,
             extracted.atm.combat_haze,
@@ -1919,6 +1954,21 @@ pub(super) fn run_post_chain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shot_optics_keep_the_center_clear_and_die_after_one_impulse() {
+        let shot = |age| shot_optics(age, false, 0., false);
+        assert_eq!(shot(f32::NAN), [0.; 2]);
+        assert_eq!(shot(0.2), [0.; 2]);
+        assert_eq!(shot(-1.), [0.; 2]);
+        assert!(shot(0.)[0] < shot(0.02)[0]);
+        assert!(shot(0.02)[0] > shot(0.09)[0]);
+        assert!(shot(0.)[1] > 0. && shot(0.085)[1] < 0.);
+        let supported = shot_optics(0.02, true, 1., true);
+        assert!(supported[0] < 0.45 * shot(0.02)[0]);
+        assert!(supported[1] < 0.4 * shot(0.02)[1]);
+        assert_eq!(ExtractedPostFrame::default().shot_optics, [0.; 2]);
+    }
 
     #[test]
     fn clean_feeds_keep_their_own_camera_profile_and_detach_cleanly() {

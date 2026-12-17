@@ -2,7 +2,7 @@
 //! and its current position has already been interpolated by the camera.
 #[path = "gear_gesture.rs"]
 pub(super) mod gear_gesture;
-use super::peer::{Footwork, Pose, Skin, approach};
+use super::peer::{Footwork, Pose, Skin, StowSource, approach};
 use super::peer_draw::PeerDraw;
 use super::{
     EntityMotion, JoinedGame, Sector0ClientWorldState, UavControlState, VehicleControlState,
@@ -10,7 +10,7 @@ use super::{
 use crate::infantry::{
     anim::ActiveWeaponClip,
     catalog::ClientWeaponCatalog,
-    control::active_weapon_state,
+    control::empty_stow_duration_s,
     state::{InfantryControlState, ParkourActionKind},
 };
 use crate::tactical::gear_ui::{GearUiState, active_local_gear};
@@ -35,6 +35,7 @@ use sector0_weapons::PlayerStance;
 #[derive(Resource, Default)]
 pub(crate) struct Body {
     skin: Option<(Entity, u32, Skin)>,
+    stow_source: Option<StowSource>,
     active: Option<u32>,
     pos: DVec3,
     yaw: f32,
@@ -70,6 +71,14 @@ impl Body {
     pub(crate) fn owns_action_arms(&self) -> bool {
         self.active.is_some()
             && (self.pose.treatment.is_some() || self.pose.gear_gesture.is_some())
+    }
+
+    pub(crate) fn first_person_prone(&self) -> Option<f32> {
+        self.active?;
+        self.pose
+            .prone
+            .is_finite()
+            .then(|| self.pose.prone.clamp(0.0, 1.0))
     }
 
     /// Computes live 1P torso shoulder sockets (`[right, left]`) projected into camera view space,
@@ -183,7 +192,8 @@ pub(super) fn animate(
         return;
     };
     let dead = super::fall::dead(&world, id);
-    let held = active_weapon_state(&world, &inf).filter(|w| !w.weapon_id.is_empty());
+    let held = inf.displayed_weapon.as_ref();
+    let stowing = inf.stow_remaining_s > 0. && held.is_some();
     let puma_u = uav
         .as_deref()
         .map_or(0.0, UavControlState::puma_launch_progress_01);
@@ -254,6 +264,7 @@ pub(super) fn animate(
         && !body.gear_clock.wants_body(gear_ids, gear_panel_open)
         && native_equipment
         && held.is_none()
+        && !stowing
         && device.is_none()
         && inf.using.is_none();
     let frame = motion.current;
@@ -314,6 +325,15 @@ pub(super) fn animate(
     let dt = time.delta_secs().min(0.1);
     let body = &mut *body;
     body.active = Some(id);
+    if stowing {
+        if body.stow_source.is_none()
+            && let Some(old) = held
+        {
+            body.stow_source = Some(StowSource::capture(body.pose, &old.weapon_id, &catalog));
+        }
+    } else {
+        body.stow_source = None;
+    }
     body.pos = DVec3::from_array(frame.position.to_array());
     let look_yaw = std::f32::consts::PI - frame.yaw.to_radians();
     let (follow_yaw, head_yaw_rel, _) = body.yaw_state.update(
@@ -362,6 +382,15 @@ pub(super) fn animate(
         approach(&mut p.pitch, target_pitch, dt, 30.);
     }
     approach(&mut p.blocked, inf.obstruction_01, dt, 18.);
+    super::pose::nearby_wall(
+        p,
+        held.and_then(|w| catalog.render_spec(&w.weapon_id))
+            .map(|w| w.length_m),
+        body.pos,
+        body.yaw,
+        columns.as_deref().zip(blocks.as_deref()),
+        dt,
+    );
     p.sprint = inf.sprint_blend_01;
     p.carry_sprint = Some(inf.carry_sprint);
     p.moving = inf.walk_bob_strength;
@@ -414,6 +443,10 @@ pub(super) fn animate(
     let draw_ready_s = weapon_draw_ready_s(&catalog, held.map(|w| w.weapon_id.as_str()));
     p.lower = (1. - inf.draw_elapsed_s / draw_ready_s).clamp(0., 1.).powi(3);
     p.kick = (vm.bolt_kick_m / 0.09).clamp(0., 1.);
+    p.shot_age = Some(inf.fire_anim_s);
+    p.belt_remaining = held.map(|ws| ws.mag_count);
+    p.last_round = inf.bolt_locked_open || (inf.fire_anim_is_last_round && inf.fire_anim_s < 0.17);
+    p.empty_feed = vm.reload_is_empty;
     p.bolt_cycle_t = if let Some(t) = inf.bolt_cycle_elapsed_s
         && let Some(w) = held
         && catalog.is_bolt_action(&w.weapon_id)
@@ -422,7 +455,13 @@ pub(super) fn animate(
     } else {
         0.0
     };
-    p.ready = (-inf.fire_anim_s * 3.2).exp().min(1.);
+    p.ready = inf.fire_ready;
+    p.hand_return = inf.hand_return;
+    p.check_elapsed = if held.is_some() && inf.parkour.is_none() && inf.roll.is_none() {
+        inf.check_pose_time()
+    } else {
+        None
+    };
     p.ledge = None;
     p.palm_side = None;
     p.reload_cycle = vm.reload_cycle_index;
@@ -439,6 +478,8 @@ pub(super) fn animate(
             ParkourActionKind::Mantle1B => BODY_ACTION_MANTLE_1B,
         };
         (kind, action.progress_01())
+    } else if inf.bipod.action != 0 {
+        (inf.bipod.action, inf.bipod.progress)
     } else {
         match vm.anim.clip {
             ActiveWeaponClip::ReloadTactical => (BODY_ACTION_RELOAD_TAC, vm.reload_progress_01),
@@ -452,8 +493,7 @@ pub(super) fn animate(
             ActiveWeaponClip::ReloadCancel => (BODY_ACTION_RELOAD_CANCEL, vm.reload_progress_01),
             ActiveWeaponClip::Inspect => {
                 let duration = held
-                    .and_then(|w| catalog.authored_inspections.get(&w.weapon_id))
-                    .copied()
+                    .and_then(|w| catalog.inspection_duration_s(&w.weapon_id))
                     .unwrap_or(1.8);
                 (
                     BODY_ACTION_INSPECT,
@@ -472,7 +512,9 @@ pub(super) fn animate(
     // radio, or block, crouched, walking, or hovering in Creative; cancel on
     // active combat, sprint, prone, roll, parkour, medical, or swallow.
     let weapon_busy = held.is_some()
-        && (inf.ads_held
+        && (inf.bipod.action != BODY_ACTION_NONE
+            || inf.ads_held
+            || p.check_elapsed.is_some()
             || inf.ads_progress_01 >= 0.05
             || inf.lean_01.abs() > 0.05
             || inf.fire_anim_s < 0.36
@@ -488,6 +530,7 @@ pub(super) fn animate(
                     | ActiveWeaponClip::Inspect
             ));
     let combat_busy = weapon_busy
+        || stowing
         || inf.punch_swing_s > 0.
         || inf.grenade_pin_pulled
         || inf.grenade_cooking
@@ -523,19 +566,10 @@ pub(super) fn animate(
     );
 }
 
-pub(super) fn weapon_draw_ready_s(
-    catalog: &ClientWeaponCatalog,
-    weapon_id: Option<&str>,
-) -> f32 {
-    let raw = weapon_id
-        .filter(|id| !id.is_empty())
-        .map_or(1.0, |id| catalog.handling_feel(id).equip_speed_mult);
-    let equip_mult = if raw.is_finite() {
-        raw.clamp(0.4, 2.5)
-    } else {
-        1.0
-    };
-    (0.70 / equip_mult).clamp(0.28, 1.75)
+pub(super) fn weapon_draw_ready_s(catalog: &ClientWeaponCatalog, weapon_id: Option<&str>) -> f32 {
+    catalog
+        .draw_timing(weapon_id.unwrap_or_default())
+        .duration_s
 }
 
 pub(super) fn gear_keys(gear: &sector0_protocol::messages::PlayerGearSyncMsg) -> [String; 3] {
@@ -573,6 +607,7 @@ pub(super) fn extract(
             .get_resource::<crate::tactical::artillery::ArtilleryMapState>()
             .is_some_and(|map| map.open);
     let mut pose = body.pose;
+    pose.stow = None;
     let mut attachments = Default::default();
     let mut length = 0.;
     let weapon = if let Some(action) = pose.treatment {
@@ -584,12 +619,17 @@ pub(super) fn extract(
     } else if let Some(device) = pose.operator.held {
         format!("{}:{}", device.geo_prefix(), device.id())
     } else if let Some(inf) = main.get_resource::<InfantryControlState>()
-        && let Some(held) = active_weapon_state(world, inf)
-        && let Some(spec) = main
-            .get_resource::<ClientWeaponCatalog>()
-            .and_then(|cat| cat.render_spec(&held.weapon_id))
+        && let Some(catalog) = main.get_resource::<ClientWeaponCatalog>()
+        && let Some(held) = inf.displayed_weapon.as_ref()
+        && let Some(spec) = catalog.render_spec(&held.weapon_id)
     {
+        if inf.stow_remaining_s.is_finite() && inf.stow_remaining_s > 0. {
+            let duration = empty_stow_duration_s(catalog, &held.weapon_id).max(0.01);
+            let t = (1. - inf.stow_remaining_s / duration).clamp(0., 1.);
+            body.stow_source.unwrap_or_default().apply(&mut pose, t, duration);
+        }
         length = spec.length_m;
+        pose.carry_profile = crate::infantry::traversal::Carry::from_item(catalog, &held.weapon_id);
         let mut keys = held.equipped_attachments.clone();
         if !held.mag_id.is_empty()
             && inf.qa.weapon_override.is_none()
@@ -934,6 +974,7 @@ mod tests {
             &crate::vehicle::catalog::default_assets_root(),
         ));
         let state = equipped_state();
+        world.resource_mut::<InfantryControlState>().displayed_weapon = state.local_weapon.clone();
         let mut out = vec![];
         extract(&world, &state, 23, false, &mut out);
         assert_eq!(out.len(), 1);
@@ -942,6 +983,125 @@ mod tests {
         assert_eq!(actor.attachments[0], "attach:optic");
         assert_eq!(actor.attachments[4], "attach:current");
         assert!(actor.length > 0.);
+    }
+
+    #[test]
+    fn weapon_handoff_keeps_the_outgoing_mesh_across_early_sync_and_fast_scroll() {
+        use crate::infantry::control::advance_weapon_handoff;
+        use sector0_protocol::ServerMessage;
+        let mut world = world_with_body();
+        world.insert_resource(CameraMode::ThirdPersonBack);
+        let catalog =
+            ClientWeaponCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        let mut state = equipped_state();
+        let old = state.local_weapon.clone().unwrap();
+        let duration = empty_stow_duration_s(&catalog, &old.weapon_id);
+        world.insert_resource(catalog);
+        let tick = |world: &mut World, state: &Sector0ClientWorldState, slot, id: &str, dt| {
+            world.resource_scope(|world, mut inf: Mut<InfantryControlState>| {
+                advance_weapon_handoff(
+                    &mut inf, world.resource::<ClientWeaponCatalog>(),
+                    state.local_weapon.as_ref(), Some(slot), Some(id), dt,
+                )
+            })
+        };
+        let visible = |world: &World, state: &Sector0ClientWorldState| {
+            let mut out = vec![];
+            extract(world, state, 23, false, &mut out);
+            out.remove(0)
+        };
+        tick(&mut world, &state, 0, "ak12_2023", 0.);
+        tick(&mut world, &state, 0, "ak12_2023", 2.);
+        let mut other = old.clone();
+        other.weapon_id = "s0_m82".into();
+        other.mag_id = "skipped".into();
+        state.apply_server_message(&ServerMessage::WeaponStateSync(other));
+        // Packet delivered after input but before extraction. No timer yet!
+        let actor = visible(&world, &state);
+        assert_eq!(actor.weapon, "weapon:ak12_2023");
+        assert_eq!(actor.attachments[4], "attach:current");
+        assert!(actor.pose.stow.is_none());
+        tick(&mut world, &state, 0, "ak12_2023", 0.016);
+        tick(&mut world, &state, 1, "s0_m82", duration * 0.4);
+        let mut fresh = old.clone();
+        fresh.mag_id = "fresh".into();
+        fresh.equipped_attachments[0].clear();
+        state.apply_server_message(&ServerMessage::WeaponStateSync(fresh));
+        tick(&mut world, &state, 2, "ak12_2023", duration * 0.5);
+        let actor = visible(&world, &state);
+        assert!((actor.pose.stow.unwrap() - 0.9).abs() < 1e-4);
+        assert_eq!(actor.attachments[4], "attach:current");
+        assert_eq!(actor.attachments[0], "attach:optic");
+        tick(&mut world, &state, 2, "ak12_2023", duration * 0.1 + 0.001);
+        let actor = visible(&world, &state);
+        assert!(actor.pose.stow.is_none());
+        assert_eq!(actor.attachments[4], "attach:fresh");
+        assert_eq!(world.resource::<InfantryControlState>().draw_elapsed_s, 0.);
+        // Two separate slots contain the same model.
+        state.apply_server_message(&ServerMessage::WeaponStateSync(old));
+        assert_eq!(visible(&world, &state).attachments[4], "attach:fresh");
+        tick(&mut world, &state, 0, "ak12_2023", 0.016);
+        assert_eq!(visible(&world, &state).attachments[4], "attach:fresh");
+        tick(&mut world, &state, 0, "ak12_2023", duration + 0.01);
+        assert_eq!(visible(&world, &state).attachments[4], "attach:current");
+    }
+
+    #[test]
+    fn f5_stow_to_empty_keeps_the_same_item_until_the_timer_expires() {
+        let mut world = world_with_body();
+        world.insert_resource(CameraMode::ThirdPersonBack);
+        let catalog =
+            ClientWeaponCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        let mut state = equipped_state();
+        let held = state.local_weapon.take().unwrap();
+        let duration = empty_stow_duration_s(&catalog, &held.weapon_id);
+        world.insert_resource(catalog);
+        world.resource_mut::<Body>().pose.check_elapsed = Some(0.95);
+        for phase in [0., 0.49, 0.998, 1.] {
+            world.resource_mut::<InfantryControlState>().displayed_weapon =
+                (phase < 1.).then(|| held.clone());
+            world
+                .resource_mut::<InfantryControlState>()
+                .stow_remaining_s = duration * (1. - phase);
+            let mut draws = vec![];
+            extract(&world, &state, 23, false, &mut draws);
+            let actor = &draws[0];
+            if phase == 1. {
+                assert!(actor.weapon.is_empty() && actor.pose.stow.is_none());
+                assert!(actor.attachments.iter().all(String::is_empty));
+            } else {
+                assert_eq!(actor.weapon, "weapon:ak12_2023");
+                assert_eq!(actor.attachments[4], "attach:current");
+                assert!(actor.pose.check_elapsed.is_none());
+                assert!((actor.pose.stow.unwrap() - phase).abs() < 1e-5);
+            }
+        }
+        // A second instance of the same model keeps the outgoing magazine
+        // and optic until the old hands and weapon actually leave the view.
+        world.resource_mut::<InfantryControlState>().displayed_weapon = Some(held);
+        world
+            .resource_mut::<InfantryControlState>()
+            .stow_remaining_s = duration * 0.5;
+        world.resource_mut::<Body>().pose.check_elapsed = None;
+        let mut next = equipped_state();
+        let live = next.local_weapon.as_mut().unwrap();
+        live.mag_id = "fresh".into();
+        live.equipped_attachments[0].clear();
+        let mut draws = vec![];
+        extract(&world, &next, 23, false, &mut draws);
+        assert_eq!(draws[0].pose.stow, Some(0.5));
+        assert_eq!(draws[0].attachments[4], "attach:current");
+        assert_eq!(draws[0].attachments[0], "attach:optic");
+        world
+            .resource_mut::<InfantryControlState>()
+            .stow_remaining_s = 0.;
+        draws.clear();
+        world.resource_mut::<InfantryControlState>().displayed_weapon = next.local_weapon.clone();
+        extract(&world, &next, 23, false, &mut draws);
+        let actor = &draws[0];
+        assert!(actor.pose.stow.is_none());
+        assert_eq!(actor.attachments[4], "attach:fresh");
+        assert!(actor.attachments[0].is_empty());
     }
 
     fn world_with_body() -> World {
@@ -1291,12 +1451,45 @@ mod tests {
         let play = clock.tick(Some(pack), true, true, 0.016).unwrap();
         world.resource_mut::<Body>().pose.gear_gesture = Some(play);
         let state = equipped_state();
+        world.resource_mut::<InfantryControlState>().displayed_weapon = state.local_weapon.clone();
         for mode in [CameraMode::FirstPerson, CameraMode::ThirdPersonBack] {
             world.insert_resource(mode);
             let mut out = vec![];
             extract(&world, &state, 23, false, &mut out);
             assert!(out.iter().all(|d| d.weapon.is_empty()));
             assert!(out.iter().all(|d| d.pose.gear_gesture.is_some()));
+        }
+    }
+
+    #[test]
+    fn presentation_clock_uses_full_draw_and_inspect_clips_in_third_person() {
+        use crate::infantry::range_asset::{RangeClip, load_range10_weapon};
+        use crate::render::geo_gbuffer::pose::solve_range10;
+
+        let root = crate::vehicle::catalog::default_assets_root();
+        let catalog = ClientWeaponCatalog::load_from_assets(&root);
+        for id in ["ak12_2023", "s0_ember"] {
+            let loaded = load_range10_weapon(&root, id).unwrap();
+            let draw = loaded.motion.clip(RangeClip::Draw).duration_s;
+            assert_eq!(weapon_draw_ready_s(&catalog, Some(id)), draw);
+            assert_eq!(
+                catalog.inspection_duration_s(id),
+                Some(loaded.motion.clip(RangeClip::Inspect).duration_s)
+            );
+            // A nearly completed draw still has visible arm motion. Check the
+            // rendered elbow at the old 0.02 cutoff, not just the input clocks.
+            let elbow = |phase: f32| {
+                let pose = Pose {
+                    lower: (1.0 - phase).powi(3),
+                    ..Default::default()
+                };
+                solve_range10(pose, false, &loaded.baked, &loaded.motion).body[6]
+                    .w_axis
+                    .truncate()
+            };
+            let cutoff = 1.0 - 0.02_f32.cbrt();
+            assert!(elbow(cutoff - 0.0001).distance(elbow(cutoff + 0.0001)) < 0.002);
+            assert!(elbow(0.9999).distance(elbow(1.0)) < 0.002);
         }
     }
 
@@ -1308,6 +1501,7 @@ mod tests {
         world.resource_mut::<Body>().pose.action = BODY_ACTION_MANTLE_1B;
         world.resource_mut::<Body>().pose.progress = 0.4;
         let state = equipped_state();
+        world.resource_mut::<InfantryControlState>().displayed_weapon = state.local_weapon.clone();
         for owns_arms in [true, false] {
             let mut out = vec![];
             extract(&world, &state, 23, owns_arms, &mut out);
@@ -1319,28 +1513,29 @@ mod tests {
             );
         }
 
-        // Verify draw_ready_s scales inversely with weapon equip_speed_mult from the loaded catalog.
-        let catalog = ClientWeaponCatalog::load_from_assets(
-            &crate::vehicle::catalog::default_assets_root(),
-        );
+        // Arms, server gate and the draw timeline must agree down to the last frame.
+        let catalog =
+            ClientWeaponCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
         let default_ready = weapon_draw_ready_s(&catalog, None);
         assert!((default_ready - 0.70).abs() < 1e-5);
         let fast_ready = weapon_draw_ready_s(&catalog, Some("s0_cinder"));
         let slow_ready = weapon_draw_ready_s(&catalog, Some("s0_taiga"));
         assert!(
-            (fast_ready - (0.70 / 1.12)).abs() < 1e-4,
-            "s0_cinder equip_speed_mult=1.12 expected ~0.625s, got {fast_ready}"
+            (fast_ready - sector0_protocol::arsenal::draw_s("s0_cinder").unwrap()).abs() < 1e-4,
+            "s0_cinder draw mismatch, got {fast_ready}"
         );
         assert!(
-            (slow_ready - (0.70 / 0.76)).abs() < 1e-4,
-            "s0_taiga equip_speed_mult=0.76 expected ~0.921s, got {slow_ready}"
+            (slow_ready - sector0_protocol::arsenal::draw_s("s0_taiga").unwrap()).abs() < 1e-4,
+            "s0_taiga draw mismatch, got {slow_ready}"
         );
-        assert!(fast_ready < default_ready && default_ready < slow_ready);
-        // At t = 0.65 s, fast weapon is fully raised (lower == 0), slow weapon is still raising (lower > 0).
-        let fast_lower = (1.0 - 0.65 / fast_ready).clamp(0.0, 1.0).powi(3);
-        let slow_lower = (1.0 - 0.65 / slow_ready).clamp(0.0, 1.0).powi(3);
+        assert!(fast_ready < slow_ready);
+        // At the last frame of the fast draw the slower one is still raising.
+        let lower =
+            |elapsed: f32, duration: f32| (1.0 - elapsed / duration).clamp(0.0, 1.0).powi(3);
+        let fast_lower = lower(fast_ready, fast_ready);
+        let slow_lower = lower(fast_ready, slow_ready);
         assert_eq!(fast_lower, 0.0);
-        assert!(slow_lower > 0.02);
+        assert!(slow_lower > 0.);
     }
 
     #[test]
@@ -1414,12 +1609,16 @@ mod tests {
                 total_gear_kg_q: 0,
             },
         );
+        let displayed_weapon = world_state.local_weapon.clone();
         app.insert_resource(arena)
             .init_resource::<Time>()
             .init_resource::<EntityAssets>()
             .insert_resource(world_state)
             .init_resource::<ClientWeaponCatalog>()
-            .init_resource::<InfantryControlState>()
+            .insert_resource(InfantryControlState {
+                displayed_weapon,
+                ..Default::default()
+            })
             .init_resource::<GearUiState>()
             .insert_resource(CameraMode::FirstPerson)
             .init_resource::<Body>()
@@ -1494,11 +1693,16 @@ mod tests {
         app.world_mut()
             .resource_mut::<InfantryControlState>()
             .stance = PlayerStance::Prone;
-        for _ in 0..90 {
+        for frame in 0..90 {
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_by(std::time::Duration::from_millis(16));
             app.update();
+            if frame == 0 {
+                let body = app.world().resource::<Body>();
+                assert!(body.pose.prone > 0.0 && body.pose.prone < 1.0);
+                assert_eq!(body.first_person_prone(), Some(body.pose.prone));
+            }
         }
         assert!(
             app.world().resource::<Body>().pose.lean_lat.abs() < 0.01,

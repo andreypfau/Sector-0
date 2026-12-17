@@ -280,6 +280,8 @@ struct ExtractedHudState {
     frame_dt: f32,
     elapsed_s: f32,
     infantry_toasts: Vec<crate::infantry::state::DiegeticToast>,
+    infantry_mag_check: Option<MagCheckBadge>,
+    mag_world: Option<(super::geo_gbuffer::FxSockets, u32, f32)>,
     infantry_held_med_id: Option<String>,
     infantry_held_med_name: Option<String>,
     infantry_held_med_charges: Option<i32>,
@@ -345,6 +347,8 @@ impl Default for ExtractedHudState {
             frame_dt: 1.0 / 60.0,
             elapsed_s: 0.0,
             infantry_toasts: Vec::new(),
+            infantry_mag_check: None,
+            mag_world: None,
             infantry_held_med_id: None,
             infantry_held_med_name: None,
             infantry_held_med_charges: None,
@@ -857,7 +861,23 @@ fn extract_hud_state(
                 state.infantry_med_inspect_open = false;
             }
             if let Some(ws) = active_weapon_state(world_state, inf) {
-                state.infantry_optic_id = ws.equipped_attachments[0].clone();
+                state.infantry_mag_check =
+                    MagCheckBadge::new(inf.mag_check_elapsed_s, ws.mag_count, ws.mag_cap);
+                if state.infantry_mag_check.is_some()
+                    && main
+                        .get_resource::<mcrs_minecraft_entity_visual::CameraMode>()
+                        .is_some_and(|mode| !mode.is_first_person())
+                    && let (Some(sockets), Some(id), Some(time)) = (
+                        main.get_resource::<super::geo_gbuffer::FxSockets>(),
+                        local_pid,
+                        inf.mag_check_elapsed_s,
+                    )
+                {
+                    state.mag_world = Some((sockets.clone(), id, time));
+                }
+                state.infantry_optic_id = main.get_resource::<ClientWeaponCatalog>()
+                    .map_or_else(||ws.equipped_attachments[0].clone(),|cat|
+                        cat.view_optic(&ws.weapon_id,&ws.equipped_attachments[0]).to_owned());
                 state.infantry_optic_mag = main
                     .get_resource::<ClientWeaponCatalog>()
                     .and_then(|c| c.attachment_def(&state.infantry_optic_id))
@@ -6523,6 +6543,24 @@ fn draw_infantry_hud_2d(
             w,
             h,
         );
+        if st.player_connected
+            && !st.is_spectator
+            && st.modal_hotbar.is_none()
+            && let Some(badge) = st.infantry_mag_check
+        {
+            // Read after the model pass so the label follows the current frame.
+            if let Some((sockets, id, time)) = &st.mag_world {
+                if let Some(anchor) = sockets.check_anchor(*id, *time).and_then(|pin| {
+                    project_world_callout(pin.to_array(), clip_from_rel, cam_sec, w, h)
+                }) {
+                    badge.draw(b, w, h, Some(anchor));
+                }
+            } else {
+                let anchors = super::viewmodel_pass::latest_customize_rail_anchors();
+                let slot = sector0_weapons::AttachSlotKind::Mag.index();
+                badge.draw(b, w, h, anchors.get(slot).copied().flatten());
+            }
+        }
     } else if let Some(anim) = callout_anim {
         anim.update(None, st.frame_dt);
     }
@@ -6716,6 +6754,66 @@ fn draw_infantry_hud_2d(
 
     // 4. Stacked frosted Russian toast cards (up to 3, slide-in 140ms, fade-out 260ms, repeat pill + pulse).
     draw_diegetic_toasts(b, &st.infantry_toasts, toast_y, w, h);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MagCheckBadge {
+    count: u8,
+    capacity: u8,
+    alpha: f32,
+}
+
+impl MagCheckBadge {
+    fn new(elapsed: Option<f32>, count: u8, capacity: u8) -> Option<Self> {
+        let alpha = crate::infantry::mag_inspect::label_alpha(elapsed);
+        (capacity > 0 && alpha > 0.).then_some(Self {
+            count,
+            capacity,
+            alpha,
+        })
+    }
+
+    fn draw(self, b: &mut HudBatch, w: f32, h: f32, anchor: Option<[f32; 2]>) {
+        let label = format!("{}/{}", self.count, self.capacity);
+        let scale = (h / 1080.).clamp(0.75, 2.);
+        let font = 2.4 * scale;
+        let stroke = scale.round().max(1.);
+        let text_w = (label.len() as f32 * 6. - 1.) * font + stroke;
+        let width = (text_w + 24. * scale).round();
+        let height = (42. * scale).round();
+        let (x, y) = anchor
+            .filter(|[x, y]| x.is_finite() && y.is_finite())
+            .map_or((w * 0.5 + h * 0.07, h * 0.56), |[x, y]| {
+                (x, y - 36. * scale)
+            });
+        let left = (x - width * 0.5)
+            .round()
+            .clamp(4., (w - width - 4.).max(4.));
+        let top = (y - height * 0.5)
+            .round()
+            .clamp(4., (h - height - 4.).max(4.));
+        let ink = [0.894, 0.376, 0.153, self.alpha];
+        b.rect(
+            left,
+            top,
+            width,
+            height,
+            [0.02, 0.02, 0.025, 0.58 * self.alpha],
+        );
+        b.rect_outline(
+            left,
+            top,
+            width,
+            height,
+            stroke,
+            [ink[0], ink[1], ink[2], 0.4 * self.alpha],
+        );
+        // Thicken the bitmap glyphs by one physical pixel at 1080p.
+        let x = left + (width - text_w) * 0.5;
+        let y = top + (height - 7. * font) * 0.5;
+        b.text_shadow(x, y, font, &label, ink);
+        b.text(x + stroke, y, font, &label, ink);
+    }
 }
 
 fn draw_diegetic_toasts(
@@ -7370,6 +7468,83 @@ mod tests {
         assert!(draw(&st) == waiting);
         st.infantry_med_inspect_waiting = false;
         assert!(draw(&st) != waiting);
+    }
+
+    #[test]
+    fn mag_check_badge_fades_with_the_gesture_and_uses_live_counts() {
+        let duration = crate::infantry::state::COUNT_GESTURE_S;
+        for elapsed in [
+            None,
+            Some(-1.),
+            Some(0.),
+            Some(0.4),
+            Some(duration),
+            Some(f32::NAN),
+        ] {
+            assert!(MagCheckBadge::new(elapsed, 2, 30).is_none());
+        }
+        assert!(MagCheckBadge::new(Some(1.), 0, 0).is_none());
+        let alpha = |t| MagCheckBadge::new(Some(t), 2, 30).unwrap().alpha;
+        assert!(0.0 < alpha(0.63) && alpha(0.63) < alpha(0.75));
+        assert_eq!(alpha(1.1), 1.0);
+        assert!(alpha(duration - 0.75) > alpha(duration - 0.63));
+        assert!(MagCheckBadge::new(Some(duration - 0.4), 2, 30).is_none());
+
+        for (count, capacity, label) in [(2, 30, "2/30"), (0, 30, "0/30"), (71, 100, "71/100")] {
+            let mut b = HudBatch::new();
+            let badge = MagCheckBadge::new(Some(1.), count, capacity).unwrap();
+            badge.draw(&mut b, 1920., 1080., Some([880., 600.]));
+            let mut expected = HudBatch::new();
+            expected.text(0., 0., 1., label, [1.; 4]);
+            let glyphs: Vec<_> = b
+                .verts
+                .iter()
+                .filter(|v| v.mode == 1.)
+                .map(|v| v.uv)
+                .collect();
+            assert!(glyphs.starts_with(&expected.verts.iter().map(|v| v.uv).collect::<Vec<_>>()));
+            let (min_x, max_x) = b.verts.iter().fold((1920_f32, 0_f32), |(l, r), v| {
+                (l.min(v.pos_px[0]), r.max(v.pos_px[0]))
+            });
+            assert!(((min_x + max_x) * 0.5 - 880.).abs() <= 1.);
+            assert!(b.verts.iter().all(|v| v.pos_px[1] < 600.));
+            if count == 2 {
+                assert!((max_x - min_x - 80.).abs() <= 1.);
+            }
+        }
+    }
+
+    #[test]
+    fn mag_check_badge_stays_in_bounds_and_hides_behind_panels() {
+        let badge = MagCheckBadge::new(Some(1.), 2, 30).unwrap();
+        for anchor in [
+            None,
+            Some([500., 320.]),
+            Some([-80., -40.]),
+            Some([f32::NAN, 1.]),
+        ] {
+            let mut b = HudBatch::new();
+            badge.draw(&mut b, 320., 240., anchor);
+            assert!(b.verts.iter().all(
+                |v| (0.0..=320.).contains(&v.pos_px[0]) && (0.0..=240.).contains(&v.pos_px[1])
+            ));
+        }
+        let mut st = ExtractedHudState {
+            player_connected: true,
+            ..default()
+        };
+        let draw = |st: &ExtractedHudState| {
+            build_vehicle_hud_vertices(st, 1280., 720., None, [0; 3], false, false, false)
+                .0
+                .len()
+        };
+        let idle = draw(&st);
+        st.infantry_mag_check = Some(badge);
+        assert!(draw(&st) > idle);
+        st.infantry_med_inspect_open = true;
+        let modal = draw(&st);
+        st.infantry_mag_check = None;
+        assert_eq!(draw(&st), modal);
     }
 
     #[test]

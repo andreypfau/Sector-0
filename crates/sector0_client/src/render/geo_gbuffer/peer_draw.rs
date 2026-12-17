@@ -470,28 +470,29 @@ impl PeerDraw {
             push(&self.weapon, 0x8200_0000, root * prop, &bones);
             return None;
         }
-        let scale = pose::weapon_scale_3p(self.length, gun.span);
-        let solved = pose::solve(
-            self.pose,
-            self.skin.slim,
-            &gun.baked,
-            &gun.clips,
-            !self.attachments[0].is_empty(),
-            scale,
-            gun.rear,
-        );
+        let solved = if let Some(ref rmotion) = gun.range10 {
+            pose::solve_range10(self.pose, self.skin.slim, &gun.baked, rmotion)
+        } else {
+            let scale = pose::weapon_scale_3p(self.length, gun.span);
+            pose::solve(
+                self.pose,
+                self.skin.slim,
+                &gun.baked,
+                &gun.clips,
+                !self.attachments[0].is_empty(),
+                scale,
+                gun.rear,
+            )
+        };
         equipment(&solved.body, None);
         push(&self.skin.key, 0x8100_0000, root, &solved.body);
-        use sector0_protocol::messages::{BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B};
-        if self.pose.roll.is_none()
-            && (BODY_ACTION_MANTLE_1B..=BODY_ACTION_CLIMB_2B).contains(&self.pose.action)
-            && (0.04..0.94).contains(&self.pose.progress)
-        {
-            return None;
-        }
+        // The carried mesh stays attached throughout a vault. During a tall
+        // climb the shared pose solver parks it on the avatar's back.
         push(&self.weapon, 0x7200_0000, root * solved.held, &solved.bones);
         for (i, (key, slot)) in self.attachments.iter().zip(solved.slots).enumerate() {
             if !key.is_empty()
+                && !(i == 0 && gun.baked.bone_by_name.contains_key("integral_scope"))
+                && !(i == 1 && gun.range10.is_some() && key == "attach:muzzle_ak12_brake")
                 && let Some(local) = slot
             {
                 push(
@@ -508,7 +509,12 @@ impl PeerDraw {
         let rot_y = Quat::from_rotation_y(self.yaw);
         let tactical_light = solved.slots[3].or(solved.slots[1]).and_then(|slot_mat| {
             // Place emitter just past the front bezel of `tac_klesh2ps` / `tac_peq15` along rifle -Z.
-            let local_bezel = slot_mat.transform_point3(Vec3::new(0.0, 0.0, -0.09));
+            let front = reg
+                .assets
+                .get(&self.attachments[3])
+                .and_then(Option::as_ref)
+                .map_or(-0.06, |a| a.rear - a.span);
+            let local_bezel = slot_mat.transform_point3(Vec3::new(0.0, 0.0, front));
             let local_dir = slot_mat.transform_vector3(Vec3::NEG_Z);
             let world_pos = glam::DVec3::from_array(self.pos)
                 + (rot_y * solved.held.transform_point3(local_bezel)).as_dvec3();
@@ -522,13 +528,48 @@ impl PeerDraw {
                 .bones
                 .get(idx)?
                 .transform_point3(gun.baked.bones.get(idx)?.pivot_m);
-            let delta = rot_y * solved.fx_held.transform_point3(local);
+            let delta = rot_y * solved.held.transform_point3(local);
             Some(glam::DVec3::from_array(self.pos) + delta.as_dvec3())
         };
+        let extension = solved.slots[1].and_then(|slot| {
+            let key = &self.attachments[1];
+            if key.is_empty() || (gun.range10.is_some() && key == "attach:muzzle_ak12_brake") {
+                return None;
+            }
+            let asset = reg.assets.get(key)?.as_ref()?;
+            let at = slot.transform_point3(Vec3::Z * (asset.rear - asset.span));
+            let delta = rot_y * solved.held.transform_point3(at);
+            delta
+                .is_finite()
+                .then_some(glam::DVec3::from_array(self.pos) + delta.as_dvec3())
+        });
+        let flash = extension
+            .or_else(|| world_point("muzzle_point"))
+            .or_else(|| world_point("slot_muzzle"))?;
+        let check = self.pose.check_elapsed.and_then(|time| {
+            if self.local.is_none() || view != local::View::World {
+                return None;
+            }
+            let point = if let Some(label) =
+                crate::infantry::range_asset::check_label(&gun.baked, &solved.bones)
+            {
+                let offset = rot_y * solved.held.transform_point3(label);
+                glam::DVec3::from_array(self.pos) + offset.as_dvec3()
+            } else if let Some(sample) =
+                crate::infantry::mag_inspect::sample(&gun.baked, Some(time))
+            {
+                let offset = rot_y * solved.held.transform_point3(sample.label);
+                glam::DVec3::from_array(self.pos) + offset.as_dvec3()
+            } else {
+                world_point("slot_mag")?
+            };
+            Some((time, point))
+        });
         Some(super::fx::Origins {
-            flash: world_point("muzzle_point")?,
-            casing: world_point("eject_port")?,
+            flash,
+            casing: world_point("eject_port").unwrap_or(flash),
             tactical_light,
+            check,
         })
     }
 }

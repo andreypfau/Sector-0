@@ -283,7 +283,7 @@ fn fs_glass(i: GlassVarying) -> @location(0) vec4<f32> {
 }
 
 @fragment
-fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
+fn fs_gbuffer(in: VertexOut, @builtin(front_facing) front_facing: bool) -> GBufferHeatOut {
     // Texture is uploaded as Rgba8Unorm (sRGB bytes) so albedo matches mcrs targets[0] sRGB space.
     let albedo = textureSample(model_tex, model_sampler, in.uv);
     if (albedo.a < 0.1 || skip_trail(in.clip_pos.xy, in.trail)) {
@@ -291,9 +291,10 @@ fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
     }
     let motion = (in.cur_ndc - in.prev_ndc) * 0.5;
     let charred_rgb = mix(albedo.rgb, vec3<f32>(0.07, 0.065, 0.06), in.charred * 0.76);
+    let n_face = select(-in.world_normal, in.world_normal, front_facing);
     var out: GBufferHeatOut;
     out.albedo_ao = vec4<f32>(charred_rgb, 1.0);
-    out.normal_motion = vec4<f32>(octahedral_encode(in.world_normal), motion.x, motion.y);
+    out.normal_motion = vec4<f32>(octahedral_encode(n_face), motion.x, motion.y);
     // Entity mark: a = 0.0 (terrain uses 1.0 in mcrs).
     out.light = vec4<f32>(in.material_class, in.light_xy.x, in.light_xy.y, 0.0);
     out.heat = vec4<f32>(in.heat, 0.0, 0.0, 1.0);
@@ -301,14 +302,15 @@ fn fs_gbuffer(in: VertexOut) -> GBufferHeatOut {
 }
 
 @fragment
-fn fs_forward_off(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_forward_off(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let srgb = textureSample(model_tex, model_sampler, in.uv);
     if (srgb.a < 0.1 || skip_trail(in.clip_pos.xy, in.trail)) {
         discard;
     }
     let charred_srgb = mix(srgb.rgb, vec3<f32>(0.07, 0.065, 0.06), in.charred * 0.76);
     let linear_albedo = pow(charred_srgb, vec3<f32>(2.2));
-    let n = normalize(in.world_normal);
+    let n_raw = normalize(in.world_normal);
+    let n = select(-n_raw, n_raw, front_facing);
     let l = normalize(frame.sun_dir.xyz);
     let ndotl = max(dot(n, l), 0.0);
     let hemi = mix(vec3<f32>(0.26, 0.28, 0.32), vec3<f32>(0.50, 0.54, 0.60), n.y * 0.5 + 0.5);

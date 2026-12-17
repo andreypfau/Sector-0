@@ -996,7 +996,8 @@ pub struct Sector0VfxPool {
     pub(crate) uav_rato_anchors: HashMap<u32, ([f64; 3], f32)>,
     pub(crate) uav_damage_accum_s: f32,
     pub(crate) reset_epoch: u64,
-    local_1p_muzzle_vfx: VecDeque<(u32, f64)>,
+    local_1p_muzzle_vfx: VecDeque<(u32, f64, Option<[f64; 3]>)>,
+    tracer_anchors: gunfire::TracerAnchors,
     local_hot_barrel_accum_s: f32,
     lightning_seq: u32,
     rng_state: u64,
@@ -1201,7 +1202,7 @@ impl Sector0VfxPool {
         while self
             .local_1p_muzzle_vfx
             .front()
-            .is_some_and(|&(_, t)| now_s < t || (now_s - t) > LOCAL_1P_MUZZLE_PRUNE_S)
+            .is_some_and(|&(_, t, _)| now_s < t || (now_s - t) > LOCAL_1P_MUZZLE_PRUNE_S)
         {
             self.local_1p_muzzle_vfx.pop_front();
         }
@@ -1211,6 +1212,14 @@ impl Sector0VfxPool {
     /// `WeaponShotBroadcast` does not double-spawn muzzle flash/smoke/light.
     /// Matches `shot_seq` within `0.8 s` or falls back to `<= 0.12 s`.
     pub fn record_local_1p_muzzle_vfx(&mut self, shot_seq: u32, now_s: f64) {
+        self.push_local_muzzle(shot_seq, now_s, None);
+    }
+
+    pub(crate) fn record_local_muzzle_at(&mut self, seq: u32, now_s: f64, at: [f64; 3]) {
+        self.push_local_muzzle(seq, now_s, at.iter().all(|v| v.is_finite()).then_some(at));
+    }
+
+    fn push_local_muzzle(&mut self, shot_seq: u32, now_s: f64, origin: Option<[f64; 3]>) {
         if !now_s.is_finite() {
             return;
         }
@@ -1218,38 +1227,42 @@ impl Sector0VfxPool {
         if self.local_1p_muzzle_vfx.len() >= MAX_LOCAL_1P_MUZZLE_ENTRIES {
             self.local_1p_muzzle_vfx.pop_front();
         }
-        self.local_1p_muzzle_vfx.push_back((shot_seq, now_s));
+        self.local_1p_muzzle_vfx
+            .push_back((shot_seq, now_s, origin));
     }
 
-    pub(crate) fn consume_local_1p_muzzle_vfx(
-        &mut self,
-        expected_shot_seq: u32,
-        now_s: f64,
-    ) -> bool {
+    fn local_muzzle_index(&mut self, expected_shot_seq: u32, now_s: f64) -> Option<usize> {
         if !now_s.is_finite() {
-            return false;
+            return None;
         }
         self.prune_local_1p_muzzle_vfx(now_s);
         if expected_shot_seq != 0
-            && let Some(idx) = self.local_1p_muzzle_vfx.iter().position(|&(seq, t)| {
+            && let Some(idx) = self.local_1p_muzzle_vfx.iter().position(|&(seq, t, _)| {
                 seq == expected_shot_seq && (now_s - t) <= LOCAL_1P_MUZZLE_SEQ_WINDOW_S
             })
         {
-            self.local_1p_muzzle_vfx.remove(idx);
-            return true;
+            return Some(idx);
         }
-        if let Some(idx) = self.local_1p_muzzle_vfx.iter().position(|&(seq, t)| {
+        self.local_1p_muzzle_vfx.iter().position(|&(seq, t, _)| {
             let age = now_s - t;
             if expected_shot_seq != 0 && seq != 0 {
                 age <= LOCAL_1P_MUZZLE_SEQ_WINDOW_S && expected_shot_seq.wrapping_sub(seq) <= 16
             } else {
                 age <= LOCAL_1P_MUZZLE_UNSEQ_WINDOW_S
             }
-        }) {
-            self.local_1p_muzzle_vfx.remove(idx);
-            return true;
-        }
-        false
+        })
+    }
+
+    fn local_muzzle_origin(&mut self, seq: u32, now_s: f64) -> Option<[f64; 3]> {
+        let index = self.local_muzzle_index(seq, now_s)?;
+        self.local_1p_muzzle_vfx.get(index)?.2
+    }
+
+    pub(crate) fn consume_local_1p_muzzle_vfx(&mut self, seq: u32, now_s: f64) -> bool {
+        let Some(index) = self.local_muzzle_index(seq, now_s) else {
+            return false;
+        };
+        self.local_1p_muzzle_vfx.remove(index).is_some()
     }
 
     /// Spawns ballistic `ParticleKind::GlassShard` fragments along a shattered glass pane:
@@ -4059,16 +4072,29 @@ fn consume_server_vfx_events(
                 let dir = Vec3::from_array(shot.velocity)
                     .normalize_or(Vec3::NEG_Z)
                     .to_array();
-                let origin = sockets
-                    .as_deref()
-                    .and_then(|s| s.get(shot))
-                    .map_or(shot.muzzle_world, |fx| fx.flash.to_array());
-                if !origin.iter().all(|x| x.is_finite()) {
-                    continue;
-                }
                 let is_local_shooter = local_id == Some(shot.shooter_entity_id);
                 let is_local_fp = first_person && is_local_shooter;
                 let local_shot_seq = inf.as_deref().map_or(0, |i| i.shot_seq);
+                let now = time.elapsed_secs_f64();
+                let source = glam::DVec3::from_array(shot.muzzle_world);
+                // Reuse the submitted flash, even if the camera or the model
+                // has moved before the corresponding network event arrived.
+                let saved = if is_local_shooter {
+                    pool.local_muzzle_origin(local_shot_seq, now)
+                        .map(glam::DVec3::from_array)
+                        .filter(|pos| pos.distance_squared(source) < 9.0)
+                } else {
+                    None
+                };
+                let visible = saved
+                    .or_else(|| sockets.as_deref()?.get(shot).map(|fx| fx.flash))
+                    .unwrap_or(source);
+                let origin = visible.to_array();
+                if !origin.iter().all(|x| x.is_finite()) {
+                    continue;
+                }
+                pool.tracer_anchors
+                    .record(shot.shooter_entity_id, now, source, visible);
                 gunfire::handle_weapon_shot_broadcast_muzzle_vfx(
                     &mut pool,
                     origin,
@@ -4560,6 +4586,7 @@ fn step_vfx_pool(
         pool.uav_damage_accum_s = 0.0;
         pool.reset_epoch = pool.reset_epoch.wrapping_add(1);
         pool.local_1p_muzzle_vfx.clear();
+        pool.tracer_anchors = Default::default();
         pool.local_hot_barrel_accum_s = 0.0;
         pool.vehicle_tracks.clear();
         pool.shooter_heat.clear();
@@ -4632,7 +4659,18 @@ fn step_vfx_pool(
     let live_muzzle_pose = live_muzzle
         .as_deref()
         .and_then(|share| share.0.try_read().ok().and_then(|g| *g));
-    pool.step_local_hot_barrel_wisp(dt, local_heat_01, live_muzzle_pose, wind_xz);
+    // Keep the emitter threshold independent from the much higher simulation
+    // overheat limit. Pause during service so smoke cannot trail through a hand.
+    let visual_heat = inf.as_deref().map_or(0., |i| {
+        if i.fire_anim_s < 0.14
+            || i.viewmodel_pose.reload_progress_01 > 0.
+            || i.stow_remaining_s > 0.
+        {
+            return 0.;
+        }
+        crate::infantry::traversal::smooth((local_heat_01 - 0.045) / 0.31)
+    });
+    pool.step_local_hot_barrel_wisp(dt, visual_heat, live_muzzle_pose, wind_xz);
 
     // Drain Tank Crush 2.0 blood-soak events and charge nearest vehicle track(s) within <= 5.5 m.
     if let Some(soak_queue) = blood_soak.as_deref_mut()
@@ -5688,7 +5726,11 @@ fn extract_vfx(
         gunfire::emit_vehicle_tracers(ws, &mut extracted.particles);
     }
     if let Some(phys) = main.get_resource::<SecondaryPhysicsState>() {
-        gunfire::emit_bullet_tracers(phys, &mut extracted.particles);
+        let anchors = main
+            .get_resource::<Sector0VfxPool>()
+            .zip(main.get_resource::<Time>())
+            .map(|(pool, time)| (&pool.tracer_anchors, time.elapsed_secs_f64()));
+        gunfire::emit_bullet_tracers(phys, &mut extracted.particles, anchors);
         gunfire::emit_shell_casings(phys, &mut extracted.particles);
     }
     // Ambient weather only borrows unused capacity after gameplay particles.

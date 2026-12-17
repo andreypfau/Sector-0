@@ -1,0 +1,170 @@
+{
+  "id": "m4a1_block2",
+  "scale": 0.0265,
+  "muzzle": [
+    0.0,
+    0.0848,
+    -0.7616099797821045
+  ],
+  "iron": [
+    0.0,
+    0.173045,
+    -0.00901000000000002
+  ],
+  "clips": [
+    {
+      "name": "empty",
+      "duration": 3.23,
+      "frames": 195
+    },
+    {
+      "name": "reload",
+      "duration": 2.67,
+      "frames": 162
+    },
+    {
+      "name": "inspect",
+      "duration": 3.176371557936897,
+      "frames": 192
+    },
+    {
+      "name": "draw",
+      "duration": 0.8033990995780277,
+      "frames": 50
+    },
+    {
+      "name": "focus",
+      "duration": 2.14,
+      "frames": 130
+    },
+    {
+      "name": "stow",
+      "duration": 0.7291371966975433,
+      "frames": 45
+    },
+    {
+      "name": "idle",
+      "duration": 3.6,
+      "frames": 217
+    },
+    {
+      "name": "walk",
+      "duration": 2,
+      "frames": 121
+    },
+    {
+      "name": "sprint",
+      "duration": 2,
+      "frames": 121
+    },
+    {
+      "name": "fire",
+      "duration": 1.3399999999999999,
+      "frames": 82
+    },
+    {
+      "name": "check",
+      "duration": 2.13,
+      "frames": 129
+    },
+    {
+      "name": "adswalk",
+      "duration": 2,
+      "frames": 121
+    },
+    {
+      "name": "wall",
+      "duration": 2.65,
+      "frames": 160
+    },
+    {
+      "name": "strafe",
+      "duration": 2.6,
+      "frames": 157
+    },
+    {
+      "name": "vault",
+      "duration": 1.04,
+      "frames": 64
+    },
+    {
+      "name": "mantle",
+      "duration": 1.12,
+      "frames": 69
+    },
+    {
+      "name": "jump",
+      "duration": 1.14,
+      "frames": 70
+    },
+    {
+      "name": "roll",
+      "duration": 0.95,
+      "frames": 58
+    }
+  ],
+  "scoped": false,
+  "port": [
+    0.029310058679265977,
+    0.0848,
+    -0.1635050010108948
+  ],
+  "pivots": [
+    [
+      0.0,
+      0.029789254474639898,
+      -0.22203438406050208
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      -0.09050001885197066,
+      -0.18397054237396815
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0355828737616539,
+      0.08705912237167358,
+      -0.1635050005054474
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.0
+    ]
+  ],
+  "vertices": 11544
+}

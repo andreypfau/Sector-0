@@ -101,8 +101,24 @@ pub struct WeaponFoleyBank {
     pub weapons: HashMap<String, HashMap<String, FoleyEventBank>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PresentationDurations {
+    pub draw_s: f32,
+    pub holster_s: f32,
+    pub inspect_s: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DrawTiming {
+    pub duration_s: f32,
+    pub playback_rate: f32,
+}
+
 #[derive(Resource, Clone, Debug, Default)]
 pub struct ClientWeaponCatalog {
+    /// Full-body clip lengths, separate from the legacy animation set.
+    pub(crate) range_durations: HashMap<String, PresentationDurations>,
+    pub(crate) imported_motion: HashMap<String, std::sync::Arc<super::range_asset::RangeMotionSet>>,
     /// Full-body inspect clips with animated contact points own their motion.
     pub authored_inspections: HashMap<String, f32>,
     /// Weapons whose `.animation.json` provides an authored `draw` clip.
@@ -123,6 +139,47 @@ pub struct ClientWeaponCatalog {
 }
 
 impl ClientWeaponCatalog {
+    /// The full-body renderer samples in real seconds. Legacy clips use
+    /// the item playback rate, including the procedural 0.70 s fallback.
+    pub(crate) fn draw_timing(&self, id: &str) -> DrawTiming {
+        if let Some(duration_s) = self
+            .range_durations
+            .get(id)
+            .map(|c| c.draw_s)
+            .or_else(|| sector0_protocol::arsenal::draw_s(id))
+        {
+            return DrawTiming {
+                duration_s,
+                playback_rate: 1.0,
+            };
+        }
+        let rate = self.handling_feel(id).equip_speed_mult;
+        let playback_rate = if rate.is_finite() {
+            rate.clamp(0.4, 2.5)
+        } else {
+            1.0
+        };
+        let clip_s = self
+            .reload_cam_sets
+            .get(id)
+            .and_then(|set| set.clips.get("draw"))
+            .map(|clip| clip.length_s)
+            .filter(|s| s.is_finite() && *s > 0.05)
+            .unwrap_or(0.70);
+        DrawTiming {
+            duration_s: clip_s / playback_rate,
+            playback_rate,
+        }
+    }
+
+    pub(crate) fn inspection_duration_s(&self, id: &str) -> Option<f32> {
+        self.range_durations
+            .get(id)
+            .map(|clips| clips.inspect_s)
+            .or_else(|| sector0_protocol::arsenal::inspect_s(id))
+            .or_else(|| self.authored_inspections.get(id).copied())
+    }
+
     pub fn load_from_assets(assets_root: &Path) -> Self {
         let weapons_dir = assets_root.join("weapons");
         let catalog_path = weapons_dir.join("weapons_catalog.json");
@@ -216,6 +273,8 @@ impl ClientWeaponCatalog {
             optic_eye_anchors = optic_eye_anchors.len(),
             "loaded ClientWeaponCatalog"
         );
+        let mut range_durations = HashMap::new();
+        let mut imported_motion = HashMap::new();
         let mut authored_inspections = HashMap::new();
         let mut authored_draws = HashSet::new();
         let mut bolt_cycle_clips = HashMap::new();
@@ -223,6 +282,21 @@ impl ClientWeaponCatalog {
         let reload_cues = render_specs
             .keys()
             .map(|id| {
+                // Use the renderer's cached bundle, including its legacy fallback
+                // when the asset is absent. Never parse motion data per frame.
+                if let Some(bundle) = super::range_asset::load_range10_weapon(assets_root, id) {
+                    use super::range_asset::RangeClip;
+                    let motion = &bundle.motion;
+                    imported_motion.insert(id.clone(), motion.clone());
+                    range_durations.insert(
+                        id.clone(),
+                        PresentationDurations {
+                            draw_s: motion.clip(RangeClip::Draw).duration_s,
+                            holster_s: motion.clip(RangeClip::Holster).duration_s,
+                            inspect_s: motion.clip(RangeClip::Inspect).duration_s,
+                        },
+                    );
+                }
                 let mut animations = super::anim::load_weapon_animation_set(assets_root, id);
                 if animations.clips.get("draw").is_some_and(|c| c.length_s > 0.05) {
                     authored_draws.insert(id.clone());
@@ -256,6 +330,19 @@ impl ClientWeaponCatalog {
                 (id.clone(), cues)
             })
             .collect();
+        // The socket coordinates are also consumed outside the GPU mesh path.
+        for (id, motion) in &imported_motion {
+            if let Some(spec) = render_specs.get_mut(id)
+                && motion.studio()
+            {
+                let units = spec.units_per_meter;
+                let local = |v: glam::Vec3| (v * glam::Vec3::new(-units, units, units)).to_array();
+                spec.anchors.muzzle_point = local(motion.visual_tip);
+                spec.anchors.slot_muzzle = spec.anchors.muzzle_point;
+                spec.anchors.eject_port = local(motion.port_position);
+                // The fallback Bedrock rig retains its own rail and wrist offsets.
+            }
+        }
         let foley_bank_path = weapons_dir.join("weapon_foley_bank.json");
         let foley_bank = std::fs::read_to_string(&foley_bank_path)
             .ok()
@@ -266,6 +353,8 @@ impl ClientWeaponCatalog {
             .unwrap_or(assets_root)
             .join("client/src/main/resources/assets/sector0/sounds");
         Self {
+            range_durations,
+            imported_motion,
             authored_inspections,
             authored_draws,
             reload_cues,
@@ -385,6 +474,21 @@ impl ClientWeaponCatalog {
         self.catalog.as_ref()?.attachment(id)
     }
 
+    pub(crate) fn view_optic<'a>(&'a self, id: &str, equipped: &'a str) -> &'a str {
+        if equipped.is_empty()
+            && self
+                .imported_motion
+                .get(id)
+                .is_some_and(|m| m.integral_scope())
+        {
+            return self
+                .weapon_def(id)
+                .and_then(|d| d.default_attachments.optic.as_deref())
+                .unwrap_or("");
+        }
+        equipped
+    }
+
     pub fn render_spec(&self, id: &str) -> Option<&WeaponRenderSpec> {
         self.render_specs.get(id)
     }
@@ -402,6 +506,17 @@ impl ClientWeaponCatalog {
     }
 
     pub(crate) fn visual_tip(&self, spec: &WeaponRenderSpec, attachment: &str) -> [f32; 3] {
+        if let Some(bundle) = self.imported_motion.get(&spec.id) {
+            let tip = bundle.visual_tip;
+            let xyz = [-tip.x, tip.y, tip.z].map(|v| v * spec.units_per_meter);
+            return if attachment == "muzzle_ak12_brake" {
+                xyz
+            } else {
+                self.visual_tips
+                    .get(attachment)
+                    .map_or(xyz, |offset| std::array::from_fn(|i| xyz[i] + offset[i]))
+            };
+        }
         self.visual_tips
             .get(attachment)
             .map_or(spec.anchors.muzzle_point, |offset| {
@@ -419,6 +534,10 @@ impl ClientWeaponCatalog {
     }
 
     pub fn bolt_cycle_duration(&self, id: &str) -> f32 {
+        if let Some(shot_to_ready) = sector0_protocol::arsenal::cycle_s(id) {
+            // The first 220 ms are played by the recoil pose.
+            return shot_to_ready - 0.22;
+        }
         self.bolt_cycle_clips
             .get(id)
             .map_or(1.28, |(dur, _)| *dur)

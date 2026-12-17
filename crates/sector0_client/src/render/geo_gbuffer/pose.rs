@@ -55,7 +55,6 @@ pub(super) fn base_motion(p: Pose, slim: bool) -> sector0_medical::body_pose::Ba
 pub(super) struct Solved {
     pub body: Palette,
     pub held: Mat4,
-    pub fx_held: Mat4,
     pub bones: Vec<Mat4>,
     pub slots: [Option<Mat4>; 5],
 }
@@ -361,7 +360,8 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
     let pitch = p.pitch.clamp(-1.25, 1.25);
     let ready = ease(p.ready * 1.65);
     let run = p.carry_sprint.unwrap_or(p.sprint) * (1. - ads) * (1. - prone) * (1. - ready);
-    let down = run * 0.34 + 0.55 * p.lower + p.blocked * 0.31;
+    let stow = ease(p.stow.unwrap_or_default());
+    let down = run * 0.34 + 0.55 * p.lower + 0.73 * stow + p.blocked * 0.31;
     let swing = 0.026 * stride * (1. - ads);
     let peek = if p.lean_lat.is_finite() {
         p.lean_lat.clamp(-1.0, 1.0) * (1.0 - prone)
@@ -401,6 +401,7 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
         -0.02 - 0.16 * prone + 0.022 * p.kick,
     );
     let socket = neck
+        + Vec3::new(0.135, -0.36, 0.076) * stow
         + if peek != 0.0 {
             Quat::from_rotation_z(-0.24 * peek) * socket_offset
         } else {
@@ -412,6 +413,339 @@ fn placement(p: Pose, neck: Vec3, scale: f32, rear: f32, cant: f32) -> (Mat4, Qu
         socket - rot * Vec3::Z * rear * scale,
     );
     (held, rot)
+}
+
+/// The external character extends the hands beyond the gameplay probe.
+/// Reserve this extra reach only for posing. This has no effect on hits.
+pub(super) fn wall_weight(length: f32, distance: f32) -> f32 {
+    if !distance.is_finite() {
+        return 0.;
+    }
+    // Depth the rendered muzzle would enter the wall. First retract;
+    // lift only after the remaining space runs out.
+    let reach = if length < 0.52 { 0.67 } else { length + 0.354 };
+    ((reach - distance) / 0.94).clamp(0., 1.)
+}
+
+#[cfg(test)]
+#[test]
+fn carry_waits_for_near_cover() {
+    assert_eq!(wall_weight(0.84, 1.20), 0.);
+    assert!(wall_weight(0.84, 0.82) > 0.1);
+    assert!(wall_weight(0.98, 0.75) > wall_weight(0.42, 0.75));
+}
+
+pub(super) fn nearby_wall(
+    p: &mut Pose,
+    length: Option<f32>,
+    feet: glam::DVec3,
+    yaw: f32,
+    terrain: Option<(
+        &mcrs_minecraft_client_world::column_store::ColumnStore,
+        &mcrs_minecraft_block::definition::Blocks,
+    )>,
+    dt: f32,
+) {
+    let target = length
+        .zip(terrain)
+        .and_then(|(len, (cols, blocks))| {
+            let start = feet + glam::DVec3::Y * f64::from(1.38 - p.crouch * 0.26 - p.prone * 0.91);
+            let direction =
+                Quat::from_rotation_y(yaw) * Quat::from_rotation_x(p.pitch) * Vec3::NEG_Z;
+            crate::vehicle::control::raycast_solid_voxels(start, direction, len + 0.9, cols, blocks)
+                .map(|hit| wall_weight(len, hit.distance(start) as f32))
+        })
+        .unwrap_or(0.);
+    p.clearance += (target - p.clearance) * (1. - (-28. * dt.clamp(0., 0.25)).exp());
+}
+
+fn move_grip(body: &mut Palette, held: &mut Mat4, delta: Mat4, u: f32) {
+    *held = delta * *held;
+    for i in [5, 8] {
+        let start = body[i].w_axis.truncate()
+            + if i == 5 {
+                Vec3::new(0.072, 0.016, -0.02) * u
+            } else {
+                Vec3::ZERO
+            };
+        let tip = delta.transform_point3(body[i + 2].w_axis.truncate());
+        let side = if i == 5 { 1. } else { -1. };
+        let pole = body[i + 1]
+            .w_axis
+            .truncate()
+            .lerp(start + Vec3::new(side * 0.73, -0.41, 0.04), u);
+        let arm = supported_limb(start, tip, pole, 0.10);
+        for (dst, m) in body[i..i + 3].iter_mut().zip(limb(start, arm.mid, arm.tip)) {
+            let position = dst.w_axis.truncate().lerp(m.w_axis.truncate(), u);
+            let turn = Quat::from_mat4(dst).slerp(Quat::from_mat4(&m), u);
+            *dst = frame(position, turn);
+        }
+    }
+}
+
+/// The ledge solver owns the feet, spine and planted palms. It replaces
+/// the whole palette, so preserve the incoming grip and restore only the
+/// limbs that still belong to the carried item.
+fn finish_carry(p: Pose, slim: bool, body: &mut Palette, held: &mut Mat4) {
+    use sector0_protocol::parkour::Move;
+    // At the foot of a high wall we are already carrying close to the chest.
+    // Use the replicated obstruction weight before either a check or a climb.
+    let active = 1. - p.ads.clamp(0., 1.);
+    let u = ease((p.clearance - 0.144) / 0.485).max(ease((p.blocked - 0.05) / 0.70)) * active;
+    // Long rifles still sweep forward during the first half of the lift.
+    // Pull them further past the ribs without starting the wall pose earlier.
+    let long = p.carry_profile == crate::infantry::traversal::Carry::Long;
+    let retreat = if long {
+        (p.clearance * 1.18).min(0.30) + 0.043 * ease(p.clearance / 0.058)
+    } else {
+        (p.clearance * 1.18).min(0.30)
+    };
+    let back = retreat * (1. - u * u) * active;
+    if u.is_finite() && (u > 0. || back > 0.) {
+        let pivot = body[7].w_axis.truncate();
+        let current = held.to_scale_rotation_translation().1;
+        let close = Quat::from_euler(EulerRot::YXZ, -0.025, 1.34, -0.13);
+        let turn = (current.slerp(close, u) * current.inverse()).normalize();
+        let depth = if long { -0.278 } else { -0.316 };
+        let grip = body[2].w_axis.truncate() + Vec3::new(0.464, -0.298, depth);
+        // Pull the butt past the outside of the ribs before lifting.
+        let retreat = Vec3::new(0.37, -0.37, 1.) * back + Vec3::X * (0.044 * ease(back / 0.095));
+        let delta =
+            Mat4::from_rotation_translation(turn, pivot.lerp(grip, u) + retreat - turn * pivot);
+        move_grip(body, held, delta, u.max(ease(back / 0.145)));
+    }
+    if let Some(t) = p.stow {
+        // Release the support hand first. Ease the carrying arm into the
+        // actual empty-slot pose before the last rendered frame.
+        let rest = unarmed(
+            Pose {
+                stow: None,
+                action: 0,
+                progress: 0.,
+                ..p
+            },
+            slim,
+        );
+        for (start, release) in [(5, 0.52), (8, 0.36)] {
+            let blend = ease((t - release) / (1. - release));
+            for i in start..start + 3 {
+                let a = body[i];
+                let b = rest[i];
+                if i == 7 {
+                    held.w_axis += (b.w_axis - a.w_axis) * blend;
+                    held.w_axis.x += 0.053 * blend;
+                }
+                body[i] = frame(
+                    a.w_axis.truncate().lerp(b.w_axis.truncate(), blend),
+                    Quat::from_mat4(&a).slerp(Quat::from_mat4(&b), blend),
+                );
+            }
+        }
+        return;
+    }
+    if let Some(t) = p.check_elapsed
+        && Move::from_body_action(p.action).is_none()
+    {
+        let u = crate::infantry::state::count_gesture_alpha(Some(t));
+        if u == 0. {
+            return;
+        }
+        let (mut shift, turn) = crate::infantry::state::count_gesture(Some(t), p.ads);
+        // The avatar has physical shoulders. Keep the inspection inside their
+        // reach, independently of the extra depth used in the foreground camera.
+        shift.z += 0.086 * u;
+        shift.x -= 0.012 * u;
+        let pivot = body[7].w_axis.truncate();
+        let delta = Quat::from_euler(
+            EulerRot::YXZ,
+            turn.y.to_radians(),
+            turn.x.to_radians(),
+            turn.z.to_radians(),
+        );
+        let delta = Mat4::from_rotation_translation(delta, pivot + shift - delta * pivot);
+        move_grip(body, held, delta, u);
+        return;
+    }
+    let Some(kind) = Move::from_body_action(p.action) else {
+        return;
+    };
+    let g = p.carry_profile.sample(kind, p.progress);
+    if g.weight <= 0. && g.left <= 0. && g.right <= 0. {
+        return;
+    }
+    let incoming = *body;
+    plant_palms(body, base_motion(p, slim), p.palm_side);
+    let at = |i: usize| incoming[i].w_axis.truncate();
+    let collar = body[2].w_axis.truncate();
+    let span = p
+        .palm_side
+        .unwrap_or(Vec3::X)
+        .with_y(0.)
+        .normalize_or(Vec3::X);
+    let axis = Quat::from_rotation_y((-span.z).atan2(span.x));
+    let right = at(7);
+    let center = right.lerp(at(10), 0.5);
+    let w = g.weight;
+    let old = held.to_scale_rotation_translation().1;
+    let spine = Quat::from_mat4(&body[2]).normalize();
+    let (pivot, dest, orient) = match kind {
+        Move::Climb2B => {
+            // Trace an arc outside the shoulder, then carry on the back.
+            let around = 4. * w * (1. - w);
+            let back = collar + spine * Vec3::new(0.055, -0.347, 0.335);
+            let angle = spine * Quat::from_euler(EulerRot::ZXY, -0.62, 1.48, 0.);
+            (
+                center,
+                center.lerp(back, w) + axis * Vec3::new(0.475, 0.06, 0.) * around,
+                old.slerp(angle, w),
+            )
+        }
+        Move::Mantle1B => {
+            let mut up = collar + axis * (Vec3::new(0.407, -0.18, -0.344) + g.shift);
+            if let Some(edge) = p.ledge {
+                up.y = up.y.max(edge.y + 0.27);
+            }
+            let turn = axis
+                * Quat::from_euler(
+                    EulerRot::YXZ,
+                    g.turn.y.to_radians(),
+                    g.turn.x.to_radians(),
+                    g.turn.z.to_radians(),
+                );
+            (
+                right,
+                right.lerp(up, w) + axis * Vec3::X * (0.11 * 4. * w * (1. - w)),
+                old.slerp(axis, w) * (axis.inverse() * turn),
+            )
+        }
+        Move::Vault1B => {
+            // As the torso rolls left, the butt goes outside the right upper arm.
+            let over = ease((g.phase - 0.115) / 0.20) * ease((0.855 - g.phase) / 0.15);
+            let turn = axis
+                * Quat::from_euler(
+                    EulerRot::YXZ,
+                    g.turn.y.to_radians() + 0.26 * over,
+                    g.turn.x.to_radians(),
+                    g.turn.z.to_radians(),
+                );
+            let mut high =
+                collar + axis * (Vec3::new(0.441 + 0.147 * over, -0.193, -0.276) + g.shift);
+            if let Some(edge) = p.ledge.filter(|e| e.is_finite()) {
+                let rise = if p.carry_profile == crate::infantry::traversal::Carry::Long {
+                    0.459
+                } else {
+                    0.321
+                };
+                high.y = high.y.max(edge.y + rise);
+            }
+            (
+                right,
+                // Swing past the ribs before rotating over the ledge.
+                right.lerp(high, w) + axis * Vec3::X * (0.133 * 4. * w * (1. - w)),
+                old.slerp(axis, w) * (axis.inverse() * turn),
+            )
+        }
+    };
+    let rotation = (orient * old.inverse()).normalize();
+    let delta = Mat4::from_rotation_translation(rotation, dest - rotation * pivot);
+    *held = delta * *held;
+    for (i, side, plant) in [(5, 1., g.right), (8, -1., g.left)] {
+        let saved = [body[i], body[i + 1], body[i + 2]];
+        let start = at(i).lerp(saved[0].w_axis.truncate(), w);
+        let contact = delta.transform_point3(at(i + 2));
+        // Release toward the rim from the original hand trajectory. Never
+        // drag a palm around to the back with the stowed model.
+        let open = if kind == Move::Climb2B || side < 0. {
+            let follow = start + axis * Vec3::new(side * 0.07, -0.38, -0.315);
+            at(i + 2).lerp(follow, w)
+        } else {
+            contact
+        };
+        let mut support = saved[2].w_axis.truncate();
+        if let Some(edge) = p.ledge.filter(|e| e.is_finite()) {
+            let on_edge = edge + axis * Vec3::new(side * 0.28, 0.115, 0.);
+            let follow = start + axis * Vec3::new(side * 0.045, -0.425, -0.22);
+            // Give the release its own arc rather than snapping to whichever
+            // corner of the ledge the free-hand solver currently finds closest.
+            let (leave, duration) = if kind == Move::Climb2B {
+                (0.595, 0.212)
+            } else {
+                (0.474, 0.194)
+            };
+            let off = ease((g.phase - leave) / duration);
+            support = on_edge.lerp(follow, off) + Vec3::Y * (0.075 * 4. * off * (1. - off));
+        }
+        let mut target = open.lerp(support, plant);
+        // Trace the lip first, then rotate the palm over it. A straight
+        // diagonal path into the contact point cuts through the front face.
+        if kind == Move::Climb2B && g.phase < 0.205 {
+            let around = ease(g.phase / 0.084) * ease((0.205 - g.phase) / 0.106);
+            target += axis * Vec3::new(0., 0.06, 0.237) * around;
+        } else if side < 0. && g.phase < 0.202 {
+            target += Vec3::Y * (0.124 * 4. * plant * (1. - plant));
+        }
+        // Keep one bend plane. The support solver can change its preferred
+        // elbow as the wrist passes the shoulder even if the palm is fixed.
+        let braced = if kind == Move::Climb2B {
+            Vec3::new(side, 0.075, 0.18)
+        } else {
+            // The elbow arcs out above the rim as the palm turns down.
+            Vec3::new(side, 0.43, 0.54)
+        };
+        let carrying = if kind == Move::Mantle1B {
+            Vec3::new(side, 0.008, 0.56)
+        } else if kind == Move::Vault1B && side > 0. {
+            let press = ease(g.phase / 0.145) * ease((0.42 - g.phase) / 0.115);
+            Vec3::new(0.87, -0.57 + 0.57 * press, 0.22 + 0.23 * press)
+        } else {
+            Vec3::new(side * 0.87, -0.57, 0.22)
+        };
+        let bend = axis * carrying.lerp(braced, plant);
+        let line = (target - start).clamp_length_max(0.7498);
+        let pole = start + bend;
+        let mut mid = solve_two_bone_ik(start, start + line, pole, 0.375, 0.375);
+        if side < 0.
+            && kind != Move::Climb2B
+            && let Some(edge) = p.ledge
+        {
+            // Keep the elbow on the same side of the shoulder–wrist line.
+            // At a deep bend a moving pole alone can put it inside the step.
+            let enter = ease((g.phase - 0.032) / 0.101);
+            let brace = enter * ease((0.55 - g.phase) / 0.117);
+            let dir = line.normalize_or(Vec3::NEG_Y);
+            let tangent = dir.cross(Vec3::Y).normalize_or(axis * Vec3::Z);
+            let up = tangent.cross(dir);
+            let radius = (0.375_f32.powi(2) - line.length_squared() * 0.25)
+                .max(0.)
+                .sqrt();
+            let center = start + line * 0.5;
+            let rise = ((edge.y + 0.164 - center.y) / up.y.max(0.002)).clamp(-radius, radius);
+            let along = (mid - center).dot(up).max(rise).min(radius);
+            let across = (radius * radius - along * along).max(0.).sqrt();
+            let fixed = up * along + tangent * across;
+            let angle = ((mid - center).dot(tangent)).atan2((mid - center).dot(up));
+            let end = fixed.dot(tangent).atan2(fixed.dot(up));
+            let mix = angle + (end - angle) * brace;
+            mid = center + (up * mix.cos() + tangent * mix.sin()) * radius;
+        }
+        let exact = w.max(plant);
+        let joints = limb(
+            start,
+            at(i + 1).lerp(mid, exact),
+            target.lerp(start + line, exact),
+        );
+        for (j, m) in joints.into_iter().enumerate() {
+            let mut q = Quat::from_mat4(&incoming[i + j]).slerp(Quat::from_mat4(&m), exact);
+            if j == 2 {
+                // The lowest edge of a 1/4-block hand ring must remain
+                // on the lip as the forearm swings past vertical.
+                let palm =
+                    axis * Quat::from_rotation_x(std::f32::consts::PI - (0.115_f32 / 0.125).asin());
+                q = q.slerp(palm, plant);
+            }
+            body[i + j] = frame(m.w_axis.truncate(), q);
+        }
+    }
 }
 
 pub(super) fn solve(
@@ -551,22 +885,14 @@ pub(super) fn solve(
             pivot + shift - rot * Vec3::Z * rear * scale,
         );
     }
-    // When the event arrives the next displayed frame has already raised the
-    // hands. Use the same placement for its particles, even on the first frame.
-    let fx_held = placement(
-        Pose {
-            ready: 1.,
-            kick: 0.66,
-            ..p
-        },
-        anchor,
-        scale,
-        rear,
-        cant,
-    )
-    .0;
-    let right = held.transform_point3(r) + rot * Vec3::new(0.014, -0.051, 0.);
-    let left = held.transform_point3(l) + rot * Vec3::new(-0.046, -0.113, 0.);
+    // Centre of the block hand lies outside the grip. Leaving it on
+    // the centreline also straightens the arm through a long stock.
+    let stock = (1. - ease(reach_gap / 0.115)) * (1. - prone);
+    let right =
+        held.transform_point3(r) + rot * Vec3::new(0.014 + 0.073 * stock, -0.051, 0.017 * stock);
+    let sidearm = p.carry_profile == crate::infantry::traversal::Carry::Sidearm;
+    let left = held.transform_point3(l)
+        + rot * Vec3::new(-0.046, if sidearm { -0.057 } else { -0.113 }, 0.);
     let peek = if p.lean_lat.is_finite() {
         p.lean_lat.clamp(-1.0, 1.0) * (1.0 - prone)
     } else {
@@ -579,6 +905,8 @@ pub(super) fn solve(
         if side > 0. {
             pole_offset.x += side * 0.16 * p.ads;
             pole_offset.y += 0.28 * p.ads;
+            // Keep the butt inside the arm when the rear socket is long.
+            pole_offset += Vec3::new(0.87, 0.53, 0.25) * stock;
         }
         if peek != 0.0 {
             pole_offset = Quat::from_rotation_z(-0.24 * peek) * pole_offset;
@@ -595,7 +923,12 @@ pub(super) fn solve(
                 clamped_target = shoulder + to_target * (0.695 / reach_dist);
             }
         }
-        let mut elbow = solve_two_bone_ik(shoulder, clamped_target, pole, 0.35, 0.35);
+        let segment = if side > 0. {
+            0.35 + 0.025 * stock
+        } else {
+            0.35
+        };
+        let mut elbow = solve_two_bone_ik(shoulder, clamped_target, pole, segment, segment);
         let pull = p.prone * p.moving * side * (p.phase + 0.45).cos();
         elbow.z += 0.086 * pull;
         elbow.x += 0.040 * side * pull;
@@ -611,14 +944,20 @@ pub(super) fn solve(
         } else {
             clamped_target
         };
-        let root = shoulder + (shoulder - elbow).normalize_or_zero() * 0.10;
+        let stock = if side > 0. && !reload {
+            (1. - ease(reach_gap / 0.115)) * (1. - p.prone)
+        } else {
+            0.
+        };
+        let root = shoulder
+            + (shoulder - elbow).normalize_or_zero() * 0.10
+            + Vec3::new(0.052, 0.021, -0.016) * stock;
         let tip = wrist_end
             + (wrist_end - elbow).normalize_or_zero() * if side < 0. { 0.032 } else { 0.055 };
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&limb(root, elbow, tip));
         }
     }
-    let mut fx_held = fx_held;
     if let Some(roll) = p.roll {
         // Preserve pre-roll rifle grip before roll_pose fits unarmed brace segments.
         let armed_arms = [body[5], body[6], body[7], body[8], body[9], body[10]];
@@ -673,15 +1012,282 @@ pub(super) fn solve(
         for m in &mut body {
             m.w_axis.y += lift;
         }
-        fx_held = held;
     } else {
-        plant_palms(&mut body, base_motion(p, slim), p.palm_side);
+        finish_carry(p, slim, &mut body, &mut held);
+    }
+    let mut slots = slots;
+    if p.roll.is_none()
+        && sector0_protocol::parkour::Move::from_body_action(p.action).is_none()
+        && let Some(check) = crate::infantry::mag_inspect::sample(baked, p.check_elapsed)
+    {
+        check.avatar(&mut body, held, &mut bones, &mut slots, slim);
     }
     Solved {
         body,
         held,
-        fx_held,
-        bones,
+        bones: bones.to_vec(),
+        slots,
+    }
+}
+
+/// Third-person solver for imported weapons. Keep the player's footwork,
+/// stance, lean and traversal while sampling the same articulated weapon
+/// and hand tracks as the first-person view.
+pub(super) fn solve_range10(
+    p: Pose,
+    slim: bool,
+    baked: &BakedGeoMesh,
+    motion: &crate::infantry::range_asset::RangeMotionSet,
+) -> Solved {
+    use crate::infantry::range_asset::{RANGE_BONE_COUNT, RangeClip, RangeEvalInput, bone};
+
+    use sector0_protocol::messages::{
+        BODY_ACTION_BIPOD_DEPLOY, BODY_ACTION_BIPOD_FOLD, BODY_ACTION_BIPOD_REST,
+        RELOAD_PHASE_CYCLIC_CANCEL, RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END,
+        RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START,
+    };
+    let mut p = p;
+    let u = match p.action {
+        BODY_ACTION_BIPOD_DEPLOY => p.progress,
+        BODY_ACTION_BIPOD_REST => 1.,
+        BODY_ACTION_BIPOD_FOLD => 1. - p.progress,
+        _ => 0.,
+    };
+    let plant = ease((u - 0.31) / 0.55);
+    if plant > 0. {
+        p.crouch = p.crouch.max(plant * 0.9);
+        p.ads = p.ads.max(plant);
+        p.clearance = 0.;
+        p.blocked = 0.;
+    }
+    let mut body = body_pose(p);
+    // In a crouch the torso leans toward the right knee. The gun is fixed
+    // to the ledge, so compensate in the torso and cheek, never at the feet.
+    let pocket = ease((u - 0.18) / 0.58);
+    for (joint, offset) in body.iter_mut().zip([0.128, 0.128, 0.064, 0.031]) {
+        joint.w_axis.x -= offset * pocket;
+    }
+    let neck = body[2].w_axis.truncate();
+    let spine = Quat::from_mat4(&body[2]);
+    let prone = p.prone.clamp(0.0, 1.0);
+    let peek = if p.lean_lat.is_finite() {
+        p.lean_lat.clamp(-1.0, 1.0) * (1.0 - prone)
+    } else {
+        0.0
+    };
+
+    let stage = match p.action {
+        BODY_ACTION_RELOAD_START => RELOAD_PHASE_CYCLIC_START,
+        BODY_ACTION_RELOAD_EMPTY_START => RELOAD_PHASE_CYCLIC_EMPTY_START,
+        BODY_ACTION_RELOAD_LOOP => RELOAD_PHASE_CYCLIC_LOOP,
+        BODY_ACTION_RELOAD_END => RELOAD_PHASE_CYCLIC_END,
+        BODY_ACTION_RELOAD_CANCEL => RELOAD_PHASE_CYCLIC_CANCEL,
+        _ => 0,
+    };
+    let (clip, phase) = match p.action {
+        _ if stage != 0 => (
+            if p.empty_feed || p.action == BODY_ACTION_RELOAD_EMPTY_START {
+                RangeClip::ReloadEmpty
+            } else {
+                RangeClip::ReloadTactical
+            },
+            p.progress,
+        ),
+        BODY_ACTION_RELOAD_DRY => (RangeClip::ReloadEmpty, p.progress),
+        BODY_ACTION_RELOAD_TAC => (RangeClip::ReloadTactical, p.progress),
+        BODY_ACTION_INSPECT => (RangeClip::Inspect, p.progress),
+        _ if p.stow.is_some() && p.lower > 0.0 => {
+            (RangeClip::Draw, (1. - p.lower.cbrt()).clamp(0., 1.))
+        }
+        _ if p.stow.is_some() => (RangeClip::Holster, p.stow.unwrap_or_default().clamp(0., 1.)),
+        _ if p.lower > 0.0 => (RangeClip::Draw, (1.0 - p.lower.cbrt()).clamp(0.0, 1.0)),
+        _ => (RangeClip::Idle, (p.phase * 0.15).rem_euclid(1.0)),
+    };
+    let fire_pulse = if p.kick > 0.02 {
+        ((1.0 - p.kick.clamp(0.0, 1.0)) * 0.85).clamp(0.0, 0.999)
+    } else {
+        1.0
+    };
+    let step = (p.phase / std::f32::consts::TAU).rem_euclid(1.0);
+    let rpose = motion.live(
+        RangeEvalInput {
+            clip,
+            phase,
+            ads: p.ads.clamp(0., 1.),
+            motion: p.moving.clamp(0.0, 1.0),
+            sprint: p.carry_sprint.unwrap_or(p.sprint).clamp(0., 1.),
+            step,
+            fire_pulse,
+        },
+        p.hand_return,
+        crate::infantry::range_asset::Live {
+            ready: p.ready,
+            check: p.check_elapsed,
+            reload: stage,
+            support: p.action,
+            progress: p.progress,
+            last: p.last_round,
+            belt_remaining: p.belt_remaining,
+            shot_age: p.shot_age,
+        },
+    );
+
+    let collar_r10 = rpose.joints[bone::COLLAR].p;
+    let pitch = p.pitch.clamp(-0.92, 0.84);
+    let recoil = if motion.studio() {
+        p.shot_age
+            .map_or(0., |sec| ease(sec / 0.023) * ease((0.21 - sec) / 0.185))
+            * (1. - 0.74 * plant)
+    } else {
+        0.
+    };
+    let stand_rot = (Quat::from_rotation_z(-0.24 * peek * (1. - plant))
+        * Quat::from_rotation_x(pitch + 0.062 * recoil))
+    .normalize();
+    let anchor_rot = if prone > 0.01 {
+        let prone_rot = (spine * Quat::from_rotation_x(1.18 + pitch * 0.35)).normalize();
+        stand_rot.slerp(prone_rot, prone)
+    } else {
+        stand_rot
+    };
+    // Range tracks have a narrow human head. Keep the stock against
+    // the outside of the larger voxel cheek, moving grips with the prop.
+    let reload = if matches!(clip, RangeClip::ReloadTactical | RangeClip::ReloadEmpty) {
+        ease(phase / 0.095) * ease((1. - phase) / 0.12)
+    } else {
+        0.
+    };
+    let shoulder = Vec3::new(0.146, -0.066, -0.075) * rpose.ads
+        + Vec3::new(0.031, -0.016, 0.) * (4. * rpose.ads * (1. - rpose.ads))
+        + Vec3::new(0.074, -0.030, -0.146) * reload;
+    let shoulder = if motion.studio() {
+        let arc = ease(rpose.ads / 0.225) * ease((1. - rpose.ads) / 0.55) * (1. - plant);
+        Vec3::new(0.048, -0.016, -0.020) * arc
+            + Vec3::Z * 0.042 * recoil * (1. - plant)
+            + Vec3::X * 0.042 * (4. * pocket * (1. - pocket))
+            // Swing clear of the cheek before lowering onto the support.
+            + Vec3::new(0.092, -0.061, -0.026) * (ease(u / 0.145) * ease((0.63 - u) / 0.28))
+    } else {
+        shoulder
+    };
+    // Rotate around the actual line joining the bipod feet once in contact.
+    // Pitch changes then move the butt while both feet stay on the block.
+    let anchor = motion
+        .support_height()
+        .zip(sector0_protocol::arsenal::bipod_reach(&motion.weapon_id))
+        .map_or(neck, |(height, reach)| {
+            let contact = Vec3::new(0.352, height, -reach);
+            neck.lerp(
+                contact.with_y(1.) + anchor_rot * (collar_r10 - contact),
+                plant,
+            )
+        });
+    let to_actor = |pt: Vec3| -> Vec3 { anchor + anchor_rot * (pt - collar_r10 + shoulder) };
+
+    let wj = rpose.joints[RANGE_BONE_COUNT];
+    let rot = (anchor_rot * wj.q).normalize();
+    let mut held = Mat4::from_rotation_translation(rot, to_actor(wj.p));
+    let bones = rpose.bone_mats;
+
+    // Resolve attachment slots (`slot_mag` skipped because `s0_art_v3` marker is present).
+    let slot_names = [
+        "slot_optic",
+        "slot_muzzle",
+        "slot_underbarrel",
+        "slot_tactical_side",
+        "slot_mag",
+    ];
+    let mut slots = [None; 5];
+    for (i, sname) in slot_names.iter().enumerate() {
+        if i == 4 && baked.bone_by_name.contains_key("s0_art_v3") {
+            continue;
+        }
+        if let Some(&bidx) = baked.bone_by_name.get(*sname)
+            && let Some(b) = baked.bones.get(bidx)
+        {
+            slots[i] = Some(
+                bones[bidx.min(crate::infantry::anim::MAX_WEAPON_BONES - 1)]
+                    * Mat4::from_translation(b.pivot_m),
+            );
+        }
+    }
+
+    // Drive both 3P arms cleanly from Range-10 joints anchored to Sector-0's torso collar.
+    for (start, sh_i, el_i, wr_i, side) in [
+        (5, bone::SHOULDER_R, bone::ELBOW_R, bone::WRIST_R, 1.0_f32),
+        (8, bone::SHOULDER_L, bone::ELBOW_L, bone::WRIST_L, -1.0_f32),
+    ] {
+        let sh = to_actor(rpose.joints[sh_i].p) - anchor_rot * shoulder;
+        let el = to_actor(rpose.joints[el_i].p);
+        let wr = to_actor(rpose.joints[wr_i].p);
+        let root = sh + (sh - el).normalize_or_zero() * 0.06;
+        let tip = wr + (wr - el).normalize_or_zero() * if side < 0.0 { 0.032 } else { 0.052 };
+        if let Some(slice) = body.get_mut(start..start + 3) {
+            slice.copy_from_slice(&limb(root, el, tip));
+        }
+    }
+
+    if let Some(roll) = p.roll {
+        let armed_arms = [body[5], body[6], body[7], body[8], body[9], body[10]];
+        let turn = roll_pose(&mut body, roll.turn(), slim);
+        let t = roll.progress();
+        let tuck = ease(t / 0.24) * ease((1. - t) / 0.24);
+        let chest = body[3];
+        let axis = Quat::from_mat4(&chest)
+            * Quat::from_rotation_z(if roll.lateral() { 1.01 } else { 0.11 })
+            * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let r = motion.rest_wrist_r_body;
+        let l = motion.rest_wrist_l_body;
+        let mid = (r + l) * 0.5;
+        let at = (turn * held).transform_point3(mid).lerp(
+            chest.transform_point3(Vec3::new(0.045, 0.022, -0.275)),
+            tuck,
+        ) + chest.transform_vector3(Vec3::new(0.069, -0.133, -0.122))
+            * (ease(t / 0.112) * ease((1. - t) / 0.112));
+        let q = (Quat::from_mat4(&turn) * rot).slerp(axis, tuck);
+        held = Mat4::from_rotation_translation(q, at - q * mid);
+        for (arm_i, (start, side, grip)) in [(5, 1., r), (8, -1., l)].into_iter().enumerate() {
+            let arm = &mut body[start..start + 3];
+            let root = arm[0].w_axis.truncate();
+            let tip = held.transform_point3(grip)
+                + chest.transform_vector3(Vec3::new(side * 0.024, -0.052, -0.073));
+            let pole = root + chest.transform_vector3(Vec3::new(side * 0.54, -0.76, -0.28));
+            let elbow = solve_two_bone_ik(root, tip, pole, 0.375, 0.375);
+            let posed = limb(root, elbow, tip);
+            let blend = ease(t / 0.12) * ease((1. - t) / 0.12);
+            for (j, (bone, next)) in arm.iter_mut().zip(posed).enumerate() {
+                let base = turn * armed_arms[arm_i * 3 + j];
+                *bone = frame(
+                    base.w_axis.truncate().lerp(next.w_axis.truncate(), blend),
+                    Quat::from_mat4(&base).slerp(Quat::from_mat4(&next), blend),
+                );
+            }
+        }
+        let lift = 0.003 - roll_floor(&body, slim);
+        if lift > 0.0 {
+            held.w_axis.y += lift;
+            for m in &mut body {
+                m.w_axis.y += lift;
+            }
+        }
+    } else {
+        if motion.studio() {
+            p.check_elapsed = None;
+        }
+        finish_carry(p, slim, &mut body, &mut held);
+    }
+
+    let mut bones = bones;
+    if p.roll.is_none()
+        && sector0_protocol::parkour::Move::from_body_action(p.action).is_none()
+        && let Some(check) = crate::infantry::mag_inspect::sample(baked, p.check_elapsed)
+    {
+        check.avatar(&mut body, held, &mut bones, &mut slots, slim);
+    }
+    Solved {
+        body,
+        held,
+        bones: bones.to_vec(),
         slots,
     }
 }
@@ -785,17 +1391,32 @@ mod tests {
                     ..Default::default()
                 };
                 for slim in [false, true] {
-                    for body in [
-                        unarmed(p, slim),
-                        solve(p, slim, &mesh, &clips, false, 1., 0.25).body,
+                    for (armed, body) in [
+                        (false, unarmed(p, slim)),
+                        (true, solve(p, slim, &mesh, &clips, false, 1., 0.25).body),
                     ] {
                         for (idx, side) in [(7, 1.), (10, -1.)] {
                             let at = body[idx].w_axis.truncate();
+                            let free_to_carry = action != BODY_ACTION_CLIMB_2B && idx == 7;
+                            if free_to_carry {
+                                assert!(
+                                    at.is_finite()
+                                        && at.distance(edge + Vec3::new(side * 0.28, 0.115, 0.))
+                                            > 0.015
+                                );
+                                assert!(body[idx - 1].w_axis.truncate().distance(at) < 0.42);
+                                continue;
+                            }
                             assert!(
                                 at.abs_diff_eq(edge + Vec3::new(side * 0.28, 0.115, 0.), 0.003),
                                 "{action} {progress} {at:?}"
                             );
-                            assert!(body[idx].y_axis.y > 0.999);
+                            let lowest = at.y
+                                - 0.125 * (body[idx].x_axis.y.abs() + body[idx].z_axis.y.abs());
+                            assert!(
+                                (lowest - edge.y).abs() < 0.003,
+                                "{action} t={progress} armed={armed} palm={lowest}"
+                            );
                             assert!(body[idx - 1].w_axis.truncate().distance(at) < 0.41);
                         }
                     }
@@ -1535,5 +2156,125 @@ mod tests {
             ),
             unarmed(down, false)
         );
+    }
+
+    #[test]
+    fn range10_3p_solver_handles_all_clips_stances_lean_roll_and_slider_pulse() {
+        use crate::infantry::range_asset::load_range10_weapon;
+        use crate::infantry::roll::Roll;
+
+        let root = default_assets_root();
+        for id in ["ak12_2023", "s0_ember"] {
+            let loaded = load_range10_weapon(&root, id)
+                .unwrap_or_else(|| panic!("expected range10 bundle for {id}"));
+            let slider_idx = *loaded
+                .baked
+                .bone_by_name
+                .get("slider")
+                .expect("slider bone must exist");
+
+            // Check idle, ADS, walk, run, crouch, prone, Q/E lean, reload_tac, reload_dry, inspect, draw.
+            let cases = [
+                Pose::default(),
+                Pose {
+                    ads: 1.0,
+                    ..Default::default()
+                },
+                Pose {
+                    moving: 1.0,
+                    phase: 1.2,
+                    ..Default::default()
+                },
+                Pose {
+                    moving: 1.0,
+                    sprint: 1.0,
+                    phase: 2.1,
+                    ..Default::default()
+                },
+                Pose {
+                    crouch: 1.0,
+                    lean_lat: 1.0,
+                    ..Default::default()
+                },
+                Pose {
+                    prone: 1.0,
+                    ..Default::default()
+                },
+                Pose {
+                    action: BODY_ACTION_RELOAD_TAC,
+                    progress: 0.45,
+                    ..Default::default()
+                },
+                Pose {
+                    action: BODY_ACTION_RELOAD_DRY,
+                    progress: 0.55,
+                    ..Default::default()
+                },
+                Pose {
+                    action: BODY_ACTION_INSPECT,
+                    progress: 0.50,
+                    ..Default::default()
+                },
+                Pose {
+                    lower: 0.65,
+                    ..Default::default()
+                },
+            ];
+            for (ci, p) in cases.iter().enumerate() {
+                let s = solve_range10(*p, false, &loaded.baked, &loaded.motion);
+                assert!(s.held.is_finite(), "{id} case {ci} held matrix non-finite");
+                for (bi, m) in s.body.iter().enumerate() {
+                    assert!(m.is_finite(), "{id} case {ci} body[{bi}] non-finite");
+                }
+                // `slot_optic` & `slot_muzzle` sockets must be resolved; `slot_mag` suppressed by s0_art_v3.
+                assert!(s.slots[0].is_some(), "{id} missing slot_optic");
+                assert!(s.slots[1].is_some(), "{id} missing slot_muzzle");
+                assert!(s.slots[4].is_none(), "{id} slot_mag should be suppressed");
+            }
+
+            // Fire kick pulses `slider` bone while keeping `body` bone at identity.
+            let rest = solve_range10(Pose::default(), false, &loaded.baked, &loaded.motion);
+            let firing = solve_range10(
+                Pose {
+                    kick: 0.80,
+                    ..Default::default()
+                },
+                false,
+                &loaded.baked,
+                &loaded.motion,
+            );
+            let slider_shift = firing.bones[slider_idx]
+                .w_axis
+                .truncate()
+                .distance(rest.bones[slider_idx].w_axis.truncate());
+            assert!(
+                slider_shift > 0.015,
+                "{id} expected 3P fire kick to move slider bolt (shift={slider_shift:.4})"
+            );
+
+            // Combat roll remains finite and keeps the rifle tucked near the chest.
+            let mut r = Roll::from_input(Vec3::NEG_Z, 1.0, 0.0, false);
+            r.elapsed = Roll::DURATION * 0.45;
+            let rolled = solve_range10(
+                Pose {
+                    roll: Some(r),
+                    ..Default::default()
+                },
+                false,
+                &loaded.baked,
+                &loaded.motion,
+            );
+            assert!(
+                rolled.held.is_finite(),
+                "{id} rolled held matrix non-finite"
+            );
+            let chest = rolled.body[3].w_axis.truncate();
+            let rifle_mid = rolled.held.w_axis.truncate();
+            assert!(
+                chest.distance(rifle_mid) < 1.0,
+                "{id} rolled rifle drifted away from chest: {}",
+                chest.distance(rifle_mid)
+            );
+        }
     }
 }

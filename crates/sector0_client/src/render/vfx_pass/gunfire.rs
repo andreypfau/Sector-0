@@ -34,15 +34,17 @@ pub(crate) struct MuzzleFxSpec {
 #[must_use]
 pub(crate) fn weapon_kind_from_id(weapon_id: &str) -> u8 {
     if weapon_id.contains("m4")
+        || weapon_id == "s0_m249"
         || weapon_id.contains("s0_cinder")
         || weapon_id.contains("s0_dune")
         || weapon_id.contains("mk18")
         || weapon_id.contains("xm7")
     {
         1
-    } else if weapon_id.contains("awm") {
+    } else if weapon_id.contains("awm") || matches!(weapon_id, "s0_sv98" | "s0_m24" | "s0_m82") {
         2
     } else if weapon_id.contains("svds")
+        || matches!(weapon_id, "s0_pkm" | "s0_m240b")
         || weapon_id.contains("svd")
         || weapon_id.contains("s0_ochre")
         || weapon_id.contains("scar")
@@ -332,6 +334,49 @@ pub(crate) fn probe_ground_below(
     None
 }
 
+/// Very small, short-lived puff at the sampled block top near a low muzzle.
+/// The terrain probe has to confirm support. Metal and wet ground stay clean.
+pub(crate) fn disturb_surface(
+    pool: &mut Sector0VfxPool,
+    origin: [f64; 3],
+    direction: Vec3,
+    ground: f64,
+    surface: ImpactSurface,
+) {
+    let [x, y, z] = origin;
+    if !(0.02..0.57).contains(&(y - ground)) || !direction.is_finite() || direction.y > 0.42 {
+        return;
+    }
+    let (color, alpha) = match surface {
+        ImpactSurface::DirtDry => ([0.39, 0.31, 0.23], 0.26),
+        ImpactSurface::Snow => ([0.90, 0.95, 1.02], 0.29),
+        ImpactSurface::StoneConcrete => ([0.46, 0.45, 0.43], 0.12),
+        ImpactSurface::Wood => ([0.42, 0.33, 0.22], 0.09),
+        _ => return,
+    };
+    let strength = (1. - (y - ground) as f32 / 0.57).sqrt();
+    let fwd = direction.with_y(0.).normalize_or(Vec3::NEG_Z);
+    for side in [-1., 1.] {
+        let drift = (fwd * 0.49 + fwd.cross(Vec3::Y) * side * 0.69) * strength;
+        let part = Particle {
+            pos_world: [x, ground + 0.026, z],
+            vel: (drift + Vec3::Y * (0.14 + pool.next_rand() * 0.22)).to_array(),
+            size: 0.045 + pool.next_rand() * 0.033,
+            grow_rate: 0.42,
+            color_hdr: color,
+            alpha: alpha * strength,
+            kind: ParticleKind::Smoke,
+            rot_rad: pool.next_rand() * std::f32::consts::TAU,
+            gravity: -0.04,
+            drag: 2.1,
+            age: 0.,
+            lifetime: 0.29 + pool.next_rand() * 0.15,
+            soft_fade: 0.14,
+        };
+        pool.push(part);
+    }
+}
+
 /// Spawns 3P small-arms muzzle flash / suppressor gas puff / DTK side jets and transient light.
 /// When `is_local_first_person` is true, omits the 3P flame quads in front of the local camera
 /// while keeping the world dynamic light and subtle drifting gunsmoke.
@@ -492,7 +537,7 @@ pub(crate) fn spawn_infantry_muzzle_vfx(
     }
 
     // Light drifting muzzle smoke (visible to both 1P and 3P, pushed slightly ahead for 1P).
-    let smoke_push = if is_local_first_person { 0.32 } else { 0.10 };
+    let smoke_push = if is_local_first_person { 0.14 } else { 0.07 };
     let s_vel = dir * (1.45 + pool.next_rand() * 0.65)
         + right * (pool.rand_signed() * 0.35)
         + Vec3::Y * 0.32;
@@ -508,7 +553,7 @@ pub(crate) fn spawn_infantry_muzzle_vfx(
         grow_rate: 0.58,
         color_hdr: [shade, shade, shade * 0.96],
         alpha: if is_local_first_person {
-            spec.gas_alpha * 0.65
+            spec.gas_alpha * 0.53
         } else {
             spec.gas_alpha
         },
@@ -522,6 +567,8 @@ pub(crate) fn spawn_infantry_muzzle_vfx(
     };
     pool.push(part);
 
+    // Vary the light pulse slightly without altering the projectile.
+    let pulse = 0.93 + 0.13 * rot.cos();
     if spec.light_radius_m > 0.1
         && let Some(lights) = lights
     {
@@ -530,7 +577,7 @@ pub(crate) fn spawn_infantry_muzzle_vfx(
                 origin,
                 spec.light_radius_m,
                 [1.0, 0.72, 0.34],
-                spec.light_intensity,
+                spec.light_intensity * pulse,
             ),
             spec.light_ttl_s,
         );
@@ -934,8 +981,57 @@ pub(crate) fn spawn_surface_kinetic_terrain_impact(
     }
 }
 
+/// Short-lived visual offsets captured at the flash, never sampled from a
+/// moving hand after the fact. No writes to the tracked world positions.
+#[derive(Default, Debug)]
+pub(crate) struct TracerAnchors(std::collections::VecDeque<(u32, f64, glam::DVec3)>);
+
+impl TracerAnchors {
+    const FADE_S: f64 = 0.08;
+
+    pub(super) fn record(&mut self, actor: u32, now: f64, source: glam::DVec3, shown: glam::DVec3) {
+        let shift = shown - source;
+        if !now.is_finite() || !shift.is_finite() || shift.length_squared() >= 9.0 {
+            return;
+        }
+        while self
+            .0
+            .front()
+            .is_some_and(|&(_, t, _)| now < t || now - t > Self::FADE_S || self.0.len() >= 128)
+        {
+            self.0.pop_front();
+        }
+        self.0.push_back((actor, now, shift));
+    }
+
+    fn offset(&self, actor: u32, now: f64, age: f32) -> glam::DVec3 {
+        let age = f64::from(age);
+        if !(0.0..Self::FADE_S).contains(&age) || !now.is_finite() {
+            return glam::DVec3::ZERO;
+        }
+        let mut best = Self::FADE_S;
+        let mut shift = glam::DVec3::ZERO;
+        for &(id, t, delta) in self.0.iter().rev() {
+            if now - t > Self::FADE_S {
+                break;
+            }
+            let error = ((now - t) - age).abs();
+            if id == actor && now >= t && error < best {
+                best = error;
+                shift = delta;
+            }
+        }
+        let u = age / Self::FADE_S;
+        shift * (1.0 - u * u * (3.0 - 2.0 * u))
+    }
+}
+
 /// Emits client-tracked infantry tracers, ricochet streaks, and readable non-tracer bullet streaks.
-pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Particle>) {
+pub(crate) fn emit_bullet_tracers(
+    phys: &SecondaryPhysicsState,
+    out: &mut Vec<Particle>,
+    anchors: Option<(&TracerAnchors, f64)>,
+) {
     for b in &phys.bullets {
         if !b.pos.is_finite() || !b.vel.is_finite() || !b.dist_traveled_m.is_finite() {
             continue;
@@ -965,6 +1061,10 @@ pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Pa
             });
             continue;
         }
+        let shown = b.pos
+            + anchors.map_or(glam::DVec3::ZERO, |(anchors, now)| {
+                anchors.offset(b.shooter_entity_id, now, b.age_s)
+            });
         if let Some(rgb) = b.tracer_rgb {
             let ign = if b.tracer_ignition_m.is_finite() {
                 b.tracer_ignition_m.clamp(0.0, 5.0)
@@ -978,7 +1078,7 @@ pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Pa
             let base_half_len = (1.35 + speed * 0.0018).clamp(1.25, 2.65);
             let half_len = base_half_len.min((b.dist_traveled_m * 0.45).max(0.45));
             out.push(Particle {
-                pos_world: [b.pos.x, b.pos.y, b.pos.z],
+                pos_world: shown.to_array(),
                 vel: (dir * half_len).to_array(),
                 size: 0.042,
                 grow_rate: 0.0,
@@ -1000,7 +1100,7 @@ pub(crate) fn emit_bullet_tracers(phys: &SecondaryPhysicsState, out: &mut Vec<Pa
                 (if heavy { 0.88 } else { 0.72 } + speed * 0.00145).clamp(0.72, 1.95);
             let half_len = base_half_len.min((b.dist_traveled_m * 0.45).max(0.35));
             out.push(Particle {
-                pos_world: [b.pos.x, b.pos.y, b.pos.z],
+                pos_world: shown.to_array(),
                 vel: (dir * half_len).to_array(),
                 size: if heavy { 0.032 } else { 0.025 },
                 grow_rate: 0.0,
@@ -2391,6 +2491,32 @@ mod tests {
     use glam::DVec3;
 
     #[test]
+    fn low_muzzle_disturbs_only_dry_supported_surface() {
+        let mut pool = Sector0VfxPool::default();
+        for (height, surface) in [
+            (0.23, ImpactSurface::Water),
+            (0.80, ImpactSurface::Snow),
+            (-0.2, ImpactSurface::DirtDry),
+        ] {
+            disturb_surface(&mut pool, [0., height, 0.], Vec3::NEG_Z, 0., surface);
+        }
+        assert!(pool.particles.is_empty());
+        disturb_surface(
+            &mut pool,
+            [0., 0.24, 0.],
+            Vec3::NEG_Z,
+            0.,
+            ImpactSurface::DirtDry,
+        );
+        assert_eq!(pool.particles.len(), 2);
+        assert!(
+            pool.particles
+                .iter()
+                .all(|p| p.pos_world[1] < 0.04 && p.vel[1] > 0.)
+        );
+    }
+
+    #[test]
     fn suppressor_eliminates_flame_and_world_light_while_dtk_adds_side_jets() {
         let supp = muzzle_fx_spec(0, 3, true);
         assert_eq!(supp.flame_scale, 0.0);
@@ -2405,6 +2531,36 @@ mod tests {
         let bare = muzzle_fx_spec(1, 0, false);
         assert!(flash.flame_scale < bare.flame_scale);
         assert!(flash.light_radius_m < bare.light_radius_m);
+    }
+
+    #[test]
+    fn presentation_fx_tracer_starts_at_the_snapshot_and_rejoins_without_moving_the_source() {
+        let mut anchors = TracerAnchors::default();
+        let origin = DVec3::new(1_000_000.02, 4.0, 0.0);
+        let visible = origin + DVec3::X * 0.25;
+        anchors.record(7, 0.0, origin, visible);
+        assert_eq!(anchors.offset(7, 0.0, 0.0), DVec3::X * 0.25);
+        assert_eq!(anchors.offset(8, 0.0, 0.0), DVec3::ZERO);
+        let mid = anchors.offset(7, 0.04, 0.04);
+        assert!(mid.x > 0.0 && mid.x < 0.25);
+        assert_eq!(anchors.offset(7, 0.10, 0.10), DVec3::ZERO);
+        assert_eq!(anchors.offset(7, 3.0, 0.01), DVec3::ZERO);
+        anchors.record(7, 3.0, origin, DVec3::NAN);
+        assert_eq!(anchors.offset(7, 3.0, 0.0), DVec3::ZERO);
+        anchors.record(7, 3.1, origin, DVec3::ZERO);
+        assert_eq!(anchors.offset(7, 3.1, 0.0), DVec3::ZERO);
+    }
+
+    #[test]
+    fn presentation_fx_local_echo_keeps_the_original_flash_position() {
+        let mut pool = Sector0VfxPool::default();
+        let at = [2.4, 3.5, 6.7];
+        pool.record_local_muzzle_at(4, 1.0, at);
+        assert_eq!(pool.local_muzzle_origin(4, 1.05), Some(at));
+        assert!(pool.consume_local_1p_muzzle_vfx(4, 1.05));
+        assert_eq!(pool.local_muzzle_origin(4, 1.05), None);
+        pool.record_local_muzzle_at(5, 2.0, at);
+        assert_eq!(pool.local_muzzle_origin(5, 3.0), None);
     }
 
     #[test]
@@ -2427,18 +2583,21 @@ mod tests {
             carve_seed: 0.0,
         });
         let mut out = Vec::new();
-        emit_bullet_tracers(&phys, &mut out);
-        assert!(out.is_empty(), "tracer should stay dark before ignition distance");
+        emit_bullet_tracers(&phys, &mut out, None);
+        assert!(
+            out.is_empty(),
+            "tracer should stay dark before ignition distance"
+        );
 
         phys.bullets[0].dist_traveled_m = 16.0;
-        emit_bullet_tracers(&phys, &mut out);
+        emit_bullet_tracers(&phys, &mut out, None);
         assert_eq!(out.len(), 1);
         assert!(out[0].color_hdr[1] > 5.0);
 
         phys.bullets[0].tracer_rgb = None;
         phys.bullets[0].ricochet_glow_s = 0.25;
         out.clear();
-        emit_bullet_tracers(&phys, &mut out);
+        emit_bullet_tracers(&phys, &mut out, None);
         assert_eq!(out.len(), 1);
         assert!(out[0].color_hdr[0] > 6.0);
     }
@@ -2463,16 +2622,23 @@ mod tests {
             carve_seed: 0.0,
         });
         let mut out = Vec::new();
-        emit_bullet_tracers(&phys, &mut out);
+        let mut anchors = TracerAnchors::default();
+        let original = phys.bullets[0].pos;
+        let start = phys.bullets[0].prev_pos;
+        anchors.record(1, 0.0, start, start + DVec3::X * 0.25);
+        emit_bullet_tracers(&phys, &mut out, Some((&anchors, 0.003)));
         assert_eq!(out.len(), 1);
+        assert!(out[0].pos_world[0] > 0.24);
+        assert_eq!(phys.bullets[0].pos, original);
         assert_eq!(out[0].kind, ParticleKind::Tracer);
         assert!(out[0].alpha >= 0.30, "expected alpha >= 0.30 at 2m, got {}", out[0].alpha);
         assert!(out[0].size >= 0.02, "expected size >= 0.02 at 2m, got {}", out[0].size);
 
         phys.bullets[0].dist_traveled_m = 20.0;
         out.clear();
-        emit_bullet_tracers(&phys, &mut out);
+        emit_bullet_tracers(&phys, &mut out, Some((&anchors, 0.2)));
         assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pos_world, original.to_array());
         assert_eq!(out[0].kind, ParticleKind::Tracer);
         assert!(out[0].alpha >= 0.70, "expected alpha >= 0.70 at 20m, got {}", out[0].alpha);
     }
@@ -2515,6 +2681,13 @@ mod tests {
 
         assert_eq!(weapon_kind_from_id("svds"), 3);
         assert_eq!(weapon_kind_from_id("s0_ochre"), 3);
+        assert_eq!(weapon_kind_from_id("s0_pkm"), 3);
+        assert_eq!(weapon_kind_from_id("s0_m249"), 1);
+        assert_eq!(weapon_kind_from_id("s0_m240b"), 3);
+        assert_eq!(weapon_kind_from_id("s0_rpk74"), 0);
+        assert_eq!(weapon_kind_from_id("s0_sv98"), 2);
+        assert_eq!(weapon_kind_from_id("s0_m24"), 2);
+        assert_eq!(weapon_kind_from_id("s0_m82"), 2);
 
         assert_eq!(weapon_kind_from_id("glock17"), 4);
         assert_eq!(weapon_kind_from_id("deagle_50"), 5);

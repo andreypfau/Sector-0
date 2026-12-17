@@ -1,16 +1,18 @@
 //! Distance-delayed, air-absorbed, wall-occluded ballistic audio for small arms,
 //! heavy cannons, impacts, ricochets, and supersonic/subsonic bullet flybys.
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bevy::prelude::*;
 use glam::DVec3;
 use kira::effect::filter::FilterBuilder;
 use kira::sound::PlaybackState;
-use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+#[cfg(test)]
+use kira::sound::static_sound::StaticSoundData;
+use kira::sound::static_sound::StaticSoundHandle;
 use kira::track::{TrackBuilder, TrackHandle};
-use kira::{Decibels, Frame, Panning, Tween};
+use kira::{Decibels, Panning, Tween};
 use mcrs_minecraft_block::definition::Blocks;
 use mcrs_minecraft_client_world::column_store::ColumnStore;
 
@@ -21,7 +23,6 @@ use super::{
     safe_playback_rate,
 };
 
-const SAMPLE_RATE: u32 = 44_100;
 const MAX_ACOUSTIC_DELAY_S: f32 = 4.5;
 /// Recorded indoor gunshot reflection tails used when the spatial room bus is inactive.
 const INDOOR_SHOT_TAILS: [&str; 3] = [
@@ -254,7 +255,7 @@ pub(crate) fn build_explosion_layers(
     let tnt_norm = (tnt_eq_kg / 8.0).clamp(0.0, 1.0);
     let mut layers = Vec::with_capacity(4);
 
-    // Layer 1: Near Crack (0..65 m) — crisp high-band shock transient.
+    // Layer 1: Near Crack (0..65 m) вЂ” crisp high-band shock transient.
     if dist_m <= 65.0 {
         let clip = if source_kind == 5 || tnt_eq_kg < 0.35 {
             "grenade/frag_blast.ogg"
@@ -278,7 +279,7 @@ pub(crate) fn build_explosion_layers(
         });
     }
 
-    // Layer 2: Mid Boom (0..450 m) — chest-thump body scaled by ordnance yield.
+    // Layer 2: Mid Boom (0..450 m) вЂ” chest-thump body scaled by ordnance yield.
     if dist_m <= 450.0 {
         let (clip, base_gain) = if source_kind == 4 {
             ("uav/shahed_explosion.ogg", 1.32)
@@ -311,7 +312,7 @@ pub(crate) fn build_explosion_layers(
         });
     }
 
-    // Layer 3: Far Tail (25..1500 m) — pitched-down low-passed impact + delayed sub-rumble real tail.
+    // Layer 3: Far Tail (25..1500 m) вЂ” pitched-down low-passed impact + delayed sub-rumble real tail.
     if (25.0..=1_500.0).contains(&dist_m) && tnt_eq_kg >= 0.05 {
         layers.push(BallisticSound {
             clip: "artillery/impact_heavy.ogg",
@@ -469,14 +470,9 @@ pub(crate) fn compute_ballistic_acoustics(
     }
 }
 
-struct BallisticBanks {
-    supersonic_whip: StaticSoundData,
-    subsonic_whiz: StaticSoundData,
-}
-
 #[derive(Default)]
 pub(crate) struct BallisticAudio {
-    banks: Option<BallisticBanks>,
+    local_returns: std::collections::VecDeque<StaticSoundHandle>,
     buses: Option<[TrackHandle; 6]>,
     buses_with_room: bool,
     pub(crate) cover_cache: TerrainCoverCache,
@@ -485,15 +481,11 @@ pub(crate) struct BallisticAudio {
 
 impl BallisticAudio {
     pub(crate) fn reset_active_state(&mut self) {
+        for mut tail in self.local_returns.drain(..) {
+            tail.stop(Tween::default());
+        }
         self.cover_cache.clear();
         self.explosion_tails.stop_all(|h| h.stop(Tween::default()));
-    }
-
-    fn banks(&mut self) -> &BallisticBanks {
-        self.banks.get_or_insert_with(|| BallisticBanks {
-            supersonic_whip: synth_supersonic_whip(),
-            subsonic_whiz: synth_subsonic_whiz(),
-        })
     }
 
     fn ensure_buses<B: kira::backend::Backend>(
@@ -505,7 +497,9 @@ impl BallisticAudio {
         if self.buses.is_none() || self.buses_with_room != want_room {
             let mut built = Vec::with_capacity(6);
             for (idx, &hz) in BALLISTIC_BAND_HZ.iter().enumerate() {
-                let mut builder = TrackBuilder::new().sound_capacity(64);
+                // Reserve enough direct voices for overlapping long shots plus nearby impacts.
+                let mut builder =
+                    TrackBuilder::new().sound_capacity(if idx == 0 { 96 } else { 64 });
                 if idx > 0 {
                     builder = builder.with_effect(FilterBuilder::new().cutoff(hz));
                 }
@@ -526,79 +520,37 @@ impl BallisticAudio {
     }
 }
 
-#[inline]
-fn next_noise(state: &mut u32) -> f32 {
-    let mut x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    ((x >> 9) as f32 / ((1u32 << 23) as f32)) * 2.0 - 1.0
-}
+const NEAR_CRACKS: [&str; 4] = [
+    "weapon/bullet_crack_near_1.ogg",
+    "weapon/bullet_crack_near_2.ogg",
+    "weapon/bullet_crack_near_3.ogg",
+    "weapon/bullet_crack_near_4.ogg",
+];
+const MID_CRACKS: [&str; 4] = [
+    "weapon/bullet_crack_mid_1.ogg",
+    "weapon/bullet_crack_mid_2.ogg",
+    "weapon/bullet_crack_mid_3.ogg",
+    "weapon/bullet_crack_mid_4.ogg",
+];
+const SUBSONIC_WHIZ: [&str; 3] = [
+    "weapon/bullet_whiz_subsonic_1.ogg",
+    "weapon/bullet_whiz_subsonic_2.ogg",
+    "weapon/bullet_whiz_subsonic_3.ogg",
+];
 
-/// Sharp N-wave shock-cone crack + short air-tear tail (~0.19 s) for supersonic rifle/cannon rounds.
-fn synth_supersonic_whip() -> StaticSoundData {
-    let len = (SAMPLE_RATE as f32 * 0.19) as usize;
-    let mut frames = Vec::with_capacity(len);
-    let mut rng = 0x51A9_23B7u32;
-    let mut lp = 0.0_f32;
-    let mut prev = 0.0_f32;
-    for i in 0..len {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let w = next_noise(&mut rng);
-        lp += 0.24 * (w - lp);
-        let hp = w - prev;
-        prev = w;
-        // Double-peak N-wave snap in the first 7 ms.
-        let n_wave = if t < 0.0045 {
-            (1.0 - t / 0.0045) * 1.15
-        } else if t < 0.009 {
-            -((t - 0.0045) / 0.0045) * 0.82
-        } else {
-            0.0
-        };
-        let crack = (hp * 0.58 + w * 0.42) * (-t * 48.0).exp();
-        let air_tail = lp * (-t * 16.0).exp() * 0.42;
-        let onset = (t / 0.002).min(1.0);
-        let fade = ((len - i) as f32 / (SAMPLE_RATE as f32 * 0.025)).min(1.0);
-        let s = ((n_wave + crack * 0.85 + air_tail) * 0.72 * onset * fade).clamp(-0.98, 0.98);
-        frames.push(Frame::from_mono(s));
-    }
-    StaticSoundData {
-        sample_rate: SAMPLE_RATE,
-        frames: Arc::from(frames),
-        settings: Default::default(),
-        slice: None,
-    }
-}
-
-/// Soft Doppler air-whoosh (~0.22 s) with no sonic boom — used for subsonic rounds (e.g. 5.45 US).
-fn synth_subsonic_whiz() -> StaticSoundData {
-    let len = (SAMPLE_RATE as f32 * 0.22) as usize;
-    let mut frames = Vec::with_capacity(len);
-    let mut rng = 0x9C41_7F2Du32;
-    let mut bp_y1 = 0.0_f32;
-    let mut bp_y2 = 0.0_f32;
-    let mut phase = 0.0_f32;
-    for i in 0..len {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let u = (t / 0.22).clamp(0.0, 1.0);
-        // Smooth Doppler pitch drop as the subsonic projectile passes the ear.
-        let freq = 1050.0 * (1.0 - 0.58 * u);
-        phase += std::f32::consts::TAU * freq / SAMPLE_RATE as f32;
-        let w = next_noise(&mut rng);
-        bp_y1 += 0.14 * (w - bp_y1);
-        bp_y2 += 0.04 * (bp_y1 - bp_y2);
-        let air = (bp_y1 - bp_y2) * 2.2;
-        let env = (u / 0.28).min(1.0) * (1.0 - u).powf(1.35);
-        let s = ((air * 0.78 + phase.sin() * 0.16) * env * 0.55).clamp(-0.92, 0.92);
-        frames.push(Frame::from_mono(s));
-    }
-    StaticSoundData {
-        sample_rate: SAMPLE_RATE,
-        frames: Arc::from(frames),
-        settings: Default::default(),
-        slice: None,
+// These tracks contain only the decay of real recordings. The room bus
+// already supplies the strongest reflections in an enclosed space.
+fn shot_return(enclosure: f32, room_bus: bool) -> (&'static str, f32) {
+    let enc = if enclosure.is_finite() {
+        enclosure.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if enc > 0.45 {
+        let level = if room_bus { 0.22 } else { 0.32 };
+        (super::arsenal::ROOM, enc * level)
+    } else {
+        (super::arsenal::FIELD, (1.0 - enc) * 0.19)
     }
 }
 
@@ -674,11 +626,23 @@ pub(super) fn play_ballistic_audio(
             clip = clip.start_time(Duration::from_secs_f32(ac.delay_s));
         }
 
-        // Avoid double-reverb when the real spatial room bus is active, and avoid leaking
-        // indoor tail slap into dry comparison recordings (`SECTOR0_ROOM_AUDIO=0`).
-        let slap_clip = if ac.indoor_slap_gain > 0.02
+        let studio_shot = ev.is_local && super::arsenal::has_local_shot(ev.clip);
+        let local_return = if studio_shot && !room_audio_disabled() {
+            let (path, gain) = shot_return(ev.enclosure_01, audio.room.is_some());
+            load_or_cache_clip(&mut audio, path, &mut metrics).map(|data| {
+                data.volume(Decibels(linear_gain_to_db(ac.gain * gain)))
+                    .start_time(Duration::from_millis(44))
+            })
+        } else {
+            None
+        };
+        // Legacy unsuppressed shots already have explicit tails in control.rs.
+        // Only add the fallback slap to remote sounds when the room bus is down.
+        let slap_clip = if !ev.is_local
+            && ac.indoor_slap_gain > 0.02
             && audio.room.is_none()
             && !room_audio_disabled()
+            && !super::is_premixed_pd3_shot(ev.clip)
         {
             let tail_path =
                 INDOOR_SHOT_TAILS[(metrics.sounds_played_total as usize) % INDOOR_SHOT_TAILS.len()];
@@ -736,6 +700,21 @@ pub(super) fn play_ballistic_audio(
             };
             match play_res {
                 Ok(handle) => {
+                    // Allow reflected sound to build up across several rounds.
+                    // Fade only old reflections, never a direct shot or the last echo.
+                    if let Some(data) = local_return
+                        && let Ok(next) = mgr.play(data)
+                    {
+                        let echoes = &mut audio.ballistics.local_returns;
+                        echoes.retain(|voice| voice.state() != PlaybackState::Stopped);
+                        echoes.push_back(next);
+                        if echoes.len() > 3 && let Some(mut previous) = echoes.pop_front() {
+                            previous.stop(Tween {
+                                duration: Duration::from_millis(155),
+                                ..Default::default()
+                            });
+                        }
+                    }
                     if is_tail {
                         audio.ballistics.explosion_tails.record(handle, ac.gain);
                     }
@@ -777,7 +756,10 @@ pub(super) fn play_ballistic_audio(
                 .get_or_trace(ear, ev.pos, |a, b| terrain.cover(a, b));
             let mix = propagation::path(dist, cover, seated);
             let falloff = (1.0 - dist / max_range).clamp(0.0, 1.0).powi(2);
-            let gain = ev.gain * mix.gain * falloff * audio.volumes.for_clip(ev.clip);
+            // Local spent cases can ping the floor several times while the
+            // main shot is decaying. Keep them behind its quieter detail.
+            let accent = if ev.clip.starts_with("weapon/casing_") { 0.48 } else { 1.0 };
+            let gain = accent * ev.gain * mix.gain * falloff * audio.volumes.for_clip(ev.clip);
             if gain <= 0.001 {
                 continue;
             }
@@ -823,26 +805,8 @@ pub(super) fn play_ballistic_audio(
     }
 
     // Supersonic crack & subsonic air-whiz cues emitted by the client bullet tracker.
-    // Prefer the recorded Tarkov/Sector-0 near/mid crack & subsonic whiz clips on disk,
-    // falling back to procedural synth only if an asset file is unavailable.
+    // Missing recordings stay silent instead of adding a synthetic whistle.
     if let Some(ref mut flyby_reader) = flybys {
-        const NEAR_CRACKS: [&str; 4] = [
-            "weapon/bullet_crack_near_1.ogg",
-            "weapon/bullet_crack_near_2.ogg",
-            "weapon/bullet_crack_near_3.ogg",
-            "weapon/bullet_crack_near_4.ogg",
-        ];
-        const MID_CRACKS: [&str; 4] = [
-            "weapon/bullet_crack_mid_1.ogg",
-            "weapon/bullet_crack_mid_2.ogg",
-            "weapon/bullet_crack_mid_3.ogg",
-            "weapon/bullet_crack_mid_4.ogg",
-        ];
-        const SUBSONIC_WHIZ: [&str; 3] = [
-            "weapon/bullet_whiz_subsonic_1.ogg",
-            "weapon/bullet_whiz_subsonic_2.ogg",
-            "weapon/bullet_whiz_subsonic_3.ogg",
-        ];
         for fb in flyby_reader.read() {
             let Some((ear, yaw)) = pose else {
                 continue;
@@ -891,13 +855,9 @@ pub(super) fn play_ballistic_audio(
             if gain < 0.02 {
                 continue;
             }
-            let base = load_or_cache_clip(&mut audio, clip_path, &mut metrics).unwrap_or_else(|| {
-                if fb.supersonic {
-                    audio.ballistics.banks().supersonic_whip.clone()
-                } else {
-                    audio.ballistics.banks().subsonic_whiz.clone()
-                }
-            });
+            let Some(base) = load_or_cache_clip(&mut audio, clip_path, &mut metrics) else {
+                continue;
+            };
             let clip = base
                 .volume(Decibels(linear_gain_to_db(gain)))
                 .panning(Panning(pan))
@@ -996,22 +956,90 @@ mod tests {
         assert_eq!(outdoor.indoor_slap_gain, 0.0);
     }
 
-    #[test]
-    fn procedural_flyby_and_recorded_indoor_tails_are_bounded_and_decodable() {
-        for (name, data) in [
-            ("whip", synth_supersonic_whip()),
-            ("whiz", synth_subsonic_whiz()),
-        ] {
-            assert!(!data.frames.is_empty(), "{name}");
-            let peak = data
-                .frames
-                .iter()
-                .map(|f| f.left.abs().max(f.right.abs()))
-                .fold(0.0_f32, f32::max);
-            assert!(peak > 0.15 && peak <= 1.0, "{name} peak={peak}");
-            let first = data.frames[0].left.abs().max(data.frames[0].right.abs());
-            assert!(first < 0.05, "{name} onset click first={first}");
+    fn render_local_ak(master: u8, weapons: u8, shots: usize) -> Vec<f32> {
+        use super::super::{AudioVolumeMix, arsenal, output::Output, propagation::capture::Capture};
+        use kira::{AudioManager, AudioManagerSettings};
+        use std::sync::{Arc, atomic::AtomicU32};
+        // A real stereo render with the same game gain curve, room send and
+        // output limiter as the desktop client. No system sound device.
+        let master = AudioVolumeMix::from_percent(master);
+        let weapons = AudioVolumeMix::from_percent(weapons);
+        let mut settings = AudioManagerSettings::default();
+        settings.main_track_builder.add_built_effect(Box::new(Output::new(
+            Arc::new(AtomicU32::new(master.to_bits())),
+        )));
+        let mut manager = AudioManager::<Capture>::new(settings).unwrap();
+        let mut mixer = BallisticAudio::default();
+        let room = super::super::environment::Bus::install(&mut manager).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../client/src/main/resources/assets/sector0/sounds");
+        let bank = arsenal::bank("ak12_2023").unwrap();
+        let mut frames = Vec::new();
+        let ac = compute_ballistic_acoustics(DVec3::ZERO, 0., 520., bank.gain, 0., 0., false, true);
+        let mut next = 0usize;
+        for i in 0..250 {
+            if next < shots && i == (next * 6000 + 325) / 650 {
+                let clip = bank.shot(next % 2);
+                next += 1;
+                let raw = StaticSoundData::from_file(root.join(clip)).unwrap();
+                let data = super::super::shape_gunshot_punch_if_applicable(clip, raw)
+                    .volume(Decibels(linear_gain_to_db(ac.gain * weapons)))
+                    .panning(Panning(ac.pan));
+                let buses = mixer.ensure_buses(&mut manager, Some(&room)).unwrap();
+                buses[0].play(data).unwrap();
+            }
+            let renderer = manager.backend_mut().0.as_mut().unwrap();
+            renderer.on_start_processing();
+            let mut chunk = [0.0; 960];
+            renderer.process(&mut chunk, 2);
+            frames.extend_from_slice(&chunk);
         }
+        assert_eq!(next, shots);
+        frames
+    }
+
+    #[test]
+    fn local_ak_ten_rounds_preserve_decay_without_clipping() {
+        for (master, weapons, ceiling) in [(80, 65, 0.80), (100, 100, 0.96)] {
+            let frames = render_local_ak(master, weapons, 10);
+            assert!(frames.iter().all(|v| v.is_finite() && v.abs() < ceiling));
+            let peak = frames.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+            let tail = &frames[1730 * 96..1930 * 96];
+            let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+            eprintln!("AK 10 shots {master}/{weapons} peak={peak} decay={rms}");
+            assert!(rms > 0.003);
+        }
+    }
+
+    #[test]
+    fn local_ak_has_attack_body_and_decay_through_real_kira_and_hud() {
+        let frames = render_local_ak(80, 65, 4);
+        let rms = |start: usize, end: usize| {
+            let samples = &frames[start * 96..end * 96];
+            (samples.iter().map(|x| x*x).sum::<f32>() / samples.len() as f32).sqrt()
+        };
+        let peak = frames.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
+        let attack = rms(0, 80);
+        let body = rms(450, 570);
+        let decay = rms(800, 990);
+        eprintln!("AK mix peak={peak} attack={attack} body={body} decay={decay}");
+        assert!(peak < 0.81 && attack > 0.068);
+        assert!(body > 0.023 && decay > 0.005 && body > decay);
+        assert!(rms(1500, 1700) < decay);
+    }
+
+    #[test]
+    fn local_reflections_use_recorded_space_and_leave_headroom_for_the_room_bus() {
+        let (open, open_gain) = shot_return(0.1, true);
+        let (room, room_gain) = shot_return(0.9, true);
+        assert_eq!(open, crate::audio::arsenal::FIELD);
+        assert_eq!(room, crate::audio::arsenal::ROOM);
+        assert!(open_gain < 0.25 && room_gain < shot_return(0.9, false).1);
+        assert!(shot_return(f32::NAN, false).1.is_finite());
+    }
+
+    #[test]
+    fn recorded_flybys_and_reflections_are_decodable() {
         let sounds_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -1025,6 +1053,10 @@ mod tests {
         for rel in INDOOR_SHOT_TAILS
             .iter()
             .copied()
+            .chain(NEAR_CRACKS)
+            .chain(MID_CRACKS)
+            .chain(SUBSONIC_WHIZ)
+            .chain([crate::audio::arsenal::FIELD, crate::audio::arsenal::ROOM])
             .chain(["artillery/impact_heavy.ogg", "artillery/impact_heavy_2.ogg"])
         {
             let data = StaticSoundData::from_file(sounds_root.join(rel))

@@ -62,6 +62,7 @@ pub(super) fn is_weapon_handling_foley(path: &str) -> bool {
         || rest == "ammo_box_open.ogg"
         || rest == "head_pop.ogg"
         || rest.contains("_shot_")
+        || rest.ends_with("/shot.ogg")
         || rest.contains("_silence_")
         || rest.contains("_sil_")
         || rest.contains("ui_")

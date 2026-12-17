@@ -10,6 +10,33 @@ use mcrs_minecraft_client::camera::FovOptions;
 use mcrs_minecraft_entity_visual::CameraMode;
 pub(crate) use sector0_medical::body_pose::gait::stride_rate;
 
+/// MCRS consumes this delta in Update. Bound it before either weapon fire
+/// or player look can observe a frame outside the mechanical travel.
+pub(super) fn limit_mounted_input(
+    state: Res<InfantryControlState>,
+    options: Option<Res<mcrs_minecraft_client_options::ClientOptions>>,
+    player: Query<
+        &mcrs_minecraft_engine_world::entity::physics::Transform,
+        With<mcrs_minecraft_client_world::player::Player>,
+    >,
+    mut motion: ResMut<AccumulatedMouseMotion>,
+) {
+    if state.bipod.action == 0 || motion.delta == Vec2::ZERO {
+        return;
+    }
+    let (Some(tf), Some(opts)) = (player.iter().next(), options) else {
+        return;
+    };
+    // Same conversion as mcrs_minecraft_client::input::apply_mouse_look.
+    let scale = 0.15 * 8. * (0.6 * opts.sensitivity + 0.2).powi(3);
+    if scale.is_finite() && scale > 0. {
+        let start = Vec2::new(tf.rotation.yaw(), tf.rotation.pitch());
+        let next = start + motion.delta * scale;
+        let (y, p) = state.bipod.limit_look(next.x, next.y);
+        motion.delta = (Vec2::new(y, p) - start) / scale;
+    }
+}
+
 pub(super) fn zoom_ratio(base: f32, zoom: f32) -> f32 {
     if !(1.0..170.).contains(&base) || !(1.0..170.).contains(&zoom) {
         return 1.;

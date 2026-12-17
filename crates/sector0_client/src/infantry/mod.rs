@@ -4,8 +4,11 @@ pub mod catalog;
 pub mod control;
 mod crawl;
 pub(crate) mod item_use;
+pub(crate) mod mag_inspect;
+pub mod range_asset;
 pub(crate) mod roll;
 pub mod state;
+pub(crate) mod traversal;
 mod support;
 mod sway;
 pub(crate) mod world_interact;
@@ -66,6 +69,7 @@ impl Plugin for Sector0InfantryPlugin {
                 PreUpdate,
                 (
                     camera::scale_zoom_input,
+                    camera::limit_mounted_input,
                     control::reserve_inspection_digits,
                     control::lock_customize_hotbar,
                 )

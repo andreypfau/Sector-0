@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::spec::{AttachSlotKind, FireMode, TacticalMode, WeaponCatalog, WeaponWearState};
 
-/// Hard maximum round capacity for any magazine (6L31 / SureFire MAG5-60).
-pub const MAX_MAG_CAPACITY: usize = 60;
+/// Hard maximum round capacity for magazines and belt boxes.
+pub const MAX_MAG_CAPACITY: usize = 100;
 
 /// Minimum server-enforced interval between single-round mag-pack commits (anti-macro/anti-dupe).
 pub const MIN_PACK_STEP_MS: u64 = 320;

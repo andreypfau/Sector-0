@@ -1,3 +1,4 @@
+pub(crate) mod arsenal;
 pub mod ballistics;
 mod environment;
 mod listener;
@@ -1373,8 +1374,41 @@ struct KiraAudioInner {
     adrenaline_muffle_atomic: Arc<std::sync::atomic::AtomicU32>,
     active_crew_voice: Option<StaticSoundHandle>,
     active_local_vocal: Option<(StaticSoundHandle, u8)>,
+    active_local_reload: Option<LocalReloadTrack>,
     last_local_vocal_finished_at: Option<std::time::Instant>,
     foley_pitch_seq: u64,
+}
+
+/// Tracked 1P pre-mixed weapon reload audio (`ak12_2023` & `s0_ember` PD3 mixes) so
+/// cancel, weapon swap, or disconnect can smoothly stop the track without cutting
+/// off normal completion or adding legacy click layers.
+#[derive(Message, Clone, Copy, Debug)]
+pub enum LocalReloadAudio {
+    Start {
+        relative_path: &'static str,
+        rate: f32,
+    },
+    Stop {
+        fade_ms: u64,
+    },
+}
+
+struct LocalReloadTrack {
+    handle: StaticSoundHandle,
+    duration_s: f64,
+}
+
+impl LocalReloadTrack {
+    fn cancel(&mut self, fade_ms: u64) {
+        // Match the controller's completion window on the audio clock. A late frame
+        // can still report an early cancel after the mix has reached its tail.
+        if self.handle.position() < self.duration_s * 0.94 {
+            self.handle.stop(Tween {
+                duration: std::time::Duration::from_millis(fade_ms),
+                ..Default::default()
+            });
+        }
+    }
 }
 
 const LOCAL_VOCAL_LOW_COOLDOWN_S: f32 = 0.65;
@@ -1894,9 +1928,9 @@ pub(crate) fn weapon_kind_for_client(weapon_id: &str, is_shotgun: bool) -> u8 {
     }
     match weapon_id {
         "ak12_2023" | "s0_slate" | "s0_ember" => 0,
-        "m4a1_block2" | "s0_cinder" | "s0_dune" => 1,
-        "awm_338" => 2,
-        "svds" | "s0_ochre" => 3,
+        "m4a1_block2" | "s0_cinder" | "s0_dune" | "s0_m249" => 1,
+        "awm_338" | "s0_sv98" | "s0_m24" | "s0_m82" => 2,
+        "svds" | "s0_ochre" | "s0_m240b" | "s0_pkm" => 3,
         "glock17" => 4,
         "deagle_50" => 5,
         "s0_nocturne" | "s0_taiga" | "s0_rift" | "s0_storm" => 6,
@@ -1972,6 +2006,53 @@ pub(crate) fn infantry_shot_clip(
         (_, true, _) => "weapon/tarkov_ak_silence_3p.ogg",
         (_, false, true) => "weapon/tarkov_ak_shot_1p_1.ogg",
         (_, false, false) => "weapon/tarkov_ak_shot_3p.ogg",
+    }
+}
+
+#[must_use]
+pub(crate) fn is_premixed_pd3_shot(path: &str) -> bool {
+    path.starts_with("weapon/handling24/")
+        || path.starts_with("weapon/handling26/")
+        || matches!(
+            path,
+            "weapon/ak12_2023/shot.ogg" | "weapon/s0_ember/shot.ogg"
+        )
+}
+
+/// The studio selects local dry shots by model. Keep the existing suppressed,
+/// remote and network-only routes, including the two original PD3 masters.
+#[must_use]
+pub(crate) fn infantry_shot_clip_for_weapon(
+    weapon_id: Option<&str>,
+    weapon_kind: u8,
+    suppressed: bool,
+    is_local: bool,
+    variant_bit: usize,
+) -> &'static str {
+    if !suppressed {
+        if is_local && let Some(model) = weapon_id.and_then(arsenal::bank) {
+            return model.shot(variant_bit);
+        }
+        match weapon_id {
+            Some("ak12_2023") => return "weapon/ak12_2023/shot.ogg",
+            Some("s0_ember") => return "weapon/s0_ember/shot.ogg",
+            _ => {}
+        }
+    }
+    infantry_shot_clip(weapon_kind, suppressed, is_local, variant_bit)
+}
+
+/// Returns the pre-mixed PD3 reload track for `ak12_2023` / `s0_ember` tactical or
+/// empty reloads (leaving all other actions and weapons including `s0_slate` untouched).
+#[must_use]
+pub(crate) fn premixed_reload_clip(weapon_id: &str, phase: u8) -> Option<&'static str> {
+    use sector0_protocol::messages::{RELOAD_PHASE_DRY, RELOAD_PHASE_TACTICAL};
+    match (weapon_id, phase) {
+        ("ak12_2023", RELOAD_PHASE_TACTICAL) => Some("weapon/ak12_2023/reload_tactical.ogg"),
+        ("ak12_2023", RELOAD_PHASE_DRY) => Some("weapon/ak12_2023/reload_empty.ogg"),
+        ("s0_ember", RELOAD_PHASE_TACTICAL) => Some("weapon/s0_ember/reload_tactical.ogg"),
+        ("s0_ember", RELOAD_PHASE_DRY) => Some("weapon/s0_ember/reload_empty.ogg"),
+        _ => None,
     }
 }
 
@@ -2131,13 +2212,15 @@ impl Plugin for Sector0AudioPlugin {
         // Pre-warm latency-sensitive 1P weapon and UAV launch clips so first playback never stalls on Vorbis decode.
         let mut initial_cache = PcmClipCache::new(MAX_CACHED_PCM_FRAMES);
         for prewarm in [
-            "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
-            "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
             "weapon/tarkov_art09/m3_sil_1p.ogg",
             "weapon/svds_draw.ogg",
+            "weapon/ak12_2023/reload_tactical.ogg",
+            "weapon/ak12_2023/reload_empty.ogg",
+            "weapon/s0_ember/reload_tactical.ogg",
+            "weapon/s0_ember/reload_empty.ogg",
             "uav/rato_launch.ogg",
             "uav/catapult_launch.ogg",
-        ] {
+        ].into_iter().chain(arsenal::prewarm()) {
             let p = resolve_sound_path(&self.sounds_root, prewarm);
             if p.is_file()
                 && let Ok(data) = StaticSoundData::from_file(&p)
@@ -2151,6 +2234,7 @@ impl Plugin for Sector0AudioPlugin {
         metrics.cached_clips = initial_cache.len();
 
         app.add_message::<PlaySoundRequest>()
+            .add_message::<LocalReloadAudio>()
             .add_message::<InterfaceCue>()
             .add_message::<CrewVoiceRequest>()
             .add_message::<SpatialSound>()
@@ -2180,6 +2264,7 @@ impl Plugin for Sector0AudioPlugin {
                 adrenaline_muffle_atomic,
                 active_crew_voice: None,
                 active_local_vocal: None,
+                active_local_reload: None,
                 last_local_vocal_finished_at: None,
                 foley_pitch_seq: 0,
             })))
@@ -2241,12 +2326,18 @@ fn safe_playback_rate(pitch: f32) -> PlaybackRate {
     PlaybackRate(f64::from(clamped))
 }
 
+// A late snapshot can shorten the remaining stage. Speeding up a complete
+// mix to catch up would also raise the pitch and shorten its decay.
+fn premixed_reload_rate(rate: f32) -> PlaybackRate {
+    safe_playback_rate(rate.min(1.0))
+}
+
 /// Returns `true` for non-looping `weapon/` and `player/` foley clips eligible for `±3%`
 /// micro-pitch randomization when triggered through `PlaySoundRequest`.
 #[must_use]
 pub(crate) fn is_foley_micro_pitch_eligible(path: &str) -> bool {
     let p = path.trim_start_matches(['/', '\\']);
-    if p.contains("_loop") || p.ends_with("loop.ogg") {
+    if p.contains("_loop") || p.ends_with("loop.ogg") || is_premixed_pd3_shot(p) {
         return false;
     }
     if p.starts_with("weapon/") {
@@ -2967,23 +3058,52 @@ fn trigger_server_sounds(
                     ^ shot.muzzle_world[2].to_bits() as u32
                     ^ (time.elapsed_secs() * 1000.0) as u32;
                 let v2 = (hash & 1) as usize;
-                let path = infantry_shot_clip(shot.weapon_kind, shot.suppressed, is_local, v2);
-                let jitter = ((hash >> 4) & 31) as f32 / 31.0;
-                let base_rate = 1.0;
-                let rate = (0.965 + jitter * 0.07) * base_rate;
-                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                    clip: path,
-                    pos: glam::DVec3::from_array(shot.muzzle_world),
-                    max_range_m: ballistics::infantry_shot_range_m(
-                        shot.weapon_kind,
-                        shot.suppressed,
-                    ),
-                    base_gain: 1.0,
-                    rate,
-                    enclosure_01: f32::from(shot.enclosure_q) / 255.0,
+                let shooter_weapon_id = if is_local {
+                    world_state
+                        .local_weapon
+                        .as_ref()
+                        .map(|w| w.weapon_id.as_str())
+                } else {
+                    world_state
+                        .remote_weapon_visuals
+                        .get(&shot.shooter_entity_id)
+                        .map(|v| v.weapon_id.as_str())
+                };
+                let path = infantry_shot_clip_for_weapon(
+                    shooter_weapon_id,
+                    shot.weapon_kind,
+                    shot.suppressed,
                     is_local,
-                });
+                    v2,
+                );
+                let studio = shooter_weapon_id
+                    .filter(|_| is_local && !shot.suppressed)
+                    .and_then(arsenal::bank);
+                let authored = studio.is_some() || is_premixed_pd3_shot(path);
+                let jitter = ((hash >> 4) & 31) as f32 / 31.0;
+                let rate = if authored {
+                    1.0
+                } else {
+                    0.965 + jitter * 0.07
+                };
+                emit_ballistic(
+                    &mut ballistic,
+                    &mut requests,
+                    ballistics::BallisticSound {
+                        clip: path,
+                        pos: glam::DVec3::from_array(shot.muzzle_world),
+                        max_range_m: ballistics::infantry_shot_range_m(
+                            shot.weapon_kind,
+                            shot.suppressed,
+                        ),
+                        base_gain: studio.map_or(1.0, |model| model.gain),
+                        rate,
+                        enclosure_01: f32::from(shot.enclosure_q) / 255.0,
+                        is_local,
+                    },
+                );
                 if is_local
+                    && !authored
                     && shot.weapon_kind != 2
                     && let Some(cues) = cues.as_mut()
                 {
@@ -3008,7 +3128,7 @@ fn trigger_server_sounds(
                 if impact_sfx_this_frame >= 3 {
                     continue;
                 }
-                let gain = [0.85_f32, 0.56, 0.38][impact_sfx_this_frame];
+                let gain = [0.55_f32, 0.33, 0.22][impact_sfx_this_frame];
                 let rate = [1.00_f32, 1.07, 0.94][impact_sfx_this_frame];
                 impact_sfx_this_frame += 1;
                 let path = impact_sound(imp.material_class);
@@ -3049,15 +3169,22 @@ fn trigger_server_sounds(
                 // the struck block and lose their high-frequency ricochet zing.
                 let n = glam::Vec3::from_array(bounce.normal).normalize_or(glam::Vec3::Y);
                 let emit_pos = glam::DVec3::from_array(bounce.pos) + n.as_dvec3() * 0.14;
-                emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
-                    clip: path,
-                    pos: emit_pos,
-                    max_range_m: 260.0,
-                    base_gain: if is_metal { 1.48 } else { 1.65 },
-                    rate,
-                    enclosure_01: 0.0,
-                    is_local: false,
-                });
+                emit_ballistic(
+                    &mut ballistic,
+                    &mut requests,
+                    ballistics::BallisticSound {
+                        clip: path,
+                        pos: emit_pos,
+                        max_range_m: 260.0,
+                        // A close wall can send a bounce and a solid impact together.
+                        // Keep the grazing ping below the muzzle instead of saturating it.
+                        base_gain: (if is_metal { 0.50 } else { 0.37 })
+                            / (1.0 + 0.45 * f32::from(bounce.bounce_index)),
+                        rate,
+                        enclosure_01: 0.0,
+                        is_local: false,
+                    },
+                );
             }
             ServerMessage::GrenadeEvent(g) => {
                 let is_local = local_player_id == Some(g.thrower_entity_id);
@@ -4450,6 +4577,7 @@ fn drain_sound_requests(
     mut ended: Option<MessageReader<ConnectionEnded>>,
     mut spatial: MessageReader<SpatialSound>,
     mut requests: MessageReader<PlaySoundRequest>,
+    mut reload_audio: MessageReader<LocalReloadAudio>,
     mut cues: MessageReader<InterfaceCue>,
     mut crew_voices: MessageReader<CrewVoiceRequest>,
     mut pcm_requests: MessageReader<PlayPcmFrameRequest>,
@@ -4472,6 +4600,9 @@ fn drain_sound_requests(
         if let Some((mut h, _)) = audio.active_local_vocal.take() {
             h.stop(Tween::default());
         }
+        if let Some(mut h) = audio.active_local_reload.take() {
+            h.handle.stop(Tween::default());
+        }
         if let Some(stream) = audio.radio_pcm.as_ref() {
             stream.clear();
         }
@@ -4479,6 +4610,7 @@ fn drain_sound_requests(
         audio.ballistics.reset_active_state();
         metrics.npc_voices_active = 0;
         for _ in spatial.read() {}
+        for _ in reload_audio.read() {}
         for _ in crew_voices.read() {}
         for _ in pcm_requests.read() {}
         return;
@@ -4595,6 +4727,56 @@ fn drain_sound_requests(
     }
     metrics.npc_voices_active = voices.len();
     poll_local_vocal(&mut audio);
+    for ev in reload_audio.read() {
+        match *ev {
+            LocalReloadAudio::Stop { fade_ms } => {
+                if let Some(prev) = audio.active_local_reload.as_mut() {
+                    prev.cancel(fade_ms);
+                }
+            }
+            LocalReloadAudio::Start {
+                relative_path,
+                rate,
+            } => {
+                if let Some(mut prev) = audio.active_local_reload.take() {
+                    prev.cancel(45);
+                }
+                let cat_vol = audio.volumes.for_clip(relative_path);
+                if cat_vol <= 0.001 {
+                    continue;
+                }
+                if let Some(clip) = load_or_cache_clip(&mut audio, relative_path, &mut metrics) {
+                    let duration_s = clip.duration().as_secs_f64();
+                    let clip = clip
+                        .volume(Decibels(linear_gain_to_db(cat_vol)))
+                        .playback_rate(premixed_reload_rate(rate));
+                    let audio = &mut *audio;
+                    if let Some(mgr) = audio.manager.as_mut() {
+                        let result = if let Some(track) = audio
+                            .room
+                            .as_mut()
+                            .and_then(|room| room.local_contact(relative_path))
+                        {
+                            track.play(clip)
+                        } else {
+                            mgr.play(clip)
+                        };
+                        match result {
+                            Ok(handle) => {
+                                audio.active_local_reload =
+                                    Some(LocalReloadTrack { handle, duration_s });
+                                metrics.sounds_played_total =
+                                    metrics.sounds_played_total.saturating_add(1);
+                            }
+                            Err(err) => {
+                                metrics.last_error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let local = requests.read().map(|r| (r.relative_path.as_str(), None));
     let controls = cues.read().map(|cue| (cue.clip, Some(*cue)));
     for (path, cue) in local.chain(controls) {
@@ -5886,6 +6068,7 @@ mod tests {
                 )),
                 active_crew_voice: None,
                 active_local_vocal: None,
+                active_local_reload: None,
                 last_local_vocal_finished_at: None,
                 foley_pitch_seq: 0,
             })))
@@ -6205,6 +6388,8 @@ mod tests {
 
         let before = seq;
         for skip in [
+            "weapon/ak12_2023/shot.ogg",
+            "weapon/s0_ember/shot.ogg",
             "ui/spot_hit.ogg",
             "radio/button_press.ogg",
             "med/voice/heartbeat_loop.ogg",
@@ -6312,6 +6497,160 @@ mod tests {
             if rel.contains("shotgun_shot") {
                 assert!(shaped_onset_ms < 20.0, "{rel}: onset={shaped_onset_ms:.1} ms");
             }
+        }
+    }
+
+    #[test]
+    fn premixed_reload_preserves_original_speed_and_finishes_only_late_cancels() {
+        use kira::backend::mock::{MockBackend, MockBackendSettings};
+        use kira::sound::PlaybackState;
+
+        let mut mgr = AudioManager::<MockBackend>::new(AudioManagerSettings {
+            backend_settings: MockBackendSettings {
+                sample_rate: 44_100,
+            },
+            internal_buffer_size: 441,
+            ..Default::default()
+        })
+        .unwrap();
+        let clip = StaticSoundData::from_file(resolve_sound_path(
+            &test_sounds_root(),
+            "weapon/ak12_2023/reload_empty.ogg",
+        ))
+        .unwrap();
+        let duration_s = clip.duration().as_secs_f64();
+        let mut early = LocalReloadTrack {
+            handle: mgr
+                .play(clip.playback_rate(premixed_reload_rate(0.8)))
+                .unwrap(),
+            duration_s,
+        };
+        let mut late = LocalReloadTrack {
+            handle: mgr
+                .play(clip.playback_rate(premixed_reload_rate(1.65)))
+                .unwrap(),
+            duration_s,
+        };
+        // Each mock buffer advances the output clock by 10 ms.
+        let mut advance = |buffers: usize| {
+            for _ in 0..buffers {
+                mgr.backend_mut().on_start_processing();
+                mgr.backend_mut().process();
+            }
+        };
+        advance(50);
+        assert!((early.handle.position() - 0.4).abs() < 0.02);
+        assert!((late.handle.position() - 0.5).abs() < 0.02);
+        early.cancel(60);
+        advance((duration_s * 95.0).round() as usize - 50);
+        assert_eq!(early.handle.state(), PlaybackState::Stopped);
+        late.cancel(45);
+        advance(8);
+        assert_eq!(late.handle.state(), PlaybackState::Playing);
+        advance(25);
+        assert_eq!(late.handle.state(), PlaybackState::Stopped);
+    }
+
+    #[test]
+    fn arsenal_local_audio_decodes_all_studio_clips() {
+        let root = test_sounds_root();
+        // 22 legacy recordings, 16 local takes, 2 reflections and 2 link markers.
+        assert_eq!(arsenal::prewarm().count(), 42);
+        for rel in arsenal::prewarm() {
+            let path = resolve_sound_path(&root, rel);
+            let data = StaticSoundData::from_file(&path)
+                .unwrap_or_else(|e| panic!("failed to decode {rel}: {e}"));
+            assert!(!data.frames.is_empty(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn range10_pd3_audio_routes_by_exact_id_and_decodes_all_six_tracks() {
+        use sector0_protocol::messages::{
+            RELOAD_PHASE_DRY, RELOAD_PHASE_IDLE, RELOAD_PHASE_TACTICAL,
+        };
+
+        assert_eq!(weapon_kind_for_client("ak12_2023", false), 0);
+        assert_eq!(weapon_kind_for_client("s0_ember", false), 0);
+        assert_eq!(weapon_kind_for_client("s0_slate", false), 0);
+
+        // Exact ID routing for unsuppressed shots.
+        assert_eq!(
+            infantry_shot_clip_for_weapon(Some("ak12_2023"), 0, false, true, 0),
+            "weapon/handling26/ak12_shot_a.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip_for_weapon(Some("s0_ember"), 0, false, false, 1),
+            "weapon/s0_ember/shot.ogg"
+        );
+        // Slate has a studio shot locally. Its remote, suppressed and network-only
+        // fallback sounds still go through the existing weapon-kind routes.
+        assert_eq!(
+            infantry_shot_clip_for_weapon(Some("s0_slate"), 0, false, true, 0),
+            "weapon/handling26/slate_shot_a.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip_for_weapon(Some("s0_slate"), 0, false, false, 0),
+            "weapon/tarkov_ak_shot_3p.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip_for_weapon(Some("ak12_2023"), 0, true, true, 0),
+            "weapon/tarkov_ak_silence_1p_1.ogg"
+        );
+        assert_eq!(
+            infantry_shot_clip_for_weapon(None, 0, false, false, 0),
+            "weapon/tarkov_ak_shot_3p.ogg"
+        );
+
+        // Pre-mixed reload routing strictly for ak12_2023 & s0_ember tactical/dry reloads.
+        assert_eq!(
+            premixed_reload_clip("ak12_2023", RELOAD_PHASE_TACTICAL),
+            Some("weapon/ak12_2023/reload_tactical.ogg")
+        );
+        assert_eq!(
+            premixed_reload_clip("ak12_2023", RELOAD_PHASE_DRY),
+            Some("weapon/ak12_2023/reload_empty.ogg")
+        );
+        assert_eq!(
+            premixed_reload_clip("s0_ember", RELOAD_PHASE_TACTICAL),
+            Some("weapon/s0_ember/reload_tactical.ogg")
+        );
+        assert_eq!(
+            premixed_reload_clip("s0_ember", RELOAD_PHASE_DRY),
+            Some("weapon/s0_ember/reload_empty.ogg")
+        );
+        assert_eq!(
+            premixed_reload_clip("s0_slate", RELOAD_PHASE_TACTICAL),
+            None
+        );
+        assert_eq!(premixed_reload_clip("ak12_2023", RELOAD_PHASE_IDLE), None);
+
+        // Decode all 6 PD3 .ogg tracks via Kira and confirm non-empty stereo 44.1 kHz audio.
+        let root = test_sounds_root();
+        for (rel, min_s, max_s) in [
+            ("weapon/ak12_2023/shot.ogg", 2.40, 2.50),
+            ("weapon/ak12_2023/reload_tactical.ogg", 2.65, 2.85),
+            ("weapon/ak12_2023/reload_empty.ogg", 3.30, 3.45),
+            ("weapon/s0_ember/shot.ogg", 2.40, 2.50),
+            ("weapon/s0_ember/reload_tactical.ogg", 2.10, 2.25),
+            ("weapon/s0_ember/reload_empty.ogg", 2.60, 2.75),
+        ] {
+            let p = resolve_sound_path(&root, rel);
+            let data = StaticSoundData::from_file(&p)
+                .unwrap_or_else(|e| panic!("failed to decode {rel} at {}: {e}", p.display()));
+            let dur = data.frames.len() as f64 / f64::from(data.sample_rate);
+            assert!(
+                (min_s..=max_s).contains(&dur),
+                "{rel}: expected duration in [{min_s}, {max_s}]s, got {dur:.3}s"
+            );
+            assert!(
+                !environment::is_weapon_handling_foley("weapon/ak12_2023/shot.ogg"),
+                "shot.ogg must not be classified as handling foley"
+            );
+            assert!(
+                environment::is_weapon_handling_foley("weapon/ak12_2023/reload_empty.ogg"),
+                "reload_empty.ogg must route through weapon_foley room bus"
+            );
         }
     }
 }

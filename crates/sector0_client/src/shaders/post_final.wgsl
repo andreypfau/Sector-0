@@ -4,7 +4,7 @@ struct PostFinalUniforms {
     camera_offset_pad: vec4<f32>,   // xyz = camera_offset, w = input_is_hdr (1.0 or 0.0)
     sun_screen_dir: vec4<f32>,      // xy = sun_screen_uv, z = energy, w = elevation
     sun_shape: vec4<f32>,           // xy = projected disc radii, z = csm_flag, w = sun_fwd_dot
-    feed_horizon: vec4<f32>,        // xy = horizontal fade interval in blocks
+    feed_horizon: vec4<f32>,        // xy = horizontal fade interval, zw = shot motion and exposure
     weather_combat: vec4<f32>,      // x = rain, y = combat_haze, z = blast_dust_veil, w = bloom_strength
     status_fx: vec4<f32>,           // x = concussion, y = medical_desat, z = uav_signal, w = scope_dof
     optics_flags: vec4<u32>,        // x = optics_mode (0=none,1=flir_w,2=flir_b,3=nvg), y = bit0:enable_atm | bit1:strategic_map, z = vp_w, w = vp_h
@@ -861,6 +861,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let inv_scale = 1.0 / max(1.0 - out_luma, 0.05);
             color = clamp(out_r * inv_scale, vec3<f32>(0.0), vec3<f32>(64.0));
         }
+    }
+    // Short, local camera response. Clear sights and HUD; smear only
+    // peripheral highlights on the moving frame. No persistent lens filter.
+    if (optics == 0u && !strategic_map && u.feed.x < 0.5 && raw_scene_a < 5.0
+        && (u.feed_horizon.z > 0.001 || abs(u.feed_horizon.w) > 0.001)) {
+        let rim = smoothstep(0.14, 0.74, rad_med);
+        let hit = rim * u.feed_horizon.z;
+        if (hit > 0.004) {
+            let step_uv = (centered * 0.009 + vec2<f32>(0.0, -0.0018)) * hit;
+            let inner = textureSampleLevel(scene_tex, linear_sampler, sample_uv - step_uv, 0.0).rgb;
+            let outer = textureSampleLevel(scene_tex, linear_sampler, sample_uv + step_uv, 0.0).rgb;
+            let smear = mix(inner, outer, vec3<f32>(0.30, 0.50, 0.70));
+            color = mix(color, smear, hit * 0.63);
+        }
+        let light = u.feed_horizon.w * smoothstep(0.04, 0.36, rad_med);
+        color = color * (1.0 + light - 0.115 * hit) + max(0.0, light) * vec3<f32>(0.068, 0.041, 0.018);
     }
     if (morph > 0.005) {
         let offset = centered / max(0.001, length(centered)) * morph * smoothstep(0.06,0.75,rad_med)*0.0042*tint_med;

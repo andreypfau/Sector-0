@@ -80,10 +80,7 @@ use crate::vehicle_plugin::{
     spawn_vehicle_with_team,
 };
 use crate::weapon_items::{
-    ITEM_ID_AK12_2023, ITEM_ID_AWM_338, ITEM_ID_DEAGLE_50, ITEM_ID_GLOCK17, ITEM_ID_M4A1_BLOCK2,
-    ITEM_ID_S0_CINDER, ITEM_ID_S0_DUNE, ITEM_ID_S0_EMBER, ITEM_ID_S0_NOCTURNE, ITEM_ID_S0_OCHRE,
-    ITEM_ID_S0_RIFT, ITEM_ID_S0_SLATE, ITEM_ID_S0_STORM, ITEM_ID_S0_TAIGA, ITEM_ID_SVDS,
-    give_single_weapon_kit, give_weapons_loadout,
+    ALL_WEAPON_SYSTEM_ITEM_IDS, give_single_weapon_kit, give_weapons_loadout, is_weapon_id,
 };
 use crate::weapon_plugin::WeaponServerRegistry;
 use crate::weather_plugin::{
@@ -812,23 +809,7 @@ fn build_s0_command(
         .runs(S0Branch::GiveWeapons)
         .id()?;
     let give_weapon = r.literal(root, "give_weapon").id()?;
-    for &w_id in &[
-        ITEM_ID_AK12_2023,
-        ITEM_ID_M4A1_BLOCK2,
-        ITEM_ID_AWM_338,
-        ITEM_ID_SVDS,
-        ITEM_ID_GLOCK17,
-        ITEM_ID_DEAGLE_50,
-        ITEM_ID_S0_NOCTURNE,
-        ITEM_ID_S0_TAIGA,
-        ITEM_ID_S0_RIFT,
-        ITEM_ID_S0_STORM,
-        ITEM_ID_S0_CINDER,
-        ITEM_ID_S0_SLATE,
-        ITEM_ID_S0_EMBER,
-        ITEM_ID_S0_DUNE,
-        ITEM_ID_S0_OCHRE,
-    ] {
+    for &w_id in ALL_WEAPON_SYSTEM_ITEM_IDS.iter().filter(|id| is_weapon_id(id)) {
         let _ = r
             .literal(give_weapon, w_id)
             .runs(S0Branch::GiveWeapon(w_id))
@@ -3434,6 +3415,13 @@ mod tests {
         for cmd in [
             "s0 give_medkit",
             "s0 give_weapons",
+            "s0 give_weapon s0_pkm",
+            "s0 give_weapon s0_m249",
+            "s0 give_weapon s0_m240b",
+            "s0 give_weapon s0_rpk74",
+            "s0 give_weapon s0_sv98",
+            "s0 give_weapon s0_m24",
+            "s0 give_weapon s0_m82",
             "s0 give_gear",
             "s0 weather clear",
             "s0 weather rain",

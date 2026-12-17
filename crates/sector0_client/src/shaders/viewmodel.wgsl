@@ -100,7 +100,7 @@ fn vs_main(v: GeoVertexIn) -> VsOut {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let texel = textureSample(tex, samp, in.uv);
     // Workbench uses the signed one-based bone index to isolate a miniature
     // or to hide the same submesh on the central model.
@@ -125,10 +125,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(flash_lin, clamp(a, 0.0, 1.0));
     }
 
-    if (texel.a < 0.5) {
+    if (texel.a < 0.47) {
         discard;
     }
-    let n = safe_normalize(in.view_normal, vec3<f32>(0.0, 0.0, 1.0));
+    let n_raw = safe_normalize(in.view_normal, vec3<f32>(0.0, 0.0, 1.0));
+    let n = select(-n_raw, n_raw, front_facing);
     let sun_raw = u.sun_dir_light.xyz;
     let sun_len = length(sun_raw);
     let sun_dir = safe_normalize(sun_raw, vec3<f32>(0.34915, 0.84793, 0.39903));

@@ -1368,6 +1368,565 @@
     {
       "components": {
         "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 10,
+          "sector0_fire_mode": 1,
+          "sector0_item_id": "s0_pkm",
+          "sector0_mag_id": "mag_pkm_100",
+          "sector0_mag_rounds": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_pkm",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_pkm"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 5,
+          "sector0_fire_mode": 1,
+          "sector0_item_id": "s0_m249",
+          "sector0_mag_id": "mag_m249_100",
+          "sector0_mag_rounds": [
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_m249",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_m249"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 18,
+          "sector0_fire_mode": 1,
+          "sector0_item_id": "s0_m240b",
+          "sector0_mag_id": "mag_m240b_100",
+          "sector0_mag_rounds": [
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_m240b",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_m240b"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 1,
+          "sector0_fire_mode": 1,
+          "sector0_item_id": "s0_rpk74",
+          "sector0_mag_id": "mag_rpk74_45",
+          "sector0_mag_rounds": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_rpk74",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_rpk74"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "optic_pm2_8x",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 10,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_sv98",
+          "sector0_mag_id": "mag_sv98_10",
+          "sector0_mag_rounds": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_sv98",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_sv98"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:diamond_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "optic_pm2_8x",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 18,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_m24",
+          "sector0_mag_id": "mag_m24_5",
+          "sector0_mag_rounds": [
+            18,
+            18,
+            18,
+            18,
+            18
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_m24",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_m24"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:diamond_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_att_muzzle": "",
+          "sector0_att_optic": "optic_pm2_8x",
+          "sector0_att_tactical": "",
+          "sector0_att_underbarrel": "",
+          "sector0_bolt_open": 0,
+          "sector0_chamber": 19,
+          "sector0_fire_mode": 0,
+          "sector0_item_id": "s0_m82",
+          "sector0_mag_id": "mag_m82_10",
+          "sector0_mag_rounds": [
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19
+          ],
+          "sector0_nonce": 9223372036854775807,
+          "sector0_shots_total": 0,
+          "sector0_tac_mode": 0
+        },
+        "minecraft:item_model": "sector0:s0_m82",
+        "minecraft:item_name": {
+          "translate": "item.sector0.s0_m82"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:diamond_hoe"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
           "sector0_item_id": "optic_1p87",
           "sector0_nonce": 9223372036854775807
         },
@@ -1998,6 +2557,495 @@
     {
       "components": {
         "minecraft:custom_data": {
+          "sector0_item_id": "mag_pkm_100",
+          "sector0_mag_rounds": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_pkm_100",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_pkm_100"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_m249_100",
+          "sector0_mag_rounds": [
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_m249_100",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_m249_100"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_m240b_100",
+          "sector0_mag_rounds": [
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18,
+            18
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_m240b_100",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_m240b_100"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_rpk74_45",
+          "sector0_mag_rounds": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_rpk74_45",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_rpk74_45"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_sv98_10",
+          "sector0_mag_rounds": [
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10,
+            10
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_sv98_10",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_sv98_10"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_m24_5",
+          "sector0_mag_rounds": [
+            18,
+            18,
+            18,
+            18,
+            18
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_m24_5",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_m24_5"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "mag_m82_10",
+          "sector0_mag_rounds": [
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19
+          ],
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:mag_m82_10",
+        "minecraft:item_name": {
+          "translate": "item.sector0.mag_m82_10"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
           "sector0_ammo_count": 30,
           "sector0_ammo_id": 1,
           "sector0_item_id": "ammo_box_545",
@@ -2016,6 +3064,57 @@
       "components": {
         "minecraft:custom_data": {
           "sector0_ammo_count": 30,
+          "sector0_ammo_id": 2,
+          "sector0_item_id": "ammo_box_545",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_545",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.545_bs"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 30,
+          "sector0_ammo_id": 3,
+          "sector0_item_id": "ammo_box_545",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_545",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.545_t"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 30,
+          "sector0_ammo_id": 4,
+          "sector0_item_id": "ammo_box_545",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_545",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.545_us"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 30,
           "sector0_ammo_id": 5,
           "sector0_item_id": "ammo_box_556",
           "sector0_nonce": 9223372036854775807
@@ -2023,6 +3122,40 @@
         "minecraft:item_model": "sector0:ammo_box_556",
         "minecraft:item_name": {
           "translate": "ammo.sector0.556_m855a1"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:nether_brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 30,
+          "sector0_ammo_id": 6,
+          "sector0_item_id": "ammo_box_556",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_556",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.556_m995"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:nether_brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 30,
+          "sector0_ammo_id": 7,
+          "sector0_item_id": "ammo_box_556",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_556",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.556_m856"
         },
         "minecraft:max_stack_size": 1
       },
@@ -2050,6 +3183,23 @@
       "components": {
         "minecraft:custom_data": {
           "sector0_ammo_count": 20,
+          "sector0_ammo_id": 9,
+          "sector0_item_id": "ammo_box_338",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_338",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.338_ap"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:nether_brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
           "sector0_ammo_id": 10,
           "sector0_item_id": "ammo_box_762x54",
           "sector0_nonce": 9223372036854775807
@@ -2057,6 +3207,23 @@
         "minecraft:item_model": "sector0:ammo_box_762x54",
         "minecraft:item_name": {
           "translate": "ammo.sector0.762x54_lps"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
+          "sector0_ammo_id": 11,
+          "sector0_item_id": "ammo_box_762x54",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_762x54",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.762x54_snb"
         },
         "minecraft:max_stack_size": 1
       },
@@ -2074,6 +3241,23 @@
         "minecraft:item_model": "sector0:ammo_box_9x19",
         "minecraft:item_name": {
           "translate": "ammo.sector0.9x19_pst"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:nether_brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 30,
+          "sector0_ammo_id": 13,
+          "sector0_item_id": "ammo_box_9x19",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_9x19",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.9x19_ap63"
         },
         "minecraft:max_stack_size": 1
       },
@@ -2101,6 +3285,23 @@
       "components": {
         "minecraft:custom_data": {
           "sector0_ammo_count": 20,
+          "sector0_ammo_id": 15,
+          "sector0_item_id": "ammo_box_50ae",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_50ae",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.50ae_fmj"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:nether_brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
           "sector0_ammo_id": 16,
           "sector0_item_id": "ammo_box_12g",
           "sector0_nonce": 9223372036854775807
@@ -2108,6 +3309,57 @@
         "minecraft:item_model": "sector0:ammo_box_12g",
         "minecraft:item_name": {
           "translate": "ammo.sector0.12g_buck"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
+          "sector0_ammo_id": 17,
+          "sector0_item_id": "ammo_box_12g",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_12g",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.12g_slug"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
+          "sector0_ammo_id": 18,
+          "sector0_item_id": "ammo_box_762x51",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_762x51",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.762x51_fmj"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:brick"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_ammo_count": 20,
+          "sector0_ammo_id": 19,
+          "sector0_item_id": "ammo_box_127x99",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:ammo_box_127x99",
+        "minecraft:item_name": {
+          "translate": "ammo.sector0.127x99_fmj"
         },
         "minecraft:max_stack_size": 1
       },

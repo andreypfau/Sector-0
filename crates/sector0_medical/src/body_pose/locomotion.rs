@@ -438,49 +438,62 @@ pub fn eye_motion(
 
 // Ledge-space motion. These waypoints describe the visible skeleton relative
 // to the palms, independent of how fast the collision box has cleared the lip.
-// Each row holds time, hips (height, advance), lean, right and left sole
-// (height, advance). The first 15 cm of the surface are the palm rest.
+// Time, hip height, forward travel, spine lean, right and left boot
+// (height, forward travel). The edge is at 0.57. A loaded boot stays at
+// the same position while the pelvis moves past it.
 type Key = [f32; 8];
 #[rustfmt::skip]
 const STEP: &[Key] = &[
     [0.00, 0.757, 0.00, 0.09, 0.016, 0.00, 0.016, 0.00],
-    [0.17, 0.63, -0.02, 0.66, 0.016, 0.00, 0.016, 0.00],
-    [0.26, 0.72, 0.01, 0.78, 0.14,  0.10, 0.016, 0.00],
-    [0.39, 1.03, 0.06, 0.95, 0.67,  0.20, 0.33, -0.07],
-    [0.51, 1.31, 0.15, 1.12, 1.10,  0.34, 0.61, -0.09],
-    [0.62, 1.46, 0.36, 1.03, 1.016, 0.65, 0.82,  0.07],
-    [0.74, 1.52, 0.62, 0.80, 1.016, 0.65, 1.13,  0.30],
-    [0.88, 1.67, 0.85, 0.40, 1.016, 0.65, 1.16,  0.79],
-    [1.00, 1.757,0.98, 0.09, 1.016, 0.98, 1.016, 0.98],
+    [0.16, 0.625,-0.02, 0.68, 0.016, 0.00, 0.016, 0.00],
+    [0.26, 0.745,-0.01, 0.82, 0.145, 0.00, 0.016, 0.00],
+    [0.37, 1.01, -0.015,0.96, 0.55, -0.01, 0.29, -0.06],
+    [0.45, 1.235, 0.025,1.05, 0.81,  0.09, 0.53, -0.04],
+    [0.52, 1.41,  0.15, 0.96, 1.10,  0.35, 0.69,  0.03],
+    [0.57, 1.46,  0.24, 0.81, 1.095, 0.59, 0.79,  0.035],
+    [0.62, 1.475, 0.35, 0.68, 1.016, 0.76, 0.93,  0.055],
+    [0.71, 1.52,  0.59, 0.54, 1.016, 0.76, 1.125, 0.34],
+    [0.81, 1.61,  0.78, 0.39, 1.016, 0.76, 1.125, 0.81],
+    [0.87, 1.67,  0.88, 0.27, 1.016, 0.76, 1.016, 0.98],
+    [0.94, 1.72,  0.95, 0.16, 1.065, 0.88, 1.016, 0.98],
+    [1.00, 1.757, 0.98, 0.09, 1.016, 0.98, 1.016, 0.98],
 ];
 #[rustfmt::skip]
 const PULL: &[Key] = &[
     [0.00, 0.757, 0.00, 0.09, 0.016, 0.00, 0.016, 0.00],
-    [0.09, 0.61, -0.05, 0.36, 0.016, 0.00, 0.016, 0.00],
-    [0.19, 0.96, -0.02, 0.16, 0.51,  0.17, 0.25, -0.03],
-    [0.27, 1.10, -0.01, 0.18, 0.69,  0.23, 0.39, -0.07],
-    [0.36, 1.21, -0.03, 0.21, 0.69,  0.23, 0.55, -0.14],
-    [0.46, 1.61, -0.04, 0.53, 1.02,  0.24, 0.95, -0.13],
-    [0.56, 1.96, 0.07, 0.96, 1.55,  0.20, 1.25, -0.05],
-    [0.66, 2.26, 0.14, 1.12, 2.11,  0.32, 1.56, -0.03],
-    [0.75, 2.44, 0.38, 1.01, 2.016, 0.66, 1.87,  0.12],
-    [0.84, 2.52, 0.68, 0.78, 2.016, 0.66, 2.15,  0.41],
-    [0.94, 2.70, 0.94, 0.28, 2.016, 0.75, 2.09,  0.96],
-    [1.00, 2.757,1.01, 0.09, 2.016, 1.01, 2.016, 1.01],
+    [0.09, 0.61, -0.05, 0.24, 0.016, 0.00, 0.016, 0.00],
+    [0.19, 0.96, -0.03, 0.13, 0.435, 0.06, 0.23, -0.03],
+    [0.27, 1.10, -0.035,0.14, 0.655, 0.18, 0.38, -0.07],
+    [0.36, 1.21, -0.04, 0.155,0.655, 0.18, 0.51, -0.14],
+    [0.46, 1.61, -0.04, 0.53, 1.005, 0.19, 0.92, -0.13],
+    [0.56, 1.96, -0.01, 0.92, 1.42,  0.04, 1.26, -0.05],
+    [0.61, 2.135, 0.01, 1.04, 1.65,  0.075,1.425, 0.00],
+    [0.68, 2.39,  0.135,0.95, 2.10,  0.35, 1.66,  0.05],
+    [0.72, 2.445, 0.235,0.78, 2.095, 0.58, 1.79,  0.025],
+    [0.75, 2.465, 0.345,0.68, 2.016, 0.76, 1.93,  0.045],
+    [0.82, 2.51,  0.59, 0.53, 2.016, 0.76, 2.125, 0.34],
+    [0.88, 2.61,  0.78, 0.39, 2.016, 0.76, 2.125, 0.78],
+    [0.92, 2.65,  0.89, 0.27, 2.016, 0.76, 2.016, 1.01],
+    [0.96, 2.725, 0.97, 0.15, 2.065, 0.885,2.016, 1.01],
+    [1.00, 2.757, 1.01, 0.09, 2.016, 1.01, 2.016, 1.01],
 ];
 #[rustfmt::skip]
 const PASS: &[Key] = &[
     [0.00, 0.757, 0.00, 0.09, 0.016, 0.00, 0.016, 0.00],
     [0.13, 0.62, -0.01, 0.62, 0.016, 0.00, 0.016, 0.00],
-    [0.22, 0.76, 0.06, 0.86, 0.30,  0.16, 0.016, 0.00],
-    [0.34, 1.18, 0.19, 1.15, 1.11,  0.30, 0.60, -0.11],
-    [0.43, 1.395, 0.38, 1.35, 1.23,  0.73, 1.09,  0.26],
-    [0.54, 1.43, 0.83, 1.04, 1.17,  1.22, 1.13,  0.90],
-    [0.65, 1.42, 1.32, 0.49, 1.16,  1.73, 1.12,  1.46],
-    [0.73, 1.29, 1.62, 0.28, 0.86,  1.95, 1.02,  1.79],
-    [0.85, 0.71, 1.96, 0.36, 0.016, 2.03, 0.25,  1.83],
-    [0.91, 0.55, 2.09, 0.64, 0.016, 2.03, 0.016, 1.94],
-    [1.00, 0.757,2.25, 0.09, 0.016, 2.25, 0.016, 2.25],
+    [0.22, 0.745, 0.00, 0.86, 0.25,  0.00, 0.016, 0.00],
+    [0.32, 1.105, 0.00, 1.10, 0.80,  0.025,0.44, -0.085],
+    [0.38, 1.31,  0.00, 1.23, 1.09,  0.20, 0.89, -0.105],
+    [0.43, 1.405, 0.055,1.27, 1.12,  0.465,1.10,  0.085],
+    [0.47, 1.425, 0.345,1.25, 1.135, 0.71, 1.115, 0.41],
+    [0.55, 1.45,  0.82, 0.93, 1.15,  1.14, 1.13,  0.88],
+    [0.65, 1.44,  1.325,0.48, 1.135, 1.70, 1.125, 1.42],
+    [0.71, 1.36,  1.59, 0.28, 0.90,  1.93, 1.095, 1.81],
+    [0.78, 1.06,  1.86, 0.23, 0.46,  2.09, 0.62,  2.00],
+    [0.85, 0.715, 2.045,0.34, 0.016, 2.18, 0.155, 2.03],
+    [0.90, 0.57,  2.125,0.60, 0.016, 2.18, 0.016, 2.06],
+    [0.95, 0.655, 2.20, 0.32, 0.016, 2.18, 0.054, 2.16],
+    [1.00, 0.757, 2.25, 0.09, 0.016, 2.25, 0.016, 2.25],
 ];
 
 fn ledge_key(kind: u8, t: f32) -> Key {
@@ -514,8 +527,11 @@ fn ledge_key(kind: u8, t: f32) -> Key {
 }
 
 fn support_phase(kind: u8, t: f32, side: f32) -> f32 {
+    if side > 0. && kind != 3 {
+        return 0.;
+    }
     let (start, end, fade) = match kind {
-        2 => (0.16, 0.421, 0.14),
+        2 => (0.20, 0.481, 0.14),
         3 => (0.204, 0.636, 0.175),
         _ => (0.178, 0.496, 0.18),
     };
@@ -566,7 +582,8 @@ pub(super) fn over_lip(
         .unwrap_or(Vec3::X)
         .with_y(0.)
         .normalize_or(Vec3::X);
-    let axis = Quat::from_rotation_arc(Vec3::X, span);
+    // At a half turn an unconstrained rotation arc can invert the up axis.
+    let axis = Quat::from_rotation_y((-span.z).atan2(span.x));
     let [_, h, advance, lean, right_y, right_d, left_y, left_d] = ledge_key(kind, t);
     let mut w = action_weight(kind, t) * ease((3.0 - edge.length()) / 0.75);
     if eye.is_none() {
@@ -578,7 +595,7 @@ pub(super) fn over_lip(
     let top = if kind == 3 { 2. } else { 1. };
     let place = |x, y, d| edge + axis * Vec3::new(x, y - top, 0.57 - d);
     let vault = if kind == 2 {
-        ease((t - 0.18) / 0.255) * ease((0.82 - t) / 0.24)
+        ease((t - 0.185) / 0.265) * ease((0.82 - t) / 0.25)
     } else {
         0.
     };
@@ -588,7 +605,9 @@ pub(super) fn over_lip(
         0.
     };
     let transfer = if kind != 2 {
-        ease((t - 0.29) / 0.29) * ease((1. - t) / 0.29)
+        let load = if kind == 3 { 0.61 } else { 0.45 };
+        let release = if kind == 3 { 0.87 } else { 0.80 };
+        ease((t - load) / 0.18) * ease((1. - t) / (1. - release))
     } else {
         0.
     };
@@ -602,13 +621,13 @@ pub(super) fn over_lip(
     }
     .solve(None);
     let base = |i: usize| steady[i].w_axis.truncate();
-    let waist = place(0.10 * vault - 0.075 * pull + 0.065 * transfer, h, advance);
+    let waist = place(0.17 * vault - 0.075 * pull + 0.103 * transfer, h, advance);
     let tilt = axis
         * Quat::from_euler(
             glam::EulerRot::YXZ,
-            0.17 * vault,
+            0.045 * vault,
             -lean,
-            0.55 * vault + 0.045 * pull,
+            0.455 * vault + 0.045 * pull,
         );
     let mut neck = waist + tilt * Vec3::Y * 0.75;
     let mut rear = Vec3::ZERO;
@@ -634,6 +653,7 @@ pub(super) fn over_lip(
         }
         return true;
     }
+    let eye_offset = neck - (waist + tilt * Vec3::Y * 0.75);
     let neck = (base(2) + rear).lerp(neck, w);
     let trunk = Quat::from_mat4(&steady[2]).slerp(tilt, w);
     let belt = neck - trunk * Vec3::Y * 0.75;
@@ -641,7 +661,7 @@ pub(super) fn over_lip(
     body[3] = frame(neck.lerp(belt, 0.5), trunk);
     body[4] = frame(
         belt,
-        Quat::from_mat4(&steady[4]).slerp(Quat::IDENTITY.slerp(tilt, 0.48), w),
+        Quat::from_mat4(&steady[4]).slerp(axis.slerp(tilt, 0.48), w),
     );
     let look = Quat::from_mat4(&steady[0]).slerp(
         axis * Quat::from_rotation_x(0.30 * pull - 0.30 * transfer - 0.22 * vault),
@@ -650,70 +670,76 @@ pub(super) fn over_lip(
     let center = neck + Vec3::Y * 0.215;
     body[0] = frame(center + look * Vec3::Y * 0.25, look);
     body[1] = frame(center - look * Vec3::Y * 0.25, look);
+    let leg_yaw = Quat::IDENTITY.slerp(axis, w);
     for (side, a, l, foot_y, foot_d) in
         [(1., 5, 11, right_y, right_d), (-1., 8, 14, left_y, left_d)]
     {
-        let hip = belt + (base(l) - base(4)).lerp(span * side * 0.125, w);
-        let through = ease((t - 0.12) / 0.28) * ease((0.79 - t) / 0.22);
-        let x = 0.135 * side + 0.50 * vault + 0.22 * through * side;
-        let x = if kind == 2 && side < 0. {
-            x - 0.43 * ease((t - 0.65) / 0.09) * ease((0.875 - t) / 0.105)
-        } else {
-            x
-        };
-        let lag = if kind == 2 {
-            1. - ease((t - 0.48) / 0.23)
-        } else {
-            1.
-        };
-        let target = place(x, foot_y, foot_d) + rear * lag;
-        let raw = (base(l + 2) + rear).lerp(target, w);
-        let clamped_raw = hip + (raw - hip).clamp_length_max(0.75 - 0.004 * w);
-        let mut local_goal = axis.inverse() * (clamped_raw - edge);
-        let approaching_front = if kind == 2 {
-            local_goal.z > -0.35
-        } else {
-            local_goal.y < 0.0 || local_goal.z > 0.12
-        };
-        // Keep climbing feet in front of the solid wall face (`+Z` is clear side, `-Z` is wall)
-        // while below the lip + clearance; boots standing on top (`y >= 0, z <= 0.12`) stay planted.
-        if local_goal.y < 0.08 && approaching_front && local_goal.z < 0.22 {
-            local_goal.z = 0.22;
-        }
-        let goal = hip + (edge + axis * local_goal - hip).clamp_length_max(0.75 - 0.004 * w);
-        let front_of_wall = ease((local_goal.z - 0.05) / 0.20);
-        let wall = ease((0.28 - local_goal.y) / 0.28) * front_of_wall * w;
-        let clear_pole = Vec3::new(
-            side * (0.28 + 0.40 * w) + 0.48 * vault,
-            0.42 * w + 0.48 * vault,
-            -0.75 * (1. - 0.85 * vault),
-        );
-        // Splay the knee laterally (`±X`) instead of `-Z` into the wall while climbing up the face.
-        let lateral_pole = Vec3::new(side * 1.15 + 0.48 * vault, 0.45, 0.24);
-        let pole = hip + axis * clear_pole.lerp(lateral_pole, wall);
-        // Keep the knee above the block top while swinging over the lip (capped to reachable IK).
-        let over_lip_leg = ease((0.30 - local_goal.z) / 0.20)
-            * if kind == 2 {
-                ease((local_goal.z + 0.85) / 0.20)
+        // Use the same hip-to-ankle path in both views. The camera moves the
+        // collar back, which must not steer the knee or reverse its bend.
+        let socket = Vec3::X * (side * 0.125);
+        let hip = belt + leg_yaw * (base(l) - base(4)).lerp(socket, w);
+        let right = side > 0.;
+        let shift = if kind == 2 {
+            let sweep = if right {
+                ease((t - 0.155) / 0.27) * ease((0.845 - t) / 0.26)
             } else {
-                1.
-            }
-            * ease((hip.y - edge.y + 0.15) / 0.25)
-            * w;
-        let leg_line = (goal - hip).clamp_length_max(0.75);
-        let leg_half = leg_line.length() * 0.5;
-        let leg_rad = (0.375 * 0.375 - leg_half * leg_half).max(0.).sqrt();
-        let leg_lift = leg_line.normalize_or(Vec3::NEG_Z).with_y(0.).length();
-        let leg_ceil = hip.y + leg_line.y * 0.5 + leg_rad * leg_lift - 0.001;
-        let leg_floor = (-4.0_f32 + (edge.y + 0.11 - (-4.0)) * over_lip_leg).min(leg_ceil);
-        let leg = supported_limb(hip, goal, pole, leg_floor);
-        [body[l], body[l + 1], body[l + 2]] = limb(hip, leg.mid, leg.tip);
-        let flat = 1. - ease((foot_y - 0.016).abs() / 0.29);
-        let ankle = (foot_y - 0.016)
-            .max(0.)
-            .min((foot_y - top - 0.016).abs())
-            .min(0.38);
-        body[l + 2] = frame(leg.tip, axis * Quat::from_rotation_x(ankle * (1. - flat)));
+                ease((t - 0.23) / 0.215) * ease((0.785 - t) / 0.215)
+            };
+            // The trailing foot takes the inner arc. Bring it back first to
+            // leave room for the leading shin to extend on landing.
+            let split = ease((t - 0.36) / 0.10) * ease((0.71 - t) / 0.12);
+            (0.668 - if right { 0. } else { 0.095 * split }) * sweep
+        } else if right {
+            let lift = if kind == 3 { 0.55 } else { 0.24 };
+            let release = if kind == 3 { 0.92 } else { 0.87 };
+            0.12 * ease((t - lift) / 0.13) * ease((1. - t) / (1. - release))
+        } else {
+            -0.035 * transfer
+        };
+        let boot = place(shift, foot_y, foot_d);
+        let mut goal = (base(l + 2) + rear - socket).lerp(boot + eye_offset, w) + leg_yaw * socket;
+        // A final game-root lift can lag the planted foot during the stand blend.
+        if eye.is_none() && kind != 2 && foot_d > 0.57 {
+            goal.y += (edge.y + 0.016 - goal.y).max(0.) * ease(w / 0.1);
+        }
+        let delta = leg_yaw.inverse() * (goal - hip).clamp_length_max(0.744);
+
+        // Choose the forward tangent of the knee circle in the sagittal
+        // plane. It remains forward even when both feet sweep to the right.
+        // Steer gently outwards to keep the knee beside the torso on a pull.
+        let forward = Vec3::new(0., -delta.z, delta.y).normalize_or(Vec3::NEG_Z);
+        let outside = delta.cross(forward).normalize_or(Vec3::X);
+        let open = if kind == 2 {
+            let launch = if right {
+                ease((t - 0.08) / 0.13) * ease((0.45 - t) / 0.15)
+            } else {
+                0.
+            };
+            let spread = ease((t - 0.33) / 0.10) * ease((0.72 - t) / 0.14);
+            0.11 + 0.79 * launch
+                + (if right { 0.55 } else { 0.28 }) * spread
+                + 0.22 * ease((t - 0.58) / 0.10) * ease((0.84 - t) / 0.10)
+        } else {
+            let drive = if kind == 3 { 0.67 } else { 0.51 };
+            let peak = if right { drive } else { drive + 0.16 };
+            let brace = if right && kind == 3 {
+                0.61 * ease((t - 0.10) / 0.10) * ease((0.47 - t) / 0.15)
+            } else {
+                0.
+            };
+            0.12 + brace + 0.72 * ease((t - peak + 0.22) / 0.18) * ease((peak + 0.19 - t) / 0.16)
+        };
+        let pole = hip + leg_yaw * (forward + outside * side * open * w);
+        let leg = supported_limb(hip, hip + leg_yaw * delta, pole, hip.y - 0.375);
+        // The leg skin is a square section. Keep its twist with the pelvis
+        // even while the foot is planted and the shin inclines sideways.
+        let [thigh, knee, shin] = leg.rotations();
+        body[l] = frame(hip, thigh * leg_yaw);
+        body[l + 1] = frame(leg.mid, knee * leg_yaw);
+        let clearance = (foot_y - 0.016).min((foot_y - top - 0.016).abs());
+        let ankle = Quat::IDENTITY.slerp(shin, ease(clearance / 0.25));
+        let boot_rot = Quat::from_mat4(&steady[l + 2]).slerp(ankle, w) * leg_yaw;
+        body[l + 2] = frame(leg.tip, boot_rot);
         let grip = support_phase(kind, t, side);
         let palm = edge + Vec3::Y * 0.115 + span * side * 0.28;
         let shoulder = neck + span * side * if p.slim { 0.344 } else { 0.375 };
@@ -736,7 +762,15 @@ pub(super) fn over_lip(
             free_local.z + (palm_local.z - free_local.z) * grip_z,
         );
         let over_block = kind != 2 || hand_local.z > -0.85;
-        if over_block && hand_local.y < 0.115 && hand_local.z < 0.18 {
+        if kind == 3 && t < 0.24 {
+            // Trace the round corner of the clearance volume. Switching between
+            // the front and top planes in one tick used to snap both elbows.
+            let around = ease((grip - 0.57) / 0.43);
+            let safe_z = free_local.z.max(0.30);
+            hand_local.z = free_local.z + (safe_z - free_local.z) * ease(grip / 0.28);
+            hand_local.z *= 1. - around;
+            hand_local.y += 0.112 * ease(grip / 0.63) * (1. - around);
+        } else if over_block && hand_local.y < 0.115 && hand_local.z < 0.18 {
             let dy = 0.115 - hand_local.y;
             let dz = 0.18 - hand_local.z;
             if dy <= dz {
@@ -746,8 +780,15 @@ pub(super) fn over_lip(
             }
         }
         let target = edge + axis * hand_local;
+        // Bring the elbows over the lip before the high pull carries the
+        // shoulders past the hands. The floor then stays on one IK branch.
+        let over = if kind == 3 && eye.is_none() {
+            ease((t - 0.30) / 0.18) * ease((0.79 - t) / 0.125)
+        } else {
+            0.
+        };
         let pole = (base(a + 1) + rear).lerp(
-            root + axis * Vec3::new(side * 0.85, 0.18 + 0.22 * grip, 0.48),
+            root + axis * Vec3::new(side * 0.85, 0.18 + 0.22 * grip, 0.48 - 1.42 * over),
             w,
         );
         // Lift elbows over the block lip (`edge.y + 0.145`) without pulling reachable palms off.
@@ -762,7 +803,31 @@ pub(super) fn over_lip(
         let arm_floor = (low_floor + (edge.y + 0.145 - low_floor) * grip).min(ceiling);
         let arm = supported_limb(root, target, pole, arm_floor);
         [body[a], body[a + 1], body[a + 2]] = limb(root, arm.mid, arm.tip);
-        body[a + 2] = frame(arm.tip, Quat::from_mat4(&steady[a + 2]).slerp(axis, grip));
+        if kind == 3 {
+            // The arm goes straight up on the catch. Transport both square
+            // rings from forward so the up direction is never an antipode.
+            let toward = axis * Vec3::NEG_Z;
+            let rest = axis * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * axis.inverse();
+            let upper = (arm.mid - root).normalize_or(Vec3::NEG_Y);
+            let forearm = (arm.tip - arm.mid).normalize_or(upper);
+            let swing = Quat::from_rotation_arc(toward, upper) * rest;
+            let bisector = (upper + forearm).normalize_or(toward);
+            let elbow = Quat::from_rotation_arc(toward, bisector) * rest;
+            let contact = ease(t / 0.06) * ease((1. - t) / 0.15);
+            for (j, q) in [(a, swing), (a + 1, elbow)] {
+                let rot = Quat::from_mat4(&body[j]).slerp(q, contact);
+                body[j] = frame(body[j].w_axis.truncate(), rot);
+            }
+        }
+        // In the world view the lower edge of the square wrist rests on
+        // the block. The close camera has its own palm orientation.
+        let contact = if eye.is_none() {
+            axis * Quat::from_rotation_x(std::f32::consts::PI - (0.115_f32 / 0.125).asin())
+        } else {
+            axis
+        };
+        let wrist = Quat::from_mat4(&steady[a + 2]).slerp(contact, grip);
+        body[a + 2] = frame(arm.tip, wrist);
     }
     true
 }
@@ -801,9 +866,8 @@ mod tests {
         let high = articulate(approach(3, 0.32), None, Some(Vec3::X));
         assert!(high[2].w_axis.x.abs() > low[2].w_axis.x.abs() + 0.028);
         assert!(high[12].w_axis.distance(low[12].w_axis) > 0.045);
-        for i in [7, 10] {
-            assert!(high[i].w_axis.distance(low[i].w_axis) < 0.001);
-        }
+        assert!(high[10].w_axis.distance(low[10].w_axis) < 0.001);
+        assert!(high[7].w_axis.distance(low[7].w_axis) > 0.10);
     }
 
     #[test]
@@ -844,6 +908,10 @@ mod tests {
                     let eye = eye_motion(p, None, Some(Vec3::X), true);
                     check_segments(&eye);
                     for (id, side) in [(7, 1.), (10, -1.)] {
+                        if kind != 3 && side > 0. {
+                            assert!(world[id].w_axis.distance(edge.extend(1.)) > 0.35);
+                            continue;
+                        }
                         assert!(eye[id].w_axis.distance(world[id].w_axis) < 0.0001);
                         assert!(
                             eye[id]
@@ -853,6 +921,11 @@ mod tests {
                                 < 0.0001
                         );
                         assert!(eye[id].y_axis.y > 0.999);
+                        let contact = world[id].w_axis.y - 0.125 * world[id].z_axis.y.abs();
+                        assert!(
+                            (contact - edge.y).abs() < 0.001,
+                            "palm gap {kind} {id} {progress}"
+                        );
                     }
                 }
             }
@@ -995,6 +1068,285 @@ mod tests {
         }
     }
 
+    // Sample the rendered frame against a fixed world-space edge, including the
+    // moving game root and the blends back to standing at either end.
+    fn traversal_frame(kind: u8, t: f32, eye: bool) -> Frames {
+        let (height, y, d) = match kind {
+            2 => (
+                1.,
+                0.89 * ease((t - 0.15) / 0.31) * ease((0.91 - t) / 0.27),
+                0.08 * ease(t / 0.24) + 2.17 * ease((t - 0.19) / 0.81),
+            ),
+            3 => (
+                2.,
+                0.37 * ease((t - 0.08) / 0.21) + 1.63 * ease((t - 0.31) / 0.47),
+                0.11 * ease(t / 0.56) + 0.90 * ease((t - 0.56) / 0.44),
+            ),
+            _ => (
+                1.,
+                0.24 * ease((t - 0.18) / 0.28) + 0.76 * ease((t - 0.41) / 0.42),
+                0.12 * ease(t / 0.4) + 0.86 * ease((t - 0.39) / 0.61),
+            ),
+        };
+        let root = Vec3::new(0., y, -d);
+        let motion = BaseMotion {
+            ledge: Some(Vec3::new(0., height, -0.57) - root),
+            ..approach(kind, t)
+        };
+        let mut body = if eye {
+            eye_motion(motion, None, Some(Vec3::X), true)
+        } else {
+            articulate(motion, None, Some(Vec3::X))
+        };
+        for joint in &mut body {
+            joint.w_axis += root.extend(0.);
+        }
+        body
+    }
+
+    #[test]
+    fn traversal_rotates_the_whole_leg_with_the_edge() {
+        for kind in 1..=3 {
+            for t in [0.26, 0.47, 0.63, 0.78] {
+                let p = approach(kind, t);
+                let straight = articulate(p, None, Some(Vec3::X));
+                for span in [Vec3::Z, Vec3::NEG_Z, Vec3::NEG_X] {
+                    let rotation = Quat::from_rotation_y((-span.z).atan2(span.x));
+                    let turned = BaseMotion {
+                        ledge: p.ledge.map(|e| rotation * e),
+                        ..p
+                    };
+                    let body = articulate(turned, None, Some(span));
+                    for i in [4, 11, 12, 13, 14, 15, 16] {
+                        let target = Mat4::from_quat(rotation) * straight[i];
+                        assert!(
+                            body[i].abs_diff_eq(target, 0.0001),
+                            "kind={kind} t={t} joint={i} span={span:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn climb_sleeve_stays_continuous_as_arms_reach_overhead() {
+        for slim in [false, true] {
+            let mut last = traversal_frame(3, 0., slim);
+            for i in 1..=104 {
+                let body = traversal_frame(3, i as f32 / 104., slim);
+                for j in [5, 6, 8, 9] {
+                    let rotation = Quat::from_mat4(&body[j]);
+                    let delta = rotation.angle_between(Quat::from_mat4(&last[j]));
+                    assert!(delta < 1.15, "sleeve {j} turned {delta} at {i} slim={slim}");
+                }
+                last = body;
+            }
+        }
+    }
+
+    #[test]
+    fn climb_elbows_travel_over_the_lip_without_changing_bend_side() {
+        for slim in [false, true] {
+            let at = |t| {
+                let p = BaseMotion {
+                    slim,
+                    ledge: Some(Vec3::new(0., 2., -0.57)),
+                    ..approach(3, t)
+                };
+                articulate(p, None, Some(Vec3::X))
+            };
+            let mut last = at(0.30);
+            for i in 31..=82 {
+                let t = i as f32 / 100.;
+                let body = at(t);
+                for (j, side) in [(5, 1.), (8, -1.)] {
+                    let elbow = body[j + 1].w_axis;
+                    let delta = elbow.distance(last[j + 1].w_axis);
+                    assert!(delta < 0.15, "elbow {j} jumped {delta} at {t} slim={slim}");
+                    if (0.40..0.61).contains(&t) {
+                        assert!((elbow.x - body[j].w_axis.x) * side > 0.);
+                    }
+                }
+                last = body;
+            }
+        }
+    }
+
+    #[test]
+    fn vault_shins_separate_as_the_leading_leg_extends() {
+        // Test a separating plane for the two complete 4 x 4 skin sections.
+        // The shins overlap in a front projection while tilted to the right.
+        for i in 35..=80 {
+            let t = i as f32 / 100.;
+            let body = traversal_frame(2, t, false);
+            let separated = |normal: Vec3| {
+                let bound = |j: usize, side: f32| {
+                    let m = body[j];
+                    let extent = m.x_axis.truncate().dot(normal).abs()
+                        + m.z_axis.truncate().dot(normal).abs();
+                    m.w_axis.truncate().dot(normal) + side * 0.125 * extent
+                };
+                bound(12, -1.).min(bound(13, -1.)) > bound(15, 1.).max(bound(16, 1.))
+            };
+            assert!(
+                (0..=6).any(|rise| {
+                    (-4..=1).any(|turn| separated(Vec3::new(5., rise as f32, turn as f32)))
+                }),
+                "shin overlap at {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn traversal_skin_clears_the_torso_and_the_ledge() {
+        // Outer skin is 1/4 pixel above the 4x4 leg and 8x4 torso.
+        let half = 2.25 / 16.;
+        let chest = Vec3::new(4.25 / 16., 0.375, half);
+        for kind in 1..=3 {
+            let top = if kind == 3 { 2. } else { 1. };
+            for i in 0..=240 {
+                let t = i as f32 / 240.;
+                let body = traversal_frame(kind, t, false);
+                let inv = body[3].inverse();
+                // Palm center is 0.15 m inside the near face at -0.42 m.
+                let clear = |p: Vec3| p.y >= top || p.z >= -0.42 || (kind == 2 && p.z <= -1.42);
+                for (j, ring) in body[..5].iter().enumerate() {
+                    let depth = if j < 2 { 4.25 / 16. } else { half };
+                    let y = match j {
+                        0 | 2 => 1. / 64.,
+                        1 | 4 => -1. / 64.,
+                        _ => 0.,
+                    };
+                    for x in [-chest.x, chest.x] {
+                        for z in [-depth, depth] {
+                            let pt = ring.transform_point3(Vec3::new(x, y, z));
+                            assert!(clear(pt), "torso {kind} {t} {j} {pt:?}");
+                        }
+                    }
+                }
+                for l in [11, 14] {
+                    for x in [-half, half] {
+                        for z in [-half, half] {
+                            let corner = Vec3::new(x, 0., z);
+                            let knee = body[l + 1].transform_point3(corner);
+                            let sole = body[l + 2].transform_point3(corner - Vec3::Y / 64.);
+                            for step in 0..=8 {
+                                let pt = knee.lerp(sole, step as f32 / 8.);
+                                let local = inv.transform_point3(pt);
+                                assert!(
+                                    (local.abs() - chest).max_element() > 0.,
+                                    "trunk {kind} {t} {l}"
+                                );
+                                assert!(pt.y >= 0., "floor {kind} {t} {l}");
+                                assert!(clear(pt), "ledge {kind} {t} {l} {pt:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn traversal_knees_flex_forward_clear_of_the_chest_in_both_views() {
+        for kind in 1..=3 {
+            for eye in [false, true] {
+                let mut last = traversal_frame(kind, 0., eye);
+                for step in 0..=240 {
+                    let t = step as f32 / 240.;
+                    let body = traversal_frame(kind, t, eye);
+                    let p = |i: usize| body[i].w_axis.truncate();
+                    check_segments(&body);
+                    let spine = (p(2) - p(4)).normalize();
+                    for l in [11, 14] {
+                        let hip = p(l);
+                        let knee = p(l + 1);
+                        let boot = p(l + 2);
+                        let flex = (knee - hip).cross(boot - knee).x;
+                        assert!(flex < 0.001, "reverse knee {kind} {eye} {t} {l}: {flex}");
+                        assert!(
+                            hip.distance(boot) > 0.325,
+                            "folded leg {kind} {eye} {t} {l}"
+                        );
+                        for j in l..=l + 2 {
+                            let turn =
+                                Quat::from_mat4(&body[j]).angle_between(Quat::from_mat4(&last[j]));
+                            assert!(turn < 0.24, "leg twist {kind} {eye} {t} {j}: {turn}");
+                        }
+                        for point in [knee, knee.lerp(boot, 0.5), boot] {
+                            let chest = p(4) + spine * (point - p(4)).dot(spine).clamp(0.16, 0.75);
+                            assert!(point.distance(chest) > 0.27, "chest {kind} {eye} {t} {l}");
+                        }
+                    }
+                    assert!(p(12).x - p(15).x > 0.18, "knees crossed {kind} {eye} {t}");
+                    assert!(p(13).x - p(16).x > 0.18, "boots crossed {kind} {eye} {t}");
+                    last = body;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn traversal_plants_one_boot_then_carries_weight_over_it() {
+        for (kind, from, to, top) in [(1, 0.62, 0.81, 1.), (3, 0.75, 0.88, 2.)] {
+            let first = traversal_frame(kind, from, false);
+            let plant = first[13].w_axis;
+            assert!((plant.y - top - 0.016).abs() < 0.001 && plant.z < -0.70);
+            for i in 1..=32 {
+                let t = from + (to - from) * i as f32 / 32.;
+                let body = traversal_frame(kind, t, false);
+                assert!(
+                    plant.distance(body[13].w_axis) < 0.002,
+                    "boot drift {kind} {t}"
+                );
+                assert!(body[13].y_axis.y > 0.999);
+            }
+            let loaded = traversal_frame(kind, to, false);
+            assert!(loaded[4].w_axis.z < first[4].w_axis.z - 0.26);
+            assert!(loaded[4].w_axis.y > first[4].w_axis.y + 0.08);
+        }
+        let pass = traversal_frame(2, 0.50, false);
+        assert!(pass[16].w_axis.x > pass[4].w_axis.x + 0.12);
+        assert!(pass[13].w_axis.x > pass[16].w_axis.x + 0.22);
+        for i in 20..=47 {
+            let body = traversal_frame(2, i as f32 * 0.01, false);
+            let palm = body[10].w_axis.truncate();
+            assert!(palm.distance(Vec3::new(-0.28, 1.115, -0.57)) < 0.001);
+        }
+    }
+
+    #[test]
+    fn vault_trailing_knee_sweeps_continuously_past_the_lip() {
+        // Check the previous vault root path as well, including low frame rates.
+        // Compare bone vectors so the moving player's translation drops out.
+        let pose = |t: f32| {
+            let y = 1.01 * ease((t - 0.16) / 0.29) * ease((0.88 - t) / 0.24);
+            let d = 0.07 * ease(t / 0.24) + 2.18 * ease((t - 0.197) / 0.803);
+            let motion = BaseMotion {
+                ledge: Some(Vec3::new(0., 1. - y, d - 0.57)),
+                ..approach(2, t)
+            };
+            articulate(motion, None, Some(Vec3::X))
+        };
+        for steps in [46, 184] {
+            let mut last = pose(0.);
+            for i in 1..=steps {
+                let body = pose(i as f32 / steps as f32);
+                check_segments(&body);
+                for j in [11, 12, 14, 15] {
+                    let segment = |f: &Frames| f[j + 1].w_axis - f[j].w_axis;
+                    let delta = segment(&body).distance(segment(&last));
+                    assert!(
+                        delta < 0.17 * 46. / steps as f32,
+                        "vault frame {i}/{steps}, segment {j} changed by {delta:.4} m"
+                    );
+                }
+                last = body;
+            }
+        }
+    }
+
     #[test]
     fn over_lip_prevents_shoulder_detachment_buried_palms_low_elbows_and_wall_leg_clipping() {
         for kind in [1_u8, 2, 3] {
@@ -1122,7 +1474,12 @@ mod tests {
                 assert!(held[4].w_axis.y < 1.26);
             }
             for i in [7, 10] {
-                assert!(held[i].w_axis.distance(at(0.23)[i].w_axis) < 0.0001);
+                let movement = held[i].w_axis.distance(at(0.23)[i].w_axis);
+                if i == 7 && kind != 3 {
+                    assert!(held[i].w_axis.distance(held[10].w_axis) > 0.65);
+                } else {
+                    assert!(movement < 0.0001);
+                }
             }
             if kind != 2 {
                 let t = if kind == 3 { 0.75 } else { 0.62 };

@@ -310,7 +310,7 @@ class Sector0CodecTest {
 		assertEquals(1 << 1, Sector0Flags.CREW_GUNNER);
 		assertEquals(1 << 2, Sector0Flags.CREW_LOADER);
 		assertEquals(1 << 3, Sector0Flags.CREW_COMMANDER);
-		assertEquals(60, Sector0Limits.MAX_MAG_ROUNDS);
+		assertEquals(100, Sector0Limits.MAX_MAG_ROUNDS);
 		assertEquals(48, Sector0Limits.MAX_ATTACH_ID_LEN);
 		assertEquals(48, Sector0Limits.MAX_WEAPON_ID_LEN);
 	}
@@ -2166,20 +2166,20 @@ class Sector0CodecTest {
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(new PlayerStanceSync(7, 3, 200, false)));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(new byte[] {0x00, 0x02, 0x35, 0x00, 0x00, 0x00, 0x07, 0x03, 0x00, (byte) 0xC8, 0x00}));
 
-		// Magazine rounds > 60 & mag_count / mag_cap > 60 (encode & decode).
+		// Magazine rounds > 100 & mag_count / mag_cap > 100 (encode & decode).
 		byte[] overRounds = new byte[Sector0Limits.MAX_MAG_ROUNDS + 1];
 		Arrays.fill(overRounds, (byte) 1);
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
 			new MagPackSessionSync(true, 1, 2, "mag_ak12_60", 60, overRounds, 1, 10, 30, 0)
 		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.decodeServer(
-			new byte[] {0x00, 0x02, 0x34, 0x01, 0x01, 0x02, 0x00, 0x01, 'm', 60, 61}
+			new byte[] {0x00, 0x02, 0x34, 0x01, 0x01, 0x02, 0x00, 0x01, 'm', 60, 101}
 		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
-			new MagPackSessionSync(true, 1, 2, "mag", 61, new byte[0], 1, 10, 30, 0)
+			new MagPackSessionSync(true, 1, 2, "mag", 101, new byte[0], 1, 10, 30, 0)
 		));
 		assertThrows(Sector0ProtocolException.class, () -> Sector0Codec.encodeServer(
-			new WeaponStateSync("ak12_2023", 1, "mag", 61, 60, 0, 0, false, 0, 0, 0, List.of("", "", "", "", ""), 0)
+			new WeaponStateSync("ak12_2023", 1, "mag", 101, 60, 0, 0, false, 0, 0, 0, List.of("", "", "", "", ""), 0)
 		));
 
 		// Overlong weapon_id / equipped_attachment (> 48 bytes).

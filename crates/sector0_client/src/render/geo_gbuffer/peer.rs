@@ -14,13 +14,16 @@ use mcrs_minecraft_entity_render::{
 };
 use mcrs_minecraft_entity_visual::SyncedData;
 use sector0_protocol::messages::{
-    BODY_ACTION_INSPECT, BODY_ACTION_NONE, BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY,
-    BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END, BODY_ACTION_RELOAD_LOOP,
-    BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC, BODY_FLAG_AIRBORNE, BODY_FLAG_SPRINTING,
-    BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg, RELOAD_PHASE_CYCLIC_CANCEL,
-    RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END, RELOAD_PHASE_CYCLIC_LOOP,
-    RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_TACTICAL, ServerMessage,
-    unpack_body_action_cycle,
+    BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST, PlayerWeaponVisualSyncMsg,
+};
+use sector0_protocol::messages::{
+    BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_NONE, BODY_ACTION_RELOAD_CANCEL,
+    BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END,
+    BODY_ACTION_RELOAD_LOOP, BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC, BODY_FLAG_AIRBORNE,
+    BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg,
+    RELOAD_PHASE_CYCLIC_CANCEL, RELOAD_PHASE_CYCLIC_EMPTY_START, RELOAD_PHASE_CYCLIC_END,
+    RELOAD_PHASE_CYCLIC_LOOP, RELOAD_PHASE_CYCLIC_START, RELOAD_PHASE_DRY, RELOAD_PHASE_TACTICAL,
+    ServerMessage, unpack_body_action_cycle,
 };
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -100,6 +103,14 @@ pub(super) struct Pose {
     pub steps: [glam::Vec3; 2],
     pub ledge: Option<glam::Vec3>,
     pub palm_side: Option<glam::Vec3>,
+    pub carry_profile: crate::infantry::traversal::Carry,
+    pub check_elapsed: Option<f32>,
+    pub shot_age: Option<f32>,
+    pub last_round: bool,
+    pub belt_remaining: Option<u8>,
+    pub empty_feed: bool,
+    pub stow: Option<f32>,
+    pub hand_return: Option<crate::infantry::state::HandReturn>,
     pub roll: Option<Roll>,
     pub native_body: bool,
     pub pitch: f32,
@@ -109,6 +120,7 @@ pub(super) struct Pose {
     pub vy_mps: f32,
     pub landing_01: f32,
     pub blocked: f32,
+    pub clearance: f32,
     pub action: u8,
     pub reload_cycle: u8,
     pub progress: f32,
@@ -118,8 +130,83 @@ pub(super) struct Pose {
     pub lower: f32,
 }
 
+/// Retain the outgoing grip and the start of an interrupted gesture, while
+/// allowing the torso and legs to continue following live movement.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StowSource {
+    partial_draw: Option<f32>,
+    focus: f32,
+    hand: Option<crate::infantry::state::HandReturn>,
+}
+
+impl StowSource {
+    pub(super) fn capture(p: Pose, id: &str, catalog: &ClientWeaponCatalog) -> Self {
+        use crate::infantry::state::{HandReturn, ReturnPose};
+        let hand = p.hand_return.or_else(|| {
+            let from = if let Some(t) = p.check_elapsed {
+                ReturnPose::Check(t)
+            } else if p.action == BODY_ACTION_INSPECT {
+                ReturnPose::Inspect(p.progress * catalog.inspection_duration_s(id)?)
+            } else {
+                let stage = match p.action {
+                    BODY_ACTION_RELOAD_DRY => RELOAD_PHASE_DRY,
+                    BODY_ACTION_RELOAD_TAC => RELOAD_PHASE_TACTICAL,
+                    BODY_ACTION_RELOAD_START => RELOAD_PHASE_CYCLIC_START,
+                    BODY_ACTION_RELOAD_EMPTY_START => RELOAD_PHASE_CYCLIC_EMPTY_START,
+                    BODY_ACTION_RELOAD_LOOP => RELOAD_PHASE_CYCLIC_LOOP,
+                    BODY_ACTION_RELOAD_END => RELOAD_PHASE_CYCLIC_END,
+                    BODY_ACTION_RELOAD_CANCEL => RELOAD_PHASE_CYCLIC_CANCEL,
+                    _ => return None,
+                };
+                ReturnPose::Reload {
+                    phase: p.progress,
+                    stage,
+                    empty: p.empty_feed
+                        || matches!(
+                            p.action,
+                            BODY_ACTION_RELOAD_DRY | BODY_ACTION_RELOAD_EMPTY_START
+                        ),
+                }
+            };
+            Some(HandReturn { from, age: 0. })
+        });
+        Self {
+            focus: p.ads,
+            hand,
+            partial_draw: (p.lower > 0.).then(|| 1. - p.lower.cbrt()),
+        }
+    }
+
+    pub(super) fn apply(self, p: &mut Pose, phase: f32, duration_s: f32) {
+        p.stow = Some(phase);
+        p.action = BODY_ACTION_NONE;
+        p.progress = 0.;
+        p.lower = self
+            .partial_draw
+            .map_or(0., |draw| (1. - draw * (1. - phase)).powi(3));
+        p.ads = self.focus * (1. - phase);
+        p.check_elapsed = None;
+        p.shot_age = None;
+        p.kick = 0.;
+        p.hand_return = self.hand.and_then(|mut exit| {
+            exit.age += duration_s * phase;
+            (exit.weight() > 0.).then_some(exit)
+        });
+    }
+}
+
 pub(super) fn approach(x: &mut f32, target: f32, dt: f32, rate: f32) {
     *x += (target - *x) * (1. - (-dt * rate).exp());
+}
+
+fn advance_draw(lower: &mut f32, dt: f32, clip_s: Option<f32>) {
+    if let Some(duration) = clip_s {
+        // Local and remote use the same cubic lowering envelope. Advance
+        // the clip in linear time and reach zero instead of decaying forever.
+        *lower = (lower.cbrt() - dt / duration).clamp(0.0, 1.0).powi(3);
+    } else {
+        approach(lower, 0., dt, 9.);
+    }
 }
 
 #[derive(Default)]
@@ -217,7 +304,9 @@ pub(crate) struct Rig {
     feet: Footwork,
     lip: Option<glam::DVec3>,
     palm_side: glam::Vec3,
-    seq: Option<u16>,
+    /// Seen by the world pass, including the last frame of the outgoing gun.
+    pub(super) displayed: Option<PlayerWeaponVisualSyncMsg>,
+    stow_source: StowSource,
     running: bool,
     airborne_flag: bool,
     air_time_s: f32,
@@ -359,18 +448,27 @@ impl Rig {
 
     pub fn empty_hands(&self) -> bool {
         self.weapon.is_empty()
+            && self.pose.stow.is_none()
             && self.pose.item.is_none()
             && self.pose.treatment.is_none()
             && self.pose.operator.held.is_none()
     }
 
-    fn select_weapon(&mut self, weapon: &str) {
-        if weapon != self.weapon {
+    fn select_weapon(&mut self, weapon: &str, repeat: bool, catalog: &ClientWeaponCatalog) {
+        if weapon != self.weapon || repeat {
+            if self.pose.stow.is_none() && !self.weapon.is_empty() && self.displayed.is_some() {
+                self.stow_source = StowSource::capture(self.pose, &self.weapon, catalog);
+                self.pose.stow = Some(0.);
+            }
             weapon.clone_into(&mut self.weapon);
             self.pose.lower = 1.;
             self.pose.action = BODY_ACTION_NONE;
             self.pose.progress = 0.;
+            self.pose.check_elapsed = None;
             self.pose.kick = 0.;
+            self.pose.shot_age = None;
+            self.pose.last_round = false;
+            self.pose.empty_feed = false;
             self.pose.bolt_cycle_t = 0.;
             self.bolt_cycle_delay_s = 0.;
             self.bolt_cycle_s = -1.;
@@ -378,6 +476,69 @@ impl Rig {
             self.last_inspect_sample = None;
             self.correction = 0.;
         }
+    }
+
+    fn show_shot(&mut self, catalog: &ClientWeaponCatalog) {
+        // The shot broadcast arrives for every round. A later body heartbeat
+        // carries a cumulative sequence number and must never replay it.
+        self.pose.stow = None;
+        self.pose.lower = 0.;
+        self.pose.kick = 1.;
+        self.pose.shot_age = Some(0.);
+        self.pose.check_elapsed = None;
+        if matches!(
+            self.pose.action,
+            BODY_ACTION_MAG_CHECK | BODY_ACTION_INSPECT
+        ) {
+            self.pose.action = BODY_ACTION_NONE;
+        }
+        if catalog.is_bolt_action(&self.weapon) {
+            self.bolt_cycle_delay_s = 0.22;
+            self.bolt_cycle_s = -1.;
+        }
+    }
+
+    fn advance_weapon(
+        &mut self,
+        dt: f32,
+        vis: Option<&PlayerWeaponVisualSyncMsg>,
+        catalog: &ClientWeaponCatalog,
+    ) {
+        if let Some(t) = self.pose.stow
+            && let Some(old) = &self.displayed
+        {
+            let duration = crate::infantry::control::empty_stow_duration_s(catalog, &old.weapon_id);
+            let next = t + dt / duration.max(0.01);
+            self.pose.stow = (next < 1.).then_some(next);
+            // First frame of the incoming draw is always phase zero.
+        } else {
+            advance_draw(
+                &mut self.pose.lower,
+                dt,
+                catalog
+                    .range_durations
+                    .get(&self.weapon)
+                    .map(|c| c.draw_s)
+                    .or_else(|| sector0_protocol::arsenal::draw_s(&self.weapon)),
+            );
+        }
+        if self.pose.stow.is_none() {
+            if self.displayed.as_ref() != vis {
+                self.displayed = vis.cloned();
+            }
+            self.pose.last_round = vis.is_some_and(|v| v.bolt_locked_open);
+        }
+    }
+
+    pub(super) fn displayed_pose(&self) -> Pose {
+        let mut p = self.pose;
+        if let Some(t) = p.stow
+            && let Some(vis) = &self.displayed
+        {
+            let duration = sector0_protocol::arsenal::stow_s(&vis.weapon_id).unwrap_or(0.19);
+            self.stow_source.apply(&mut p, t, duration);
+        }
+        p
     }
 
     fn receive(&mut self, anim: &PlayerBodyAnimSyncMsg, catalog: &ClientWeaponCatalog, yaw: f32) {
@@ -388,35 +549,34 @@ impl Rig {
         );
         self.running = anim.locomotion_flags & (BODY_FLAG_SPRINTING | BODY_FLAG_TAC_SPRINTING) != 0;
         self.airborne_flag = anim.locomotion_flags & BODY_FLAG_AIRBORNE != 0;
-        if self.seq.is_some_and(|seq| seq != anim.fire_seq) {
-            self.pose.kick = 1.;
-            if catalog.is_bolt_action(&self.weapon) {
-                self.bolt_cycle_delay_s = 0.22;
-                self.bolt_cycle_s = -1.0;
-            }
-        }
-        self.seq = Some(anim.fire_seq);
         let sample = f32::from(anim.action_progress_q) / 255.;
-        // The server announces inspection for 2.4 s. Continue an authored
-        // presentation locally until its own end or a different action.
+        // Late joins start at the server's normalized inspection phase.
+        // Only legacy items still use the fixed 2.4 second announcement.
         if anim.action_kind == BODY_ACTION_INSPECT {
             let start = self
                 .last_inspect_sample
                 .is_none_or(|old| anim.action_progress_q.saturating_add(12) < old);
             self.last_inspect_sample = Some(anim.action_progress_q);
-            if start && let Some(duration) = catalog.authored_inspections.get(&self.weapon) {
+            if start && let Some(duration) = catalog.inspection_duration_s(&self.weapon) {
                 self.pose.action = BODY_ACTION_INSPECT;
-                self.pose.progress = sample * 2.40 / duration.max(0.1);
+                let announced = sector0_protocol::arsenal::inspect_s(&self.weapon).unwrap_or(2.40);
+                self.pose.progress = sample * announced / duration.max(0.1);
                 self.correction = 0.;
             }
             return;
         }
         self.last_inspect_sample = None;
+        match anim.action_kind {
+            BODY_ACTION_RELOAD_EMPTY_START => self.pose.empty_feed = true,
+            BODY_ACTION_RELOAD_LOOP | BODY_ACTION_RELOAD_END | BODY_ACTION_RELOAD_CANCEL => {}
+            _ => self.pose.empty_feed = false,
+        }
         if self.pose.action == BODY_ACTION_INSPECT && anim.action_kind == BODY_ACTION_NONE {
             return;
         }
         let cycle = unpack_body_action_cycle(anim.locomotion_flags);
-        if anim.action_kind != self.pose.action
+        if anim.action_kind == BODY_ACTION_MAG_CHECK
+            || anim.action_kind != self.pose.action
             || cycle != self.pose.reload_cycle
             || sample + 0.4 < self.pose.progress
         {
@@ -439,8 +599,10 @@ impl Rig {
         catalog: &ClientWeaponCatalog,
     ) {
         let vis = world.remote_weapon_visuals.get(&self.eid);
+        self.advance_weapon(dt, vis, catalog);
         let weapon = vis.map_or("", |v| v.weapon_id.as_str());
         let p = &mut self.pose;
+        p.carry_profile = crate::infantry::traversal::Carry::from_item(catalog, weapon);
         Roll::advance(&mut p.roll, dt);
         let stance = world.player_stances.get(&self.eid).map_or(0, |s| s.stance);
         let tick_speed = motion.movement().xz().length() as f32 * 20.;
@@ -543,14 +705,19 @@ impl Rig {
             p.action == sector0_protocol::messages::BODY_ACTION_GRENADE_WINDUP_UNDERHAND;
         approach(&mut p.pitch, -motion.current.pitch.to_radians(), dt, 30.);
         let interrupted = p.kick >= 0.99;
-        if interrupted {
-            p.ready = 1.;
+        if let Some(age) = p.shot_age {
+            p.shot_age = (age + dt < 3.).then_some(age + dt);
         }
+        let shooting = p.shot_age.is_some_and(|age| age < 0.24);
         approach(&mut p.kick, 0., dt, 9.5);
-        approach(&mut p.ready, 0., dt, 3.2);
-        approach(&mut p.lower, 0., dt, 9.);
+        approach(
+            &mut p.ready,
+            f32::from(shooting),
+            dt,
+            if shooting { 28. } else { 7. },
+        );
         if p.action == BODY_ACTION_INSPECT {
-            if let Some(duration) = catalog.authored_inspections.get(weapon) {
+            if let Some(duration) = catalog.inspection_duration_s(weapon) {
                 p.progress += dt / duration.max(0.1);
             } else {
                 p.progress = 1.;
@@ -607,14 +774,33 @@ impl Rig {
             }
             p.ledge = self.lip.and_then(|at| {
                 let local = facing.inverse() * (at - pos).as_vec3();
-                // Release once the torso clears the ledge. Avoid pulling
-                // either elbow back towards the old anchor after a jump.
+                // The shared full-body solver releases the grip continuously
+                // as the torso passes. Don't discard the anchor mid-stride.
                 p.palm_side = Some(facing.inverse() * self.palm_side);
-                (local.y > -0.30 && local.z < 0.28 && local.length_squared() < 5.).then_some(local)
+                (local.is_finite() && local.length_squared() < 9.).then_some(local)
             });
             let delta = self.correction * (1. - (-dt * 12.).exp());
             self.correction -= delta;
             p.progress = (p.progress + (dt / duration + delta).max(0.)).min(1.);
+        }
+        if let Some((deploy, fold)) = sector0_protocol::arsenal::bipod_timing(weapon) {
+            use sector0_protocol::messages::{
+                BODY_ACTION_BIPOD_DEPLOY, BODY_ACTION_BIPOD_FOLD, BODY_ACTION_BIPOD_REST,
+            };
+            match p.action {
+                BODY_ACTION_BIPOD_DEPLOY | BODY_ACTION_BIPOD_FOLD => {
+                    let duration = if p.action == BODY_ACTION_BIPOD_DEPLOY {
+                        deploy
+                    } else {
+                        fold
+                    };
+                    let delta = self.correction * (1. - (-dt * 12.).exp());
+                    self.correction -= delta;
+                    p.progress = (p.progress + (dt / duration + delta).max(0.)).min(1.);
+                }
+                BODY_ACTION_BIPOD_REST => p.progress = 1.,
+                _ => {}
+            }
         }
         let reload_phase = match p.action {
             BODY_ACTION_RELOAD_TAC => Some(RELOAD_PHASE_TACTICAL),
@@ -637,6 +823,14 @@ impl Rig {
         let (at, turn) = sample.map_or((pos, yaw), |s| {
             (glam::DVec3::from_array(s.packet.feet), yaw)
         });
+        super::pose::nearby_wall(
+            p,
+            catalog.render_spec(weapon).map(|w| w.length_m),
+            at,
+            turn,
+            terrain,
+            dt,
+        );
         if sample.is_some() && p.treatment.is_none() {
             (p.treatment_wall, p.space) = super::medicine::body_space(at, turn, terrain, false);
         }
@@ -659,6 +853,14 @@ impl Rig {
             p.item = Some(crate::infantry::item_use::Use::new(kind, 0));
         }
         p.playback(sample, at, turn, false);
+        // Follow the server's normalized phase, including late joins. Smooth
+        // between heartbeats without imposing the local check duration on a peer.
+        if p.action == BODY_ACTION_MAG_CHECK && p.progress < 1. {
+            let target = p.progress * crate::infantry::state::COUNT_GESTURE_S;
+            approach(p.check_elapsed.get_or_insert(target), target, dt, 18.);
+        } else {
+            p.check_elapsed = None;
+        }
     }
 }
 
@@ -849,16 +1051,21 @@ pub(super) fn animate(
                     rig.skin = resolved;
                     rig.generation = assets.generation;
                 }
-                rig.select_weapon(weapon);
+                // Identical model IDs can occupy two different hotbar slots.
+                // Only the start of a new draw is a change, never its heartbeat.
+                let repeat = !weapon.is_empty()
+                    && rig.pose.lower <= 0.0
+                    && !matches!(rig.pose.action, BODY_ACTION_DRAW | BODY_ACTION_DRAW_FIRST)
+                    && updates.get(&eid).is_some_and(|msg| {
+                        matches!(msg.action_kind, BODY_ACTION_DRAW | BODY_ACTION_DRAW_FIRST)
+                            && msg.action_progress_q <= 24
+                    });
+                rig.select_weapon(weapon, repeat, &catalog);
                 if let Some(msg) = updates.get(&eid) {
                     rig.receive(msg, &catalog, motion.current.yaw);
                 }
                 if shots.contains(&eid) {
-                    rig.pose.kick = 1.;
-                    if catalog.is_bolt_action(&rig.weapon) {
-                        rig.bolt_cycle_delay_s = 0.22;
-                        rig.bolt_cycle_s = -1.0;
-                    }
+                    rig.show_shot(&catalog);
                 }
                 let aided = patients.contains(&eid) && !impaired && !rig.pose.native_body;
                 let dy = (motion.current.yaw - motion.previous.yaw + 180.).rem_euclid(360.) - 180.;
@@ -877,7 +1084,8 @@ pub(super) fn animate(
                     )
                 };
                 rig.advance(dt, motion, partial, terrain, &world, &catalog);
-                show_item = rig.pose.item.is_some() || rig.pose.ledge.is_some();
+                show_item =
+                    rig.pose.item.is_some() || rig.pose.ledge.is_some() || rig.pose.stow.is_some();
             } else {
                 let Some(skin) = Skin::resolve(&assets, skin.as_deref(), slim) else {
                     continue;
@@ -902,7 +1110,8 @@ pub(super) fn animate(
                         lower: 1.,
                         ..Default::default()
                     },
-                    seq: None,
+                    displayed: None,
+                    stow_source: StowSource::default(),
                     running: false,
                     airborne_flag: false,
                     air_time_s: 0.,
@@ -917,6 +1126,9 @@ pub(super) fn animate(
                 };
                 if let Some(msg) = updates.get(&eid) {
                     rig.receive(msg, &catalog, motion.current.yaw);
+                }
+                if shots.contains(&eid) {
+                    rig.show_shot(&catalog);
                 }
                 advance_remote_puma_launch(
                     &mut rig.puma_launch_s,
@@ -1208,6 +1420,21 @@ mod tests {
         assert_eq!(stride_rate(0., 0.5), 0.);
     }
     #[test]
+    fn presentation_clock_remote_draw_reaches_idle_at_the_clip_end() {
+        for fps in [30, 60, 120] {
+            let mut lower = 1.0;
+            let dt = 1.0 / fps as f32;
+            for frame in 1..=fps {
+                advance_draw(&mut lower, dt, Some(0.8));
+                let phase = 1.0 - lower.cbrt();
+                let expected = (frame as f32 * dt / 0.8).min(1.0);
+                assert!((phase - expected).abs() < 1e-5, "{fps} fps at {frame}");
+            }
+            assert_eq!(lower, 0.0);
+        }
+    }
+
+    #[test]
     fn transitions_are_frame_rate_independent() {
         let sample = |fps| {
             let mut p = 0.;
@@ -1289,14 +1516,8 @@ mod tests {
         assert_eq!(op.raise, 0.0);
     }
 
-    #[test]
-    fn remote_tactical_lean_unpacks_smoothly_and_suppresses_when_prone() {
-        use mcrs_minecraft_entity_visual::Placement;
-        use sector0_protocol::messages::{
-            PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, pack_tactical_lean,
-        };
-
-        let make_rig = || Rig {
+    fn make_rig() -> Rig {
+        Rig {
             eid: 99,
             aid_turn: 0.0,
             aid_shift: glam::DVec3::ZERO,
@@ -1311,7 +1532,8 @@ mod tests {
             feet: Footwork::default(),
             lip: None,
             palm_side: glam::Vec3::X,
-            seq: None,
+            displayed: None,
+            stow_source: StowSource::default(),
             running: false,
             airborne_flag: false,
             air_time_s: 0.0,
@@ -1324,6 +1546,122 @@ mod tests {
             correction: 0.0,
             last_inspect_sample: None,
             generation: 0,
+        }
+    }
+
+    #[test]
+    fn presentation_clock_remote_swap_preserves_old_attachments_until_draw_zero() {
+        let catalog = ClientWeaponCatalog::default();
+        let mut rig = make_rig();
+        let mut old = PlayerWeaponVisualSyncMsg {
+            entity_id: 99,
+            weapon_id: rig.weapon.clone(),
+            equipped_attachments: Default::default(),
+            tactical_flags: 0,
+            obstruction_q: 0,
+            ads_01_q: 0,
+            heat_q: 0,
+            bolt_locked_open: false,
+        };
+        old.equipped_attachments[0] = "old_optic".to_owned();
+        let mut next = old.clone();
+        next.equipped_attachments[0].clear();
+        rig.advance_weapon(0., Some(&old), &catalog);
+        rig.pose.check_elapsed = Some(0.7);
+        rig.select_weapon(&next.weapon_id, true, &catalog);
+        rig.advance_weapon(0.1, Some(&next), &catalog);
+        assert_eq!(rig.displayed.as_ref(), Some(&old));
+        assert!(rig.displayed_pose().hand_return.is_some());
+        assert!(rig.displayed_pose().check_elapsed.is_none());
+        next.weapon_id = "s0_m24".to_owned();
+        rig.select_weapon(&next.weapon_id, false, &catalog);
+        rig.advance_weapon(0.3, Some(&next), &catalog);
+        assert_eq!(rig.displayed.as_ref(), Some(&old));
+        assert!((rig.displayed_pose().stow.unwrap() - 0.4 / 0.76).abs() < 1e-4);
+        rig.advance_weapon(0.37, Some(&next), &catalog);
+        assert_eq!(rig.displayed.as_ref(), Some(&next));
+        assert_eq!(rig.pose.lower, 1.);
+        assert!(rig.pose.stow.is_none());
+        rig.advance_weapon(0.9, Some(&next), &catalog);
+        assert_eq!(rig.pose.lower, 0.);
+    }
+
+    #[test]
+    fn presentation_clock_shot_does_not_repeat_on_a_late_body_heartbeat() {
+        let mut rig = make_rig();
+        let catalog = ClientWeaponCatalog::default();
+        let mut sync = PlayerBodyAnimSyncMsg {
+            entity_id: rig.eid,
+            locomotion_flags: 0,
+            action_kind: BODY_ACTION_NONE,
+            action_progress_q: 0,
+            roll_dir_x_q: 0,
+            roll_dir_z_q: 0,
+            roll_progress_q: 0,
+            fire_seq: 10,
+        };
+        rig.receive(&sync, &catalog, 0.);
+        rig.show_shot(&catalog);
+        assert_eq!(rig.pose.shot_age, Some(0.));
+        rig.pose.shot_age = Some(0.19);
+        sync.fire_seq += 1;
+        rig.receive(&sync, &catalog, 0.);
+        assert_eq!(rig.pose.shot_age, Some(0.19));
+    }
+
+    #[test]
+    fn presentation_clock_remote_check_follows_wire_phase_and_cancels() {
+        use mcrs_minecraft_entity_visual::Placement;
+
+        let mut rig = make_rig();
+        let catalog = ClientWeaponCatalog::default();
+        let world = Sector0ClientWorldState::default();
+        let motion = EntityMotion::new(Placement::default(), Default::default());
+        let step = |rig: &mut Rig| rig.advance(1. / 60., &motion, 1., None, &world, &catalog);
+        let mut msg = PlayerBodyAnimSyncMsg {
+            entity_id: rig.eid,
+            locomotion_flags: 0,
+            action_kind: BODY_ACTION_MAG_CHECK,
+            action_progress_q: 0,
+            roll_dir_x_q: 0,
+            roll_dir_z_q: 0,
+            roll_progress_q: 0,
+            fire_seq: 0,
+        };
+        for sample in [32, 127, 224] {
+            let previous = rig.pose.check_elapsed;
+            msg.action_progress_q = sample;
+            rig.receive(&msg, &catalog, 0.);
+            step(&mut rig);
+            let t = rig.pose.check_elapsed.unwrap();
+            let target = crate::infantry::state::COUNT_GESTURE_S * f32::from(sample) / 255.;
+            if let Some(old) = previous {
+                assert!(old < t && t < target);
+            } else {
+                assert!((t - target).abs() < 1e-5);
+            }
+            for _ in 0..45 {
+                step(&mut rig);
+            }
+            assert!((rig.pose.check_elapsed.unwrap() - target).abs() < 1e-5);
+        }
+        msg.action_kind = BODY_ACTION_NONE;
+        rig.receive(&msg, &catalog, 0.);
+        step(&mut rig);
+        assert!(rig.pose.check_elapsed.is_none());
+        msg.action_kind = BODY_ACTION_MAG_CHECK;
+        rig.receive(&msg, &catalog, 0.);
+        step(&mut rig);
+        assert!(rig.pose.check_elapsed.is_some());
+        rig.select_weapon("s0_ember", false, &catalog);
+        assert!(rig.pose.check_elapsed.is_none());
+    }
+
+    #[test]
+    fn remote_tactical_lean_unpacks_smoothly_and_suppresses_when_prone() {
+        use mcrs_minecraft_entity_visual::Placement;
+        use sector0_protocol::messages::{
+            PlayerStanceSyncMsg, PlayerWeaponVisualSyncMsg, pack_tactical_lean,
         };
 
         let mut rig = make_rig();

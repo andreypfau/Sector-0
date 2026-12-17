@@ -28,11 +28,10 @@ use crate::infantry::anim::{
     load_weapon_animation_set,
 };
 use crate::infantry::catalog::{ClientWeaponCatalog, WeaponRenderSpec};
-use crate::infantry::control::active_weapon_state;
+use crate::infantry::control::empty_stow_duration_s;
 use crate::infantry::state::{
-    ActiveLaserBeam, InfantryControlState, ViewmodelPose, weapon_1p_scale, weapon_stow_duration_s,
+    ActiveLaserBeam, InfantryControlState, ViewmodelPose, weapon_1p_scale,
 };
-use crate::protocol_bridge::Sector0ClientWorldState;
 use crate::render::config::Sector0RenderConfig;
 use crate::render::geo_gbuffer::{Sector0AssetsRoot, draw_geo_forward_off, geo_vertex_layout};
 use crate::render::hdr_lighting::Sector0HdrTarget;
@@ -265,8 +264,34 @@ struct ViewmodelUniforms {
     muzzle_light: [f32; 4],
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Range1PInput {
+    live: crate::infantry::range_asset::Live,
+    walk_phase: f32,
+    motion_01: f32,
+    sprint_01: f32,
+    ads_01: f32,
+    fire_anim_s: f32,
+    reload_progress_01: f32,
+    reload_is_empty: bool,
+    inspect_elapsed_s: Option<f32>,
+    hand_return: Option<crate::infantry::state::HandReturn>,
+    shoulder_lock: f32,
+    draw_elapsed_s: f32,
+    holster_t: Option<f32>,
+    // Centre of the two feet, in the same actor space as the live wrists.
+    support_contact: Option<Vec3>,
+    /// Rigid Sector-0 delta (LookLag + RecoilSolverState + wall_retract + lean + landing + customize + roll)
+    /// applied uniformly to both the weapon and 1P arms without duplicating Range-10 idle/walk/run.
+    delta_pos_m: Vec3,
+    delta_rot_deg: Vec3,
+    /// Optional body-local eye offset delta when aiming through an attached optic.
+    optic_eye_delta_body: Vec3,
+}
+
 #[derive(Clone, Debug)]
 struct ExtractedViewmodel {
+    range10_in: Option<Range1PInput>,
     radio: Option<crate::tactical::radio_ui::model::Pose>,
     bench: Option<crate::tactical::bench::Bench>,
     display: Option<(
@@ -312,6 +337,7 @@ struct ExtractedViewmodel {
 impl Default for ExtractedViewmodel {
     fn default() -> Self {
         Self {
+            range10_in: None,
             display: None,
             radio: None,
             bench: None,
@@ -591,11 +617,11 @@ pub(crate) fn compute_viewmodel_muzzle_light(
 }
 
 /// Computes signed optical scope eyebox motion from look sway, strafe/walk bob,
-/// tactical `Q`/`E` lean (`lean_01`), and dispersion/breathing sight wobble (`ads_wobble_01`).
+/// collision-limited lean (`eff_lean_01`), and dispersion/breathing sight wobble (`ads_wobble_01`).
 #[must_use]
 pub(crate) fn compute_scope_lens_motion(inf: &InfantryControlState) -> Vec2 {
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let lean = finite(inf.lean_01).clamp(-1.0, 1.0);
+    let lean = finite(inf.eff_lean_01).clamp(-1.0, 1.0);
     let wobble = finite(inf.ads_wobble_01).clamp(0.0, 1.0);
     let phase = finite(inf.breath_phase_s);
     let wobble_x = (phase * 1.45 + 0.55).sin() * wobble * 0.28;
@@ -672,6 +698,7 @@ struct BakedGpuMesh {
     baked: Option<BakedGeoMesh>,
     contacts: Option<PalmContacts>,
     anims: WeaponAnimSet,
+    range10: Option<std::sync::Arc<crate::infantry::range_asset::RangeMotionSet>>,
 }
 
 #[derive(Resource)]
@@ -873,11 +900,24 @@ fn patch_flashlight_to_live_muzzle(
         pose.rot_deg.x.to_radians(),
         pose.rot_deg.z.to_radians(),
     );
-    let weapon_model =
-        Mat4::from_scale_rotation_translation(Vec3::splat(ex.scale_1p), weapon_rot, pose.pos_m);
-
-    // Evaluate live Bedrock animation palette for the muzzle / tactical rail bone.
     let wkey = format!("weapons:{}", ex.weapon_id);
+    let mesh = gpu
+        .as_deref()
+        .and_then(|gpu| gpu.meshes.get(&wkey))
+        .and_then(Option::as_ref);
+    let imported = ex
+        .range10_in
+        .zip(mesh.and_then(|m| m.range10.as_deref()))
+        .map(|(input, motion)| (evaluate_imported(motion, input, ex.elapsed_s), input));
+    let weapon_model = if let Some((ref eval, input)) = imported {
+        imported_model(eval, input, pose)
+    } else {
+        let base =
+            Mat4::from_scale_rotation_translation(Vec3::splat(ex.scale_1p), weapon_rot, pose.pos_m);
+        mesh.and_then(|m| m.baked.as_ref()).map_or(base, |b| {
+            safe_foreground(base, b, (1. - pose.ads_t * 4.).clamp(0., 1.))
+        })
+    };
     let upm = ex.render_spec.as_ref().map_or(32.0, |rs| {
         if rs.units_per_meter.is_finite() {
             rs.units_per_meter.max(1.0)
@@ -890,7 +930,15 @@ fn patch_flashlight_to_live_muzzle(
     } else {
         Vec3::ZERO
     };
-    let tac_bezel_offset = Vec3::new(0.0, 0.0, -0.06);
+    let front = gpu
+        .as_deref()
+        .and_then(|gpu| gpu.meshes.get(&format!("attach:{}", ex.attachments[3])))
+        .and_then(Option::as_ref)
+        .and_then(|g| g.baked.as_ref())
+        .map_or(-0.06, |mesh| {
+            mesh.vertices.iter().map(|v| v.pos[2]).fold(0., f32::min)
+        });
+    let tac_bezel_offset = Vec3::Z * front;
     let tac_anchor_m = ex.render_spec.as_ref().and_then(|rs| {
         let a = rs.anchors.slot_tactical_side;
         (a.iter().all(|v| v.is_finite()) && Vec3::from_array(a).length_squared() > 1e-4)
@@ -898,11 +946,15 @@ fn patch_flashlight_to_live_muzzle(
     });
     let has_tactical = !ex.attachments[3].is_empty();
 
+    let mut flash_local = tip_m;
     let (bone_mat, local_origin) = if let Some(gpu) = gpu.as_deref()
         && let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
         && let Some(ref baked) = wmesh.baked
     {
-        let mut bone_mats = evaluate_weapon_bones(baked, &wmesh.anims, pose.anim);
+        let mut bone_mats = imported.as_ref().map_or_else(
+            || evaluate_weapon_bones(baked, &wmesh.anims, pose.anim),
+            |(eval, _)| eval.bone_mats,
+        );
         if pose.eye_lock > 0. {
             stabilize_view_frame(&mut bone_mats, baked, pose.eye_lock);
         }
@@ -922,6 +974,13 @@ fn patch_flashlight_to_live_muzzle(
             .copied()
             .unwrap_or(0)
             .min(MAX_WEAPON_BONES - 1);
+        let socket = baked
+            .bone_by_name
+            .get("slot_muzzle")
+            .and_then(|&idx| bone_mats.get(idx))
+            .copied()
+            .unwrap_or(bone_mats[body_idx]);
+        flash_local = socket.transform_point3(tip_m);
         if has_tactical
             && let Some(&tac_idx) = baked.bone_by_name.get("slot_tactical_side")
             && let Some(tac_bone) = baked.bones.get(tac_idx)
@@ -956,28 +1015,17 @@ fn patch_flashlight_to_live_muzzle(
     } else {
         Vec3::new(0.08, -0.06, -0.40)
     };
-    let forward_m = (-view_pt.z).clamp(0.05, 1.35);
-    let wall_clear = if ex.wall_dist_m.is_finite() {
-        ex.wall_dist_m.clamp(0.0, 4.0)
-    } else {
-        2.5
-    };
-    // Retract origin along the barrel when pressing into a wall so the light never spawns behind thin blocks.
-    let safe_forward = if wall_clear < forward_m + 0.14 {
-        (wall_clear - 0.14).clamp(0.04, forward_m)
-    } else {
-        forward_m
-    };
-    let retract = (safe_forward / forward_m).clamp(0.25, 1.0);
-    let safe_view_pt = Vec3::new(view_pt.x * retract, view_pt.y * retract, -safe_forward);
-
-    let view_dir = xform.transform_vector3(Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
-    // Java WeaponWorldRenderer::viewPointToWorld: hand FOV is fixed 70 deg (half = 35 deg).
-    let world_fov = ex.live_world_fov_deg.clamp(8.0, 120.0);
-    let fov_ratio =
-        ((world_fov * 0.5).to_radians().tan() / 35.0_f32.to_radians().tan()).clamp(0.10, 2.20);
-    let cam_local_offset =
-        Vec3::new(safe_view_pt.x * fov_ratio, safe_view_pt.y * fov_ratio, safe_view_pt.z);
+    let fov = viewmodel_degrees(pose.ads_t, 0., ex.optic_mag > 1.5);
+    let cam_local_offset = project_foreground(view_pt, ex.live_world_fov_deg, fov, ex.wall_dist_m);
+    let flash_offset = project_foreground(
+        weapon_model.transform_point3(flash_local),
+        ex.live_world_fov_deg,
+        fov,
+        ex.wall_dist_m,
+    );
+    let view_dir = xform
+        .transform_vector3(Vec3::NEG_Z)
+        .normalize_or(Vec3::NEG_Z);
     let world_offset = ex.cam_rot * cam_local_offset;
     let cam_fwd = (ex.cam_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z);
     let raw_world_dir = ex.cam_rot * view_dir;
@@ -1001,7 +1049,8 @@ fn patch_flashlight_to_live_muzzle(
         if let Some(s) = share
             && let Ok(mut g) = s.0.write()
         {
-            *g = Some((world_pos, world_dir));
+            let flash = ex.eye_world + (ex.cam_rot * flash_offset).as_dvec3();
+            *g = flash.is_finite().then_some((flash, world_dir));
         }
         if let Some(ref mut laser_res) = extracted_laser {
             if let Some(ref mut beam) = laser_res.0 {
@@ -1027,13 +1076,315 @@ fn patch_flashlight_to_live_muzzle(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn presentation_interrupt_draw_retraces_only_visible_part() {
+    let mut frame = ExtractedViewmodel {
+        range10_in: Some(Range1PInput {
+            draw_elapsed_s: 0.23,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut stow = StowPose::new(&frame);
+    assert!(stow.advance(&mut frame, 0.01, 0.5, Some(0.25)));
+    assert!((frame.range10_in.unwrap().draw_elapsed_s - 0.115).abs() < 0.0001);
+}
+
+#[cfg(test)]
+#[test]
+fn planted_contact_is_invariant_under_pitch_and_recoil() {
+    use crate::infantry::range_asset::{Live, RangeEvalInput, load_range10_weapon};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    for id in ["s0_pkm", "s0_m249", "s0_m240b", "s0_sv98"] {
+        let w = load_range10_weapon(&root, id).unwrap();
+        let m = w.motion;
+        let support = sector0_protocol::messages::BODY_ACTION_BIPOD_REST;
+        let live = Live {
+            support,
+            progress: 1.,
+            ..Default::default()
+        };
+        let eval = m.live(
+            RangeEvalInput {
+                ads: 1.,
+                ..Default::default()
+            },
+            None,
+            live,
+        );
+        let contact = Vec3::new(
+            0.352,
+            m.support_height().unwrap(),
+            -sector0_protocol::arsenal::bipod_reach(id).unwrap(),
+        );
+        let local = eval.weapon_body_mat().inverse().transform_point3(contact);
+        let mut ctrl = InfantryControlState::default();
+        ctrl.bipod.action = support;
+        ctrl.bipod.progress = 1.;
+        let cat = ClientWeaponCatalog::load_from_assets(&root);
+        let mut input = build_range10_1p_input(id, "", 0, &ctrl, &cat);
+        input.live = live;
+        let model = |i| imported_model(&eval, i, ViewmodelPose::default());
+        let original = model(input);
+        input.delta_pos_m = Vec3::new(0.023, 0.041, 0.065);
+        input.delta_rot_deg = Vec3::new(4.5, 2., -3.);
+        let shifted = model(input);
+        assert!(
+            original
+                .transform_point3(local)
+                .distance(shifted.transform_point3(local))
+                < 0.0001,
+            "{id}"
+        );
+        assert!(!original.abs_diff_eq(shifted, 0.001));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn planted_sight_projects_onto_same_world_point_while_panning() {
+    use sector0_protocol::arsenal::BipodState;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let cat = ClientWeaponCatalog::load_from_assets(&root);
+    for id in ["s0_pkm", "s0_m249", "s0_m240b", "s0_rpk74", "s0_sv98", "s0_m82", "s0_m24", "svds", "awm_338"] {
+        let mut ctrl = InfantryControlState::default();
+        ctrl.bipod = BipodState::deploy([0.55, 64., 0.5], 0.);
+        ctrl.bipod.advance(id, 5.);
+        let planted = Vec3::from_array(ctrl.bipod.foot_center(id).unwrap().map(|x| x as f32));
+        for (ads, world_fov) in [(0., 70.), (0.5, 65.), (1., 56.), (1., 21.)] {
+            ctrl.ads_progress_01 = ads;
+            ctrl.viewmodel_pose.ads_t = ads;
+            let (offset, weight) = planted_sight(&cat, &ctrl, id, "", world_fov).unwrap();
+            assert!(offset.is_finite() && weight == 1. && offset.z < -0.25, "{id} {offset:?}");
+            let input = build_range10_1p_input(id, cat.view_optic(id, ""), 0, &ctrl, &cat);
+            let motion = cat.imported_motion.get(id).unwrap();
+            let eval = evaluate_imported(motion, input, 0.);
+            let foot = eval.weapon_body_mat().inverse().transform_point3(input.support_contact.unwrap());
+            let model = imported_model(&eval, input, ctrl.viewmodel_pose);
+            let magnified = cat.attachment_def(cat.view_optic(id, "")).is_some_and(|o| o.magnification > 1.5);
+            let in_view = project_foreground(model.transform_point3(foot), world_fov,
+                viewmodel_degrees(ads, 0., magnified), f32::INFINITY);
+            for (yaw, pitch) in [(0., 0.), (20., -16.), (-20., 16.)] {
+                let rot = Quat::from_array(crate::vehicle::camera::mc_orientation(yaw, pitch, 0.).to_array());
+                let eye = planted - rot * offset;
+                assert!((eye + rot * in_view).distance(planted) < 0.0001, "{id} {ads} {eye:?}");
+                assert!((0.55..2.).contains(&(eye.y - 64.)), "{id} {ads} {eye:?}");
+            }
+        }
+    }
+}
+
+pub(super) struct StowPose {
+    initial: ViewmodelPose,
+    initial_focus: f32,
+    initial_draw_s: f32,
+    phase: f32,
+}
+
+impl StowPose {
+    fn new(frame: &ExtractedViewmodel) -> Self {
+        Self {
+            initial: frame.pose,
+            initial_focus: frame.range10_in.map_or(0.0, |input| input.ads_01),
+            initial_draw_s: frame.range10_in.map_or(0., |i| i.draw_elapsed_s),
+            phase: 0.0,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        frame: &mut ExtractedViewmodel,
+        dt: f32,
+        duration_s: f32,
+        remaining_s: Option<f32>,
+    ) -> bool {
+        // On slot changes the incoming draw owns the deadline. With empty
+        // hands there is no competing draw, so play the whole authored clip.
+        let duration_s = duration_s.max(0.01);
+        let next = match remaining_s {
+            Some(left) => 1.0 - left / duration_s,
+            None => self.phase + dt / duration_s,
+        };
+        let t = self.phase.max(next).min(1.0);
+        self.phase = t;
+        if t >= 1.0 {
+            return false;
+        }
+        let pose = &mut frame.pose;
+        *pose = self.initial;
+        pose.check_elapsed = self.initial.check_elapsed.map(|e| {
+            crate::infantry::mag_inspect::travel(Some(e))
+                * (1. - crate::infantry::traversal::smooth(t / 0.45))
+        });
+        pose.muzzle_flash_01 = 0.0;
+        pose.ads_t = self.initial.ads_t * (1.0 - t);
+        if let Some(input) = &mut frame.range10_in {
+            if input.hand_return.is_none() {
+                use crate::infantry::state::{HandReturn, ReturnPose};
+                let from = if let Some(t) = input.live.check.take() {
+                    Some(ReturnPose::Check(t))
+                } else if input.reload_progress_01 > 0. {
+                    Some(ReturnPose::Reload {
+                        phase: input.reload_progress_01,
+                        empty: input.reload_is_empty,
+                        stage: input.live.reload,
+                    })
+                } else {
+                    input.inspect_elapsed_s.map(ReturnPose::Inspect)
+                };
+                input.hand_return = from.map(|from| HandReturn { from, age: 0. });
+            }
+            if let Some(release) = &mut input.hand_return {
+                release.age = (release.age + dt).max(0.145 * t);
+            }
+            input.holster_t = Some(t);
+            input.draw_elapsed_s = self.initial_draw_s * (1. - t);
+            input.ads_01 = self.initial_focus * (1.0 - t);
+            input.live.support = 0;
+            input.live.reload = 0;
+            input.fire_anim_s = 5.0;
+            pose.anim.clip = ActiveWeaponClip::PutAway;
+            pose.anim.time_s = duration_s * t;
+        } else {
+            pose.pos_m += Vec3::new(0.05, -0.46, -0.07) * t * t;
+            pose.rot_deg += Vec3::new(-29., -8., 12.) * t * t;
+            if self.initial.reload_dip_01 == 0.0 {
+                pose.anim.clip = ActiveWeaponClip::PutAway;
+                pose.anim.time_s = 0.38 * t;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn weapon_handoff_1p_extract_cannot_stow_the_next_packets_mesh() {
+    use crate::infantry::control::advance_weapon_handoff;
+    use crate::protocol_bridge::Sector0ClientWorldState;
+    use sector0_protocol::{ServerMessage, messages::WeaponStateSyncMsg};
+    let mut render = World::new();
+    let mut main = MainWorld::default();
+    let mut packet = WeaponStateSyncMsg {
+        weapon_id: "ak12_2023".into(),
+        chamber_ammo_id: 1,
+        mag_id: "original".into(),
+        mag_count: 21,
+        mag_cap: 30,
+        fire_mode: 1,
+        tactical_mode: 0,
+        bolt_locked_open: false,
+        heat_q: 0,
+        reload_state: 0,
+        reload_remaining_ms: 0,
+        equipped_attachments: Default::default(),
+        reject_reason: 0,
+    };
+    let catalog =
+        ClientWeaponCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+    let duration = empty_stow_duration_s(&catalog, &packet.weapon_id);
+    main.insert_resource(catalog);
+    main.init_resource::<InfantryControlState>();
+    main.init_resource::<Sector0ClientWorldState>();
+    render.insert_resource(main);
+    render.init_resource::<ExtractedViewmodelRes>();
+    render.init_resource::<ExtractedLaserBeam>();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(extract_viewmodel_state);
+    let sync = |render: &mut World, packet: &WeaponStateSyncMsg| {
+        render.resource_mut::<MainWorld>()
+            .resource_mut::<Sector0ClientWorldState>()
+            .apply_server_message(&ServerMessage::WeaponStateSync(packet.clone()));
+    };
+    let tick = |render: &mut World, slot, dt| {
+        render.resource_mut::<MainWorld>().resource_scope(
+            |main, mut inf: Mut<InfantryControlState>| {
+                let ws = main.resource::<Sector0ClientWorldState>().local_weapon.as_ref();
+                advance_weapon_handoff(
+                    &mut inf, main.resource::<ClientWeaponCatalog>(), ws,
+                    Some(slot), ws.map(|w| w.weapon_id.as_str()), dt,
+                );
+            },
+        );
+    };
+    sync(&mut render, &packet);
+    tick(&mut render, 0, 0.);
+    tick(&mut render, 0, 3.);
+    schedule.run(&mut render);
+    packet.weapon_id = "s0_m82".into();
+    packet.mag_id = "incoming".into();
+    sync(&mut render, &packet);
+    // The following extraction can happen before the next controller tick.
+    for step in [None, Some(0.), Some(duration * 0.97)] {
+        if let Some(dt) = step {
+            tick(&mut render, 1, dt);
+        }
+        schedule.run(&mut render);
+        let frame = &render.resource::<ExtractedViewmodelRes>().0;
+        assert_eq!(frame.weapon_id, "ak12_2023");
+        assert_eq!(frame.attachments[4], "original");
+        assert_eq!(frame.range10_in.unwrap().holster_t.is_some(), step.is_some());
+    }
+    tick(&mut render, 1, duration * 0.04);
+    schedule.run(&mut render);
+    let frame = &render.resource::<ExtractedViewmodelRes>().0;
+    assert_eq!(frame.weapon_id, "s0_m82");
+    assert_eq!(frame.attachments[4], "incoming");
+    assert_eq!(frame.range10_in.unwrap().draw_elapsed_s, 0.);
+    assert!(frame.range10_in.unwrap().holster_t.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn presentation_clock_stow_preserves_initial_weights_until_draw_starts() {
+    for fps in [30, 60, 120] {
+        let mut frame = ExtractedViewmodel {
+            range10_in: Some(Range1PInput {
+                ads_01: 0.75,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        frame.pose.ads_t = 0.84375;
+        let mut stow = StowPose::new(&frame);
+        let dt = 1.0 / fps as f32;
+        for i in 0..=fps / 10 {
+            let remaining = 0.2 - i as f32 * dt;
+            assert!(stow.advance(&mut frame, dt, 0.2, Some(remaining)));
+        }
+        let input = frame.range10_in.unwrap();
+        assert!((input.holster_t.unwrap() - 0.5).abs() < 1e-5);
+        assert!((input.ads_01 - 0.375).abs() < 1e-5);
+        assert!((frame.pose.ads_t - 0.421875).abs() < 1e-5);
+        // The very first frame of the incoming draw must be visible.
+        assert!(!stow.advance(&mut frame, dt, 0.2, Some(0.0)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn presentation_clock_stow_to_empty_keeps_the_full_clip() {
+    let mut frame = ExtractedViewmodel {
+        range10_in: Some(Range1PInput::default()),
+        ..Default::default()
+    };
+    let mut stow = StowPose::new(&frame);
+    for _ in 0..5 {
+        assert!(stow.advance(&mut frame, 0.08, 0.8, None));
+    }
+    assert!((frame.range10_in.unwrap().holster_t.unwrap() - 0.5).abs() < 1e-5);
+    // A new item selected in the middle of stow takes over immediately.
+    assert!(!stow.advance(&mut frame, 0.08, 0.19, Some(0.0)));
+}
+
 pub(super) fn extract_viewmodel_state(
     main: Res<MainWorld>,
     mode: Extract<Query<&PlayerGameMode, With<Player>>>,
     cam_tf: Extract<Query<&Transform, With<PlayerCamera>>>,
     mut out: ResMut<ExtractedViewmodelRes>,
     mut laser_out: ResMut<ExtractedLaserBeam>,
-    mut stow: Local<Option<(ViewmodelPose, f32)>>,
+    mut stow: Local<Option<StowPose>>,
     mut carry: Local<crate::tactical::presentation::Operator>,
     mut adaptation: Local<EyeAdaptation>,
 ) {
@@ -1184,15 +1535,17 @@ pub(super) fn extract_viewmodel_state(
         out.0 = ex;
         return;
     }
-    let (Some(world), Some(inf), Some(cat)) = (
-        main.get_resource::<Sector0ClientWorldState>(),
+    let (Some(inf), Some(cat)) = (
         main.get_resource::<InfantryControlState>(),
         main.get_resource::<ClientWeaponCatalog>(),
     ) else {
         out.0 = ex;
         return;
     };
-    ex.prone_t = f32::from(inf.stance == sector0_weapons::PlayerStance::Prone);
+    ex.prone_t = main
+        .get_resource::<super::geo_gbuffer::local::Body>()
+        .and_then(super::geo_gbuffer::local::Body::first_person_prone)
+        .unwrap_or_else(|| f32::from(inf.stance == sector0_weapons::PlayerStance::Prone));
     ex.customize_blend_01 = if inf.customize_blend_01.is_finite() {
         inf.customize_blend_01.clamp(0.0, 1.0)
     } else {
@@ -1202,7 +1555,7 @@ pub(super) fn extract_viewmodel_state(
     if ex.customize_slot.is_none() && inf.customize_open {
         ex.customize_slot = Some(inf.customize_slot);
     }
-    let current = active_weapon_state(world, inf);
+    let current = inf.displayed_weapon.as_ref();
     let uav_state = main.get_resource::<UavControlState>();
     let puma_u = uav_state.map_or(0.0, UavControlState::puma_launch_progress_01);
     let resting_desired = uav_state
@@ -1272,33 +1625,31 @@ pub(super) fn extract_viewmodel_state(
         && out.0.radio.is_none()
         && out.0.display.is_none()
         && out.0.item.is_none()
-        && current.is_none_or(|ws| ws.weapon_id != out.0.weapon_id)
+        // Two different slots may contain the same model. The slot timer
+        // still needs to finish before the next draw starts at phase zero.
+        && inf.stow_remaining_s > 0.0
+        && current.is_some_and(|ws| ws.weapon_id == out.0.weapon_id)
     {
-        let stow_weapon_id = current
-            .as_ref()
-            .filter(|ws| !ws.weapon_id.is_empty())
-            .map_or(out.0.weapon_id.as_str(), |ws| ws.weapon_id.as_str());
-        let equip_mult = cat
-            .handling_feel(stow_weapon_id)
-            .equip_speed_mult
-            .clamp(0.4, 2.5);
-        let stow_dur = weapon_stow_duration_s(equip_mult);
-        let (initial, elapsed) = stow.get_or_insert((out.0.pose, 0.));
-        *elapsed += main
-            .get_resource::<Time>()
-            .map_or(0.016, |t| t.delta_secs().min(0.1));
-        let t = (*elapsed / stow_dur).min(1.);
-        if t < 1. {
+        // The controller, shadow caster and observer use the outgoing item's
+        // full clip, independent of the speed or identity of the next slot.
+        let stow_dur = empty_stow_duration_s(&cat, &out.0.weapon_id);
+        let remaining_s = Some(inf.stow_remaining_s);
+        let transition = stow.get_or_insert_with(|| StowPose::new(&out.0));
+        if transition.advance(&mut out.0, frame_dt, stow_dur, remaining_s) {
             laser_out.0 = None;
-            let pose = &mut out.0.pose;
-            *pose = *initial;
-            pose.muzzle_flash_01 = 0.;
-            pose.ads_t *= 1. - t;
-            pose.pos_m += Vec3::new(0.05, -0.46, -0.07) * t * t;
-            pose.rot_deg += Vec3::new(-29., -8., 12.) * t * t;
-            if initial.reload_dip_01 == 0. {
-                pose.anim.clip = crate::infantry::anim::ActiveWeaponClip::PutAway;
-                pose.anim.time_s = 0.38 * t;
+            // Only retain the outgoing item. Keep its arm anchors and the
+            // presentation clock live if the player looks down during stow.
+            out.0.dt = ex.dt;
+            out.0.elapsed_s = ex.elapsed_s;
+            out.0.body_shoulders_cam = ex.body_shoulders_cam;
+            out.0.look_pitch_deg = ex.look_pitch_deg;
+            out.0.prone_t = ex.prone_t;
+            out.0.base_world_fov_deg = ex.base_world_fov_deg;
+            out.0.live_world_fov_deg = inf.active_fov_deg.clamp(8., 120.);
+            if let Some(input) = &mut out.0.range10_in {
+                input.walk_phase = inf.walk_bob_phase;
+                input.motion_01 = inf.walk_bob_strength.clamp(0., 1.);
+                input.sprint_01 = inf.carry_sprint.clamp(0., 1.);
             }
             return;
         }
@@ -1316,6 +1667,9 @@ pub(super) fn extract_viewmodel_state(
             super::vfx_pass::gunfire::weapon_kind_from_id(&ws.weapon_id)
         };
         ex.attachments = ws.equipped_attachments.clone();
+        if ex.attachments[0].is_empty() {
+            ex.attachments[0] = cat.view_optic(&ws.weapon_id, "").to_owned();
+        }
         let optic_def = cat.attachment_def(&ex.attachments[0]);
         ex.optic_mag = optic_def.map_or(0., |a| a.magnification);
         ex.optic_lens_radius_u = optic_def.map_or(0., |a| a.ocular_lens_radius_u);
@@ -1338,9 +1692,306 @@ pub(super) fn extract_viewmodel_state(
             ex.visual_tip = cat.visual_tip(spec, &ex.attachments[1]);
         }
         ex.pose = inf.viewmodel_pose;
-        ex.scale_1p = weapon_1p_scale(&ws.weapon_id, cat);
+        ex.scale_1p = if cat.imported_motion.contains_key(&ws.weapon_id) {
+            1.0
+        } else {
+            weapon_1p_scale(&ws.weapon_id, cat)
+        };
+        if cat.imported_motion.contains_key(&ws.weapon_id) {
+            let mut input = build_range10_1p_input(
+                &ws.weapon_id,
+                &ex.attachments[0],
+                ws.reload_state,
+                inf,
+                cat,
+            );
+            input.live.belt_remaining = Some(ws.mag_count);
+            ex.range10_in = Some(input);
+        }
+        // Returning from F5 mid-stow leaves no cached frame. Reconstruct the
+        // outgoing clip from the same clock, not phase zero of the new draw.
+        if inf.stow_remaining_s > 0. {
+            if let Some(input) = &mut ex.range10_in {
+                input.draw_elapsed_s = 5.;
+            }
+            let duration = empty_stow_duration_s(&cat, &ws.weapon_id);
+            let mut transition = StowPose::new(&ex);
+            transition.advance(&mut ex, frame_dt, duration, Some(inf.stow_remaining_s));
+            *stow = Some(transition);
+            laser_out.0 = None;
+        }
     }
     out.0 = ex;
+}
+
+fn build_range10_1p_input(
+    weapon_id: &str,
+    optic_id: &str,
+    reload_state: u8,
+    ctrl: &InfantryControlState,
+    catalog: &ClientWeaponCatalog,
+) -> Range1PInput {
+    let ads_raw = if ctrl.ads_progress_01.is_finite() {
+        ctrl.ads_progress_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ads_t = ads_raw * ads_raw * (3.0 - 2.0 * ads_raw);
+    let optic_def = catalog.attachment_def(optic_id);
+    let magnified_optic = optic_def.is_some_and(|o| o.magnification > 1.5);
+
+    let imported = catalog.imported_motion.get(weapon_id);
+    let studio = imported.is_some_and(|m| m.studio());
+    let mut dpos = Vec3::ZERO;
+    let mut drot = Vec3::ZERO;
+
+    // 1. Sector-0 LookLag mouse turning inertia (never replaced by polygon turning).
+    let heft = catalog
+        .weapon_def(weapon_id)
+        .map_or(0.35, |w| ((w.empty_mass_kg - 1.) / 7.0).clamp(0., 1.));
+    let brace = ctrl.fire_ready.powi(2) * (2. - ctrl.fire_ready);
+    let lag_scale = (1.0 - ads_t * if magnified_optic { 0.85 } else { 0.65 })
+        * (0.86 + 0.52 * heft)
+        * (1. - 0.68 * brace);
+    let yaw_lag = ctrl.sway_lag_yaw_deg.clamp(-6.5, 6.5) * lag_scale;
+    let pitch_lag = ctrl.sway_lag_pitch_deg.clamp(-4.5, 4.5) * lag_scale;
+    let roll_lag = ctrl.sway_lag_roll_deg.clamp(-6.0, 6.0) * lag_scale;
+    drot.y += yaw_lag;
+    drot.x += pitch_lag;
+    drot.z += roll_lag;
+    dpos += Vec3::new(
+        ctrl.sway_lag_linear_m[0].clamp(-0.028, 0.028),
+        ctrl.sway_lag_linear_m[1].clamp(-0.022, 0.022),
+        0.0,
+    ) * lag_scale;
+
+    // Exertion recovers continuously after stopping. Breath hold attenuates
+    // the chest motion; neither the reticle nor the camera is shaken separately.
+    if studio {
+        let w = (0.19 + ctrl.respiration_load)
+            * (1. - ads_t * 0.56)
+            * (1. - 0.8 * brace)
+            * (1. - ctrl.breath_settle)
+            * (1. - ctrl.obstruction_01);
+        let phase = ctrl.respiration_phase;
+        let lung = phase.sin() - 0.15 * (phase * 2.).cos();
+        dpos.y += lung * w * 0.0105;
+        dpos.z += phase.cos() * w * 0.005;
+        drot.x += (phase - 0.42).sin() * w * 0.43;
+        drot.z += (phase * 0.5).cos() * w * 0.19;
+    }
+    // 2. Start/stop inertia, strafe lean, landing dip & vertical lag.
+    let inertia_keep = 1.0 - ads_t * if magnified_optic { 0.72 } else { 0.48 };
+    dpos.z += ctrl.move_inertia_z_m.clamp(-0.04, 0.04) * inertia_keep;
+    drot.x += ctrl.move_inertia_pitch_deg.clamp(-5.0, 5.0) * inertia_keep;
+    drot.z += ctrl.strafe_lean_deg.clamp(-5.0, 5.0) * 1.15 * inertia_keep;
+    let land_dip = ctrl.landing_dip_m.clamp(-0.08, 0.04);
+    dpos.y += (ctrl.vertical_lag_m.clamp(-0.05, 0.05) + land_dip * 0.75) * inertia_keep;
+    drot.x += (-ctrl.vertical_lag_m.clamp(-0.05, 0.05) * 38.0 + land_dip * 42.0) * inertia_keep;
+
+    // 3. Sector-0 two-stage wall obstruction (`wall_retract` / HighReady / SideTuck).
+    if ctrl.bipod.action == 0 && (ctrl.obstruction_01 > 0.005 || ctrl.obstruction_stage2_01 > 0.005)
+    {
+        let raw = ctrl.obstruction_01.clamp(0.0, 1.0);
+        let carry = 1. - ctrl.viewmodel_pose.traversal.weight;
+        let ob = raw * raw * (3.0 - 2.0 * raw) * carry;
+        // Make room for the butt outside the elbow before raising the barrel.
+        dpos.x += ob * (0.048 + 0.026 * heft);
+        dpos.z += ob * 0.078;
+        drot.x += ob * 3.5;
+        drot.z -= ob * 3.0;
+        let s2_raw = ctrl.obstruction_stage2_01.clamp(0.0, 1.0);
+        if s2_raw > 0.001 {
+            let s2 = s2_raw * s2_raw * (3.0 - 2.0 * s2_raw) * carry;
+            let tuck = ctrl.obstruction_side_tuck_01.clamp(0.0, 1.0);
+            let high_pos = Vec3::new(0.080, -0.279, 0.046);
+            let high_rot = Vec3::new(30.0 + 7. * heft, -3.0, -9.0);
+            let side_pos = Vec3::new(-0.075, -0.048, 0.055);
+            let side_rot = Vec3::new(-12.0, 44.0, 24.0);
+            dpos += high_pos.lerp(side_pos, tuck) * s2;
+            drot += high_rot.lerp(side_rot, tuck) * s2;
+        }
+    }
+
+    // 4. Q/E tactical lean counter-cant.
+    if ctrl.eff_lean_01.is_finite() && ctrl.eff_lean_01.abs() > 1e-4 {
+        let lean = ctrl.eff_lean_01.clamp(-1.0, 1.0);
+        let cant_deg = 5.5 * (1.0 - ads_t) + if magnified_optic { 1.2 } else { 2.5 } * ads_t;
+        drot.z += lean * cant_deg;
+        dpos.x += lean * 0.015 * (1.0 - ads_t * 0.72);
+        dpos.y -= lean.abs() * 0.008 * (1.0 - ads_t * 0.75);
+    }
+
+    // 5. Dry-fire & fire-selector micro-impulses.
+    if let Some(df) = ctrl.dry_fire_anim_s
+        && df.is_finite()
+        && (0.0..0.060).contains(&df)
+    {
+        let env = ((df / 0.060).clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+        let keep = 1.0 - ads_t * 0.45;
+        dpos.z += 0.0045 * env * keep;
+        drot.x -= 0.75 * env * keep;
+        drot.z += 1.15 * env * (1.0 - ads_t * 0.40);
+    }
+    if ctrl.fire_selector_roll_deg.is_finite() && ctrl.fire_selector_roll_deg.abs() > 1e-4 {
+        drot.z += ctrl.fire_selector_roll_deg.clamp(-4.5, 4.5) * (1.0 - ads_t * 0.50);
+    }
+
+    // 6. Sector-0 procedural `RecoilSolverState` (single source of firing recoil; zero polygon fire kick).
+    let spring_z = (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m()).clamp(-0.025, 0.145);
+    let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
+    let pitch_ads_keep = if magnified_optic { 0.30 } else { 0.42 };
+    let lat_ads_keep = if magnified_optic { 0.30 } else { 0.62 };
+    dpos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
+    dpos.x += ctrl.recoil.spring_x_m * (1.0 - ads_t * (1.0 - lat_ads_keep));
+    dpos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
+    drot.x += ctrl.recoil.spring_pitch_deg * (1.0 - ads_t * (1.0 - pitch_ads_keep));
+    drot.y += (ctrl.recoil.spring_yaw_deg + ctrl.recoil.bolt_vibe_yaw_deg())
+        * (1.0 - ads_t * (1.0 - lat_ads_keep));
+    drot.z += ctrl.recoil.spring_roll_deg * 1.45 * (1.0 - ads_t * 0.32);
+
+    // 7. Apply the same body gesture to the imported motion and its wrists.
+    let gesture = ctrl.viewmodel_pose.traversal;
+    let axes = |r: Vec3| {
+        Quat::from_euler(
+            EulerRot::YXZ,
+            r.y.to_radians(),
+            r.x.to_radians(),
+            r.z.to_radians(),
+        )
+    };
+    // Pivot about the current grip, not the eye. A long prop rotating around
+    // the camera sweeps the off-hand across the whole screen on recovery.
+    let pivot = Vec3::new(0.18, -0.22, -0.36);
+    dpos += gesture.shift + pivot - axes(gesture.turn) * pivot;
+    drot += gesture.turn;
+    if !studio {
+        let (shift, turn) = crate::infantry::state::count_gesture(ctrl.check_pose_time(), ads_t);
+        dpos += shift + pivot - axes(turn) * pivot;
+        drot += turn;
+    }
+    if let Some(roll) = ctrl.roll {
+        let p = roll.progress();
+        let env = ((p / 0.15).clamp(0.0, 1.0)).min(((1.0 - p) / 0.15).clamp(0.0, 1.0));
+        let w = env * env * (3.0 - 2.0 * env);
+        dpos += Vec3::new(-0.02, -0.22 - 0.03 * roll.arch(), -0.08) * w;
+        drot += Vec3::new(-26.0, 52.0, -16.0) * w;
+    }
+    if ctrl.customize_blend_01.is_finite()
+        && ctrl.customize_blend_01 > 1e-4
+        && sector0_protocol::messages::reload_state_phase(reload_state)
+            == sector0_protocol::messages::RELOAD_PHASE_IDLE
+    {
+        let c = ctrl.customize_blend_01.clamp(0.0, 1.0);
+        let ct = c * c * (3.0 - 2.0 * c);
+        dpos += Vec3::new(-0.14, 0.04, -0.06) * ct;
+        drot += Vec3::new(4.0, 34.0, -14.0) * ct;
+    }
+
+    // Optional optic ADS eye-anchor alignment relative to Range-10 iron-sight line.
+    let optic_eye_delta_body = if imported.is_some_and(|m| m.integral_scope()) {
+        Vec3::ZERO
+    } else if let Some(opt) = optic_def {
+        let anchor_u = catalog
+            .optic_eye_anchor(optic_id)
+            .unwrap_or([0.0, 1.05, 0.0]);
+        let inv_u = 1.0 / 32.0;
+        let center_y = if optic_id == "optic_eotech_exps3" {
+            0.25 * inv_u
+        } else {
+            0.0
+        };
+        let (mount_p, iron_p) = if let Some(m) = imported {
+            (m.optic_mount_body, m.iron_sight_body)
+        } else if weapon_id == "s0_ember" {
+            (
+                Vec3::new(0.0, 0.172, -0.155),
+                Vec3::new(0.0, 0.2019, -0.050),
+            )
+        } else {
+            (
+                Vec3::new(0.0, 0.168, -0.145),
+                Vec3::new(0.0, 0.2089, -0.050),
+            )
+        };
+        let optic_eye = mount_p
+            + Vec3::new(
+                -anchor_u[0] * inv_u,
+                anchor_u[1] * inv_u + center_y,
+                anchor_u[2] * inv_u,
+            );
+        let relief_z = if opt.magnification > 1.5 {
+            opt.ads_eye_relief_z_m.clamp(0.08, 0.28)
+        } else {
+            0.26
+        };
+        let aim_eye_z = if let Some(m) = imported.filter(|m| m.studio()) {
+            let frame = m.clip(crate::infantry::range_asset::RangeClip::Aim);
+            frame
+                .frames
+                .get(frame.frames.len() / 2)
+                .and_then(|j| Some(j.get(28)?.p.z - j.get(21)?.p.z))
+                .unwrap_or(0.238)
+        } else if weapon_id == "s0_ember" {
+            0.284
+        } else {
+            0.293
+        };
+        let cur_dist_z = aim_eye_z - optic_eye.z;
+        Vec3::new(
+            iron_p.x - optic_eye.x,
+            iron_p.y - optic_eye.y,
+            (cur_dist_z - relief_z).clamp(-0.18, 0.16),
+        )
+    } else {
+        Vec3::ZERO
+    };
+
+    let reload_phase = sector0_protocol::messages::reload_state_phase(reload_state);
+    let reloading = reload_phase != sector0_protocol::messages::RELOAD_PHASE_IDLE;
+    Range1PInput {
+        live: crate::infantry::range_asset::Live {
+            ready: ctrl.fire_ready,
+            check: ctrl.mag_check_elapsed_s,
+            reload: reload_phase,
+            support: ctrl.bipod.action,
+            progress: ctrl.bipod.progress,
+            last: !reloading
+                && (ctrl.bolt_locked_open
+                    || (ctrl.fire_anim_is_last_round && ctrl.fire_anim_s < 0.17)),
+            shot_age: Some(ctrl.fire_anim_s),
+            belt_remaining: None,
+        },
+        walk_phase: ctrl.walk_bob_phase,
+        motion_01: ctrl.walk_bob_strength.clamp(0.0, 1.0),
+        sprint_01: ctrl.carry_sprint.clamp(0.0, 1.0),
+        ads_01: ads_raw,
+        fire_anim_s: ctrl.fire_anim_s,
+        reload_progress_01: if reloading {
+            ctrl.viewmodel_pose.reload_progress_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        reload_is_empty: ctrl.viewmodel_pose.reload_is_empty,
+        inspect_elapsed_s: ctrl.inspect_elapsed_s,
+        hand_return: ctrl.hand_return,
+        shoulder_lock: if studio {
+            ctrl.obstruction_stage2_01.clamp(0., 1.)
+        } else {
+            ctrl.obstruction_stage2_01.clamp(0., 1.).max(
+                crate::infantry::state::count_gesture_alpha(ctrl.check_pose_time()),
+            )
+        },
+        draw_elapsed_s: ctrl.draw_elapsed_s,
+        holster_t: None,
+        support_contact: imported
+            .and_then(|m| m.support_height())
+            .zip(sector0_protocol::arsenal::bipod_reach(weapon_id))
+            .map(|(h, reach)| Vec3::new(0.352, h, -reach)),
+        delta_pos_m: dpos,
+        delta_rot_deg: drot,
+        optic_eye_delta_body,
+    }
 }
 
 pub use sector0_medical::body_pose::solve_two_bone_ik;
@@ -1353,18 +2004,20 @@ fn sleeve_elbow(shoulder: Vec3, wrist: Vec3, bend: Vec3, segment: f32) -> Vec3 {
     solve_two_bone_ik(root, wrist, root + bend, segment, segment)
 }
 
-// Start in the camera's forward frame. Switching the reference axis as
-// the elbow rises used to turn the cuff by a quarter turn in one frame.
+// In front of the camera the sum of the two tangent vectors reproduces
+// the shortest arc from -Z. Fade the projected Y term on the way back
+// so the two vectors no longer cancel at +Z.
 fn wrist_axes(dir: Vec3, roll: f32) -> (Vec3, Vec3) {
-    let q = if dir.z > 0.92 {
-        // Near antipodal (+Z) edge case: rotate smoothly through +Y instead of snapping 180 deg.
-        let right = Vec3::Y.cross(-dir).normalize_or(Vec3::X);
-        let up = (-dir).cross(right).normalize_or(Vec3::Y);
-        Quat::from_mat3(&glam::Mat3::from_cols(right, up, -dir))
-    } else {
-        Quat::from_rotation_arc(Vec3::NEG_Z, dir)
-    } * Quat::from_rotation_z(-roll);
-    (q * Vec3::X, q * Vec3::Y)
+    let projected_y = Vec3::Y - dir * dir.y;
+    let back = dir.z.max(0.0);
+    let up_hint = Vec3::X.cross(dir) + projected_y * (1.0 - back * back);
+    let right = dir
+        .cross(up_hint)
+        .try_normalize()
+        .unwrap_or_else(|| dir.any_orthonormal_vector());
+    let up = right.cross(dir);
+    let (s, c) = roll.sin_cos();
+    (right * c - up * s, right * s + up * c)
 }
 
 const CUFF: [f32; 2] = [0.86, 0.84];
@@ -1836,6 +2489,7 @@ fn upload_geo_mesh_gpu(
             .unwrap_or_default(),
         baked,
         anims,
+        range10: None,
     }
 }
 
@@ -1850,6 +2504,29 @@ fn load_weapon_or_attach_mesh(
     id: &str,
     is_weapon: bool,
 ) -> Option<BakedGpuMesh> {
+    if is_weapon
+        && rel_dir == "weapons"
+        && let Some(loaded) = crate::infantry::range_asset::load_range10_weapon(assets_root, id)
+    {
+        let (tw, th) = loaded.texture.dimensions();
+        let verts = loaded.baked.vertices.clone();
+        let idxs = loaded.baked.indices.clone();
+        let mut gpu_mesh = upload_geo_mesh_gpu(
+            device,
+            queue,
+            tex_bgl,
+            sampler,
+            &verts,
+            &idxs,
+            loaded.texture.as_raw(),
+            tw,
+            th,
+            Some(loaded.baked),
+            WeaponAnimSet::default(),
+        );
+        gpu_mesh.range10 = Some(loaded.motion);
+        return Some(gpu_mesh);
+    }
     let dir = assets_root.join(rel_dir).join(id);
     let geo_raw = std::fs::read_to_string(dir.join(format!("{id}.geo.json"))).ok()?;
     let model = parse_geo_json(&geo_raw).ok()?;
@@ -2189,6 +2866,9 @@ fn create_viewmodel_gpu(
 }
 
 fn lerp_mat4_trs(a: Mat4, b: Mat4, t: f32) -> Mat4 {
+    if a == Mat4::ZERO || b == Mat4::ZERO {
+        return if t < 0.5 { a } else { b };
+    }
     let (sa, ra, ta) = a.to_scale_rotation_translation();
     let (sb, rb, tb) = b.to_scale_rotation_translation();
     if !(ra.is_finite() && rb.is_finite() && ta.is_finite() && tb.is_finite()) {
@@ -2417,6 +3097,400 @@ fn animated_left_wrist(
     frame.transform_point3(wrist)
 }
 
+fn safe_foreground(weapon_model: Mat4, baked: &BakedGeoMesh, hip_near_w: f32) -> Mat4 {
+    if hip_near_w <= 0.001 {
+        return weapon_model;
+    }
+    let mut worst_z = f32::NEG_INFINITY;
+    for bname in ["receiver", "top_cover"] {
+        if let Some(&bidx) = baked.bone_by_name.get(bname) {
+            for v in baked.vertices.iter().step_by(3) {
+                if v.bone_idx as usize != bidx {
+                    continue;
+                }
+                let cp = weapon_model.transform_point3(Vec3::from_array(v.pos));
+                if cp.z > -0.045 {
+                    worst_z = worst_z.max(cp.z);
+                }
+            }
+        }
+    }
+    if worst_z > -0.045 {
+        let push_z = ((-0.045 - worst_z) * hip_near_w).clamp(-0.14, 0.0);
+        Mat4::from_translation(Vec3::new(0.0, 0.0, push_z)) * weapon_model
+    } else {
+        weapon_model
+    }
+}
+
+pub(super) fn project_foreground(point: Vec3, world_fov: f32, hand_fov: f32, wall: f32) -> Vec3 {
+    let z = (-point.z).clamp(0.05, 2.5);
+    let room = if wall.is_finite() {
+        (wall - 0.14).clamp(0.04, z)
+    } else {
+        z
+    };
+    let ratio = ((world_fov.clamp(8., 120.) * 0.5).to_radians().tan()
+        / (hand_fov * 0.5).to_radians().tan())
+    .clamp(0.1, 2.2);
+    // Keep the on-screen point stable if the world-space ray starts near a wall.
+    (point.truncate() * (ratio * room / z)).extend(-room)
+}
+
+pub(super) fn imported_fx(
+    cat: &ClientWeaponCatalog,
+    ctrl: &InfantryControlState,
+    ws: &sector0_protocol::messages::WeaponStateSyncMsg,
+    elapsed: f32,
+) -> Option<(Vec3, Vec3)> {
+    let motion = cat.imported_motion.get(&ws.weapon_id)?;
+    let spec = cat.render_spec(&ws.weapon_id)?;
+    let input = build_range10_1p_input(
+        &ws.weapon_id,
+        cat.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]),
+        ws.reload_state,
+        ctrl,
+        cat,
+    );
+    let eval = evaluate_imported(motion, input, elapsed);
+    let model = imported_model(&eval, input, ctrl.viewmodel_pose);
+    let [x, y, z] = cat.visual_tip(spec, &ws.equipped_attachments[1]);
+    let tip = Vec3::new(-x, y, z) / spec.units_per_meter.max(1.);
+    Some((
+        model.transform_point3(tip),
+        model.transform_point3(motion.port_position),
+    ))
+}
+
+fn evaluate_imported(
+    rmotion: &crate::infantry::range_asset::RangeMotionSet,
+    r_in: Range1PInput,
+    elapsed_s: f32,
+) -> crate::infantry::range_asset::RangeEvalPose {
+    use crate::infantry::range_asset::{RangeClip, RangeEvalInput};
+    let (clip, phase) = if let Some(ht) = r_in.holster_t {
+        let remain = 1. - ht.clamp(0., 1.);
+        let draw = rmotion.clip(RangeClip::Draw).duration_s;
+        if r_in.draw_elapsed_s < draw * remain {
+            (RangeClip::Draw, (r_in.draw_elapsed_s / draw).clamp(0., 1.))
+        } else {
+            (RangeClip::Holster, ht.clamp(0.0, 1.0))
+        }
+    } else if r_in.reload_progress_01 > 0.0 || r_in.live.reload != 0 {
+        let rc = if r_in.reload_is_empty {
+            RangeClip::ReloadEmpty
+        } else {
+            RangeClip::ReloadTactical
+        };
+        (rc, r_in.reload_progress_01)
+    } else if let Some(ins_s) = r_in.inspect_elapsed_s {
+        let dur = rmotion.clip(RangeClip::Inspect).duration_s;
+        (RangeClip::Inspect, (ins_s / dur).clamp(0.0, 1.0))
+    } else {
+        let draw_dur = rmotion.clip(RangeClip::Draw).duration_s;
+        if r_in.draw_elapsed_s < draw_dur {
+            (
+                RangeClip::Draw,
+                (r_in.draw_elapsed_s / draw_dur).clamp(0.0, 1.0),
+            )
+        } else {
+            let idle_dur = rmotion.clip(RangeClip::Idle).duration_s;
+            (RangeClip::Idle, (elapsed_s / idle_dur).rem_euclid(1.0))
+        }
+    };
+    let fire_dur = rmotion.clip(RangeClip::Fire).duration_s;
+    let fire_pulse = if r_in.fire_anim_s < fire_dur {
+        (r_in.fire_anim_s / fire_dur).clamp(0.0, 0.999)
+    } else {
+        1.0
+    };
+    let step = (r_in.walk_phase / std::f32::consts::TAU).rem_euclid(1.0);
+    rmotion.live(
+        RangeEvalInput {
+            clip,
+            phase,
+            ads: r_in.ads_01,
+            motion: r_in.motion_01,
+            sprint: r_in.sprint_01,
+            step,
+            fire_pulse,
+        },
+        r_in.hand_return,
+        crate::infantry::range_asset::Live {
+            shot_age: Some(r_in.fire_anim_s),
+            ..r_in.live
+        },
+    )
+}
+
+/// Recover the actual first-person contact in camera space. World and hand
+/// projections have different focal lengths, particularly under a scope.
+pub(crate) fn planted_sight(
+    cat: &ClientWeaponCatalog,
+    ctrl: &InfantryControlState,
+    id: &str,
+    equipped: &str,
+    world_fov: f32,
+) -> Option<(Vec3, f32)> {
+    let motion = cat.imported_motion.get(id)?;
+    let optic = cat.view_optic(id, equipped);
+    let input = build_range10_1p_input(id, optic, 0, ctrl, cat);
+    let contact = input.support_contact?;
+    let weight = plant_weight(input);
+    if weight <= 0. {
+        return None;
+    }
+    let eval = evaluate_imported(motion, input, 0.);
+    let local = eval.weapon_body_mat().inverse().transform_point3(contact);
+    let pos = imported_model(&eval, input, ctrl.viewmodel_pose).transform_point3(local);
+    let magnified = cat.attachment_def(optic).is_some_and(|o| o.magnification > 1.5);
+    let hand = viewmodel_degrees(ctrl.viewmodel_pose.ads_t, 0., magnified);
+    let offset = project_foreground(pos, world_fov, hand, f32::INFINITY);
+    offset.is_finite().then_some((offset, weight))
+}
+
+fn plant_weight(input: Range1PInput) -> f32 {
+    use sector0_protocol::messages::{
+        BODY_ACTION_BIPOD_DEPLOY, BODY_ACTION_BIPOD_FOLD, BODY_ACTION_BIPOD_REST,
+    };
+    let u = match input.live.support {
+        BODY_ACTION_BIPOD_REST => 1.,
+        BODY_ACTION_BIPOD_DEPLOY => input.live.progress,
+        BODY_ACTION_BIPOD_FOLD => 1. - input.live.progress,
+        _ => return 0.,
+    };
+    crate::infantry::traversal::smooth((u - 0.59) / 0.38)
+}
+
+fn grip_delta(input: Range1PInput, rotation: Quat, eye: Vec3, view: Quat, shift: Vec3) -> Mat4 {
+    let raw = Mat4::from_rotation_translation(rotation, input.delta_pos_m);
+    let Some(point) = input.support_contact else {
+        return raw;
+    };
+    let w = plant_weight(input);
+    if w <= 0. {
+        return raw;
+    }
+    // Pitch about the common foot axis, absorbing the rearward push at
+    // the stock. Vertical movement and roll would lift one or both feet.
+    let pivot = view * (point - eye) + shift;
+    let axis = view * Vec3::X;
+    let planted = Quat::from_axis_angle(axis, input.delta_rot_deg.x.to_radians() * 0.46);
+    let q = rotation.slerp(planted, w);
+    Mat4::from_rotation_translation(q, input.delta_pos_m.lerp(pivot - planted * pivot, w))
+}
+
+fn imported_model(
+    rpose: &crate::infantry::range_asset::RangeEvalPose,
+    r_in: Range1PInput,
+    pose: ViewmodelPose,
+) -> Mat4 {
+    let eye = rpose.eye_pos_1p();
+    let frame_up = rpose.view_rotation();
+    let wj = rpose.joints[crate::infantry::range_asset::RANGE_BONE_COUNT];
+    let mut base_pos = frame_up * (wj.p - eye);
+    let base_rot = (frame_up * wj.q).normalize();
+    if r_in.optic_eye_delta_body.length_squared() > 1e-8 && pose.ads_t > 0.001 {
+        base_pos += (base_rot * r_in.optic_eye_delta_body) * pose.ads_t;
+    }
+    let d_rot = Quat::from_euler(
+        EulerRot::YXZ,
+        r_in.delta_rot_deg.y.to_radians(),
+        r_in.delta_rot_deg.x.to_radians(),
+        r_in.delta_rot_deg.z.to_radians(),
+    );
+    let delta_m = grip_delta(
+        r_in,
+        d_rot,
+        eye,
+        frame_up,
+        base_pos - frame_up * (wj.p - eye),
+    );
+    delta_m * Mat4::from_rotation_translation(base_rot, base_pos)
+}
+
+/// A freed hand tracks the projected edge while visible and follows through
+/// below the camera when it passes the lip. Never send it back to a hidden grip.
+// Solve the support plane against the actual square cuff and end cap.
+// A constant wrist height floats whenever the forearm changes angle.
+fn seat_support_glove(
+    pose: ViewmodelPose,
+    wrist: Vec3,
+    width: f32,
+    roll: f32,
+    elbow: impl Fn(Vec3) -> Vec3,
+) -> Vec3 {
+    let Some((point, normal)) = pose.left_surface else {
+        return wrist;
+    };
+    let strength =
+        pose.traversal.left * parkour_palm_release(pose.traversal.phase, pose.palm_cam_z);
+    if strength <= 0.
+        || !matches!(
+            pose.traversal.kind,
+            Some(
+                sector0_protocol::parkour::Move::Vault1B
+                    | sector0_protocol::parkour::Move::Mantle1B
+            )
+        )
+    {
+        return wrist;
+    }
+    let mut at = wrist;
+    for _ in 0..3 {
+        let dir = (at - elbow(at)).normalize_or(Vec3::NEG_Z);
+        let (r, u) = wrist_axes(dir, roll);
+        let extent = |wh: [f32; 2]| r.dot(normal).abs() * wh[0] + u.dot(normal).abs() * wh[1];
+        let clearance = width * extent(CUFF).max(extent(GLOVE) - TIP * dir.dot(normal));
+        at += normal * (clearance - normal.dot(at - point)).clamp(-0.055, 0.055);
+    }
+    // Never let the trailing corner fall through on approach or release.
+    let gap = (at - wrist).dot(normal);
+    let touch = crate::infantry::traversal::smooth(strength / 0.32);
+    wrist.lerp(at, if gap > 0. { touch } else { strength })
+}
+
+fn support_wrist(pose: ViewmodelPose, wrist: Vec3, side: f32) -> Vec3 {
+    let g = pose.traversal;
+    let reach = if side < 0. { g.left } else { g.right };
+    if reach <= 0. && g.weight <= 0. {
+        return wrist;
+    }
+    let follow = Vec3::new(side * 0.27, -0.39 - 0.14 * g.load, -0.36);
+    let at = pose.palms.map_or(follow, |pair| {
+        let w = parkour_palm_release(g.phase, pose.palm_cam_z);
+        let projected = pair[usize::from(side < 0.)];
+        if g.kind != Some(sector0_protocol::parkour::Move::Climb2B) {
+            let z = pose.palm_cam_z.unwrap_or(-0.43);
+            let (surface, normal) = pose
+                .left_surface
+                .unwrap_or((projected * (-z / 0.43), Vec3::Y));
+            return follow.lerp(surface + normal * 0.105, w);
+        }
+        let point = projected + Vec3::new(0., 0.035, 0.026);
+        follow.lerp(
+            point.clamp(Vec3::new(-0.56, -0.65, -0.62), Vec3::new(0.56, 0.29, -0.17)),
+            w,
+        )
+    });
+    let slide = if matches!(
+        g.kind,
+        Some(sector0_protocol::parkour::Move::Vault1B | sector0_protocol::parkour::Move::Mantle1B)
+    ) && side < 0.
+    {
+        g.weight
+    } else if g.kind == Some(sector0_protocol::parkour::Move::Climb2B) {
+        0.65 * g.weight
+    } else {
+        0.
+    };
+    wrist.lerp(follow, slide).lerp(at, reach)
+}
+
+#[cfg(test)]
+pub(super) fn preview_carry(
+    id: &str,
+    cat: &ClientWeaponCatalog,
+    ctrl: &InfantryControlState,
+    mesh: &BakedGeoMesh,
+    clips: &WeaponAnimSet,
+    imported: Option<&crate::infantry::range_asset::RangeMotionSet>,
+    stow: Option<f32>,
+    clock: f32,
+) -> (Mat4, Vec<GeoVertex>, Vec<u32>, f32, Vec<Mat4>) {
+    let mut pose = ctrl.viewmodel_pose;
+    if !mesh.bone_by_name.contains_key("arsenal20") {
+        pose.mag_sample = crate::infantry::mag_inspect::sample(mesh, pose.check_elapsed);
+    }
+    if let Some(t) = stow {
+        pose.pos_m += Vec3::new(0.05, -0.46, -0.07) * t * t;
+        pose.rot_deg += Vec3::new(-29., -8., 12.) * t * t;
+        pose.anim.clip = ActiveWeaponClip::PutAway;
+        pose.anim.time_s = 0.38 * t;
+    }
+    let fov = viewmodel_degrees(pose.ads_t, 0., false);
+    if let Some(motion) = imported {
+        let mut input = build_range10_1p_input(id, "", 0, ctrl, cat);
+        input.holster_t = stow;
+        input.reload_progress_01 = pose.reload_progress_01;
+        input.reload_is_empty = pose.reload_is_empty;
+        let evaluated = evaluate_imported(motion, input, clock);
+        let model = imported_model(&evaluated, input, pose);
+        let (v, i) =
+            build_range10_1p_arms(&evaluated, input, pose, Some(false), None, 70., 0., 0., 0.);
+        return (model, v, i, fov, evaluated.bone_mats.to_vec());
+    }
+    let mats = evaluate_weapon_bones(mesh, clips, pose.anim);
+    let r = pose.rot_deg;
+    let rot = Quat::from_euler(
+        EulerRot::YXZ,
+        r.y.to_radians(),
+        r.x.to_radians(),
+        r.z.to_radians(),
+    );
+    let model = Mat4::from_scale_rotation_translation(
+        Vec3::splat(weapon_1p_scale(id, cat)),
+        rot,
+        pose.pos_m,
+    );
+    let frame = mats[mesh.bone_by_name["weapon_body"]];
+    let at = |n| bone_world_pos(mesh, &mats, n).unwrap();
+    let (v, i) = first_person_arms(
+        pose,
+        rot,
+        model,
+        frame,
+        at("hand_right_ik"),
+        at("hand_left_ik"),
+        None,
+        1.28,
+        PalmContacts::from_mesh(mesh),
+        None,
+        None,
+        70.,
+        0.,
+        0.,
+        0.,
+    );
+    (model * frame, v, i, fov, mats.to_vec())
+}
+
+#[cfg(test)]
+pub(super) fn preview_unarmed(
+    body: &[Mat4; 17],
+    view: Quat,
+    eye: Vec3,
+) -> (Vec<GeoVertex>, Vec<u32>) {
+    let (mut v, mut i) = (Vec::new(), Vec::new());
+    let at = |n: usize| view.inverse() * (body[n].w_axis.truncate() - eye);
+    for a in [5, 8] {
+        let w = at(a + 2);
+        let e = at(a + 1);
+        emit_connected_limb(
+            &mut v,
+            &mut i,
+            at(a),
+            e,
+            w - (w - e).normalize_or_zero() * (0.10 * TIP),
+            0.10,
+            0.,
+            None,
+        );
+    }
+    (v, i)
+}
+
+pub(super) fn viewmodel_degrees(ads: f32, customize: f32, magnified: bool) -> f32 {
+    // Change the framing of the foreground only. Keep the world camera,
+    // the authored motion, magnified lens calibration and item scale intact.
+    let focus = if magnified || !ads.is_finite() {
+        0.
+    } else {
+        ads.clamp(0., 1.)
+    };
+    70. - 6.5 * customize - 12. * focus * (1. - customize)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn first_person_arms(
     pose: ViewmodelPose,
@@ -2463,16 +3537,6 @@ fn first_person_arms(
             + frame.transform_vector3(Vec3::new(-0.037, -0.059 + 0.004 * ads, 0.010 + tuck)),
     );
 
-    let parkour = pose.parkour.unwrap_or(0.);
-    let release = parkour_palm_release(parkour, pose.palm_cam_z);
-    let reach = |hand: Vec3, side: f32| {
-        let edge = pose
-            .palms
-            .map_or(Vec3::new(side * 0.24, -0.51, -0.32), |pair| {
-                pair[usize::from(side < 0.)] + Vec3::new(0., 0.035, 0.026)
-            });
-        hand.lerp(edge, release)
-    };
     let recoil_push = Vec3::new(0.0, 0.0, pose.recoil_z_m * 0.55);
     let default_r_shoulder =
         Vec3::new(0.27, -0.35, 0.06).lerp(Vec3::new(0.22, -0.30, 0.04), ads) + recoil_push;
@@ -2563,14 +3627,35 @@ fn first_person_arms(
         } else {
             weight(l.distance(c.left))
         };
-        right_roll += (right_angle - right_roll) * rw * (1. - release);
-        left_roll += (left_angle - left_roll) * lw * (1. - release);
+        right_roll += (right_angle - right_roll) * rw * (1. - pose.traversal.right);
+        left_roll += (left_angle - left_roll) * lw * (1. - pose.traversal.left);
         (r_hand.lerp(right, rw), l_hand.lerp(left, lw))
     } else {
         (r_hand, l_hand)
     };
-    let r_hand = reach(r_hand, 1.);
-    let l_hand = reach(l_hand, -1.);
+    let r_hand = support_wrist(pose, r_hand, 1.);
+    let mut l_hand = support_wrist(pose, l_hand, -1.);
+    if let Some(check) = pose.mag_sample {
+        let prop = weapon_model * frame;
+        let (wrist, angle) = place_glove(
+            l_shoulder,
+            l_bend,
+            if player_slim == Some(true) {
+                half_w * 0.86
+            } else {
+                half_w
+            },
+            prop.transform_point3(check.grip),
+            prop.transform_vector3(check.normal)
+                .normalize_or(Vec3::NEG_X),
+            true,
+        );
+        let normal = prop
+            .transform_vector3(check.normal)
+            .normalize_or(Vec3::NEG_X);
+        l_hand = check.wrist(l_hand, wrist - normal * 0.027, Vec3::NEG_Y);
+        left_roll += (angle - left_roll) * check.grasp;
+    }
     // Decoupled heavy-recoil hand lag (shotguns): hands trail slightly behind the weapon's
     // sharp initial kick and catch up smoothly during the heavy return (`0` on all rifles).
     let hand_lag_offset = if pose.hand_lag_z_m.abs() > 1e-5 || pose.hand_lag_pitch_deg.abs() > 1e-4
@@ -2586,6 +3671,17 @@ fn first_person_arms(
     let r_hand = r_hand + hand_lag_offset * 0.85;
     let l_hand = l_hand + hand_lag_offset;
     let r_elbow = sleeve_elbow(r_shoulder, r_hand, r_bend, seg);
+    let l_hand = seat_support_glove(
+        pose,
+        l_hand,
+        if player_slim == Some(true) {
+            half_w * 0.86
+        } else {
+            half_w
+        },
+        left_roll,
+        |w| sleeve_elbow(l_shoulder, w, l_bend, seg),
+    );
     let l_elbow = sleeve_elbow(l_shoulder, l_hand, l_bend, seg);
 
     let mut arm_verts = Vec::with_capacity(ARM_MAX_VERTS);
@@ -2611,6 +3707,143 @@ fn first_person_arms(
         l_shoulder,
         l_elbow,
         l_hand,
+        arm_w,
+        left_roll,
+        player_slim.map(|slim| (true, slim)),
+    );
+    (arm_verts, arm_idxs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_range10_1p_arms(
+    rpose: &crate::infantry::range_asset::RangeEvalPose,
+    r_in: Range1PInput,
+    pose: ViewmodelPose,
+    player_slim: Option<bool>,
+    body_shoulders_cam: Option<[Vec3; 2]>,
+    base_world_fov_deg: f32,
+    prone_t: f32,
+    cust_t: f32,
+    look_pitch_deg: f32,
+) -> (Vec<GeoVertex>, Vec<u32>) {
+    use crate::infantry::range_asset::{RANGE_BONE_COUNT, bone};
+
+    let ads_t = pose.ads_t;
+    let eye = rpose.eye_pos_1p();
+    let frame_up = rpose.view_rotation();
+    let wj = rpose.joints[RANGE_BONE_COUNT];
+    let base_rot = (frame_up * wj.q).normalize();
+    let optic_shift = if r_in.optic_eye_delta_body.length_squared() > 1e-8 && ads_t > 0.001 {
+        (base_rot * r_in.optic_eye_delta_body) * ads_t
+    } else {
+        Vec3::ZERO
+    };
+    let d_rot = Quat::from_euler(
+        EulerRot::YXZ,
+        r_in.delta_rot_deg.y.to_radians(),
+        r_in.delta_rot_deg.x.to_radians(),
+        r_in.delta_rot_deg.z.to_radians(),
+    );
+    let delta_m = grip_delta(r_in, d_rot, eye, frame_up, optic_shift);
+    let to_cam = |p: Vec3| -> Vec3 { delta_m.transform_point3(frame_up * (p - eye) + optic_shift) };
+
+    let r_sh_raw = to_cam(rpose.joints[bone::SHOULDER_R].p);
+    let r_el_raw = to_cam(rpose.joints[bone::ELBOW_R].p);
+    let mut r_wr = support_wrist(pose, to_cam(rpose.joints[bone::WRIST_R].p), 1.);
+    let l_sh_raw = to_cam(rpose.joints[bone::SHOULDER_L].p);
+    let l_el_raw = to_cam(rpose.joints[bone::ELBOW_L].p);
+    let mut l_wr = support_wrist(pose, to_cam(rpose.joints[bone::WRIST_L].p), -1.);
+    // The avatar has a longer hand than the foreground skin. Project the
+    // animated leading round onto the actual square palm used by the renderer.
+    if let Some((point, left, weight)) = rpose.feed_grip {
+        let target = to_cam(wj.p + wj.q * point);
+        let width = 0.096 * (1. - 0.14 * ads_t.clamp(0., 1.))
+            * if player_slim == Some(true) { 0.86 } else { 1. };
+        let (wrist, elbow, roll) = if left {
+            (&mut l_wr, l_el_raw, 16.0_f32)
+        } else {
+            (&mut r_wr, r_el_raw, -12.0_f32)
+        };
+        let mut tip = *wrist;
+        for _ in 0..4 {
+            let dir = (tip - elbow).normalize_or(Vec3::NEG_Z);
+            let (r, u) = wrist_axes(dir, roll.to_radians());
+            let rel = target - tip;
+            let x = width * GLOVE[0];
+            let y = width * GLOVE[1];
+            let closest = r * rel.dot(r).clamp(-x, x) + u * rel.dot(u).clamp(-y, y)
+                + dir * rel.dot(dir).clamp(0.008, width * TIP);
+            tip += rel - closest;
+        }
+        *wrist += (tip - *wrist).clamp_length_max(0.102) * weight;
+    }
+    let planted = pose.traversal.weight.max(r_in.shoulder_lock);
+    let fixed = |idx: usize| frame_up * (rpose.joints[idx].p - eye);
+
+    // Anchor shoulders to the look-down 1P torso only when pitching downward (>10 deg).
+    let (r_sh, l_sh, _inv_fov) = resolve_body_anchored_shoulders(
+        r_sh_raw.lerp(fixed(bone::SHOULDER_R), planted),
+        l_sh_raw.lerp(fixed(bone::SHOULDER_L), planted),
+        body_shoulders_cam,
+        base_world_fov_deg,
+        look_pitch_deg,
+        ads_t,
+        prone_t,
+        cust_t,
+    );
+    let elbow = |sh: Vec3, raw_sh: Vec3, wr: Vec3, raw: Vec3, side: f32| {
+        let w = planted.max(crate::infantry::traversal::smooth(
+            sh.distance(raw_sh) / 0.07,
+        ));
+        let pole = raw.lerp(sh + Vec3::new(side * 0.35, -0.59, 0.13), planted);
+        raw.lerp(solve_two_bone_ik(sh, wr, pole, 0.375, 0.375), w)
+    };
+    let r_el = elbow(r_sh, r_sh_raw, r_wr, r_el_raw, 1.);
+
+    let base_hw = 0.096 * (1.0 - 0.14 * ads_t.clamp(0.0, 1.0));
+    let arm_w = if player_slim == Some(true) {
+        base_hw * 0.86
+    } else {
+        base_hw
+    };
+    let mut left_roll = (16.0_f32).to_radians();
+    if let Some(check) = pose.mag_sample {
+        let prop = imported_model(rpose, r_in, pose);
+        let (wrist, angle) = place_glove(
+            l_sh,
+            Vec3::new(-0.35, -0.59, 0.13),
+            arm_w,
+            prop.transform_point3(check.grip),
+            prop.transform_vector3(check.normal)
+                .normalize_or(Vec3::NEG_X),
+            true,
+        );
+        l_wr = check.wrist(l_wr, wrist, Vec3::NEG_Y);
+        left_roll += (angle - left_roll) * check.grasp;
+    }
+    let l_wr = seat_support_glove(pose, l_wr, arm_w, left_roll, |w| {
+        elbow(l_sh, l_sh_raw, w, l_el_raw, -1.)
+    });
+    let l_el = elbow(l_sh, l_sh_raw, l_wr, l_el_raw, -1.);
+
+    let mut arm_verts = Vec::with_capacity(ARM_MAX_VERTS);
+    let mut arm_idxs = Vec::with_capacity(ARM_MAX_INDICES);
+    emit_connected_limb(
+        &mut arm_verts,
+        &mut arm_idxs,
+        r_sh,
+        r_el,
+        r_wr,
+        arm_w,
+        (-12.0_f32).to_radians(),
+        player_slim.map(|slim| (false, slim)),
+    );
+    emit_connected_limb(
+        &mut arm_verts,
+        &mut arm_idxs,
+        l_sh,
+        l_el,
+        l_wr,
         arm_w,
         left_roll,
         player_slim.map(|slim| (true, slim)),
@@ -2754,8 +3987,26 @@ fn draw_viewmodel_1p(
         }
     }
 
-    // Evaluate 48-bone Bedrock animation palette for the active firearm.
-    let mut bone_mats: [Mat4; MAX_WEAPON_BONES] = if let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
+    // Evaluate Range-10 motion pose if this weapon uses a Range-10 bundle (`ak12_2023`, `s0_ember`).
+    let range10_eval: Option<(crate::infantry::range_asset::RangeEvalPose, Range1PInput)> = if radio
+        .is_none()
+        && bench.is_none()
+        && item.is_none()
+        && extracted.0.display.is_none()
+        && let Some(r_in) = extracted.0.range10_in
+        && let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
+        && let Some(ref rmotion) = wmesh.range10
+    {
+        let rpose = evaluate_imported(rmotion, r_in, extracted.0.elapsed_s);
+        Some((rpose, r_in))
+    } else {
+        None
+    };
+
+    // Evaluate 48-bone animation palette for the active firearm.
+    let mut bone_mats: [Mat4; MAX_WEAPON_BONES] = if let Some((ref rpose, _)) = range10_eval {
+        rpose.bone_mats
+    } else if let Some(Some(wmesh)) = gpu.meshes.get(&wkey)
         && let Some(ref baked) = wmesh.baked
     {
         if let Some(pose) = radio {
@@ -2787,19 +4038,46 @@ fn draw_viewmodel_1p(
     }
     // Smooth dt-independent bone-matrix crossfade (~0.075 s) on weapon clip transitions
     // (eliminates single-frame teleports when starting to shoot while running/walking).
+    // For Range-10, fire animates only the fast 0.15 s `slider` bolt pulse — never damp it.
     if radio.is_none() && bench.is_none() && item.is_none() && extracted.0.display.is_none() {
         let cur_key = (wkey.clone(), extracted.0.pose.anim.clip);
+        let is_fire_clip = |c: ActiveWeaponClip| {
+            matches!(
+                c,
+                ActiveWeaponClip::Fire
+                    | ActiveWeaponClip::FireAds
+                    | ActiveWeaponClip::FireLastRound
+            )
+        };
+        let mut elapsed = extracted.0.dt;
         if let Some((ref prev_wkey, prev_clip)) = gpu.last_anim_key {
             if prev_wkey == &wkey && prev_clip != cur_key.1 {
-                gpu.blend_from_bones = gpu.last_bones;
-                gpu.blend_duration_s = 0.075;
-                gpu.blend_remaining_s = gpu.blend_duration_s;
+                if range10_eval
+                    .as_ref()
+                    .is_some_and(|(pose, r)| pose.studio || r.hand_return.is_some())
+                    || (range10_eval.is_some()
+                        && (is_fire_clip(prev_clip) || is_fire_clip(cur_key.1)))
+                {
+                    gpu.blend_remaining_s = 0.0;
+                } else {
+                    gpu.blend_from_bones = gpu.last_bones;
+                    let long_exit = prev_clip == ActiveWeaponClip::Inspect || prev_clip.is_reload();
+                    gpu.blend_duration_s = if long_exit && !is_fire_clip(cur_key.1) {
+                        0.145
+                    } else {
+                        0.075
+                    };
+                    // A long frame before a cut did not spend its duration in
+                    // the incoming action. Retain the previous pose on entry.
+                    elapsed = elapsed.min(gpu.blend_duration_s * 0.22);
+                    gpu.blend_remaining_s = gpu.blend_duration_s;
+                }
             } else if prev_wkey != &wkey {
                 gpu.blend_remaining_s = 0.0;
             }
         }
         if gpu.blend_remaining_s > 0.0 {
-            gpu.blend_remaining_s = (gpu.blend_remaining_s - extracted.0.dt).max(0.0);
+            gpu.blend_remaining_s = (gpu.blend_remaining_s - elapsed).max(0.0);
             let u = 1.0 - (gpu.blend_remaining_s / gpu.blend_duration_s.max(0.001)).clamp(0.0, 1.0);
             let s = u * u * (3.0 - 2.0 * u);
             for i in 0..MAX_WEAPON_BONES {
@@ -2811,6 +4089,36 @@ fn draw_viewmodel_1p(
     } else {
         gpu.last_anim_key = None;
         gpu.blend_remaining_s = 0.0;
+    }
+    // Apply after the ordinary clip blend so the temporary delta is never
+    // recorded as the starting pose of a later clip.
+    let mut pose = extracted.0.pose;
+    let mut check_anchor = pose.check_elapsed.and_then(|_| {
+        let mesh = gpu.meshes.get(&wkey)?.as_ref()?.baked.as_ref()?;
+        crate::infantry::range_asset::check_label(mesh, &bone_mats)
+    });
+    if pose.check_elapsed.is_some()
+        && radio.is_none()
+        && bench.is_none()
+        && item.is_none()
+        && extracted.0.display.is_none()
+        && let Some(baked) = gpu
+            .meshes
+            .get(&wkey)
+            .and_then(|m| m.as_ref())
+            .and_then(|m| m.baked.as_ref())
+        && !baked.bone_by_name.contains_key("arsenal20")
+        && let Some(check) = crate::infantry::mag_inspect::sample(baked, pose.check_elapsed)
+    {
+        let frame = baked
+            .bone_by_name
+            .get("weapon_body")
+            .and_then(|i| bone_mats.get(*i))
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        check.apply(&mut bone_mats, frame);
+        check_anchor = Some(frame.transform_point3(check.label));
+        pose.mag_sample = Some(check);
     }
     let flat_bones: [[[f32; 4]; 4]; MAX_WEAPON_BONES] = bone_mats.map(|m| m.to_cols_array_2d());
     wgpu_queue.write_buffer(&gpu.bones_buf, 0, bytemuck::cast_slice(&flat_bones));
@@ -2835,21 +4143,28 @@ fn draw_viewmodel_1p(
             -4. * l.h,
         )
     } else {
-        let vm_fov_deg = (70.0 - 6.5 * cust_smooth).clamp(55.0, 75.0);
+        let vm_fov_deg = viewmodel_degrees(
+            extracted.0.pose.ads_t,
+            cust_smooth,
+            extracted.0.optic_mag > 1.5,
+        );
         reverse_z_perspective_rh(vm_fov_deg.to_radians(), aspect, 0.03)
     };
-    let pose = extracted.0.pose;
     let weapon_rot = Quat::from_euler(
         EulerRot::YXZ,
         pose.rot_deg.y.to_radians(),
         pose.rot_deg.x.to_radians(),
         pose.rot_deg.z.to_radians(),
     );
-    let weapon_model = Mat4::from_scale_rotation_translation(
-        Vec3::splat(extracted.0.scale_1p),
-        weapon_rot,
-        pose.pos_m,
-    );
+    let weapon_model = if let Some((ref rpose, r_in)) = range10_eval {
+        imported_model(rpose, r_in, pose)
+    } else {
+        Mat4::from_scale_rotation_translation(
+            Vec3::splat(extracted.0.scale_1p),
+            weapon_rot,
+            pose.pos_m,
+        )
+    };
     let item_pose = item.map(|u| u.pose(Vec3::ZERO, true)).or_else(|| {
         extracted
             .0
@@ -2859,41 +4174,17 @@ fn draw_viewmodel_1p(
     let weapon_model = item_pose.map_or(weapon_model, |p| p.0);
     let active_model = gpu.meshes.get(&wkey).and_then(|o| o.as_ref());
     let weapon_baked = active_model.and_then(|m| m.baked.as_ref());
-    // Near-plane safety push (hipfire/sprint only): keep rear receiver/top-cover vertices in front
-    // of the -0.03 m viewmodel near plane during sprint/landing without ever popping/teleporting
-    // the weapon in ADS or WeaponCustomize inspection.
-    let hip_near_w = if cust_blend > 0.01 {
-        0.0
-    } else {
-        (1.0 - pose.ads_t * 4.0).clamp(0.0, 1.0)
-    };
-    let weapon_model = if hip_near_w > 0.001
+    let integral_scope =
+        weapon_baked.is_some_and(|mesh| mesh.bone_by_name.contains_key("integral_scope"));
+    let weapon_model = if cust_blend <= 0.01
+        && range10_eval.is_none()
         && item_pose.is_none()
         && radio.is_none()
         && tray.is_none()
         && bench.is_none()
         && let Some(baked) = weapon_baked
     {
-        let mut worst_z = f32::NEG_INFINITY;
-        for bname in ["receiver", "top_cover"] {
-            if let Some(&bidx) = baked.bone_by_name.get(bname) {
-                for v in baked.vertices.iter().step_by(3) {
-                    if v.bone_idx as usize != bidx {
-                        continue;
-                    }
-                    let cp = weapon_model.transform_point3(Vec3::from_array(v.pos));
-                    if cp.z > -0.045 {
-                        worst_z = worst_z.max(cp.z);
-                    }
-                }
-            }
-        }
-        if worst_z > -0.045 {
-            let push_z = ((-0.045 - worst_z) * hip_near_w).clamp(-0.14, 0.0);
-            Mat4::from_translation(Vec3::new(0.0, 0.0, push_z)) * weapon_model
-        } else {
-            weapon_model
-        }
+        safe_foreground(weapon_model, baked, (1. - pose.ads_t * 4.).clamp(0., 1.))
     } else {
         weapon_model
     };
@@ -3029,7 +4320,13 @@ fn draw_viewmodel_1p(
             };
             let m = weapon_model * slot_mat;
             if can_project_rails {
-                let cam_p = m.transform_point3(Vec3::ZERO);
+                let cam_p = if slot_idx == 4
+                    && let Some(anchor) = check_anchor
+                {
+                    weapon_model.transform_point3(anchor)
+                } else {
+                    m.transform_point3(Vec3::ZERO)
+                };
                 if cam_p.is_finite() && cam_p.z < -0.04 {
                     let clip = proj * cam_p.extend(1.0);
                     if clip.is_finite() && clip.w.abs() > 1e-5 {
@@ -3048,7 +4345,32 @@ fn draw_viewmodel_1p(
             if att_id.is_empty()
                 || (slot_idx == 4
                     && weapon_baked.is_some_and(|b| b.bone_by_name.contains_key("s0_art_v3")))
+                || (slot_idx == 1 && range10_eval.is_some() && att_id == "muzzle_ak12_brake")
             {
+                continue;
+            }
+            if slot_idx == 0
+                && let Some(mesh) = weapon_baked
+                && let Some(anchor) = mesh
+                    .bone_by_name
+                    .get("integral_scope")
+                    .and_then(|i| mesh.bones.get(*i))
+            {
+                if radio.is_none() && tray.is_none() && pose.ads_t > 0.55 {
+                    live_scope = project_live_scope_aperture(
+                        proj,
+                        weapon_model,
+                        anchor.pivot_m,
+                        anchor.pivot_m - Vec3::Z * 0.18,
+                        None,
+                        1.08,
+                        extracted.0.optic_mag,
+                        pose.ads_t,
+                        aspect,
+                        extracted.0.lens_motion,
+                        extracted.0.recoil_eyebox,
+                    );
+                }
                 continue;
             }
             if slot_idx == 0 && radio.is_none() && tray.is_none() && pose.ads_t > 0.55 {
@@ -3179,23 +4501,37 @@ fn draw_viewmodel_1p(
             .and_then(|m| m.anims.clips.get("bolt_cycle"))
             .map_or(1.28, |c| c.length_s);
         let cust_t = cust_smooth;
-        let (arm_verts, arm_idxs) = first_person_arms(
-            pose,
-            weapon_rot,
-            weapon_model,
-            frame,
-            r_base_local,
-            l_base_local,
-            bolt_knob_local,
-            bolt_cycle_dur_s,
-            contacts,
-            player_slim,
-            extracted.0.body_shoulders_cam,
-            extracted.0.base_world_fov_deg,
-            extracted.0.prone_t,
-            cust_t,
-            extracted.0.look_pitch_deg,
-        );
+        let (arm_verts, arm_idxs) = if let Some((ref rpose, r_in)) = range10_eval {
+            build_range10_1p_arms(
+                rpose,
+                r_in,
+                pose,
+                player_slim,
+                extracted.0.body_shoulders_cam,
+                extracted.0.base_world_fov_deg,
+                extracted.0.prone_t,
+                cust_t,
+                extracted.0.look_pitch_deg,
+            )
+        } else {
+            first_person_arms(
+                pose,
+                weapon_rot,
+                weapon_model,
+                frame,
+                r_base_local,
+                l_base_local,
+                bolt_knob_local,
+                bolt_cycle_dur_s,
+                contacts,
+                player_slim,
+                extracted.0.body_shoulders_cam,
+                extracted.0.base_world_fov_deg,
+                extracted.0.prone_t,
+                cust_t,
+                extracted.0.look_pitch_deg,
+            )
+        };
         if !arm_verts.is_empty()
             && arm_verts.len() <= ARM_MAX_VERTS
             && arm_idxs.len() <= ARM_MAX_INDICES
@@ -3345,6 +4681,10 @@ fn draw_viewmodel_1p(
             ));
         }
     }
+    if pose.traversal.hidden() {
+        draw_list.retain(|(key, ..)| key == "__arms");
+        flash_slot = None;
+    }
     draw_list.truncate(MAX_VIEWMODEL_DRAWS);
     let field = use_hdr && !extracted.0.config.optics.is_active();
     let daylight = sky.as_deref().map_or(1.0, |sky| {
@@ -3427,9 +4767,12 @@ fn draw_viewmodel_1p(
                 // and front attachments (barrel, handguard, muzzle brake/suppressor) gate by
                 // reverse-Z `objective_ndc_z` so rear rail behind the scope is cleared while
                 // the front barrel & muzzle remain visible inside the sight picture!
-                let is_optic = key.strip_prefix("attach:")
-                    == Some(extracted.0.attachments[0].as_str());
-                let min_cut_z = if is_optic {
+                let is_optic =
+                    key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str());
+                // Integral scopes share the weapon mesh; cull the whole
+                // tube inside the moving glass aperture, including its front.
+                let integral = integral_scope;
+                let min_cut_z = if is_optic || integral {
                     0.0
                 } else {
                     extracted.1.objective_ndc_z
@@ -3592,6 +4935,110 @@ fn draw_viewmodel_1p(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traversal_release_keeps_follow_through_until_the_hand_regrips() {
+        use crate::infantry::traversal::Carry;
+        use sector0_protocol::parkour::Move;
+        for style in [Carry::Sidearm, Carry::Standard, Carry::Long, Carry::Heavy] {
+            let at = |t| {
+                let pose = ViewmodelPose {
+                    traversal: style.sample(Move::Vault1B, t),
+                    ..Default::default()
+                };
+                support_wrist(pose, Vec3::new(0.13, -0.07, -0.68), -1.)
+            };
+            assert!(at(0.90599).distance(at(0.90601)) < 0.001);
+            assert_eq!(at(0.), at(1.));
+        }
+    }
+
+    #[test]
+    fn presentation_fx_close_wall_reprojects_both_fields_of_view() {
+        for ads in [0., 0.55, 1.] {
+            let hand = viewmodel_degrees(ads, 0., false);
+            let point = Vec3::new(0.24, -0.13, -0.75);
+            for fov in [40., 70., 95.] {
+                for wall in [0.12, 0.53, f32::INFINITY] {
+                    let p = project_foreground(point, fov, hand, wall);
+                    let screen = |v: Vec3, degrees: f32| {
+                        v.truncate() / (-v.z * (degrees * 0.5).to_radians().tan())
+                    };
+                    assert!(screen(p, fov).abs_diff_eq(screen(point, hand), 1e-5));
+                }
+            }
+        }
+        assert_eq!(viewmodel_degrees(1., 0., true), 70.);
+    }
+
+    #[test]
+    fn presentation_clock_interrupted_inspection_returns_from_its_actual_frame() {
+        use crate::infantry::state::{HandReturn, ReturnPose};
+        let catalog =
+            ClientWeaponCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        for id in ["s0_ember", "ak12_2023"] {
+            let motion = &catalog.imported_motion[id];
+            let matrix = |inspect_elapsed_s, hand_return| {
+                let input = Range1PInput {
+                    inspect_elapsed_s,
+                    hand_return,
+                    fire_anim_s: 5.,
+                    draw_elapsed_s: 5.,
+                    ..Default::default()
+                };
+                imported_model(
+                    &evaluate_imported(motion, input, 0.),
+                    input,
+                    ViewmodelPose::default(),
+                )
+            };
+            for t in [0.19, 0.63, 1.24, 1.86] {
+                let release = |age| {
+                    matrix(
+                        None,
+                        Some(HandReturn {
+                            from: ReturnPose::Inspect(t),
+                            age,
+                        }),
+                    )
+                };
+                assert!(matrix(Some(t), None).abs_diff_eq(release(0.), 0.0001));
+                assert!(matrix(None, None).abs_diff_eq(release(0.145), 0.0001));
+                assert!(release(0.066).is_finite());
+            }
+        }
+        let mut inf = InfantryControlState::default();
+        for t in [0.035, 0.12, 0.24, 0.48, 0.8] {
+            inf.mag_check_elapsed_s = Some(t);
+            inf.release_gesture();
+            let a = crate::infantry::state::count_gesture_alpha;
+            assert!((a(Some(t)) - a(inf.check_pose_time())).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn presentation_clock_focused_stow_starts_from_the_visible_pose() {
+        let catalog =
+            ClientWeaponCatalog::load_from_assets(&crate::vehicle::catalog::default_assets_root());
+        for id in ["s0_ember", "ak12_2023"] {
+            let motion = &catalog.imported_motion[id];
+            let matrix = |holster_t| {
+                let input = Range1PInput {
+                    holster_t,
+                    ads_01: 1.,
+                    fire_anim_s: 5.,
+                    draw_elapsed_s: 5.,
+                    ..Default::default()
+                };
+                imported_model(
+                    &evaluate_imported(motion, input, 0.),
+                    input,
+                    ViewmodelPose::default(),
+                )
+            };
+            assert!(matrix(None).abs_diff_eq(matrix(Some(0.)), 0.002), "{id}");
+        }
+    }
 
     #[test]
     fn visual_motion_retains_the_lens_center_across_the_whole_clip() {
@@ -3798,12 +5245,48 @@ mod tests {
             );
             verts
         };
-        let threshold = 0.92_f32.asin();
-        let a = limb(threshold - 0.001);
-        let b = limb(threshold + 0.001);
-        for (u, v) in a.iter().zip(&b) {
-            let delta = Vec3::from_array(u.pos).distance(v.pos.into());
-            assert!(delta < 0.002, "wrist twist: {delta} m");
+        // Rotating -Z about X gives z = -cos(angle). Cover both signs of Y.
+        for angle in [
+            std::f32::consts::FRAC_PI_2,
+            (-0.92_f32).acos(),
+            std::f32::consts::PI,
+        ] {
+            for center in [angle, -angle] {
+                let a = limb(center - 0.001);
+                let b = limb(center + 0.001);
+                assert!(!a.is_empty() && a.len() == b.len());
+                for (u, v) in a.iter().zip(&b) {
+                    let delta = Vec3::from_array(u.pos).distance(v.pos.into());
+                    assert!(delta < 0.002, "wrist twist at {center}: {delta} m");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrist_axes_stay_orthonormal_when_folding_back_toward_the_camera() {
+        for azimuth in 0..16 {
+            let angle = azimuth as f32 * std::f32::consts::TAU / 16.;
+            let radial = Quat::from_rotation_z(angle) * Vec3::X;
+            for z in [-1.0_f32, -0.5, 0.0] {
+                let dir = Vec3::Z * z + radial * (1. - z * z).sqrt();
+                let (r, u) = wrist_axes(dir, 0.46);
+                let expected =
+                    Quat::from_rotation_arc(Vec3::NEG_Z, dir) * Quat::from_rotation_z(-0.46);
+                assert!(r.distance(expected * Vec3::X) < 1e-5);
+                assert!(u.distance(expected * Vec3::Y) < 1e-5);
+            }
+            let mut last = None::<Vec3>;
+            for z in [0.9199_f32, 0.9201, 0.99, 0.99999, 1.0] {
+                let dir = Vec3::Z * z + radial * (1. - z * z).sqrt();
+                let (r, u) = wrist_axes(dir, 0.46);
+                assert!((r.length() - 1.).abs() < 1e-5 && (u.length() - 1.).abs() < 1e-5);
+                assert!(r.cross(u).distance(-dir) < 1e-5);
+                if let Some(prev) = last {
+                    assert!(prev.distance(r) < 0.35, "azimuth={azimuth}, z={z}");
+                }
+                last = Some(r);
+            }
         }
     }
 
@@ -4460,15 +5943,35 @@ mod tests {
         // Tactical Q/E lean shifts eyebox shadow oppositely along X and slightly along Y.
         let lean_left = compute_scope_lens_motion(&InfantryControlState {
             lean_01: -1.0,
+            eff_lean_01: -1.0,
             ..Default::default()
         });
         let lean_right = compute_scope_lens_motion(&InfantryControlState {
             lean_01: 1.0,
+            eff_lean_01: 1.0,
             ..Default::default()
         });
         assert!(lean_left.x < -0.25 && lean_right.x > 0.25);
         assert!((lean_left.x + lean_right.x).abs() < 1e-5);
         assert!(lean_left.y > 0.05 && (lean_left.y - lean_right.y).abs() < 1e-5);
+        let blocked = InfantryControlState {
+            lean_01: 1.0,
+            eff_lean_01: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(compute_scope_lens_motion(&blocked), Vec2::ZERO);
+        let catalog = ClientWeaponCatalog::default();
+        let offsets = |ctrl: &InfantryControlState| {
+            let pose = build_range10_1p_input("s0_ember", "", 0, ctrl, &catalog);
+            (pose.delta_pos_m, pose.delta_rot_deg)
+        };
+        assert_eq!(offsets(&blocked), offsets(&rest));
+        let partial = InfantryControlState {
+            eff_lean_01: 0.5,
+            ..blocked
+        };
+        assert!(compute_scope_lens_motion(&partial).distance(lean_right * 0.5) < 1e-5);
+        assert!((offsets(&partial).1.z - offsets(&rest).1.z - 2.75).abs() < 1e-5);
 
         // ADS sight wobble shifts eyebox off-center and evolves smoothly with breath phase.
         let wob_a = compute_scope_lens_motion(&InfantryControlState {
@@ -4486,6 +5989,7 @@ mod tests {
         // Non-finite state stays finite and safe.
         let nan_motion = compute_scope_lens_motion(&InfantryControlState {
             lean_01: f32::NAN,
+            eff_lean_01: f32::NAN,
             ads_wobble_01: f32::INFINITY,
             breath_phase_s: f32::NAN,
             ..Default::default()

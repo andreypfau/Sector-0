@@ -46,6 +46,7 @@ use sector0_medical::{
     DismembermentKind, LifeState, LimpMode, apply_anatomical_damage,
     apply_anatomical_damage_with_params,
 };
+use sector0_protocol::arsenal::{BipodState, bipod_supported, bipod_timing, cycle_s, draw_s};
 use sector0_protocol::messages::{
     ArmorImpactEventMsg, BODY_ACTION_CLIMB_2B, BODY_ACTION_CUSTOMIZE, BODY_ACTION_DRAW,
     BODY_ACTION_DRAW_FIRST, BODY_ACTION_FIRE_MODE, BODY_ACTION_GOGGLES_TOGGLE,
@@ -355,6 +356,7 @@ pub struct PendingReload {
 /// Per-player server-authoritative weapon runtime state.
 #[derive(Component, Debug, Clone, Default)]
 pub struct PlayerWeaponRuntime {
+    pub bipod: BipodState,
     pub active_weapon_nonce: u64,
     pub heat_01: f32,
     pub last_shot_ms: u64,
@@ -2138,9 +2140,9 @@ pub fn resolve_small_arms_vehicle_hit(
 pub(crate) fn weapon_kind_wire(weapon_id: &str) -> u8 {
     match weapon_id {
         ITEM_ID_AK12_2023 | ITEM_ID_S0_SLATE | ITEM_ID_S0_EMBER => 0,
-        ITEM_ID_M4A1_BLOCK2 | ITEM_ID_S0_CINDER | ITEM_ID_S0_DUNE => 1,
-        ITEM_ID_AWM_338 => 2,
-        ITEM_ID_SVDS | ITEM_ID_S0_OCHRE => 3,
+        ITEM_ID_M4A1_BLOCK2 | ITEM_ID_S0_CINDER | ITEM_ID_S0_DUNE | "s0_m249" => 1,
+        ITEM_ID_AWM_338 | "s0_m24" | "s0_sv98" | "s0_m82" => 2,
+        ITEM_ID_SVDS | ITEM_ID_S0_OCHRE | "s0_pkm" | "s0_m240b" => 3,
         ITEM_ID_GLOCK17 => 4,
         ITEM_ID_DEAGLE_50 => 5,
         ITEM_ID_S0_NOCTURNE | ITEM_ID_S0_TAIGA | ITEM_ID_S0_RIFT | ITEM_ID_S0_STORM => 6,
@@ -2612,7 +2614,12 @@ fn build_body_anim_sync_msg(
     {
         flags = pack_body_action_cycle(flags, stage.cycle_index());
     }
-    let (action_kind, action_progress_q) = if runtime.active_action_kind != BODY_ACTION_NONE {
+    let (action_kind, action_progress_q) = if runtime.bipod.action != BODY_ACTION_NONE {
+        (
+            runtime.bipod.action,
+            (runtime.bipod.progress * 255.0).round() as u8,
+        )
+    } else if runtime.active_action_kind != BODY_ACTION_NONE {
         (runtime.active_action_kind, runtime.body_action_progress_q())
     } else if runtime.mag_pack.is_some() {
         (BODY_ACTION_MAG_PACK, 128)
@@ -2679,6 +2686,24 @@ pub(crate) fn process_weapon_client_packets(
         .collect();
     let vanilla_present = inv.vanilla_requests.is_some();
     let fallback_src = inv.fallback_source.as_deref().map(|s| s.0);
+    // Validate the original ledge before this tick's shots. Turning the
+    // gun within its traverse must not move either ground probe.
+    for (_, _, _, tf, _, _, _, _, _, _, mut runtime, stance) in &mut players {
+        if runtime.bipod.action != BODY_ACTION_NONE
+            && (!runtime
+                .bipod
+                .at_anchor(tf.translation.to_array(), tf.rotation.yaw())
+                || !valid_bipod_contact(
+                    &runtime.last_held_weapon_id,
+                    &tf,
+                    &stance,
+                    voxel_ref,
+                    Some(&runtime.bipod),
+                ))
+        {
+            runtime.bipod.fold();
+        }
+    }
     let now_ms = clock.now_ms;
     // Guard against same-tick deferred Commands races (`replace_slot_stack` does not flush mid-tick)
     // and fresh-gun (`shots_fired_total == 0`) 1-tick multi-fire bursts.
@@ -3069,7 +3094,15 @@ fn handle_weapon_fire_request(
         return;
     }
 
-    if !stance.controller.can_fire() || runtime.draw_lockout_s > 0.0 {
+    if !stance.controller.can_fire()
+        || runtime.draw_lockout_s > 0.0
+        || runtime.active_action_kind == BODY_ACTION_HOLSTER
+        || runtime.bipod.busy()
+        // SetCarriedItem can arrive in the same tick as a shot, before the
+        // draw timer starts. A never-drawn first weapon is also ineligible.
+        || runtime.last_held_weapon_id != weapon.weapon_id
+        || runtime.last_held_weapon_nonce != nonce
+    {
         send_sector0_to_player(
             packets,
             sender_session,
@@ -3132,6 +3165,26 @@ fn handle_weapon_fire_request(
         return;
     };
 
+    // The magazine sim enforces RPM. A pump or bolt also has to finish
+    // its physical cycle before another round can be fired.
+    if weapon.wear.shots_fired_total > 0
+        && let Some(s) = cycle_s(&weapon.weapon_id)
+        && now_ms.saturating_add(FIXED_TICK_DT_MS / 2)
+            < weapon
+                .last_shot_ms
+                .saturating_add((s * 1000.0).round() as u64)
+    {
+        send_sector0_to_player(
+            packets,
+            sender_session,
+            &ServerMessage::WeaponStateSync(build_weapon_state_sync_msg(
+                &weapon,
+                &runtime,
+                REJECT_RATE_LIMITED,
+            )),
+        );
+        return;
+    }
     let fired = match weapon.cycle_fire_shot(catalog, now_ms) {
         Ok(f) => f,
         Err(err) => {
@@ -3193,11 +3246,14 @@ fn handle_weapon_fire_request(
     } else {
         synced_ads.min(0.5)
     };
-    let mounted = (req.mounted
-        || stance.controller.mounted
-        || (stance.movement_flags & MOVEMENT_FLAG_MOUNTED) != 0)
-        && stance.steady_ground_ticks >= 2
-        && stance.last_horiz_speed_mps < 0.35;
+    let support = if bipod_timing(&weapon.weapon_id).is_some() {
+        runtime.bipod.resting()
+    } else {
+        req.mounted
+            || stance.controller.mounted
+            || stance.movement_flags & MOVEMENT_FLAG_MOUNTED != 0
+    };
+    let mounted = support && stance.steady_ground_ticks >= 2 && stance.last_horiz_speed_mps < 0.35;
     let stamina_01 = if stance.stamina.creative_exempt {
         1.0
     } else {
@@ -3266,6 +3322,12 @@ fn handle_weapon_fire_request(
     }
 
     let enclosure_q = compute_enclosure_q(voxel_query, safe_muzzle);
+    if matches!(
+        runtime.active_action_kind,
+        BODY_ACTION_MAG_CHECK | BODY_ACTION_INSPECT
+    ) {
+        runtime.start_body_action(BODY_ACTION_NONE, 0.0);
+    }
     runtime.fire_seq = runtime.fire_seq.wrapping_add(1);
     let shot_msg = ServerMessage::WeaponShotBroadcast(WeaponShotBroadcastMsg {
         shooter_entity_id: sender_net_id,
@@ -3377,7 +3439,7 @@ fn handle_weapon_action_request(
 
     match req.action {
         ACTION_RELOAD_START => {
-            if runtime.reload.is_some() {
+            if runtime.reload.is_some() || runtime.bipod.action != BODY_ACTION_NONE {
                 send_sector0_to_player(
                     packets,
                     sender_session,
@@ -3810,7 +3872,11 @@ fn handle_weapon_action_request(
             );
         }
         ACTION_MAG_CHECK => {
-            runtime.start_body_action(BODY_ACTION_MAG_CHECK, 1.55);
+            runtime.start_body_action(
+                BODY_ACTION_MAG_CHECK,
+                sector0_protocol::arsenal::check_s(&weapon.weapon_id)
+                    .unwrap_or(sector0_protocol::parkour::MAG_CHECK_DURATION_S),
+            );
             send_sector0_to_player(
                 packets,
                 sender_session,
@@ -5081,6 +5147,11 @@ fn scale_draw_timing_for_weapon(
     weapon_id: &str,
     catalog: &WeaponCatalog,
 ) {
+    if let Some(duration) = draw_s(weapon_id) {
+        runtime.active_action_duration_s = duration;
+        runtime.draw_lockout_s = duration;
+        return;
+    }
     let Some(def) = catalog.weapon(weapon_id) else {
         return;
     };
@@ -5185,6 +5256,31 @@ fn estimate_held_weapon_mass_kg(weapon: Option<&WeaponInstanceState>) -> f32 {
     kg
 }
 
+fn valid_bipod_contact(
+    id: &str,
+    tf: &Transform,
+    stance: &PlayerStanceServerState,
+    query: Option<&dyn SmallArmsVoxelQuery>,
+    seated: Option<&BipodState>,
+) -> bool {
+    !stance.is_rolling()
+        && stance.controller.current != PlayerStance::Prone
+        && stance.steady_ground_ticks >= 2
+        && stance.last_horiz_speed_mps < 0.35
+        && query.is_some_and(|q| {
+            if let Some(bipod) = seated {
+                return bipod.has_support(id, |p| q.is_point_in_solid_collider(DVec3::from_array(p)));
+            }
+            bipod_supported(
+                id,
+                tf.translation.to_array(),
+                tf.rotation.yaw(),
+                tf.rotation.pitch(),
+                |p| q.is_point_in_solid_collider(DVec3::from_array(p)),
+            )
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_player_movement_event(
     sender_entity: Entity,
@@ -5229,7 +5325,26 @@ fn handle_player_movement_event(
         let mut melee_ray: Option<(DVec3, DVec3)> = None;
 
         match req.event_kind {
+            sector0_protocol::messages::MOVEMENT_EVENT_BIPOD_DEPLOY => {
+                if let Some((ref w, nonce)) = held_weapon
+                    && nonce == runtime.last_held_weapon_nonce
+                    && w.weapon_id == runtime.last_held_weapon_id
+                    && runtime.bipod.action == BODY_ACTION_NONE
+                    && runtime.draw_lockout_s <= 0.0
+                    && runtime.reload.is_none()
+                    && runtime.mag_pack.is_none()
+                    && valid_bipod_contact(&w.weapon_id, &tf, &stance, voxel_query, None)
+                {
+                    runtime.bipod =
+                        BipodState::deploy(tf.translation.to_array(), tf.rotation.yaw());
+                    should_broadcast = true;
+                }
+            }
+            sector0_protocol::messages::MOVEMENT_EVENT_BIPOD_FOLD => {
+                should_broadcast = runtime.bipod.fold();
+            }
             MOVEMENT_EVENT_JUMP => {
+                runtime.bipod.fold();
                 let profile = stance.stamina.try_consume_jump();
                 stance.steady_ground_ticks = 0;
                 should_sync_stamina = true;
@@ -5262,8 +5377,13 @@ fn handle_player_movement_event(
                 }
             }
             MOVEMENT_EVENT_INSPECT => {
-                if held_weapon.is_some() && runtime.reload.is_none() {
-                    runtime.start_body_action(BODY_ACTION_INSPECT, 2.40);
+                if let Some((ref w, _)) = held_weapon
+                    && runtime.reload.is_none()
+                    && runtime.bipod.action == BODY_ACTION_NONE
+                {
+                    let duration =
+                        sector0_protocol::arsenal::inspect_s(&w.weapon_id).unwrap_or(2.40);
+                    runtime.start_body_action(BODY_ACTION_INSPECT, duration);
                     should_broadcast = true;
                 }
             }
@@ -5298,6 +5418,7 @@ fn handle_player_movement_event(
                 }
             }
             MOVEMENT_EVENT_HOLSTER_START => {
+                runtime.bipod = BipodState::default();
                 if runtime.reload.take().is_some() {
                     reload_canceled = true;
                 }
@@ -5309,7 +5430,11 @@ fn handle_player_movement_event(
                         (0.38 / def.handling_feel.equip_speed_mult.clamp(0.4, 2.5))
                             .clamp(0.18, 0.95)
                     });
-                runtime.start_body_action(BODY_ACTION_HOLSTER, holster_s);
+                let duration = held_weapon
+                    .as_ref()
+                    .and_then(|(w, _)| sector0_protocol::arsenal::stow_s(&w.weapon_id))
+                    .unwrap_or(holster_s);
+                runtime.start_body_action(BODY_ACTION_HOLSTER, duration);
                 should_broadcast = true;
             }
             MOVEMENT_EVENT_DRAW_START => {
@@ -5327,6 +5452,7 @@ fn handle_player_movement_event(
             MOVEMENT_EVENT_MANTLE_1B | MOVEMENT_EVENT_VAULT_1B | MOVEMENT_EVENT_CLIMB_2B => {
                 if let Some(pk_kind) =
                     crate::parkour::ParkourMoveKind::from_movement_event(req.event_kind)
+                    && (req.event_kind != MOVEMENT_EVENT_CLIMB_2B || held_weapon.is_none())
                     && !stance.is_rolling()
                     && stance.controller.current != PlayerStance::Prone
                 {
@@ -6458,6 +6584,11 @@ pub(crate) fn tick_weapon_runtimes(
             .map_or("", |(w, _)| w.weapon_id.as_str());
         let held_nonce = held_weapon.as_ref().map_or(0, |(_, wn)| *wn);
         if held_id != runtime.last_held_weapon_id || held_nonce != runtime.last_held_weapon_nonce {
+            if runtime.bipod.action != BODY_ACTION_NONE {
+                stance.movement_flags &= !MOVEMENT_FLAG_MOUNTED;
+                stance.controller.mounted = false;
+            }
+            runtime.bipod = BipodState::default();
             runtime.last_held_weapon_id = held_id.to_owned();
             runtime.last_held_weapon_nonce = held_nonce;
             if let Some((ref w, wn)) = held_weapon {
@@ -6466,8 +6597,9 @@ pub(crate) fn tick_weapon_runtimes(
                     runtime.heat_01 = 0.0;
                     runtime.last_shot_ms = 0;
                 }
-                apply_weapon_draw_lockout(&mut runtime, wn);
-                scale_draw_timing_for_weapon(&mut runtime, &w.weapon_id, catalog);
+                if apply_weapon_draw_lockout(&mut runtime, wn) {
+                    scale_draw_timing_for_weapon(&mut runtime, &w.weapon_id, catalog);
+                }
                 send_sector0_to_player(
                     &mut packets,
                     owner.0,
@@ -6549,6 +6681,21 @@ pub(crate) fn tick_weapon_runtimes(
             runtime.last_visual_broadcast_tick = clock.tick;
         }
 
+        if !able {
+            runtime.bipod = BipodState::default();
+        } else if runtime.bipod.action != BODY_ACTION_NONE {
+            if stance.is_rolling() || runtime.reload.is_some() {
+                runtime.bipod.fold();
+            }
+            runtime.bipod.advance(held_id, FIXED_TICK_DT_S);
+        }
+        if bipod_timing(held_id).is_some() {
+            stance.controller.mounted = runtime.bipod.resting();
+            stance.movement_flags &= !MOVEMENT_FLAG_MOUNTED;
+            if stance.controller.mounted {
+                stance.movement_flags |= MOVEMENT_FLAG_MOUNTED;
+            }
+        }
         // 5) Broadcast crawl/stance changes when moving or transitioning in prone.
         if stance.controller.current != stance.last_broadcast_stance
             || stance.controller.crawling != stance.last_broadcast_crawling
@@ -9196,6 +9343,23 @@ mod tests {
         assert_eq!(mag_rounds + box_count, 30);
     }
 
+    // Inventory fixtures bypass the live fixed update schedule. Let the server
+    // see the selection before advancing its actual, per-model draw clock.
+    fn finish_draw(app: &mut App, player: Entity) {
+        for _ in 0..40 {
+            app.world_mut()
+                .run_system_cached(tick_weapon_runtimes)
+                .unwrap();
+            app.update();
+            let rt = app.world().get::<PlayerWeaponRuntime>(player).unwrap();
+            if !rt.last_held_weapon_id.is_empty() && rt.draw_lockout_s <= 0.0 {
+                let _ = decode_outbound_sector0(app);
+                return;
+            }
+        }
+        panic!("held weapon never completed its draw");
+    }
+
     #[test]
     fn forged_muzzle_past_concrete_wall_is_rejected_by_server() {
         let mut wall = MapVoxelQuery::new();
@@ -9258,6 +9422,7 @@ mod tests {
             )
             .unwrap();
         app.update();
+        finish_draw(&mut app, player);
 
         app.world_mut()
             .resource_mut::<Messages<Sector0ClientPacket>>()
@@ -11085,6 +11250,7 @@ mod tests {
             .unwrap();
         app.update();
 
+        finish_draw(&mut app, player);
         let mut seen_bullets: HashSet<Entity> = HashSet::new();
         let mut shot_seq: u32 = 1;
         let mut fire_and_measure = |app: &mut App,
@@ -11622,6 +11788,7 @@ mod tests {
 
         // 1) 12g_buck (ammo_id=16) must spawn 8 independent pellets in a cone with 1 shot broadcast.
         equip_shotgun(&mut app, 16);
+        finish_draw(&mut app, player);
         let msgs_buck = send_client(
             &mut app,
             ClientMessage::WeaponFireRequest(WeaponFireRequestMsg {
@@ -11661,18 +11828,29 @@ mod tests {
             "buckshot pellets must form a real spread cone, max_pair_angle={max_pair_angle}"
         );
 
-        // 2) 12g_slug (ammo_id=17) must spawn exactly 1 projectile right after draw_ready_s (~0.78 s).
+        // 2) 12g_slug (ammo_id=17) must spawn exactly 1 projectile after the 0.83 s draw.
         for (e, _) in buck_bullets {
             app.world_mut().despawn(e);
         }
         equip_shotgun(&mut app, 17);
-        // 16 fixed ticks = 0.80 s (>= client draw_ready_s = 0.70 / 0.90 = 0.778 s).
-        for _ in 0..16 {
+        // One selection tick + 16 ticks of presentation must still be locked.
+        for _ in 0..17 {
             app.world_mut()
                 .run_system_cached(tick_weapon_runtimes)
                 .unwrap();
             app.update();
         }
+        assert!(
+            app.world()
+                .get::<PlayerWeaponRuntime>(player)
+                .unwrap()
+                .draw_lockout_s
+                > 0.0
+        );
+        app.world_mut()
+            .run_system_cached(tick_weapon_runtimes)
+            .unwrap();
+        app.update();
         let _ = decode_outbound_sector0(&mut app);
 
         let msgs_slug = send_client(
@@ -12674,6 +12852,7 @@ mod tests {
         app.update();
         let _ = decode_outbound_sector0(&mut app);
 
+        finish_draw(&mut app, player);
         // 1) Same tick: 2x Fire on a fresh (shots_fired_total == 0) gun + CycleFireMode overwrite attempt.
         {
             let mut msgs = app

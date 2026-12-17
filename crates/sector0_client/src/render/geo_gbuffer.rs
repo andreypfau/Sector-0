@@ -17,6 +17,8 @@ mod peer;
 pub(crate) use peer::Rig as PeerRig;
 mod peer_draw;
 mod pose;
+#[cfg(test)]
+mod carry_preview;
 pub(crate) mod swallow;
 
 use std::collections::{HashMap, HashSet};
@@ -166,8 +168,9 @@ pub struct GpuGeoAsset {
     pub roles: VehicleBoneRoles,
     pub track_links: Option<GpuTrackLinks>,
     pub rocket_tubes: Option<RocketTubesMeta>,
-    pending_tubes_mesh: Option<BakedGeoMesh>,
+    pub pending_tubes_mesh: Option<BakedGeoMesh>,
     pub detached_turret_bones: Option<Vec<[[f32; 4]; 4]>>,
+    pub range10: Option<std::sync::Arc<crate::infantry::range_asset::RangeMotionSet>>,
 }
 
 pub struct GeoDrawBatch {
@@ -2073,8 +2076,8 @@ fn extract_geo_frame(
                         mutilation_mask: 0,
                         crushed: false,
                     });
-                } else if let Some(vis) = world_state.remote_weapon_visuals.get(&eid)
-                    && let Some(rig) = ent_ref.get::<peer::Rig>()
+                } else if let Some(rig) = ent_ref.get::<peer::Rig>()
+                    && let Some(vis) = rig.displayed.as_ref().or_else(|| world_state.remote_weapon_visuals.get(&eid))
                     && let Some(spec) = main
                         .get_resource::<crate::infantry::catalog::ClientWeaponCatalog>()
                         .and_then(|c| c.render_spec(&vis.weapon_id))
@@ -2084,7 +2087,7 @@ fn extract_geo_frame(
                         flinch,
                         fallen: None,
                         skin: rig.skin.clone(),
-                        pose: rig.pose,
+                        pose: rig.displayed_pose(),
                         entity: eid,
                         pos: base_pos,
                         yaw: peer_body_yaw,
@@ -2532,6 +2535,22 @@ fn load_geo_asset(
     } else if let Some(att) = spec_id.strip_prefix("attach:") {
         (assets_root.join("weapons/attachments").join(att), att)
     } else if let Some(wpn_id) = spec_id.strip_prefix("weapon:") {
+        if let Some(loaded) =
+            crate::infantry::range_asset::load_range10_weapon(assets_root, wpn_id)
+        {
+            let mut asset = upload_geo_asset(
+                device,
+                queue,
+                texture_layout,
+                sampler,
+                spec_id,
+                loaded.baked,
+                VehicleBoneRoles::default(),
+                loaded.texture,
+            )?;
+            asset.range10 = Some(loaded.motion);
+            return Some(asset);
+        }
         (assets_root.join("weapons").join(wpn_id), wpn_id)
     } else if let Some(gear_id) = spec_id.strip_prefix("gear:") {
         (assets_root.join("gear").join(gear_id), gear_id)
@@ -2793,6 +2812,7 @@ fn upload_geo_asset(
         rocket_tubes: None,
         pending_tubes_mesh: None,
         detached_turret_bones: None,
+        range10: None,
     })
 }
 

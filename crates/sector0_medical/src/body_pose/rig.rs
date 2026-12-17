@@ -125,11 +125,13 @@ pub fn solve_two_bone_ik(
     let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
 
     let pole_vec = pole_hint - shoulder;
-    let bend_dir = (pole_vec - dir * pole_vec.dot(dir)).normalize_or_zero();
-    let bend_dir = if bend_dir.length_squared() > 1e-4 {
-        bend_dir
+    let bend = pole_vec - dir * pole_vec.dot(dir);
+    let bend_dir = if bend.length_squared() > 1e-10 {
+        bend.normalize()
     } else {
-        Vec3::NEG_Y
+        // A parallel pole gives no bend plane. Keep the elbow perpendicular
+        // to the reach even when the arm points straight down.
+        (Vec3::NEG_Y + dir * dir.y).normalize_or(dir.any_orthonormal_vector())
     };
     shoulder + dir * (upper_len * cos_a) + bend_dir * (upper_len * sin_a)
 }
@@ -367,6 +369,9 @@ fn body_pose(p: BaseMotion) -> Frames {
     let crouch_room = 1.0 - 0.45 * crouch;
     let fall_w = ((-p.vy_mps - 1.5) / 10.5).clamp(0.0, 1.0) * air;
     let jump_w = ((p.vy_mps + 1.0) / 7.5).clamp(0.0, 1.0) * air;
+    // Keep a soft tuck as vertical speed crosses zero. Both the ascent
+    // and descent weights reach zero near the apex.
+    let float_w = (air - jump_w - fall_w).max(0.);
     let vault_lat = if p.parkour_kind == 2 {
         brace * (1. - ease((t - 0.46) / 0.34))
     } else {
@@ -491,19 +496,22 @@ fn body_pose(p: BaseMotion) -> Frames {
                 (0.24 - 0.32 * lead) * brace,
             )
         };
-        let air_leg = if side > 0. {
+        let mut air_leg = if side > 0. {
             Vec3::new(
                 0.03 * air,
-                0.22 * jump_w + 0.14 * fall_w,
-                -0.18 * jump_w - 0.06 * fall_w,
+                0.22 * jump_w + 0.14 * fall_w + 0.125 * float_w,
+                -0.18 * jump_w - 0.06 * fall_w - 0.12 * float_w,
             )
         } else {
             Vec3::new(
                 -0.04 * air,
-                0.06 * jump_w + 0.24 * fall_w,
-                0.20 * jump_w + 0.12 * fall_w,
+                0.115 * jump_w + 0.20 * fall_w + 0.105 * float_w,
+                0.20 * jump_w + 0.12 * fall_w + 0.15 * float_w,
             )
-        };
+        } * (1. - land);
+        // Crouch and landing compression can lower the hips before the
+        // airborne blend clears. Limit the tuck to the remaining room.
+        air_leg.y = air_leg.y.min((pelvis.y - step.y - 0.37).max(0.));
         let mut foot = (step + vault_leg + air_leg).lerp(
             Vec3::new(
                 side * (0.18 + 0.11 * tuck),
@@ -640,7 +648,7 @@ fn body_pose(p: BaseMotion) -> Frames {
         let toe = Quat::from_rotation_x(-ankle * (stride.z / 0.115).clamp(-1., 1.) * travel);
         let flex = prone
             .max(brace)
-            .max(air)
+            .max(air * ease((leg.tip.y - 0.016) / 0.18))
             .max(ease((stride.y - height) / 0.040));
         c = frame(leg.tip, toe.slerp(Quat::from_mat4(&c), flex));
         if let Some(slice) = body.get_mut(start..start + 3) {
@@ -1237,6 +1245,19 @@ mod tests {
                     (length - 0.375).abs() < 0.00001,
                     "phase={phase} joint={joint} end={end} length={length}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn two_bone_ik_preserves_segment_lengths_with_a_collinear_pole() {
+        let root = Vec3::new(0.2, 0.3, 0.4);
+        for dir in [Vec3::Y, Vec3::NEG_Y, Vec3::new(1., -2., 1.).normalize()] {
+            let tip = root + dir * 0.4;
+            for pole in [root, tip, root + dir * 0.9] {
+                let joint = solve_two_bone_ik(root, tip, pole, 0.30, 0.27);
+                assert!((joint.distance(root) - 0.30).abs() < 1e-5);
+                assert!((joint.distance(tip) - 0.27).abs() < 1e-5);
             }
         }
     }
@@ -1911,6 +1932,52 @@ mod tests {
         );
         check_segments(&jumping, 0.0);
         check_segments(&falling, 0.0);
+    }
+
+    #[test]
+    fn airborne_knees_keep_a_bend_through_the_apex_and_the_landing_blend() {
+        for crouch in [0., 0.5, 1.] {
+            for moving in [0., 1.] {
+                for phase in [0., std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
+                    for i in -48..=28 {
+                        let vy_mps = i as f32 * 0.25;
+                        for (airborne, landing_01) in [(1., 0.), (0.8, 0.8), (0.35, 1.)] {
+                            let body = BaseMotion {
+                                airborne,
+                                vy_mps,
+                                landing_01,
+                                crouch,
+                                moving,
+                                phase,
+                                sprint: moving,
+                                ..Default::default()
+                            }
+                            .solve(None);
+                            check_segments(&body, phase);
+                            for l in [11, 14] {
+                                let hip = body[l].w_axis.truncate();
+                                let knee = body[l + 1].w_axis.truncate();
+                                let foot = body[l + 2].w_axis.truncate();
+                                let flex = (knee - hip).cross(foot - knee).x;
+                                let span = foot.distance(hip);
+                                assert!(
+                                    flex < -0.01 && span > 0.35,
+                                    "knee {l} {crouch} {moving} {phase} {vy_mps} {airborne} {landing_01}: {flex} {span}"
+                                );
+                                let sole = body[l + 2];
+                                let low =
+                                    foot.y - 0.125 * (sole.x_axis.y.abs() + sole.z_axis.y.abs());
+                                assert!(low >= 0., "sole {l} {vy_mps} {airborne} {low}");
+                                if airborne == 1. && (-2.0..=0.0).contains(&vy_mps) {
+                                    assert!(foot.y > 0.055, "apex {l} {vy_mps} {}", foot.y);
+                                }
+                            }
+                            assert!(body[12].w_axis.x - body[15].w_axis.x > 0.18);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

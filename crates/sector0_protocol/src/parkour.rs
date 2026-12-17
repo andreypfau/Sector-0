@@ -5,6 +5,9 @@ use crate::{
     MOVEMENT_EVENT_MANTLE_1B, MOVEMENT_EVENT_VAULT_1B,
 };
 
+/// The check action uses the same normalized playback clock as movement.
+pub const MAG_CHECK_DURATION_S: f32 = 2.20;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Move {
     Mantle1B,
@@ -32,9 +35,9 @@ impl Move {
 
     pub const fn duration_s(self) -> f32 {
         match self {
-            Self::Mantle1B => 0.68,
-            Self::Vault1B => 0.76,
-            Self::Climb2B => 1.26,
+            Self::Mantle1B => 1.12,
+            Self::Vault1B => 1.04,
+            Self::Climb2B => 1.72,
         }
     }
 

@@ -203,7 +203,23 @@ pub struct PendingCasing {
     pub smoke_vel: Vec3,
     pub kind: CasingKind,
     pub suppressed: bool,
-    pub remaining_s: f32,
+    pub fired_at_s: f64,
+    pub delay_s: f32,
+    pub predicted: bool,
+}
+
+/// Read from the same clock as the slide or bolt. An M82 and an AWM share
+/// a wire class but only the latter waits for a manual action.
+pub(crate) fn extraction_delay(id: Option<&str>, kind: CasingKind) -> f32 {
+    if let Some(id) = id {
+        if let Some(step) = sector0_protocol::arsenal::cycle_s(id) {
+            return step * if id == "s0_rift" { 0.436 } else { 0.455 };
+        }
+        if sector0_protocol::arsenal::draw_s(id).is_some() {
+            return 0.024;
+        }
+    }
+    if kind == CasingKind::Sniper338 { 0.56 } else { 0.0 }
 }
 
 #[derive(Resource, Default, Debug)]
@@ -1720,19 +1736,25 @@ pub(crate) fn handle_secondary_physics_events(
                             }
                         };
                         let smoke_vel = right * 0.55 + up * 0.38 + fwd * 0.12;
-                        if kind == CasingKind::Sniper338 {
-                            // Bolt-action (.338 AWM): eject brass casing when the bolt cycles back (~0.22s recoil + 0.34s bolt_back).
-                            if phys.pending_casings.len() < 16 {
-                                phys.pending_casings.push(PendingCasing {
-                                    shooter_entity_id: shot.shooter_entity_id,
-                                    pos: eject_origin,
-                                    vel: eject_vel,
-                                    smoke_vel,
-                                    kind,
-                                    suppressed: shot.suppressed,
-                                    remaining_s: 0.56,
-                                });
-                            }
+                        let shooter_id = if is_local_shooter {
+                            world_state.local_weapon.as_ref().map(|w| w.weapon_id.as_str())
+                        } else {
+                            world_state.remote_weapon_visuals.get(&shot.shooter_entity_id)
+                                .map(|w| w.weapon_id.as_str())
+                        };
+                        let delay_s = extraction_delay(shooter_id, kind);
+                        if delay_s > 0.0 && phys.pending_casings.len() < MAX_SHELL_CASINGS {
+                            phys.pending_casings.push(PendingCasing {
+                                shooter_entity_id: shot.shooter_entity_id,
+                                pos: eject_origin,
+                                vel: eject_vel,
+                                smoke_vel,
+                                kind,
+                                suppressed: shot.suppressed,
+                                fired_at_s: time.elapsed_secs_f64(),
+                                delay_s,
+                                predicted: false,
+                            });
                         } else {
                             phys.spawn_casing(eject_origin, eject_vel, kind);
                             // Subtle chamber gas puff out of the ejection port on every cycled shot.
@@ -2138,17 +2160,20 @@ pub(crate) fn handle_secondary_physics_events(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn step_secondary_physics(
+pub(crate) fn step_secondary_physics(
     time: Res<Time>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     joined: Query<&JoinedGame>,
     player_q: Query<&PhysicsTransform, With<Player>>,
     mut connections: Query<&mut mcrs_minecraft_network::client::ClientConnection>,
-    (vehicle_ctrl, vehicle_catalog, inf): (
+    (vehicle_ctrl, vehicle_catalog, inf, sockets, live_muzzle, camera_mode): (
         Res<VehicleControlState>,
         Option<Res<VehicleSpecCatalog>>,
         Option<Res<crate::infantry::state::InfantryControlState>>,
+        Option<Res<crate::render::geo_gbuffer::FxSockets>>,
+        Option<Res<crate::render::viewmodel_pass::LiveMuzzlePoseShare>>,
+        Option<Res<mcrs_minecraft_entity_visual::CameraMode>>,
     ),
     mut world_state: ResMut<Sector0ClientWorldState>,
     mut uav: ResMut<UavControlState>,
@@ -2205,11 +2230,20 @@ pub fn step_secondary_physics(
         step_client_grenade_core(g, dt, &grenade_world);
     }
 
-    // 0. Release delayed bolt-action casings on bolt_back extraction timing.
+    // Sample the current ejection port when the action opens, after player motion.
     let mut ready_casings: Vec<PendingCasing> = Vec::new();
-    phys.pending_casings.retain_mut(|pc| {
-        pc.remaining_s -= dt;
-        if pc.remaining_s <= 0.0 {
+    phys.pending_casings.retain(|pc| {
+        let age = if pc.predicted && pc.delay_s > 0.1 && let Some(ctrl) = inf.as_deref() {
+            // Holster/switch resets fire_anim_s to 5 seconds. Never eject a
+            // previous weapon's shell out of the replacement.
+            if ctrl.fire_anim_s >= 2.0 || ctrl.last_reload_state != 0 {
+                return false;
+            }
+            ctrl.fire_anim_s
+        } else {
+            (time.elapsed_secs_f64() - pc.fired_at_s) as f32
+        };
+        if age >= pc.delay_s {
             ready_casings.push(pc.clone());
             false
         } else {
@@ -2217,16 +2251,39 @@ pub fn step_secondary_physics(
         }
     });
     for pc in ready_casings {
-        let origin = if local_player_id == Some(pc.shooter_entity_id) {
-            listener + Vec3::new(0.16, -0.14, 0.0).as_dvec3()
+        let local = pc.predicted || local_player_id == Some(pc.shooter_entity_id);
+        let first = local && camera_mode.as_deref()
+            .is_none_or(|m| *m == mcrs_minecraft_entity_visual::CameraMode::FirstPerson);
+        let origin = if first {
+            live_muzzle.as_deref()
+                .and_then(|share| share.0.read().ok().and_then(|g| *g))
+                .filter(|(p, d)| p.distance_squared(listener) < 9.0 && d.is_finite())
+                .map_or(pc.pos, |(pos, dir)| {
+                    let fwd = dir.normalize_or(Vec3::NEG_Z);
+                    let axis = if fwd.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+                    let right = fwd.cross(axis).normalize_or(Vec3::X);
+                    let up = right.cross(fwd);
+                    let port = pos + (right * 0.11 - fwd * 0.34 - up * 0.05).as_dvec3();
+                    if (port - listener).dot(fwd.as_dvec3()) < 0.22 {
+                        listener + (fwd * 0.28 + right * 0.14 - up * 0.10).as_dvec3()
+                    } else {
+                        port
+                    }
+                })
         } else {
-            pc.pos
+            sockets.as_deref()
+                .and_then(|s| s.get_near(pc.shooter_entity_id, if local { listener } else { pc.pos }))
+                .map_or(pc.pos, |fx| fx.casing)
         };
         phys.spawn_casing(origin, pc.vel, pc.kind);
         vfx.push(Particle {
             pos_world: [origin.x, origin.y, origin.z],
             vel: pc.smoke_vel.to_array(),
-            size: 0.058,
+            size: if matches!(pc.kind, CasingKind::Pistol50Ae | CasingKind::Sniper338) {
+                0.058
+            } else {
+                0.042
+            },
             grow_rate: 0.22,
             color_hdr: [0.46, 0.46, 0.44],
             alpha: if pc.suppressed { 0.42 } else { 0.30 },
@@ -3417,6 +3474,15 @@ mod tests {
                 ray.p1
             );
         }
+    }
+
+    #[test]
+    fn arsenal_ejection_timing_follows_the_action_not_just_the_caliber() {
+        assert_eq!(extraction_delay(Some("s0_m82"), CasingKind::Sniper338), 0.024);
+        assert_eq!(extraction_delay(Some("s0_rift"), CasingKind::Shotgun12g), 1.02 * 0.436);
+        assert_eq!(extraction_delay(Some("s0_storm"), CasingKind::Shotgun12g), 0.024);
+        assert_eq!(extraction_delay(Some("s0_m24"), CasingKind::Sniper338), 1.46 * 0.455);
+        assert_eq!(extraction_delay(None, CasingKind::Rifle545), 0.0);
     }
 
     #[test]
