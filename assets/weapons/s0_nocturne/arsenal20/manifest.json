@@ -116,6 +116,11 @@
       "name": "bash",
       "duration": 0.48,
       "frames": 30
+    },
+    {
+      "name": "swap",
+      "duration": 0.556913036298417,
+      "frames": 35
     }
   ],
   "scoped": false,

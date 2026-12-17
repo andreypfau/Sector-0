@@ -106,6 +106,7 @@ fn eval_spot_volumetric(
     ray_dir: vec3<f32>,
     max_dist: f32,
     ign: f32,
+    ambient_bright: f32,
 ) -> vec3<f32> {
     if (l.dir_cos_outer.w <= -1.5 || l.extra.z <= 0.01) {
         return vec3<f32>(0.0);
@@ -129,7 +130,7 @@ fn eval_spot_volumetric(
     let cos_outer = l.dir_cos_outer.w;
     let cos_inner = max(l.extra.x, cos_outer + 0.001);
 
-    // Narrow [t_enter, t_exit] to the spotlight's forward cone so all 10 steps focus inside the beam.
+    // Narrow [t_enter, t_exit] to the spotlight's forward cone so all steps focus inside the beam.
     if (cos_outer > 0.01) {
         let dv = dot(ray_dir, spot_dir);
         let dc = dot(oc, spot_dir);
@@ -185,7 +186,7 @@ fn eval_spot_volumetric(
         return vec3<f32>(0.0);
     }
 
-    let steps = 14u;
+    let steps = 12u;
     let dt = seg_len / f32(steps);
     let shadow_tile = i32(floor(l.extra.y + 0.5));
     let jitter = clamp(ign, 0.0, 1.0);
@@ -195,22 +196,33 @@ fn eval_spot_volumetric(
         let sample_p = cam_pos + ray_dir * t;
         let v_to = sample_p - l.pos_radius.xyz;
         let vd = length(v_to);
-        if (vd > 0.04 && vd < radius) {
+        if (vd > 0.12 && vd < radius) {
             let vcos = dot(v_to / vd, spot_dir);
             let vspot = smoothstep(cos_outer, cos_inner, vcos);
             if (vspot > 0.01) {
                 let vsh = eval_spot_shadow_fast(shadow_tile, sample_p);
                 let vr = 1.0 - vd / radius;
-                // Inverse-distance beam density keeps side-viewed beams bright right at the bezel
-                // (where cone chord is narrow) instead of appearing detached meters downrange.
-                let inv_dist = 1.0 / (0.28 + 0.42 * vd + 0.045 * vd * vd);
+                // Gentle near-bezel ramp prevents a blinding white cloud right in front of the player's eyes.
+                let near_fade = smoothstep(0.45, 2.2, vd);
+                let inv_dist = near_fade / (1.0 + 0.24 * vd + 0.022 * vd * vd);
                 vol = vol + vspot * vsh * vr * vr * inv_dist * dt;
             }
         }
     }
-    let phase = mix(1.05, 1.48, clamp(0.5 - 0.5 * dot(ray_dir, spot_dir), 0.0, 1.0));
-    let vol_gain = min(vol * 0.072, 1.05);
-    return l.color_intensity.rgb * l.color_intensity.w * vol_gain * l.extra.z * phase;
+    // Physical Tyndall visibility: almost invisible in clear daylight, subtle dust cone at night/indoors,
+    // stronger in rain/mist/combat haze; strongly damped coaxially along your own sightline so light
+    // highlights surfaces where it lands rather than forming a white fog-ball in front of the camera.
+    let air_haze = clamp(u.fog_params.z * 0.65 + u.fog_params.w * 0.85 + u.mist_layers.x * 0.55, 0.0, 1.0);
+    let darkness_vis = mix(1.0, 0.05, clamp(ambient_bright, 0.0, 1.0));
+    let medium_vis = darkness_vis * (0.42 + 1.45 * air_haze) + air_haze * 0.14;
+    let cam_to_light = length(oc);
+    let align_fwd = dot(ray_dir, spot_dir);
+    let coaxial = smoothstep(2.2, 0.85, cam_to_light) * smoothstep(0.42, 0.82, align_fwd);
+    let view_atten = mix(1.0, 0.14, coaxial);
+    let fwd_scatter = clamp(0.5 - 0.5 * align_fwd, 0.0, 1.0);
+    let phase = mix(0.48, 1.85, fwd_scatter * fwd_scatter);
+    let vol_gain = min(vol * 0.016, 0.11);
+    return l.color_intensity.rgb * l.color_intensity.w * vol_gain * l.extra.z * phase * medium_vis * view_atten;
 }
 
 fn eval_single_light_surface(
@@ -233,10 +245,16 @@ fn eval_single_light_surface(
 
     let ratio = dist / radius;
     let win = max(1.0 - ratio * ratio, 0.0);
-    var atten = (win * win) / (1.0 + 0.18 * dist_sq);
+    let is_spot = l.dir_cos_outer.w > -1.5;
+    // Focused tactical spotlights carry much farther onto surfaces than omnidirectional point lights.
+    var atten = select(
+        (win * win) / (1.0 + 0.18 * dist_sq),
+        (win * win) / (1.0 + 0.032 * dist_sq + 0.11 * dist),
+        is_spot,
+    );
 
     var spot_factor = 1.0;
-    if (l.dir_cos_outer.w > -1.5) {
+    if (is_spot) {
         let cos_theta = dot(-ldir, normalize(l.dir_cos_outer.xyz));
         let cos_outer = l.dir_cos_outer.w;
         let cos_inner = max(l.extra.x, cos_outer + 0.001);
@@ -653,6 +671,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let cam_pos = u.camera_offset_time.xyz;
             let ray_dir = normalize(unproject_relative(in.uv, 0.0001) - cam_pos);
             let ign = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+            let sky_day = clamp(u.sun_color_day.w, 0.0, 1.0);
             if (u.light_flags.y > 0u) {
                 let tx = min(u32(px.x) / 16u, max(u.viewport_tiles.z, 1u) - 1u);
                 let ty = min(u32(px.y) / 16u, max(u.viewport_tiles.w, 1u) - 1u);
@@ -663,13 +682,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 for (var i = 0u; i < count; i = i + 1u) {
                     let l_idx = tile_indices[base + i];
                     if (l_idx < total_lights) {
-                        sky_lin = sky_lin + eval_spot_volumetric(lights[l_idx], cam_pos, ray_dir, 48.0, ign);
+                        sky_lin = sky_lin + eval_spot_volumetric(lights[l_idx], cam_pos, ray_dir, 48.0, ign, sky_day);
                     }
                 }
             } else {
                 let count = min(total_lights, 32u);
                 for (var i = 0u; i < count; i = i + 1u) {
-                    sky_lin = sky_lin + eval_spot_volumetric(lights[i], cam_pos, ray_dir, 48.0, ign);
+                    sky_lin = sky_lin + eval_spot_volumetric(lights[i], cam_pos, ray_dir, 48.0, ign, sky_day);
                 }
             }
         }
@@ -874,6 +893,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var vol_hdr = vec3<f32>(0.0);
     if (total_lights > 0u) {
         let ray_dir = -view_dir;
+        let spot_ambient_bright = clamp(day_factor * sky_light + block_light * 0.55, 0.0, 1.0);
         if (u.light_flags.y > 0u) {
             let tx = min(u32(px.x) / 16u, max(u.viewport_tiles.z, 1u) - 1u);
             let ty = min(u32(px.y) / 16u, max(u.viewport_tiles.w, 1u) - 1u);
@@ -895,7 +915,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         rot_angle,
                     );
                     if (!strategic_map && l.dir_cos_outer.w > -1.5 && l.extra.z > 0.01) {
-                        vol_hdr = vol_hdr + eval_spot_volumetric(l, cam_pos, ray_dir, dist_cam, ign);
+                        vol_hdr = vol_hdr + eval_spot_volumetric(l, cam_pos, ray_dir, dist_cam, ign, spot_ambient_bright);
                     }
                 }
             }
@@ -913,7 +933,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     rot_angle,
                 );
                 if (!strategic_map && l.dir_cos_outer.w > -1.5 && l.extra.z > 0.01) {
-                    vol_hdr = vol_hdr + eval_spot_volumetric(l, cam_pos, ray_dir, dist_cam, ign);
+                    vol_hdr = vol_hdr + eval_spot_volumetric(l, cam_pos, ray_dir, dist_cam, ign, spot_ambient_bright);
                 }
             }
         }

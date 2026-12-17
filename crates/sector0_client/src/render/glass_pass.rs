@@ -29,7 +29,8 @@ use crate::render::shadow_pass::compute_sky_light_dir;
 use crate::render::vfx_pass::{Sector0VfxPool, run_vfx_pass};
 use crate::render::water_pass::run_water_pass;
 
-const MAX_GLASS_VERTS: usize = 131_072;
+const MAX_GLASS_VERTS: usize = 524_288;
+const MAX_GLASS_QUADS: usize = MAX_GLASS_VERTS / 6;
 const MAX_GLASS_REBUILDS_PER_FRAME: usize = 4;
 const GLASS_IMPULSE_TTL_S: f64 = 0.6;
 const MAX_RECENT_GLASS_IMPULSES: usize = 64;
@@ -661,6 +662,11 @@ fn track_dirty_glass_and_shatter(
             ColumnChange::Filled(sec) => {
                 cache.dirty_columns.insert(ColumnPos::new(sec.x, sec.z));
             }
+            ColumnChange::Relit(col, _) => {
+                if cache.by_column.contains_key(col) || cache.by_col_positions.contains_key(col) {
+                    cache.dirty_columns.insert(*col);
+                }
+            }
             ColumnChange::Reblocked(pos, new_state) => {
                 mark_col_and_neighbors(&mut cache.dirty_columns, *pos);
                 let is_now_air = blocks.as_deref().is_some_and(|b| {
@@ -971,11 +977,33 @@ fn extract_glass(main: Res<MainWorld>, mut extracted: ResMut<ExtractedGlass>) {
         return;
     }
     extracted.quads.clear();
-    for (col, quads) in &cache.by_column {
-        if (col.x - cam_sec.x).abs() <= max_chunk_dist
-            && (col.z - cam_sec.z).abs() <= max_chunk_dist
-        {
-            extracted.quads.extend_from_slice(quads);
+    let mut visible_cols: Vec<(i64, ColumnPos)> = cache
+        .by_column
+        .keys()
+        .filter(|col| {
+            (col.x - cam_sec.x).abs() <= max_chunk_dist
+                && (col.z - cam_sec.z).abs() <= max_chunk_dist
+        })
+        .map(|&col| {
+            let dx = i64::from(col.x) - i64::from(cam_sec.x);
+            let dz = i64::from(col.z) - i64::from(cam_sec.z);
+            (dx * dx + dz * dz, col)
+        })
+        .collect();
+    // Always prioritize nearest glass columns first so dense cities never drop windows right in front of the player.
+    visible_cols.sort_unstable_by_key(|&(d2, col)| (d2, col.x, col.z));
+    for (_, col) in visible_cols {
+        if let Some(quads) = cache.by_column.get(&col) {
+            let rem = MAX_GLASS_QUADS.saturating_sub(extracted.quads.len());
+            if rem == 0 {
+                break;
+            }
+            if quads.len() <= rem {
+                extracted.quads.extend_from_slice(quads);
+            } else {
+                extracted.quads.extend_from_slice(&quads[..rem]);
+                break;
+            }
         }
     }
     extracted.extracted_cam_chunk = Some(window);

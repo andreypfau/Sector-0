@@ -214,7 +214,7 @@ mod tests {
             ] {
                 assert!(sample(mesh, time).is_none());
             }
-            let held = sample(mesh, Some(1.0)).unwrap();
+            let held = sample(mesh, Some(COUNT_GESTURE_S * 0.5)).unwrap();
             let moves = |name: &str| held.moves(mesh.bone_by_name[name]);
             assert!(moves("slot_mag"));
             assert!(!moves("weapon_body"));
@@ -230,7 +230,8 @@ mod tests {
             assert_eq!(docked.delta, Mat4::IDENTITY);
             assert!(held.grip.distance(docked.grip) > 0.15);
             let mut last = docked.grip;
-            for i in 1..220 {
+            let steps = (COUNT_GESTURE_S * 100.0).round() as usize;
+            for i in 1..steps {
                 let t = i as f32 * 0.01;
                 let s = sample(mesh, Some(t)).unwrap();
                 assert!(s.delta.is_finite() && (s.delta.determinant() - 1.).abs() < 1e-4);

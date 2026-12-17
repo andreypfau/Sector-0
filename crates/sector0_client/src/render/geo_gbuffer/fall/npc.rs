@@ -1000,8 +1000,9 @@ impl Actors {
             self.skins = uniform_skins();
         }
         for (&id, &e) in &world.ragdoll_npcs {
-            let draw =
-                (!is_dead(&e) || e.destroyed_zones_mask & 128 == 0) && visible(DVec3::from_array(e.pos));
+            // Blast-torn NPCs (FPV / Shahed kills with `ZONE_BIT_OBLITERATED` = 128) keep a visible
+            // torn-open corpse (`destroyed_mask & 0x7F`), matching `PlayerCorpseEntity`, instead of vanishing.
+            let draw = visible(DVec3::from_array(e.pos));
             let actor = self.live.entry(id).or_insert_with(|| Actor::new(e));
             let generation = e.fall.map_or_else(
                 || world.npc_falls.get(&id).copied().unwrap_or_default(),

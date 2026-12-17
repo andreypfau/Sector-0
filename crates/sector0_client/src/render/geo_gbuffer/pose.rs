@@ -1139,6 +1139,20 @@ pub(super) fn solve_range10_with_grip(
         1.0
     };
     let step = (p.phase / std::f32::consts::TAU).rem_euclid(1.0);
+    let swap_mirror_w = match p.shoulder_swap {
+        Some((u, to_left)) => {
+            let s = ease(u);
+            if to_left { s } else { 1.0 - s }
+        }
+        None => {
+            if p.left_shoulder && plant <= 0.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    };
+    let hand_sign = 1.0 - 2.0 * swap_mirror_w;
     let rpose = motion.live(
         RangeEvalInput {
             clip,
@@ -1161,6 +1175,8 @@ pub(super) fn solve_range10_with_grip(
             belt_remaining: p.belt_remaining,
             shot_age: p.shot_age,
             hide_irons,
+            left_hand: p.left_shoulder && plant <= 0.0,
+            swap: (plant <= 0.0).then_some(p.shoulder_swap).flatten(),
         },
     );
     // Transfer Kimodo upper-torso twist/lean during 3P melee bash so the voxel
@@ -1210,16 +1226,16 @@ pub(super) fn solve_range10_with_grip(
     } else {
         0.
     };
-    let shoulder = Vec3::new(0.146, -0.066, -0.075) * rpose.ads
-        + Vec3::new(0.031, -0.016, 0.) * (4. * rpose.ads * (1. - rpose.ads))
-        + Vec3::new(0.074, -0.030, -0.146) * reload;
+    let shoulder = Vec3::new(0.146 * hand_sign, -0.066, -0.075) * rpose.ads
+        + Vec3::new(0.031 * hand_sign, -0.016, 0.) * (4. * rpose.ads * (1. - rpose.ads))
+        + Vec3::new(0.074 * hand_sign, -0.030, -0.146) * reload;
     let shoulder = if motion.studio() {
         let arc = ease(rpose.ads / 0.225) * ease((1. - rpose.ads) / 0.55) * (1. - plant);
-        Vec3::new(0.048, -0.016, -0.020) * arc
+        Vec3::new(0.048 * hand_sign, -0.016, -0.020) * arc
             + Vec3::Z * 0.042 * recoil * (1. - plant)
-            + Vec3::X * 0.042 * (4. * pocket * (1. - pocket))
+            + Vec3::X * 0.042 * hand_sign * (4. * pocket * (1. - pocket))
             // Swing clear of the cheek before lowering onto the support.
-            + Vec3::new(0.092, -0.061, -0.026) * (ease(u / 0.145) * ease((0.63 - u) / 0.28))
+            + Vec3::new(0.092 * hand_sign, -0.061, -0.026) * (ease(u / 0.145) * ease((0.63 - u) / 0.28))
     } else {
         shoulder
     };
@@ -1282,6 +1298,7 @@ pub(super) fn solve_range10_with_grip(
             motion.rest_wrist_l_body,
         )
     });
+    let support_is_right = p.left_shoulder && plant <= 0.0 && p.shoulder_swap.is_none();
     // Drive both 3P arms cleanly from Range-10 joints anchored to Sector-0's torso collar.
     for (start, sh_i, el_i, wr_i, side) in [
         (5, bone::SHOULDER_R, bone::ELBOW_R, bone::WRIST_R, 1.0_f32),
@@ -1290,19 +1307,25 @@ pub(super) fn solve_range10_with_grip(
         let sh = to_actor(rpose.joints[sh_i].p) - anchor_rot * shoulder;
         let mut el = to_actor(rpose.joints[el_i].p);
         let mut wr = to_actor(rpose.joints[wr_i].p);
-        if side < 0.0
+        let is_support_hand = if support_is_right { side > 0.0 } else { side < 0.0 };
+        if is_support_hand
+            && p.shoulder_swap.is_none()
             && rpose.feed_grip.is_none()
-            && let Some((body_shift, _roll, expected_rest_body)) = grip_override
+            && let Some((mut body_shift, _roll, mut expected_rest_body)) = grip_override
         {
-            let wrist_l_body = wj.q.inverse() * (rpose.joints[wr_i].p - wj.p);
-            let dist = wrist_l_body.distance(expected_rest_body);
+            if support_is_right {
+                body_shift.x = -body_shift.x;
+                expected_rest_body.x = -expected_rest_body.x;
+            }
+            let wrist_body = wj.q.inverse() * (rpose.joints[wr_i].p - wj.p);
+            let dist = wrist_body.distance(expected_rest_body);
             let hold_w = (1.0 - ease((dist - 0.025) / 0.065)).clamp(0.0, 1.0);
             if hold_w > 1e-4 {
                 let shifted_wr = to_actor(rpose.joints[wr_i].p + wj.q * (body_shift * hold_w));
                 let ik_el = solve_two_bone_ik(
                     sh,
                     shifted_wr,
-                    el.lerp(sh + Vec3::new(-0.35, -0.62, 0.13), 0.55),
+                    el.lerp(sh + Vec3::new(side * 0.35, -0.62, 0.13), 0.55),
                     0.375,
                     0.375,
                 );
@@ -1311,7 +1334,7 @@ pub(super) fn solve_range10_with_grip(
             }
         }
         let root = sh + (sh - el).normalize_or_zero() * 0.06;
-        let tip = wr + (wr - el).normalize_or_zero() * if side < 0.0 { 0.032 } else { 0.052 };
+        let tip = wr + (wr - el).normalize_or_zero() * if is_support_hand { 0.032 } else { 0.052 };
         if let Some(slice) = body.get_mut(start..start + 3) {
             slice.copy_from_slice(&limb(root, el, tip));
         }

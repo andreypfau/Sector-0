@@ -2370,6 +2370,7 @@ pub fn poll_infantry_controls(
         inf.stow_remaining_s = 0.;
         inf.left_shoulder = false;
         inf.left_shoulder_t = 0.0;
+        inf.shoulder_swap_elapsed_s = None;
         inf.displayed_weapon = None;
         inf.delayed_cues.clear();
         inf.delayed_sound_requests.clear();
@@ -2382,6 +2383,7 @@ pub fn poll_infantry_controls(
         inf.roll_facing = None;
         inf.left_shoulder = false;
         inf.left_shoulder_t = 0.0;
+        inf.shoulder_swap_elapsed_s = None;
         inf.last_ground = None;
         inf.free_hands_takeoff = false;
         inf.air_space_released = false;
@@ -2960,6 +2962,7 @@ pub fn poll_infantry_controls(
         inf.roll_facing = None;
         inf.left_shoulder = false;
         inf.left_shoulder_t = 0.0;
+        inf.shoulder_swap_elapsed_s = None;
         inf.melee_elapsed_s = None;
     }
     // Sync detailed limb-injury/pain modifiers into InfantryControlState for camera, sway, recoil & ADS.
@@ -3654,14 +3657,33 @@ pub fn poll_infantry_controls(
         .rem_euclid(4. * std::f32::consts::PI);
     inf.breath_settle +=
         (f32::from(inf.hold_breath_active) - inf.breath_settle) * (1. - (-dt * 8.).exp());
-    let ls_target = if active_ws.is_some() && inf.left_shoulder {
-        1.0
+    if active_ws.is_none()
+        || inf.customize_open
+        || inf.bipod.action != 0
+        || inf.roll.is_some()
+        || inf.parkour.is_some()
+        || inf.melee_elapsed_s.is_some()
+        || inf.stow_remaining_s > 0.0
+    {
+        inf.shoulder_swap_elapsed_s = None;
+    }
+    if let Some(prev_elapsed) = inf.shoulder_swap_elapsed_s {
+        let dur = inf.shoulder_swap_duration_s.max(0.15);
+        let next_elapsed = prev_elapsed + dt;
+        if next_elapsed >= dur {
+            inf.shoulder_swap_elapsed_s = None;
+            inf.left_shoulder_t = if inf.left_shoulder { 1.0 } else { 0.0 };
+        } else {
+            inf.shoulder_swap_elapsed_s = Some(next_elapsed);
+            let u = (next_elapsed / dur).clamp(0.0, 1.0);
+            inf.left_shoulder_t = if inf.shoulder_swap_to_left { u } else { 1.0 - u };
+        }
     } else {
-        0.0
-    };
-    inf.left_shoulder_t += (ls_target - inf.left_shoulder_t) * (1.0 - (-dt * 11.0).exp());
-    if inf.left_shoulder_t < 1e-4 && ls_target == 0.0 {
-        inf.left_shoulder_t = 0.0;
+        inf.left_shoulder_t = if active_ws.is_some() && inf.left_shoulder {
+            1.0
+        } else {
+            0.0
+        };
     }
     let disp_out = WeaponDispersionModel::evaluate(&WeaponDispersionInput {
         weapon_class: active_class,
@@ -4310,6 +4332,37 @@ pub fn poll_infantry_controls(
             inf.grenade_underhand = false;
             inf.grenade_held_id = None;
             inf.grenade_slot = None;
+            inf.grenade_pending_throw = None;
+        }
+    }
+    // If the player was mid-windup when focus was lost or injured, release cleanly instead of dropping state.
+    if (!interactive || !focused || local_dead || incapacitated)
+        && let Some((gid, underhand)) = inf.grenade_pending_throw.take()
+    {
+        if !local_dead
+            && !incapacitated
+            && let Some((ptf, _)) = player_info
+            && let Some(mut conn) = world.connections.iter_mut().next()
+        {
+            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+            let eye = DVec3::new(
+                ptf.translation.x,
+                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                ptf.translation.z,
+            );
+            let _ = send_sector0_client_message(
+                &mut conn,
+                &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                    grenade_id: gid,
+                    action: if underhand { 3 } else { 2 },
+                    eye_pos: [eye.x, eye.y, eye.z],
+                    throw_dir: [dir.x, dir.y, dir.z],
+                }),
+            );
+        } else {
+            inf.grenade_throw_anim_s = 0.0;
+            inf.grenade_held_id = None;
+            inf.grenade_slot = None;
         }
     }
 
@@ -4554,6 +4607,39 @@ pub fn poll_infantry_controls(
 
         if inf.grenade_throw_anim_s > 0.0 {
             inf.grenade_throw_anim_s = (inf.grenade_throw_anim_s - dt).max(0.0);
+            let throw_u = 1.0
+                - (inf.grenade_throw_anim_s
+                    / crate::tactical::presentation::GRENADE_THROW_DURATION_S)
+                    .clamp(0.0, 1.0);
+            if throw_u >= crate::tactical::presentation::GRENADE_THROW_RELEASE_U
+                && let Some((gid, underhand)) = inf.grenade_pending_throw.take()
+                && let Some((ptf, _)) = player_info
+            {
+                let dir =
+                    mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
+                let eye = DVec3::new(
+                    ptf.translation.x,
+                    ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
+                    ptf.translation.z,
+                );
+                let _ = send_sector0_client_message(
+                    &mut conn,
+                    &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
+                        grenade_id: gid,
+                        action: if underhand { 3 } else { 2 },
+                        eye_pos: [eye.x, eye.y, eye.z],
+                        throw_dir: [dir.x, dir.y, dir.z],
+                    }),
+                );
+            }
+            if inf.grenade_throw_anim_s <= 0.0
+                && !inf.grenade_pin_pulled
+                && !inf.grenade_cooking
+                && inf.grenade_pending_throw.is_none()
+            {
+                inf.grenade_held_id = None;
+                inf.grenade_slot = None;
+            }
         }
         if inf.grenade_cooking {
             inf.grenade_cook_elapsed_s = (inf.grenade_cook_elapsed_s + dt).min(5.0);
@@ -4618,6 +4704,8 @@ pub fn poll_infantry_controls(
                     && !buttons.pressed(MouseButton::Right)));
 
         if !inf.grenade_pin_pulled
+            && inf.grenade_throw_anim_s <= 0.0
+            && inf.grenade_pending_throw.is_none()
             && (want_pin_lmb || want_pin_rmb || want_pin_key)
             && let Some((ptf, _)) = player_info
         {
@@ -4669,30 +4757,17 @@ pub fn poll_infantry_controls(
             inf.grenade_cooking = true;
             inf.grenade_cook_elapsed_s = 0.0;
         } else if want_throw
-            && let Some((ptf, _)) = player_info
+            && player_info.is_some()
             && let Some(gid) = inf.grenade_held_id.clone()
         {
-            let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch()).normalize_or_zero();
-            let eye = DVec3::new(
-                ptf.translation.x,
-                ptf.translation.y + 1.62 + f64::from(inf.smooth_eye_offset_m),
-                ptf.translation.z,
-            );
+            // Keep the grenade visible in-hand during the cock-back windup (`u = 0..0.44`);
+            // `ThrowGrenade(2/3)` dispatches on the exact release tick when `u >= 0.44`!
             let underhand = inf.grenade_underhand || shift_held_g;
-            let _ = send_sector0_client_message(
-                &mut conn,
-                &ClientMessage::ThrowGrenade(ThrowGrenadeMsg {
-                    grenade_id: gid,
-                    action: if underhand { 3 } else { 2 }, // ThrowUnderhand / ThrowHigh
-                    eye_pos: [eye.x, eye.y, eye.z],
-                    throw_dir: [dir.x, dir.y, dir.z],
-                }),
-            );
             inf.grenade_pin_pulled = false;
             inf.grenade_cooking = false;
             inf.grenade_underhand = underhand;
-            inf.grenade_held_id = None;
             inf.grenade_slot = None;
+            inf.grenade_pending_throw = Some((gid, underhand));
             inf.grenade_throw_anim_s = crate::tactical::presentation::GRENADE_THROW_DURATION_S;
         }
 
@@ -4810,7 +4885,7 @@ pub fn poll_infantry_controls(
                     }),
                 );
             }
-            // Tarkov-style left/right shoulder swap (`F`, unmodified, not near a cab door or UI).
+            // Tarkov-style left/right shoulder swap (`F`, unmodified) using each weapon's baked Studio handoff clip.
             let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
             if keys.just_pressed(KeyCode::KeyF)
                 && !shift_held
@@ -4824,7 +4899,32 @@ pub fn poll_infantry_controls(
                 && inf.melee_elapsed_s.is_none()
                 && inf.stow_remaining_s <= 0.0
             {
-                inf.left_shoulder = !inf.left_shoulder;
+                let dur = catalog
+                    .imported_motion
+                    .get(&ws.weapon_id)
+                    .map_or(0.56, |m| m.swap_duration_s())
+                    .clamp(0.28, 1.25);
+                let next_left = !inf.left_shoulder;
+                inf.left_shoulder = next_left;
+                inf.shoulder_swap_to_left = next_left;
+                inf.shoulder_swap_duration_s = dur;
+                inf.shoulder_swap_elapsed_s = Some(match inf.shoulder_swap_elapsed_s {
+                    Some(prev) => (dur - prev.clamp(0.0, dur)).clamp(0.0, dur),
+                    None => 0.0,
+                });
+                if let Some(cw) = cues.as_mut() {
+                    const SWAP_RUSTLE: [&str; 3] = [
+                        "player/mantle_grab_1.ogg",
+                        "player/mantle_grab_2.ogg",
+                        "player/mantle_grab_3.ogg",
+                    ];
+                    let idx = ((inf.breath_phase_s * 17.0) as usize) % 3;
+                    cw.write(crate::audio::InterfaceCue {
+                        clip: SWAP_RUSTLE[idx],
+                        gain: 0.30,
+                        rate: if next_left { 1.06 } else { 0.96 },
+                    });
+                }
             }
             // Melee bash (`V`).
             if hands.melee
@@ -5468,6 +5568,7 @@ pub fn sync_infantry_visuals_and_fx(
         inf.stow_remaining_s = 0.;
         inf.left_shoulder = false;
         inf.left_shoulder_t = 0.0;
+        inf.shoulder_swap_elapsed_s = None;
         lights.infantry_flashlight = None;
         if *owned_nvg || render_cfg.optics == OpticsMode::Nvg {
             render_cfg.optics = OpticsMode::None;
@@ -5581,17 +5682,17 @@ pub fn sync_infantry_visuals_and_fx(
         if visible && origin.is_finite() && dir.is_finite() && dir.length_squared() > 0.5 {
             lights.infantry_flashlight = Some(DynamicLightInput {
                 pos_world: [origin.x, origin.y, origin.z],
-                radius: 38.0,
+                radius: 44.0,
                 dir: [dir.x, dir.y, dir.z],
-                cos_outer: 26.0_f32.to_radians().cos(),
-                cos_inner: 13.0_f32.to_radians().cos(),
+                cos_outer: 24.0_f32.to_radians().cos(),
+                cos_inner: 10.0_f32.to_radians().cos(),
                 color_hdr: if is_ir {
                     [0.75, 1.0, 0.80]
                 } else {
                     [0.933, 0.961, 1.0]
                 },
-                intensity: if is_ir { 3.8 } else { 5.8 },
-                volumetric_strength: if is_ir { 0.35 } else { 0.65 },
+                intensity: if is_ir { 2.8 } else { 3.6 },
+                volumetric_strength: if is_ir { 0.18 } else { 0.28 },
                 cast_shadow: true,
                 exclude_caster_id: LOCAL_PLAYER_CASTER_ID,
                 ttl_sec: None,
@@ -6448,12 +6549,16 @@ pub fn handle_infantry_server_events(
                 if joined
                     .iter()
                     .any(|j| u32::try_from(j.player_id).ok() == Some(g.thrower_entity_id))
-                    && (inf.grenade_pin_pulled || inf.grenade_cooking)
+                    && (inf.grenade_pin_pulled
+                        || inf.grenade_cooking
+                        || inf.grenade_pending_throw.is_some())
                 {
                     inf.grenade_pin_pulled = false;
                     inf.grenade_cooking = false;
                     inf.grenade_held_id = None;
                     inf.grenade_slot = None;
+                    inf.grenade_pending_throw = None;
+                    inf.grenade_throw_anim_s = 0.0;
                 }
             }
             ServerMessage::GrenadeEvent(g) if g.event_kind == 6 => {

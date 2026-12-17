@@ -6403,7 +6403,14 @@ fn step_launchers_and_uavs(
                     ray_segment_capsule_hit(prev, seg_dir, char_probe, foot, h, r + uav_extra_r)
                     && hit_character.as_ref().is_none_or(|(bt, _, _, _)| t < *bt)
                 {
-                    let hp = prev + seg_dir * t.min(char_probe);
+                    let raw_hp = prev + seg_dir * t.min(char_probe);
+                    // Anchor direct-impact detonation onto the NPC's own unobstructed body axis so
+                    // an adjacent curb, doorstep, or doorframe cannot occlude blast splash to the struck NPC.
+                    let hp = DVec3::new(
+                        npc.pos.x,
+                        raw_hp.y.clamp(npc.pos.y + 0.25, npc.pos.y + (h - 0.15).max(0.30)),
+                        npc.pos.z,
+                    );
                     hit_character = Some((t, hp, (-seg_dir).as_vec3().normalize_or(Vec3::Y), true));
                 }
             }
@@ -6480,8 +6487,8 @@ fn step_launchers_and_uavs(
                     }
                 }
                 UavFlightDynamics::Quad(q) => {
-                    // Exposed FPV front contact-fuze wires trigger reliably even on slow character hits.
-                    let min_spd = 0.5_f32;
+                    // Exposed FPV front contact-fuze wires trigger reliably even on slow/hovering body hits.
+                    let min_spd = 0.10_f32;
                     if let Some(ord) = quad_impact_ordnance(
                         uav,
                         q,
@@ -8226,7 +8233,7 @@ fn quad_impact_ordnance<'a>(
     if !has_live_payload {
         return None;
     }
-    let fuze_live = q.warhead_armed || (direct_non_owner_char && q.flight_time_s >= 0.35);
+    let fuze_live = q.warhead_armed || (direct_non_owner_char && q.flight_time_s >= 0.10);
     let normal_armed_strike = uav.spec_id == ITEM_ID_FPV_QUAD_10
         && fuze_live
         && impact_speed_mps >= min_armed_speed_mps;
@@ -10109,5 +10116,34 @@ mod tests {
         );
         assert!(intel.laser_spots().iter().any(|s| s.spotter_id == 1));
         assert!(intel.laser_spots().iter().any(|s| s.spotter_id == uav_spot_id));
+    }
+
+    #[test]
+    fn fpv_direct_npc_body_contact_detonates_reliably_even_at_slow_approach() {
+        let cat = UavCatalog::load_default();
+        let mut fpv = make_test_quad_uav(
+            &cat,
+            77,
+            ITEM_ID_FPV_QUAD_10,
+            None,
+            DVec3::new(0.0, 64.0, 0.0),
+            ITEM_ID_PG7VL_WARHEAD,
+            0,
+            false,
+        );
+        if let UavFlightDynamics::Quad(q) = &mut fpv.dynamics {
+            q.warhead_armed = false;
+            q.flight_time_s = 0.15;
+        } else {
+            panic!("expected quad");
+        }
+        let UavFlightDynamics::Quad(q) = &fpv.dynamics else {
+            panic!("expected quad");
+        };
+        let ord = quad_impact_ordnance(&fpv, q, &cat, 0.25, false, 0.10, true);
+        assert!(
+            ord.is_some(),
+            "FPV carrying PG-7VL must detonate on direct non-owner NPC body hit even at 0.25 m/s"
+        );
     }
 }

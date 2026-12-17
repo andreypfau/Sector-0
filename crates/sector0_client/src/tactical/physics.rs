@@ -2055,13 +2055,16 @@ pub(crate) fn handle_secondary_physics_events(
                         bw.tnt_eq_kg.clamp(0.01, 500.0)
                     };
                     if phys.pending_blasts.len() < 32 {
+                        // Offset concussion arrival by +25 ms to match Kira's delayed audio buffer so
+                        // cotton-ears never triggers a frame ahead of the incoming explosion wave.
+                        let blast_delay = if delay > 0.0 { delay + 0.025 } else { 0.0 };
                         phys.pending_blasts.push(PendingBlastWave {
                             origin: bw.origin,
                             dir: bw.dir,
                             directivity: bw.directivity,
                             tnt_eq_kg: eff_tnt,
                             max_radius_m: bw.max_radius_m.clamp(5.0, 250.0),
-                            remaining_s: delay,
+                            remaining_s: blast_delay,
                         });
                     }
                     // Java Sector0AudioEngine: delayed positional shrapnel whiz on nearby blasts (6..55 m).
@@ -2663,9 +2666,9 @@ pub(crate) fn step_secondary_physics(
         phys.concussion_duration_s = phys.concussion_duration_s.max(new_dur);
         phys.concussion_remaining_s = phys.concussion_remaining_s.max(new_dur);
         phys.concussion_trauma = new_peak;
-        // Let the first 380 ms of the nearby explosion crack/boom (including 150-250 ms onset clips)
-        // ring out unmuffled before cotton-ears ducking closes in.
-        phys.audio_concussion_delay_s = phys.audio_concussion_delay_s.max(0.38);
+        // Let the full first 650 ms of the arriving explosion crack/boom (including heavy Shahed /
+        // artillery shockwave attacks) ring out unmuffled before cotton-ears ducking closes in.
+        phys.audio_concussion_delay_s = phys.audio_concussion_delay_s.max(0.65);
         if phys.concussion_trauma >= 0.45 && uav.is_live_feed() {
             if let Some(uid) = uav.live_feed_uav_id
                 && let Some(mut conn) = connections.iter_mut().next()

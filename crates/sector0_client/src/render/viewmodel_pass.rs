@@ -1618,7 +1618,7 @@ pub(super) fn extract_viewmodel_state(
     } else {
         resting_desired
     };
-    carry.advance(desired, None, frame_dt);
+    carry.advance_carrier(desired, None, frame_dt);
     carry.sync_puma_launch(puma_u, resting_desired);
     if let Some((_, progress)) = uav_state.and_then(|u| u.camera_press) {
         carry.press = progress;
@@ -1892,12 +1892,22 @@ fn build_range10_1p_input(
                 + hi_x * 1.45 * tremor;
         }
     }
+    let mirror_w = if ctrl.customize_blend_01 < 0.05 && ctrl.bipod.action == 0 {
+        if ctrl.left_shoulder_t.is_finite() {
+            ctrl.left_shoulder_t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let hand_sign = 1.0 - 2.0 * mirror_w;
     // Crisp CoD/Tarkov shoulder seating thump on ADS entry (`ads_settle_01`).
     if ctrl.ads_settle_01.is_finite() && ctrl.ads_settle_01 > 0.002 {
         let settle = ctrl.ads_settle_01.clamp(0.0, 1.0);
         dpos.z += settle * 0.014;
         drot.x -= settle * 1.10;
-        drot.z -= settle * 0.85;
+        drot.z -= settle * 0.85 * hand_sign;
     }
     // 2. Start/stop inertia, strafe lean, landing dip & vertical lag (weight-scaled via handling_feel).
     let inertia_keep = 1.0 - ads_t * if magnified_optic { 0.68 } else { 0.46 };
@@ -1918,18 +1928,18 @@ fn build_range10_1p_input(
         let carry = 1. - ctrl.viewmodel_pose.traversal.weight;
         let ob = raw * raw * (3.0 - 2.0 * raw) * carry;
         // Make room for the butt outside the elbow before raising the barrel.
-        dpos.x += ob * (0.048 + 0.026 * heft);
+        dpos.x += ob * (0.048 + 0.026 * heft) * hand_sign;
         dpos.z += ob * 0.078;
         drot.x += ob * 3.5;
-        drot.z -= ob * 3.0;
+        drot.z -= ob * 3.0 * hand_sign;
         let s2_raw = ctrl.obstruction_stage2_01.clamp(0.0, 1.0);
         if s2_raw > 0.001 {
             let s2 = s2_raw * s2_raw * (3.0 - 2.0 * s2_raw) * carry;
             let tuck = ctrl.obstruction_side_tuck_01.clamp(0.0, 1.0);
-            let high_pos = Vec3::new(0.080, -0.279, 0.046);
-            let high_rot = Vec3::new(30.0 + 7. * heft, -3.0, -9.0);
-            let side_pos = Vec3::new(-0.075, -0.048, 0.055);
-            let side_rot = Vec3::new(-12.0, 44.0, 24.0);
+            let high_pos = Vec3::new(0.080 * hand_sign, -0.279, 0.046);
+            let high_rot = Vec3::new(30.0 + 7. * heft, -3.0 * hand_sign, -9.0 * hand_sign);
+            let side_pos = Vec3::new(-0.075 * hand_sign, -0.048, 0.055);
+            let side_rot = Vec3::new(-12.0, 44.0 * hand_sign, 24.0 * hand_sign);
             dpos += high_pos.lerp(side_pos, tuck) * s2;
             drot += high_rot.lerp(side_rot, tuck) * s2;
         }
@@ -1984,7 +1994,7 @@ fn build_range10_1p_input(
     };
     // Pivot about the current grip, not the eye. A long prop rotating around
     // the camera sweeps the off-hand across the whole screen on recovery.
-    let pivot = Vec3::new(0.18, -0.22, -0.36);
+    let pivot = Vec3::new(0.18 * hand_sign, -0.22, -0.36);
     dpos += gesture.shift + pivot - axes(gesture.turn) * pivot;
     drot += gesture.turn;
     if !studio {
@@ -2019,37 +2029,19 @@ fn build_range10_1p_input(
             -26.0 * side_sign * w - 12.0 * sweep * side_sign,
         );
     }
-    // Tarkov-style left-shoulder carry (`F`): smoothly sweeps weapon across the chest to the
-    // left shoulder in hipfire (with natural mid-transfer dip) while keeping ADS sights centered.
-    let ls_raw = if ctrl.left_shoulder_t.is_finite() {
-        ctrl.left_shoulder_t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let reload_active_ls = sector0_protocol::messages::reload_state_phase(reload_state)
-        != sector0_protocol::messages::RELOAD_PHASE_IDLE;
-    let ls_allowed = !reload_active_ls
-        && ctrl.bipod.action == 0
+    let swap_live = (ctrl.bipod.action == 0
         && ctrl.customize_blend_01 < 0.05
-        && ctrl.mag_check_elapsed_s.is_none()
-        && ctrl.melee_elapsed_s.is_none()
-        && ctrl.inspect_elapsed_s.is_none()
-        && ctrl.roll.is_none();
-    let ls = if ls_allowed {
-        ls_raw * ls_raw * (3.0 - 2.0 * ls_raw)
-    } else {
-        0.0
-    };
-    if ls > 1e-4 {
-        let hip = 1.0 - ads_t;
-        let transfer_arc = 4.0 * ls * (1.0 - ls);
-        dpos.x -= 0.185 * ls * hip;
-        dpos.y -= 0.022 * transfer_arc;
-        dpos.z += 0.030 * transfer_arc;
-        drot.z += 7.5 * ls * hip + 2.2 * ls * ads_t;
-        drot.y -= 3.5 * ls * hip;
-        drot.x -= 3.0 * transfer_arc;
-    }
+        && ctrl.roll.is_none())
+    .then_some(ctrl.shoulder_swap_elapsed_s)
+    .flatten()
+    .map(|t| {
+        (
+            (t / ctrl.shoulder_swap_duration_s.max(0.15)).clamp(0.0, 1.0),
+            ctrl.shoulder_swap_to_left,
+        )
+    });
+    let left_hand_live = ctrl.left_shoulder && ctrl.bipod.action == 0 && ctrl.customize_blend_01 < 0.05;
+    let ls = mirror_w;
     if ctrl.customize_blend_01.is_finite()
         && ctrl.customize_blend_01 > 1e-4
         && sector0_protocol::messages::reload_state_phase(reload_state)
@@ -2156,6 +2148,8 @@ fn build_range10_1p_input(
             shot_age: Some(ctrl.fire_anim_s),
             belt_remaining: None,
             hide_irons: !optic_id.is_empty(),
+            left_hand: left_hand_live,
+            swap: swap_live,
         },
         walk_phase: ctrl.walk_bob_phase,
         motion_01: ctrl.walk_bob_strength.clamp(0.0, 1.0),
@@ -4027,22 +4021,6 @@ fn build_range10_1p_arms(
     let l_sh_raw = to_cam(rpose.joints[bone::SHOULDER_L].p);
     let l_el_raw = to_cam(rpose.joints[bone::ELBOW_L].p);
     let mut l_wr = support_wrist(pose, to_cam(rpose.joints[bone::WRIST_L].p), -1.);
-    // True left-shoulder grip handoff: left hand takes the rear trigger/pistol grip and right
-    // arm reaches forward across to support the forend while shoulders stay anatomically anchored.
-    let swap_hands_t = if pose.mag_sample.is_none()
-        && rpose.feed_grip.is_none()
-        && pose.traversal.weight < 0.05
-        && cust_t < 0.05
-    {
-        r_in.left_shoulder_t.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if swap_hands_t > 1e-4 {
-        let (orig_r, orig_l) = (r_wr, l_wr);
-        r_wr = orig_r.lerp(orig_l + Vec3::new(0.015, 0.0, 0.01), swap_hands_t);
-        l_wr = orig_l.lerp(orig_r + Vec3::new(-0.015, 0.0, 0.01), swap_hands_t);
-    }
     // The avatar has a longer hand than the foreground skin. Project the
     // animated leading round onto the actual square palm used by the renderer.
     if let Some((point, left, weight)) = rpose.feed_grip {
@@ -4067,7 +4045,7 @@ fn build_range10_1p_arms(
         }
         *wrist += (tip - *wrist).clamp_length_max(0.102) * weight;
     }
-    let planted = pose.traversal.weight.max(r_in.shoulder_lock).max(swap_hands_t);
+    let planted = pose.traversal.weight.max(r_in.shoulder_lock);
     let fixed = |idx: usize| frame_up * (rpose.joints[idx].p - eye);
 
     // Anchor shoulders to the look-down 1P torso only when pitching downward (>10 deg).
@@ -4088,7 +4066,6 @@ fn build_range10_1p_arms(
         let pole = raw.lerp(sh + Vec3::new(side * 0.35, -0.59, 0.13), planted);
         raw.lerp(solve_two_bone_ik(sh, wr, pole, 0.375, 0.375), w)
     };
-    let r_el = elbow(r_sh, r_sh_raw, r_wr, r_el_raw, 1.);
 
     let base_hw = 0.096 * (1.0 - 0.14 * ads_t.clamp(0.0, 1.0));
     let arm_w = if player_slim == Some(true) {
@@ -4096,27 +4073,66 @@ fn build_range10_1p_arms(
     } else {
         base_hw
     };
-    let mut left_roll = (16.0_f32).to_radians();
-    // Dynamically shift the left hand onto equipped underbarrel grips whenever the hand is
-    // resting on the fore-end; smoothly releases to 0 during reloads, mag checks, or lid lifts.
+    let mirror_roll_w = if r_in.left_shoulder_t.is_finite() {
+        r_in.left_shoulder_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut right_roll = (-12.0_f32 - 4.0 * mirror_roll_w).to_radians();
+    let mut left_roll = (16.0_f32 - 4.0 * mirror_roll_w).to_radians();
+    let support_is_right = r_in.live.left_hand && r_in.live.swap.is_none();
+    // Dynamically shift the support hand onto equipped underbarrel grips whenever resting on the
+    // fore-end (left hand right-handed, right hand mirrored when left-handed).
     let mut grip_hold_w = 0.0_f32;
-    if let Some((body_shift, target_roll, expected_rest_body)) = grip_override
+    if let Some((mut body_shift, mut target_roll, mut expected_rest_body)) = grip_override
+        && r_in.live.swap.is_none()
         && pose.mag_sample.is_none()
         && rpose.feed_grip.is_none()
         && pose.traversal.weight < 0.05
     {
-        let wrist_l_body = wj.q.inverse() * (rpose.joints[bone::WRIST_L].p - wj.p);
-        let dist = wrist_l_body.distance(expected_rest_body);
+        let wr_idx = if support_is_right {
+            bone::WRIST_R
+        } else {
+            bone::WRIST_L
+        };
+        if support_is_right {
+            body_shift.x = -body_shift.x;
+            expected_rest_body.x = -expected_rest_body.x;
+            target_roll = -target_roll;
+        }
+        let wrist_body = wj.q.inverse() * (rpose.joints[wr_idx].p - wj.p);
+        let dist = wrist_body.distance(expected_rest_body);
         let hand_on_forend = 1.0 - crate::infantry::traversal::smooth((dist - 0.025) / 0.065);
         let cust_fade = 1.0 - crate::infantry::traversal::smooth(cust_t / 0.15);
         grip_hold_w = (hand_on_forend * cust_fade).clamp(0.0, 1.0);
         if grip_hold_w > 1e-4 {
-            let shifted_world = rpose.joints[bone::WRIST_L].p + wj.q * (body_shift * grip_hold_w);
-            let shifted_cam = support_wrist(pose, to_cam(shifted_world), -1.);
-            l_wr = l_wr.lerp(shifted_cam, grip_hold_w);
-            left_roll += (target_roll - left_roll) * grip_hold_w;
+            let shifted_world = rpose.joints[wr_idx].p + wj.q * (body_shift * grip_hold_w);
+            let shifted_cam = support_wrist(
+                pose,
+                to_cam(shifted_world),
+                if support_is_right { 1. } else { -1. },
+            );
+            if support_is_right {
+                r_wr = r_wr.lerp(shifted_cam, grip_hold_w);
+                right_roll += (target_roll - right_roll) * grip_hold_w;
+            } else {
+                l_wr = l_wr.lerp(shifted_cam, grip_hold_w);
+                left_roll += (target_roll - left_roll) * grip_hold_w;
+            }
         }
     }
+    let r_el = if support_is_right && grip_hold_w > 1e-4 {
+        let ik_el = solve_two_bone_ik(
+            r_sh,
+            r_wr,
+            r_el_raw.lerp(r_sh + Vec3::new(0.35, -0.62, 0.13), 0.55),
+            0.375,
+            0.375,
+        );
+        elbow(r_sh, r_sh_raw, r_wr, r_el_raw, 1.).lerp(ik_el, grip_hold_w)
+    } else {
+        elbow(r_sh, r_sh_raw, r_wr, r_el_raw, 1.)
+    };
     if let Some(check) = pose.mag_sample {
         let prop = imported_model(rpose, r_in, pose);
         let (wrist, angle) = place_glove(
@@ -4134,7 +4150,7 @@ fn build_range10_1p_arms(
     let l_wr = seat_support_glove(pose, l_wr, arm_w, left_roll, |w| {
         elbow(l_sh, l_sh_raw, w, l_el_raw, -1.)
     });
-    let l_el = if grip_hold_w > 1e-4 {
+    let l_el = if !support_is_right && grip_hold_w > 1e-4 {
         let ik_el = solve_two_bone_ik(
             l_sh,
             l_wr,
@@ -4189,7 +4205,7 @@ fn build_range10_1p_arms(
         r_el,
         r_wr,
         arm_w,
-        (-12.0_f32).to_radians(),
+        right_roll,
         player_slim.map(|slim| (false, slim)),
     );
     emit_connected_limb(
@@ -4377,6 +4393,13 @@ fn draw_viewmodel_1p(
             mats
         } else if let Some(action) = item {
             action.bones(baked, &wmesh.anims)
+        } else if let Some((_, _, _, carry)) = extracted.0.display {
+            // Animate 1P carried device bones (grenade pin_ring, safety_spoon, controller sticks, visor).
+            let mut mats = [Mat4::IDENTITY; MAX_WEAPON_BONES];
+            let src = carry.bones(baked);
+            let n = src.len().min(MAX_WEAPON_BONES);
+            mats[..n].copy_from_slice(&src[..n]);
+            mats
         } else {
             evaluate_weapon_bones(baked, &wmesh.anims, extracted.0.pose.anim)
         }
@@ -4981,8 +5004,14 @@ fn draw_viewmodel_1p(
                 wgpu_queue.write_buffer(&gpu.flash_ib, 0, bytemuck::cast_slice(&f_idxs));
                 flash_index_count = f_idxs.len() as u32;
                 flash_slot = Some(draw_list.len());
+                let scoped_flash_damp = if live_scope.active && live_scope.magnified {
+                    1.0 - crate::infantry::traversal::smooth((pose.ads_t - 0.55) / 0.35) * 0.55
+                } else {
+                    1.0
+                };
                 let alpha = pose.muzzle_flash_01.powf(0.65)
-                    * if spec.suppressed { 0.55 } else { 1.0 };
+                    * if spec.suppressed { 0.55 } else { 1.0 }
+                    * scoped_flash_damp;
                 draw_list.push((
                     "__flash".to_owned(),
                     Mat4::IDENTITY,
@@ -5145,7 +5174,10 @@ fn draw_viewmodel_1p(
         let mut best_pos = [0.0_f32; 4];
         let mut best_col = [0.0_f32; 3];
         for l in &dl.raw_lights {
-            if !l.is_finite() || (l.ttl_sec.is_some() && l.initial_ttl <= 0.14) {
+            if !l.is_finite()
+                || (l.ttl_sec.is_some() && l.initial_ttl <= 0.14)
+                || l.exclude_caster_id == crate::infantry::state::LOCAL_PLAYER_CASTER_ID
+            {
                 continue;
             }
             let rel_w = glam::DVec3::from_array(l.pos_world) - extracted.0.eye_world;
@@ -5153,16 +5185,29 @@ fn draw_viewmodel_1p(
             if !dist.is_finite() || dist >= l.radius || dist < 0.05 {
                 continue;
             }
+            // External spotlights (NPC flashlights, vehicle headlights) only light the viewmodel
+            // when the camera actually lies inside their forward cone.
+            let mut cone_mult = 1.0_f32;
+            if l.cos_outer > -1.5 {
+                let l_to_eye = (-rel_w.as_vec3()).normalize_or_zero();
+                let l_dir = Vec3::from_array(l.dir).normalize_or_zero();
+                let cos_a = l_to_eye.dot(l_dir);
+                if cos_a <= l.cos_outer {
+                    continue;
+                }
+                let denom = (l.cos_inner - l.cos_outer).max(0.001);
+                cone_mult = ((cos_a - l.cos_outer) / denom).clamp(0.0, 1.0);
+            }
             let fall = 1.0 - dist / l.radius;
-            let score = l.intensity * (fall * fall) / (1.0 + dist * dist * 0.25);
+            let score = l.intensity * cone_mult * (fall * fall) / (1.0 + dist * dist * 0.25);
             if score > best_score {
                 best_score = score;
                 let vp = inv_cam * rel_w.as_vec3();
                 best_pos = [vp.x, vp.y, vp.z, l.radius];
                 best_col = [
-                    l.color_hdr[0] * l.intensity,
-                    l.color_hdr[1] * l.intensity,
-                    l.color_hdr[2] * l.intensity,
+                    l.color_hdr[0] * l.intensity * cone_mult,
+                    l.color_hdr[1] * l.intensity * cone_mult,
+                    l.color_hdr[2] * l.intensity * cone_mult,
                 ];
             }
         }
@@ -5226,6 +5271,18 @@ fn draw_viewmodel_1p(
                 [0., 0., 0., pose.dim]
             } else if cust_blend > 1e-4 && bench.is_none() && slot == 0 {
                 [0.0, 0.0, 0.0, (cust_smooth * 0.34).clamp(0.0, 0.5)]
+            } else if extracted.1.active
+                && extracted.1.radius_h > 0.0
+                && extracted.1.magnified
+                && key == "__flash"
+            {
+                // Mask 1P muzzle-flash quads out of magnified scope ocular apertures so fire never clips through glass.
+                [
+                    extracted.1.center_uv[0] * size.x as f32,
+                    extracted.1.center_uv[1] * size.y as f32,
+                    extracted.1.radius_h * size.y as f32,
+                    0.0,
+                ]
             } else if extracted.1.active
                 && extracted.1.radius_h > 0.0
                 && (key == &wkey || key.starts_with("attach:"))

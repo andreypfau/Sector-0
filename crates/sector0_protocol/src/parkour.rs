@@ -6,7 +6,7 @@ use crate::{
 };
 
 /// The check action uses the same normalized playback clock as movement.
-pub const MAG_CHECK_DURATION_S: f32 = 2.20;
+pub const MAG_CHECK_DURATION_S: f32 = 2.86;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Move {

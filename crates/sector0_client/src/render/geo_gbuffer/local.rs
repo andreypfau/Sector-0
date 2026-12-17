@@ -416,7 +416,7 @@ pub(super) fn animate(
     body.local_steps = p.steps;
     body.local_sprint = inf.sprint_blend_01;
     p.operator
-        .advance(device, world.peer_uav_visuals.get(&id), dt);
+        .advance_carrier(device, world.peer_uav_visuals.get(&id), dt);
     p.operator.sync_puma_launch(puma_u, resting_device);
     p.operator.grenade_pin = inf.grenade_pin_pulled;
     p.operator.grenade_cook = inf.grenade_cooking;
@@ -463,6 +463,13 @@ pub(super) fn animate(
         0.0
     };
     p.ready = inf.fire_ready;
+    p.left_shoulder = held.is_some() && inf.left_shoulder && !inf.customize_open && inf.bipod.action == 0;
+    p.shoulder_swap = held.and(inf.shoulder_swap_elapsed_s).map(|t| {
+        (
+            (t / inf.shoulder_swap_duration_s.max(0.1)).clamp(0.0, 1.0),
+            inf.shoulder_swap_to_left,
+        )
+    });
     p.hand_return = inf.hand_return;
     p.check_elapsed = if held.is_some() && inf.parkour.is_none() && inf.roll.is_none() {
         inf.check_pose_time()

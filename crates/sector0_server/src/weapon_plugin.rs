@@ -1643,12 +1643,12 @@ fn anatomical_hit_quadrant(hit: AnatomicalHit) -> u8 {
 #[inline]
 fn is_corpse_zone_destroyed(
     _mutilation_mask: u16,
-    destroyed_zones_mask: u8,
+    _destroyed_zones_mask: u8,
     _zone: BodyZone,
 ) -> bool {
-    // Stage 2 heads & limbs retain visible gnawed skulls and skeletonized bones (never vanishing),
-    // so only full blast obliteration removes the corpse hitbox.
-    (destroyed_zones_mask & crate::npc_plugin::ZONE_BIT_OBLITERATED) != 0
+    // Stage 2 & blast-torn corpses retain visible gnawed skulls, ribs, and skeletal limbs on the
+    // client (never vanishing), so bullets always register impacts & splatter against them.
+    false
 }
 
 fn ray_aabb_interval(
@@ -7120,9 +7120,6 @@ fn ray_hit_ragdoll_npc(
     seg_len: f64,
     tick_upright_capsule: Option<(f64, f64)>,
 ) -> Option<f64> {
-    if npc.is_obliterated() {
-        return None;
-    }
     if let Some(src) = npc_src
         && (n_entity == src.npc_entity || npc.team_id == src.team_id)
     {
@@ -7500,7 +7497,6 @@ pub(crate) fn step_small_arms_bullets(
                                     tick_cap: Option<(f64, f64)>|
              -> Option<(f64, Option<AnatomicalHit>)> {
                 if npc.is_dead()
-                    && !npc.is_obliterated()
                     && tick_cap.is_none()
                     && !npc.is_staggering_upright()
                     && let Some(posed) = crate::medical_plugin::pose::corpse_contact(
@@ -7523,7 +7519,7 @@ pub(crate) fn step_small_arms_bullets(
                 if let Some(sp) = npc_spatial {
                     let mid = (seg_start + seg_end) * 0.5;
                     let half_xz =
-                        0.5 * (seg_end.x - seg_start.x).hypot(seg_end.z - seg_start.z) + 4.0;
+                        0.5 * (seg_end.x - seg_start.x).hypot(seg_end.z - seg_start.z) + 10.0;
                     sp.query_npcs_within(mid, half_xz, &mut spatial_npc_candidates);
                     for cand in &spatial_npc_candidates {
                         let Ok((_, npc)) = ragdoll_npcs.get(cand.entity) else {

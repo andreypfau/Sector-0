@@ -894,9 +894,7 @@ fn dismember_to_corpse_posture(kind: DismembermentKind, zone: BodyZone) -> (NpcP
     match kind {
         DismembermentKind::IntactRagdoll => (NpcPosture::DeadIntact, 0),
         DismembermentKind::ZoneDestroyed(z) => (NpcPosture::DeadTornOpen, zone_bit_mask_for(z)),
-        DismembermentKind::FullBlastScatter => {
-            (NpcPosture::DeadTornOpen, ZONE_BIT_OBLITERATED | 0x7F)
-        }
+        DismembermentKind::FullBlastScatter => (NpcPosture::DeadTornOpen, 0x7F),
         DismembermentKind::Crushed => (NpcPosture::DeadCrushed, zone_bit_mask_for(zone)),
     }
 }
@@ -977,7 +975,8 @@ pub fn apply_postmortem_corpse_damage(
             for z in BodyZone::ALL {
                 m = raise_mutilation_stage(m, to_proto_zone(z), MUTILATION_STAGE_DESTROYED);
             }
-            (NpcPosture::DeadTornOpen, ZONE_BIT_OBLITERATED | 0x7F, m)
+            // Keep visible torn-open remains shootable (`0x7F`); reserve `0x80` strictly for removal.
+            (NpcPosture::DeadTornOpen, 0x7F, m)
         }
         DismembermentKind::Crushed => {
             let m = raise_mutilation_stage(

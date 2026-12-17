@@ -216,6 +216,13 @@ impl Falls {
                 prone: f32::from(prone),
                 ..Default::default()
             };
+            // Match client `fall/npc.rs` blast impulse clamp (8.5 m/s) so server posed hitboxes
+            // settle in the exact same spot as the rendered ragdoll after Shahed/FPV blasts.
+            let sim_impulse = if is_player {
+                impulse
+            } else {
+                impulse.clamp_length_max(8.5)
+            };
             let body = Body::from_pose(
                 &base.solve(None),
                 false,
@@ -223,7 +230,7 @@ impl Falls {
                 base.prone,
                 0.0,
                 stagger.map(u32::from),
-                impulse,
+                sim_impulse,
             );
             let frames = body.palette();
             self.corpses.insert(
@@ -344,5 +351,78 @@ mod tests {
                 hit.zone
             );
         }
+    }
+
+    #[test]
+    fn shahed_blast_flung_corpse_beyond_3_5m_remains_shootable_via_corpse_contact() {
+        let feet = DVec3::new(10.0, 0.0, 10.0);
+        let mut bodies = crate::medical_plugin::pose::TreatmentBodies::default();
+        let broken = TickBrokenBlocks::default();
+        // 1) Player corpse flung by Shahed 45 kg blast + secondary shock travels well beyond old 3.5 m box.
+        for tick in 1..=60_u32 {
+            let seq = if tick >= 15 { 2 } else { 1 };
+            bodies.falls.step_corpse(
+                tick,
+                true,
+                88,
+                1,
+                seq,
+                feet,
+                0.0,
+                false,
+                None,
+                Vec3::new(18.0, 5.5, 0.0),
+                None,
+                &broken,
+            );
+            bodies.falls.step_corpse(
+                tick,
+                false,
+                89,
+                1,
+                1,
+                feet,
+                0.0,
+                false,
+                None,
+                Vec3::new(18.0, 5.5, 0.0),
+                None,
+                &broken,
+            );
+        }
+        let (p_feet, p_frames) = bodies.falls.corpse_frames(true, 88).expect("player blast sim");
+        let p_torso = p_feet + p_frames[1].w_axis.truncate().as_dvec3();
+        assert!(
+            p_torso.distance(p_feet) > 4.0,
+            "player blast ragdoll should travel beyond old 3.5 m rejection box, dist={:.2}m",
+            p_torso.distance(p_feet)
+        );
+        let p_hit = crate::medical_plugin::pose::corpse_contact(
+            Some(&bodies),
+            true,
+            88,
+            feet,
+            p_torso + DVec3::new(0.0, 1.5, 0.0),
+            p_torso - DVec3::new(0.0, 0.6, 0.0),
+        );
+        assert!(
+            matches!(p_hit, Some(Some(_))),
+            "shot at Shahed-flung player corpse torso must hit posed ragdoll, got {p_hit:?}"
+        );
+        // 2) NPC blast corpse (clamped to client 8.5 m/s) also stays shootable where it lands.
+        let (n_feet, n_frames) = bodies.falls.corpse_frames(false, 89).expect("npc blast sim");
+        let n_torso = n_feet + n_frames[1].w_axis.truncate().as_dvec3();
+        let n_hit = crate::medical_plugin::pose::corpse_contact(
+            Some(&bodies),
+            false,
+            89,
+            feet,
+            n_torso + DVec3::new(0.0, 1.5, 0.0),
+            n_torso - DVec3::new(0.0, 0.6, 0.0),
+        );
+        assert!(
+            matches!(n_hit, Some(Some(_))),
+            "shot at Shahed-flung NPC corpse torso must hit posed ragdoll, got {n_hit:?}"
+        );
     }
 }

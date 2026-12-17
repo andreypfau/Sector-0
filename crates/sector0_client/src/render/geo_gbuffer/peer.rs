@@ -129,6 +129,8 @@ pub(super) struct Pose {
     pub bolt_cycle_t: f32,
     pub ready: f32,
     pub lower: f32,
+    pub left_shoulder: bool,
+    pub shoulder_swap: Option<(f32, bool)>,
 }
 
 /// Retain the outgoing grip and the start of an interrupted gesture, while

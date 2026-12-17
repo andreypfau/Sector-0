@@ -70,13 +70,13 @@ fn compute_muzzle_glint(
     let mdir = safe_normalize(to_muzzle, vec3<f32>(0.0, 0.0, -1.0));
     let atten = 1.0 / (1.0 + dist_m * dist_m * 4.8 + dist_m * 1.10);
     let raw_ndm = dot(n, mdir);
-    let ndm_diff = clamp((raw_ndm + 0.32) / 1.32, 0.0, 1.0);
-    let flash_power = atten * u.muzzle_light.w;
-    let flash_diff = base_col * vec3<f32>(1.40, 0.70, 0.20) * (0.16 + 0.84 * ndm_diff) * flash_power * 1.65;
+    let front_facing_muzzle = smoothstep(-0.08, 0.42, raw_ndm);
+    let flash_power = atten * u.muzzle_light.w * front_facing_muzzle;
+    let flash_diff = base_col * vec3<f32>(1.40, 0.70, 0.20) * (0.22 + 0.78 * max(raw_ndm, 0.0)) * flash_power * 1.50;
 
     let h_muz = safe_normalize(mdir + view_dir, n);
     let ndh_muz = clamp(dot(n, h_muz), 0.0, 1.0);
-    let m_grazing = 0.28 + 0.72 * smoothstep(-0.15, 0.35, raw_ndm);
+    let m_grazing = smoothstep(-0.04, 0.38, raw_ndm);
     let m_fresnel = f0 + (vec3<f32>(1.0) - f0) * safe_pow(1.0 - ndv, 3.0);
     let broad_m = safe_pow(ndh_muz, select(mix(8.0, 10.0, steel), 7.0, is_arm))
         * select(mix(0.18, 1.05, steel), 0.06, is_arm);
@@ -127,6 +127,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     }
 
     if (u.flags.y > 0.5) {
+        // Never paste giant un-magnified 1P muzzle-flash quads inside a magnified scope's ocular aperture.
+        if (u.lens.z > 0.0 && distance(in.clip_pos.xy, u.lens.xy) < u.lens.z * 1.06) {
+            discard;
+        }
         // Additive pixel-art muzzle flash quad from muzzle_flash_pixel_atlas.png.
         let a = texel.a * u.flags.z;
         if (a < 0.03) {

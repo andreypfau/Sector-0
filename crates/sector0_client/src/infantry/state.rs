@@ -494,6 +494,8 @@ pub struct InfantryControlState {
     pub grenade_slot: Option<u8>,
     pub grenade_cook_elapsed_s: f32,
     pub grenade_throw_anim_s: f32,
+    /// Pending `(grenade_id, underhand)` throw dispatched at the exact release frame (`u >= 0.44`).
+    pub grenade_pending_throw: Option<(String, bool)>,
     pub last_weapon_id: String,
     pub last_weapon_slot: Option<u8>,
     /// Full mesh identity committed by the hand animation clock. Network
@@ -513,9 +515,12 @@ pub struct InfantryControlState {
     pub med_limp_mode: u8,
     pub med_pk_suppressed: bool,
     pub med_pain_wince_deg: f32,
-    /// Tarkov-style left-shoulder weapon carry toggle (`F`) and smooth `[0, 1]` transition.
+    /// Tarkov-style left-shoulder weapon carry toggle (`F`) and per-weapon handoff playback.
     pub left_shoulder: bool,
     pub left_shoulder_t: f32,
+    pub shoulder_swap_elapsed_s: Option<f32>,
+    pub shoulder_swap_to_left: bool,
+    pub shoulder_swap_duration_s: f32,
     /// Signed tactical lean spring state (`-1.0` = left `Q`, `+1.0` = right `E`).
     pub lean_01: f32,
     pub lean_vel: f32,
@@ -707,6 +712,7 @@ impl Default for InfantryControlState {
             grenade_slot: None,
             grenade_cook_elapsed_s: 0.0,
             grenade_throw_anim_s: 0.0,
+            grenade_pending_throw: None,
             last_weapon_id: String::new(),
             last_weapon_slot: None,
             displayed_weapon: None,
@@ -723,6 +729,9 @@ impl Default for InfantryControlState {
             med_pain_wince_deg: 0.0,
             left_shoulder: false,
             left_shoulder_t: 0.0,
+            shoulder_swap_elapsed_s: None,
+            shoulder_swap_to_left: false,
+            shoulder_swap_duration_s: 0.56,
             lean_01: 0.0,
             lean_vel: 0.0,
             eff_lean_01: 0.0,

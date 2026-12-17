@@ -31,7 +31,7 @@ export function catalog(it){
  return [
  ['Стрельба',{fire:'Один выстрел',burst:p.auto?'Очередь':'Серия выстрелов',aimfire:'Огонь в прицеле',movefire:'Огонь на ходу',...(p.manual||p.pump?{cycle:p.pump?'Движение цевья':'Передёрнуть затвор'}:{}),...(p.pistol?{last:'Последний патрон'}:{})}],
  ...(it.bipod?[['Сошки',{deploy:'Разложить',restfire:'Огонь с сошек',fold:'Сложить',support:'Полный цикл'}]]:[]),
- ['Обращение',{check:belt?'Проверить ленту':box?'Проверить магазин':'Проверить патроны',reload:belt?'Сменить короб':box?'Сменить магазин':'Дозарядить',empty:'Полная перезарядка',inspect:'Осмотр',bash:'Удар прикладом',draw:'Достать',stow:'Убрать'}],
+ ['Обращение',{check:belt?'Проверить ленту':box?'Проверить магазин':'Проверить патроны',reload:belt?'Сменить короб':box?'Сменить магазин':'Дозарядить',empty:'Полная перезарядка',inspect:'Осмотр',bash:'Удар прикладом',swap:'Смена плеча',draw:'Достать',stow:'Убрать'}],
  ['Стойка',{idle:'На месте',focus:'Прицеливание',wall:'У стены',lean:'Наклоны Q / E',aimlean:'Наклоны в прицеле',brace:'Приседание'}],
  ['Движение',{walk:'Шаг',sprint:'Бег',adswalk:'Шаг в прицеле',strafe:'Боковой шаг',jump:'Прыжок',roll:'Перекат'}],
  ['Паркур',{mantle:'Подъём на блок',climb:'Два блока',vault:'Через блок'}],
@@ -41,7 +41,7 @@ function track(db,p,name){const table=db.moves[name];return table&&(table[p.kind
 export function timeline(db,it,name){
  const p=profile(it),{mass,manual,pump,step,auto}=p;
  const phase=track(db,p,name);
- let duration=phase?.duration||({inspect:3.26*mass**.42,bash:.48,stow:.76*mass**.67,draw:.84*mass**.72,idle:3.6,focus:2.14,cycle:step+.3})[name]||2.3;
+ let duration=phase?.duration||({inspect:3.26*mass**.42,bash:.48,swap:.56*mass**.55,stow:.76*mass**.67,draw:.84*mass**.72,idle:3.6,focus:2.14,cycle:step+.3})[name]||2.3;
  if(['check','reload','empty'].includes(name))duration=serviceTime(it,name);
  if(['deploy','fold'].includes(name))duration=supportTime(it,name);
  const shots=[],add=(start,n)=>{for(let i=0;i<n;i++)shots.push(start+i*step)};
@@ -125,6 +125,33 @@ export function solve(db,sceneState,clip,seconds){
   yaw+=-.052*coil+.088*strike+.032*snap;
   pitch+=.024*coil-.062*strike-.032*snap;
   roll+=-.042*coil+.082*strike+.028*snap;
+ }else if(name==='swap'){
+  const heft=clamp((mass-.65)/.85,0,1),lenTrim=clamp(((az-it.muzzle[2])*s-.55)/.5,0,1);
+  const cross=ease(.14,.86,t),arc=gate(t,.03,.42,.58,.97),unseat=gate(t,.02,.22,.42,.70),settle=gate(t,.78,.89,.91,1);
+  const bow=u=>16*u*u*(1-u)*(1-u);
+  const q0=E(-.055,.128,-.045),q1=E(-.055,-.128,.045);
+  root.position.x=.161*(1-2*cross);
+  root.quaternion.copy(q0).slerp(q1,cross);
+  if(pistol){
+   root.position.add(V(0,.032*arc,.068*arc-.012*settle));
+   root.quaternion.multiply(E(.24*arc-.035*settle,.28*sin(t*P)*(1-2*cross),-.34*sin(t*P)));
+  }else if(heavy){
+   root.position.add(V(0,.018*unseat-(.056+.025*heft)*arc-.010*settle,-.068*arc+.024*settle));
+   root.quaternion.multiply(E(.20*arc-.040*settle,.30*(1-2*cross)*arc,-.42*sin(t*P)+.05*settle));
+  }else if(scope){
+   root.position.add(V(0,.016*unseat-(.038+.022*heft)*arc,-.062*arc-.026*lenTrim*arc+.020*settle));
+   root.quaternion.multiply(E(.22*arc-.032*settle,.28*(1-2*cross)*arc,-.38*sin(t*P)+.045*settle));
+  }else{
+   root.position.add(V(0,.020*unseat-(.024+.020*heft)*arc,-(.048+.024*lenTrim)*arc+.016*settle));
+   root.quaternion.multiply(E((.16+.06*heft)*arc-.028*settle,.24*(1-2*cross)*arc,-(.34+.08*heft)*sin(t*P)+.042*settle));
+  }
+  const rh0=rh.clone(),lh0=lh.clone(),lh1=V(-rh0.x,rh0.y,rh0.z),rh1=V(-lh0.x,lh0.y,lh0.z);
+  const uL=ease(.08,.48,t),uR=ease(.46,.88,t);
+  lh.lerp(lh1,uL).addScaledVector(V(-(pistol?.052:.068)/s,-(pistol?.045:.075)/s,(pistol?.022:.030)/s),bow(uL));
+  rh.lerp(rh1,uR).addScaledVector(V((pistol?.052:.072)/s,-(pistol?.045:.072)/s,-(pistol?.012:.020)/s),bow(uR));
+  eye.x=.029*(1-2*cross);eye.y-=.010*arc;eye.z+=.012*arc;
+  pitch-=(.045+.025*heft)*arc;yaw+=.055*(1-2*cross)*arc;roll-=.045*sin(t*P);
+  bashTorso={y:(.09+.04*heft)*(1-2*cross)*arc,p:-(.04+.03*heft)*arc,r:-(.05+.02*heft)*sin(t*P),z:.015*arc,dy:-.012*heft*arc};
  }else if(['stow','draw'].includes(name)){
   const u=name==='draw'?1-t:t;
   const k=ease(.03,.94,u);root.position.lerp(V(.341,.686,-.159),k);root.position.z-=.09*sin(k*P);
@@ -328,7 +355,8 @@ export function solve(db,sceneState,clip,seconds){
  const rollLock=name==='roll'?gate(t,.105,.23,.747,.9):0;
  if(high)left.lerp(joints[4].p.clone().add(V(-.393,.077,-.16)),ease(0,drop*.72,t));
  const grip=high?ease(drop*.80,drop,t):name==='mantle'||name==='vault'?gate(t,.001,.101,.732,.99):pistol?0:rollLock;
- arm(5,17,right,V(.72,-1,.27),high?ease(drop-.075,drop,t):rollLock);
- arm(8,19,left,V(-.45,-1,.14),grip);
+ const poleT=name==='swap'?ease(.24,.76,t):0;
+ arm(5,17,right,V(.72,-1,.27).lerp(V(.45,-1,.14),poleT),high?ease(drop-.075,drop,t):rollLock);
+ arm(8,19,left,V(-.45,-1,.14).lerp(V(-.72,-1,.27),poleT),grip);
  return {joints,eye,eyeQ,aim,fov,recoil,cycle,misses,look:sctx.look,action,raw,t,sec,shots,shot:shots.filter(x=>x<=sec).length-1};
 }

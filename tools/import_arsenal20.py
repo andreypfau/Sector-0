@@ -13,7 +13,7 @@ from scipy.spatial.transform import Rotation
 ROOT = Path(__file__).resolve().parents[1]
 PARTS = ['body', 'legL', 'legR', 'lid', 'belt', 'mag', 'pump', 'camera', 'bolt', 'seat', 'round']
 CLIPS = ['empty','reload','inspect','draw','focus','stow','idle','walk','sprint','fire',
-         'check','adswalk','deploy','fold','cycle','last','wall','strafe','vault','mantle','jump','roll','bash']
+         'check','adswalk','deploy','fold','cycle','last','wall','strafe','vault','mantle','jump','roll','bash','swap']
 LOOSE = {'s0_m24':5.21, 's0_rift':4.78, 's0_taiga':4.39, 's0_nocturne':4.26}
 
 

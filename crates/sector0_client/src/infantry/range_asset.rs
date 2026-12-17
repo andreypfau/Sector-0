@@ -441,6 +441,13 @@ impl RangeMotionSet {
         self.arsenal.is_some()
     }
 
+    pub(crate) fn swap_duration_s(&self) -> f32 {
+        self.arsenal
+            .as_ref()
+            .and_then(|lib| lib.swap_duration_s())
+            .unwrap_or(0.56)
+    }
+
     pub(crate) fn live(
         &self,
         input: RangeEvalInput,

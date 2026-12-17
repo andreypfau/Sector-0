@@ -334,3 +334,94 @@ fn all_22_weapons_have_bash_clip_with_finite_thrust_and_clean_return() {
         );
     }
 }
+
+#[test]
+fn all_22_weapons_support_mirrored_left_hand_and_swap_clip_continuity() {
+    let ids = [
+        "s0_pkm", "s0_m249", "s0_m240b", "s0_rpk74", "s0_sv98", "s0_m24", "awm_338", "s0_m82",
+        "svds", "ak12_2023", "s0_ember", "s0_cinder", "m4a1_block2", "s0_ochre", "s0_dune",
+        "s0_slate", "s0_rift", "s0_taiga", "s0_nocturne", "s0_storm", "glock17", "deagle_50",
+    ];
+    for id in ids {
+        let w = rig(id);
+        let dur = w.swap_duration_s();
+        assert!(
+            (0.30..=1.20).contains(&dur),
+            "{id}: swap duration out of range ({dur})"
+        );
+        let right_idle = w.live(RangeEvalInput::default(), None, Live::default());
+        let left_idle = w.live(
+            RangeEvalInput::default(),
+            None,
+            Live {
+                left_hand: true,
+                ..Default::default()
+            },
+        );
+        // True YZ-plane mirror flips weapon root X and swaps trigger/support wrists symmetrically.
+        assert!(
+            (left_idle.joints[ROOT].p.x + right_idle.joints[ROOT].p.x).abs() < 1e-3,
+            "{id}: left-hand root X did not mirror right-hand root X"
+        );
+        assert!(
+            (left_idle.joints[bone::WRIST_L].p.x + right_idle.joints[bone::WRIST_R].p.x).abs() < 1e-3,
+            "{id}: left wrist did not mirror right trigger grip"
+        );
+        assert!(
+            (left_idle.joints[bone::WRIST_R].p.x + right_idle.joints[bone::WRIST_L].p.x).abs() < 1e-3,
+            "{id}: right wrist did not mirror left support forend"
+        );
+        // Swap R->L and L->R match exact start/end carry poses with finite joints throughout.
+        for to_left in [true, false] {
+            let expected_start = if to_left { &right_idle } else { &left_idle };
+            let expected_end = if to_left { &left_idle } else { &right_idle };
+            let s0 = w.live(
+                RangeEvalInput::default(),
+                None,
+                Live {
+                    left_hand: to_left,
+                    swap: Some((0.0, to_left)),
+                    ..Default::default()
+                },
+            );
+            let s1 = w.live(
+                RangeEvalInput::default(),
+                None,
+                Live {
+                    left_hand: to_left,
+                    swap: Some((1.0, to_left)),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                s0.joints[ROOT].p.distance(expected_start.joints[ROOT].p) < 1e-3,
+                "{id} to_left={to_left}: swap start snapped"
+            );
+            assert!(
+                s1.joints[ROOT].p.distance(expected_end.joints[ROOT].p) < 1e-3,
+                "{id} to_left={to_left}: swap end snapped"
+            );
+            for step in 1..20 {
+                let u = step as f32 / 20.0;
+                let mid = w.live(
+                    RangeEvalInput {
+                        ads: 0.7,
+                        motion: 0.8,
+                        step: 0.35,
+                        ..Default::default()
+                    },
+                    None,
+                    Live {
+                        left_hand: to_left,
+                        swap: Some((u, to_left)),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    mid.joints.iter().all(|j| j.p.is_finite() && j.q.is_finite()),
+                    "{id} to_left={to_left} u={u}: non-finite swap joint"
+                );
+            }
+        }
+    }
+}

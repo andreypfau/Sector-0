@@ -294,10 +294,12 @@ pub(crate) fn build_explosion_layers(
         });
     }
 
-    // Layer 2: Mid Boom (0..450 m) вЂ” chest-thump body scaled by ordnance yield.
-    if dist_m <= 450.0 {
-        let (clip, base_gain) = if source_kind == 4 {
-            ("uav/shahed_explosion.ogg", 1.32)
+    // Layer 2: Mid Boom (0..450 m standard, 0..850 m for heavy warheads like 45 kg Shahed / HIMARS).
+    let heavy_warhead = source_kind == 4 || tnt_eq_kg >= 15.0;
+    let mid_limit_m = if heavy_warhead { 850.0 } else { 450.0 };
+    if dist_m <= mid_limit_m {
+        let (clip, base_gain, max_range_m) = if source_kind == 4 {
+            ("uav/shahed_explosion.ogg", 1.55, 900.0)
         } else if tnt_eq_kg >= 4.0 {
             (
                 if alt {
@@ -305,7 +307,8 @@ pub(crate) fn build_explosion_layers(
                 } else {
                     "artillery/impact_heavy.ogg"
                 },
-                1.35,
+                if heavy_warhead { 1.48 } else { 1.35 },
+                if heavy_warhead { 900.0 } else { 450.0 },
             )
         } else {
             let clip = if alt {
@@ -314,12 +317,12 @@ pub(crate) fn build_explosion_layers(
                 "mlrs/impact_grad.ogg"
             };
             let gain = if source_kind == 5 { 0.96 } else { 1.24 };
-            (clip, gain)
+            (clip, gain, 450.0)
         };
         layers.push(BallisticSound {
             clip,
             pos: origin,
-            max_range_m: 450.0,
+            max_range_m,
             base_gain,
             rate: 0.94 + j1 * 0.10,
             enclosure_01: 0.0,
@@ -330,11 +333,21 @@ pub(crate) fn build_explosion_layers(
     // Layer 3: Far Tail (25..1500 m) — pitched-down low-passed impact + delayed sub-rumble real tail.
     // Lower threshold to 0.015 kg so F-1 / VOG-17 grenades also carry realistic distant thunder tails.
     if (25.0..=1_500.0).contains(&dist_m) && tnt_eq_kg >= 0.015 {
+        let tail_gain_a = if heavy_warhead {
+            (1.12 + 0.24 * tnt_norm).clamp(1.12, 1.36)
+        } else {
+            (0.52 + 0.48 * tnt_norm).clamp(0.45, 1.10)
+        };
+        let tail_gain_b = if heavy_warhead {
+            (1.06 + 0.22 * tnt_norm).clamp(1.06, 1.28)
+        } else {
+            (0.45 + 0.45 * tnt_norm).clamp(0.40, 0.95)
+        };
         layers.push(BallisticSound {
             clip: "artillery/impact_heavy.ogg",
             pos: origin,
             max_range_m: 1_500.0,
-            base_gain: (0.52 + 0.48 * tnt_norm).clamp(0.45, 1.10),
+            base_gain: tail_gain_a,
             rate: 0.62 + j0 * 0.14,
             enclosure_01: 0.0,
             is_local: false,
@@ -343,7 +356,7 @@ pub(crate) fn build_explosion_layers(
             clip: "artillery/impact_heavy_2.ogg",
             pos: origin,
             max_range_m: 1_500.0,
-            base_gain: (0.45 + 0.45 * tnt_norm).clamp(0.40, 0.95),
+            base_gain: tail_gain_b,
             rate: 0.48 + j1 * 0.10,
             enclosure_01: 0.0,
             is_local: false,
@@ -453,23 +466,46 @@ pub(crate) fn compute_ballistic_acoustics(
     } else {
         (dist / SPEED_OF_SOUND_MPS).clamp(0.0, MAX_ACOUSTIC_DELAY_S)
     };
-    let ref_dist = (max_range_m * 0.065).clamp(8.0, 65.0);
-    let inv_dist = 1.0 / (1.0 + (dist / ref_dist).powf(1.18));
+    let heavy_blast = base_gain >= 1.25;
+    let ref_dist = if heavy_blast {
+        (max_range_m * 0.085).clamp(16.0, 82.0)
+    } else {
+        (max_range_m * 0.065).clamp(8.0, 65.0)
+    };
+    let spread_exp = if heavy_blast { 0.90 } else { 1.18 };
+    let inv_dist = 1.0 / (1.0 + (dist / ref_dist).powf(spread_exp));
     let tail = (1.0 - (dist / max_range_m).powi(2)).clamp(0.0, 1.0);
     let cover = wall_cover.clamp(0.0, 4.0);
-    // Strong blasts (`base_gain > 1.05`) diffract around crater lips & low cover much better than
-    // small-arms cracks so a nearby grenade or shell never drops silent behind a 1-block curb.
-    let eff_cover = if base_gain > 1.05 { cover * 0.55 } else { cover };
-    let wall_gain = 1.0 - (eff_cover * 0.15).min(0.68);
+    // Strong blasts (`base_gain > 1.05`) diffract around crater lips & city buildings much better
+    // than small-arms cracks so a distant Shahed or shell never drops silent behind urban cover.
+    let eff_cover = if heavy_blast {
+        cover * 0.40
+    } else if base_gain > 1.05 {
+        cover * 0.55
+    } else {
+        cover
+    };
+    let wall_gain = if heavy_blast {
+        1.0 - (eff_cover * 0.11).min(0.45)
+    } else {
+        1.0 - (eff_cover * 0.15).min(0.68)
+    };
     let cab_gain = if seated { 0.48 } else { 1.0 };
     let max_gain = if base_gain > 1.05 { 1.0 } else { 0.76 };
-    let scale = if base_gain > 1.05 { 0.92 } else { 0.76 };
+    let scale = if heavy_blast {
+        0.96
+    } else if base_gain > 1.05 {
+        0.92
+    } else {
+        0.76
+    };
     let gain = (base_gain * scale * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, max_gain);
 
-    let air_cutoff = 17_500.0 / (1.0 + (dist / 72.0).powf(1.35));
-    let wall_cutoff = 0.30_f32.powf((eff_cover / 2.1).clamp(0.0, 2.0));
+    let air_cutoff = 17_500.0 / (1.0 + (dist / if heavy_blast { 95.0 } else { 72.0 }).powf(1.35));
+    let wall_cutoff = (if heavy_blast { 0.44_f32 } else { 0.30_f32 })
+        .powf((eff_cover / 2.1).clamp(0.0, 2.0));
     let cab_cutoff = if seated { 0.34 } else { 1.0 };
-    let cutoff_hz = f64::from((air_cutoff * wall_cutoff * cab_cutoff).clamp(240.0, 17_500.0));
+    let cutoff_hz = f64::from((air_cutoff * wall_cutoff * cab_cutoff).clamp(260.0, 17_500.0));
 
     // Distant horizon shots soften stereo pan slightly so they sit naturally in the soundscape.
     let pan_scale = (1.0 - (dist / (max_range_m * 1.4)).clamp(0.0, 0.35)).clamp(0.65, 1.0);
@@ -1261,5 +1297,84 @@ mod tests {
         assert!(!quiet_admitted);
         assert_eq!(extra_evictions, 0);
         assert_eq!(pool.len(), MAX_EXPLOSION_TAIL_VOICES);
+    }
+
+    #[test]
+    fn distant_shahed_detonation_remains_clearly_audible_behind_city_cover() {
+        use super::super::{AudioVolumeMix, output::Output, propagation::capture::Capture};
+        use kira::{AudioManager, AudioManagerSettings};
+        use std::sync::{Arc, atomic::AtomicU32};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../client/src/main/resources/assets/sector0/sounds");
+        let origin = DVec3::new(150.0, 64.0, 0.0);
+        let layers = build_explosion_layers(origin, 150.0, 4, 45.0, 7);
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[0].clip, "uav/shahed_explosion.ogg");
+
+        let weapons = AudioVolumeMix::from_percent(75);
+        let mut settings = AudioManagerSettings::default();
+        settings.main_track_builder.add_built_effect(Box::new(Output::new(
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        )));
+        let mut manager = AudioManager::<Capture>::new(settings).unwrap();
+        let mut mixer = BallisticAudio::default();
+        let buses = mixer.ensure_buses(&mut manager, None).unwrap();
+
+        for layer in layers {
+            let mut ac = compute_ballistic_acoustics(
+                origin,
+                0.0,
+                layer.max_range_m,
+                layer.base_gain,
+                3.5,
+                0.0,
+                false,
+                false,
+            );
+            ac.gain *= weapons;
+            assert!(
+                ac.audible && ac.gain >= 0.14,
+                "distant Shahed layer {} too quiet behind urban cover: gain={}",
+                layer.clip,
+                ac.gain
+            );
+            let raw = StaticSoundData::from_file(root.join(layer.clip))
+                .unwrap_or_else(|e| panic!("decode {}: {e}", layer.clip));
+            let clip = raw
+                .volume(Decibels(linear_gain_to_db(ac.gain)))
+                .panning(Panning(ac.pan))
+                .playback_rate(safe_playback_rate(layer.rate))
+                .start_time(Duration::from_secs_f32(ac.delay_s));
+            let band = select_ballistic_band(ac.cutoff_hz);
+            buses[band].play(clip).unwrap();
+        }
+        // Render 1.5 s (delay is 150/343 = 0.437 s) and confirm clear physical arrival after delay.
+        let mut frames = Vec::new();
+        for _ in 0..150 {
+            let renderer = manager.backend_mut().0.as_mut().unwrap();
+            renderer.on_start_processing();
+            let mut chunk = [0.0; 960];
+            renderer.process(&mut chunk, 2);
+            frames.extend_from_slice(&chunk);
+        }
+        let pre_peak = frames[..38 * 960]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0_f32, f32::max);
+        let post_peak = frames[42 * 960..]
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0_f32, f32::max);
+        let post_rms = (frames[44 * 960..110 * 960]
+            .iter()
+            .map(|x| x * x)
+            .sum::<f32>()
+            / (66 * 960) as f32)
+            .sqrt();
+        eprintln!("Shahed 150m behind walls: pre_peak={pre_peak:.5} post_peak={post_peak:.4} post_rms={post_rms:.4}");
+        assert!(pre_peak < 1e-4, "must respect speed-of-sound delay before arrival");
+        assert!(post_peak > 0.12, "distant Shahed boom must ring out clearly: peak={post_peak}");
+        assert!(post_rms > 0.02, "distant Shahed boom must sustain audible rumble: rms={post_rms}");
     }
 }

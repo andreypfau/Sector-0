@@ -175,6 +175,9 @@ pub(crate) struct Live {
     pub belt_remaining: Option<u8>,
     pub shot_age: Option<f32>,
     pub hide_irons: bool,
+    pub left_hand: bool,
+    /// Active shoulder-to-shoulder handoff clip `(progress_01, to_left)`.
+    pub swap: Option<(f32, bool)>,
 }
 
 #[derive(Deserialize)]
@@ -699,6 +702,10 @@ fn mix(dst: &mut Frame, src: Frame, w: f32) {
 }
 
 impl Library {
+    pub(super) fn swap_duration_s(&self) -> Option<f32> {
+        self.extra.get("swap").map(|c| c.duration_s)
+    }
+
     fn feed_time(&self, clip: RangeClip, stage: u8, t: f32) -> f32 {
         let Some(Some([begin, period, end])) = self.feed.get(clip as usize).copied() else {
             return t;
@@ -869,9 +876,13 @@ impl Library {
         // off the iron sights. Keep both camera and stock in the live pose.
         if set.weapon_id == "s0_rift" {
             if let Some(pump) = joints.get(ROOT + 6) {
-                let grip = pump.rigid_mat4().transform_point3(set.rest_wrist_l_body);
+                let mut rest_fore = set.rest_wrist_l_body;
+                if live.left_hand {
+                    rest_fore.x = -rest_fore.x;
+                }
+                let grip = pump.rigid_mat4().transform_point3(rest_fore);
                 let wrist = live_root.rigid_mat4().transform_point3(grip);
-                handling::fit_arm(joints, true, wrist);
+                handling::fit_arm(joints, !live.left_hand, wrist);
             }
             return;
         }
@@ -888,9 +899,10 @@ impl Library {
         if let Some(eye) = joints.get_mut(CAMERA) {
             // Gate bolt-cycle head/eye tilt strictly by ADS so hipfire recoil never gets tilted away.
             let ads_w = w * input.ads;
-            eye.p += Vec3::new(-0.094, 0.038, 0.078) * ads_w;
+            let sign_x = if live.left_hand { -1.0 } else { 1.0 };
+            eye.p += Vec3::new(-0.094 * sign_x, 0.038, 0.078) * ads_w;
             eye.q = eye.q.slerp(
-                Quat::from_rotation_y(-0.14)
+                Quat::from_rotation_y(-0.14 * sign_x)
                     * Quat::from_rotation_x(if resting { -0.24 } else { -0.18 }),
                 ads_w,
             );

@@ -782,8 +782,8 @@ pub(crate) fn sample_puma_launch(u: f32) -> PumaLaunchSample {
     }
 }
 
-pub(crate) const GRENADE_PIN_DURATION_S: f32 = 0.52;
-pub(crate) const GRENADE_THROW_DURATION_S: f32 = 0.56;
+pub(crate) const GRENADE_PIN_DURATION_S: f32 = 0.74;
+pub(crate) const GRENADE_THROW_DURATION_S: f32 = 0.62;
 pub(crate) const GRENADE_THROW_RELEASE_U: f32 = 0.44;
 pub(crate) const GRENADE_SPOON_FLY_DURATION_S: f32 = 0.35;
 
@@ -886,7 +886,10 @@ fn smooth_approach(x: &mut f32, target: f32, dt: f32, rate: f32) {
     *x += (target - *x) * (1.0 - (-dt * rate).exp());
 }
 impl Operator {
-    pub fn advance(
+    /// Advances non-grenade carrier state (raise/stow, goggles, sticks, button press).
+    /// Local 1P/3P callers sync `grenade_*` from `InfantryControlState` and then call
+    /// `advance_grenade_blends(dt)` once so `grenade_pin_t` never double-steps.
+    pub fn advance_carrier(
         &mut self,
         wanted: Option<Device>,
         visual: Option<&sector0_protocol::messages::PeerUavVisualEntry>,
@@ -926,6 +929,16 @@ impl Operator {
         for (x, to) in self.sticks.iter_mut().zip(target) {
             *x += (to.clamp(-1., 1.) - *x) * (1. - (-17. * dt).exp());
         }
+    }
+
+    pub fn advance(
+        &mut self,
+        wanted: Option<Device>,
+        visual: Option<&sector0_protocol::messages::PeerUavVisualEntry>,
+        dt: f32,
+    ) {
+        self.advance_carrier(wanted, visual, dt);
+        let dt = dt.clamp(0., 0.1);
         if let Some(v) = visual {
             self.grenade_pin = v.grenade_pin_pulled;
             self.grenade_cook = v.grenade_spoon_popped;
@@ -1029,9 +1042,10 @@ impl Operator {
             l += left_shift;
         }
         if d.is_grenade() {
-            // Kimodo-SOMA derived C1 Hermite 1P/3P grenade sequence:
-            // Idle -> reach across & grip pin_ring -> sharp metallic yank left -> ready/cook coil ->
-            // athletic windup & forward whip (release at u=0.44) -> empty-hand follow-through -> rest.
+            // Tactile 4-beat 1P/3P grenade sequence:
+            // 0.00..0.22 bring & index pin ring -> 0.22..0.42 twist/tug cotter resistance ->
+            // 0.42..0.76 snap-yank ring clear of fuze -> 0.76..1.00 ready/cook coil with live sway ->
+            // windup & forward whip (prop + server release synchronized at u=0.44) -> follow-through.
             let pin_w = smooth(self.grenade_pin_w);
             let cook_w = smooth(self.grenade_cook_w);
             let under_w = smooth(self.grenade_under_w);
@@ -1045,8 +1059,9 @@ impl Operator {
                 Vec3::ZERO
             };
 
-            // Right hand brings grenade to chest center, resists the sharp pin tug (u=0.28..0.68),
-            // then raises smoothly into ready-to-throw shoulder coil (u=0.68..1.00).
+            // Right hand rolls grenade toward chest center so `pin_ring` faces camera-left, braces
+            // against the split-pin tug (u=0.22..0.42), kicks back slightly as the pin pops loose
+            // (u=0.42..0.72), then settles into an athletic overhand or underhand throw coil.
             let over_ready_pos = Vec3::new(0.078, 0.072, 0.095);
             let under_ready_pos = Vec3::new(0.048, -0.098, 0.076);
             let ready_pos = over_ready_pos.lerp(under_ready_pos, under_w);
@@ -1054,23 +1069,25 @@ impl Operator {
                 u_pin,
                 &[
                     (0.00, [0.000, 0.000, 0.000], HERMITE_STILL),
-                    (0.28, [-0.082, 0.036, 0.015], [-0.15, 0.05, 0.02]),
-                    (0.54, [-0.052, 0.048, 0.026], [0.22, 0.06, 0.04]),
-                    (0.74, [0.015, 0.058, 0.058], [0.35, 0.06, 0.16]),
+                    (0.22, [-0.095, 0.044, 0.008], [-0.14, 0.06, 0.02]),
+                    (0.42, [-0.108, 0.050, 0.012], [0.08, 0.03, 0.02]),
+                    (0.62, [-0.046, 0.064, 0.034], [0.34, 0.08, 0.10]),
+                    (0.80, [0.034, 0.072, 0.072], [0.32, 0.06, 0.18]),
                     (1.00, ready_pos.to_array(), HERMITE_STILL),
                 ],
             );
             let prep_pos = pin_stage_pos.lerp(ready_pos, cook_w) * active_prep + tremor;
 
-            let over_ready_rot = Vec3::new(0.42, -0.22, -0.26);
-            let under_ready_rot = Vec3::new(-0.36, 0.14, -0.18);
+            let over_ready_rot = Vec3::new(0.46, -0.24, -0.28);
+            let under_ready_rot = Vec3::new(-0.38, 0.16, -0.20);
             let ready_rot_v = over_ready_rot.lerp(under_ready_rot, under_w);
             let pin_stage_rot_v = hermite_path(
                 u_pin,
                 &[
                     (0.00, [0.00, 0.00, 0.00], HERMITE_STILL),
-                    (0.28, [0.10, 0.30, 0.24], [0.10, 0.20, 0.15]),
-                    (0.56, [0.16, 0.18, 0.06], [0.25, -0.45, -0.55]),
+                    (0.22, [0.16, 0.42, 0.34], [0.18, 0.25, 0.20]),
+                    (0.42, [0.22, 0.48, 0.42], [0.08, 0.05, 0.06]),
+                    (0.66, [0.18, 0.14, 0.02], [0.24, -0.65, -0.75]),
                     (1.00, ready_rot_v.to_array(), HERMITE_STILL),
                 ],
             );
@@ -1084,15 +1101,19 @@ impl Operator {
 
             let (throw_pos, throw_rot, throw_blend) = if self.grenade_throw > 0.001 {
                 let u = (1.0 - self.grenade_throw).clamp(0.0, 1.0);
-                // Smooth start from actual pre-throw position so instant throws never snap to cook_pos.
+                // Distinct cock-back windup (u=0..0.24) before explosive forward whip & release (u=0.44).
                 let start_p = ready_pos;
                 let over_p = hermite_path(
                     u,
                     &[
                         (0.00, start_p.to_array(), HERMITE_STILL),
-                        (0.20, [start_p.x + 0.036, start_p.y + 0.045, start_p.z + 0.042], [0.06, 0.12, 0.08]),
-                        (0.46, [-0.055, 0.052, -0.235], [-0.52, -0.10, -0.92]),
-                        (0.68, [-0.095, -0.145, -0.155], [-0.06, -0.40, 0.30]),
+                        (
+                            0.20,
+                            [start_p.x + 0.036, start_p.y + 0.046, start_p.z + 0.044],
+                            [0.06, 0.12, 0.08],
+                        ),
+                        (0.47, [-0.054, 0.050, -0.232], [-0.48, -0.10, -0.88]),
+                        (0.70, [-0.100, -0.150, -0.155], [-0.06, -0.40, 0.30]),
                         (1.00, [0.000, 0.000, 0.000], HERMITE_STILL),
                     ],
                 );
@@ -1100,9 +1121,13 @@ impl Operator {
                     u,
                     &[
                         (0.00, start_p.to_array(), HERMITE_STILL),
-                        (0.20, [start_p.x + 0.018, start_p.y - 0.058, start_p.z + 0.042], [0.04, -0.12, 0.08]),
-                        (0.46, [-0.032, 0.105, -0.225], [-0.35, 0.85, -0.88]),
-                        (0.68, [-0.038, 0.135, -0.145], [0.04, 0.04, 0.25]),
+                        (
+                            0.20,
+                            [start_p.x + 0.020, start_p.y - 0.060, start_p.z + 0.044],
+                            [0.04, -0.12, 0.08],
+                        ),
+                        (0.47, [-0.032, 0.105, -0.224], [-0.34, 0.84, -0.86]),
+                        (0.70, [-0.038, 0.138, -0.145], [0.04, 0.04, 0.25]),
                         (1.00, [0.000, 0.000, 0.000], HERMITE_STILL),
                     ],
                 );
@@ -1110,9 +1135,9 @@ impl Operator {
                     u,
                     &[
                         (0.00, ready_rot_v.to_array(), HERMITE_STILL),
-                        (0.22, [0.68, -0.30, -0.34], [0.40, -0.20, -0.20]),
-                        (0.44, [-0.88, 0.14, 0.24], [-3.20, 1.10, 1.40]),
-                        (0.64, [-1.05, 0.22, 0.28], [0.15, -0.10, -0.15]),
+                        (0.22, [0.70, -0.30, -0.34], [0.40, -0.20, -0.20]),
+                        (0.46, [-0.88, 0.14, 0.24], [-3.10, 1.05, 1.35]),
+                        (0.68, [-1.04, 0.22, 0.28], [0.15, -0.10, -0.15]),
                         (1.00, [0.00, 0.00, 0.00], HERMITE_STILL),
                     ],
                 );
@@ -1120,15 +1145,15 @@ impl Operator {
                     u,
                     &[
                         (0.00, ready_rot_v.to_array(), HERMITE_STILL),
-                        (0.22, [-0.58, 0.18, -0.22], [-0.30, 0.10, -0.10]),
-                        (0.44, [0.58, -0.06, 0.18], [2.40, -0.45, 0.85]),
-                        (0.64, [0.64, -0.08, 0.16], [-0.15, 0.05, -0.10]),
+                        (0.22, [-0.60, 0.18, -0.22], [-0.30, 0.10, -0.10]),
+                        (0.46, [0.58, -0.06, 0.18], [2.35, -0.45, 0.82]),
+                        (0.68, [0.64, -0.08, 0.16], [-0.15, 0.05, -0.10]),
                         (1.00, [0.00, 0.00, 0.00], HERMITE_STILL),
                     ],
                 );
                 let rp = over_p.lerp(under_p, under_w);
                 let rr = over_r.lerp(under_r, under_w);
-                let blend_in = smooth((u / 0.10).clamp(0.0, 1.0));
+                let blend_in = smooth((u / 0.12).clamp(0.0, 1.0));
                 (
                     rp,
                     Quat::from_euler(glam::EulerRot::XYZ, rr.x, rr.y, rr.z),
@@ -1145,9 +1170,24 @@ impl Operator {
             base = shift * base;
             r = shift.transform_point3(r);
 
-            // Left hand: tracks the exact `pin_ring` bone pivot (`[+0.9, 6.7, 0] / 32` in mirrored
-            // local space), pulls it sharply left out of the fuze, then raises into aiming sight-line
-            // and counter-pulls cleanly during the overhand throw whip!
+            // Organic breathing + stride + look-lag so the off-hand stays alive instead of freezing.
+            let walk_w = motion.walk_strength.clamp(0.0, 1.0);
+            let live_left_sway = Vec3::new(
+                (time * 1.45).cos() * 0.0075
+                    - motion.walk_phase.sin() * 0.015 * walk_w
+                    - motion.sway_yaw_deg.clamp(-14.0, 14.0) * 0.0014
+                    - motion.strafe_lean_deg.clamp(-10.0, 10.0) * 0.0016,
+                (time * 2.15).sin() * 0.0125
+                    + (motion.walk_phase * 2.0).cos() * 0.010 * walk_w
+                    - motion.sway_pitch_deg.clamp(-14.0, 14.0) * 0.0012
+                    - motion.landing_dip_m * 0.55
+                    - motion.vertical_lag_m * 0.35,
+                (time * 1.15).sin() * 0.0055 + motion.walk_phase.cos() * 0.008 * walk_w,
+            ) + tremor * 0.65;
+
+            // Left hand: curves up onto the exact `pin_ring` pivot, twists/tugs against cotter
+            // friction (u=0.22..0.42), snaps cleanly outward-left with the detached ring (u=0.42..0.74),
+            // then lowers into a relaxed, breathing counter-balance aiming posture!
             let left_rest = eye
                 + if first {
                     Vec3::new(-0.34, -0.44, -0.18)
@@ -1155,40 +1195,52 @@ impl Operator {
                     Vec3::new(-0.26, -0.52, -0.22)
                 };
             let pin_ring_world = base.transform_point3(Vec3::new(0.9 / 32.0, 6.7 / 32.0, 0.0));
-            let pin_yank_world =
-                pin_ring_world + Vec3::new(-0.175, 0.028, 0.020);
-            let guide_pt = eye
+            let pin_tug_world = pin_ring_world + Vec3::new(-0.026, 0.008, 0.006);
+            let pin_yank_world = pin_ring_world + Vec3::new(-0.215, -0.022, 0.032);
+            let guide_base = eye
                 + if first {
-                    Vec3::new(-0.20, -0.09, -0.46)
+                    Vec3::new(-0.245, -0.165, -0.415).lerp(
+                        Vec3::new(-0.215, -0.125, -0.455),
+                        cook_w,
+                    )
                 } else {
                     Vec3::new(-0.22, -0.26, -0.48)
                 };
-            let left_pin_arc = if u_pin < 0.28 {
-                let s = smooth(u_pin / 0.28);
-                left_rest.lerp(pin_ring_world, s)
-            } else if u_pin < 0.72 {
-                let s = smooth((u_pin - 0.28) / 0.44);
-                pin_ring_world.lerp(pin_yank_world, s)
+            let guide_pt = guide_base + live_left_sway;
+            let left_pin_arc = if u_pin < 0.22 {
+                let s = smooth(u_pin / 0.22);
+                let curve_arc = Vec3::new(-0.045, 0.055, -0.035) * (s * (1.0 - s) * 4.0);
+                left_rest.lerp(pin_ring_world, s) + curve_arc
+            } else if u_pin < 0.42 {
+                let s = smooth((u_pin - 0.22) / 0.20);
+                let twist_dip = Vec3::new(0.0, -0.012, 0.008) * (s * (1.0 - s) * 4.0);
+                pin_ring_world.lerp(pin_tug_world, s) + twist_dip
+            } else if u_pin < 0.74 {
+                let s = smooth((u_pin - 0.42) / 0.32);
+                let snap_arc = Vec3::new(-0.024, 0.018, 0.010) * (s * (1.0 - s) * 4.0);
+                pin_tug_world.lerp(pin_yank_world, s) + snap_arc
             } else {
-                let s = smooth((u_pin - 0.72) / 0.28);
-                pin_yank_world.lerp(guide_pt, s)
+                let s = smooth((u_pin - 0.74) / 0.26);
+                let drop_arc = Vec3::new(-0.035, -0.032, 0.015) * (s * (1.0 - s) * 4.0);
+                pin_yank_world.lerp(guide_pt, s) + drop_arc
             };
             let left_prep = left_rest.lerp(left_pin_arc.lerp(guide_pt, cook_w), active_prep);
             if self.grenade_throw > 0.001 {
                 let u = (1.0 - self.grenade_throw).clamp(0.0, 1.0);
-                // Aim forward during windup, then counter-pull left elbow back as right arm whips!
+                // Reach slightly forward to aim during windup, then counter-pull left arm back as right arm whips!
+                let windup_sight = guide_pt + Vec3::new(0.018, 0.026, -0.048);
                 let counter_pull = eye
                     + if first {
-                        Vec3::new(-0.32, -0.34, -0.16)
+                        Vec3::new(-0.34, -0.35, -0.14)
                     } else {
                         Vec3::new(-0.34, -0.38, -0.06)
                     };
                 let left_throw = if u < 0.24 {
-                    left_prep.lerp(guide_pt, smooth(u / 0.24))
-                } else if u < 0.58 {
-                    guide_pt.lerp(counter_pull, smooth((u - 0.24) / 0.34))
+                    left_prep.lerp(windup_sight, smooth(u / 0.24))
+                } else if u < 0.56 {
+                    windup_sight.lerp(counter_pull, smooth((u - 0.24) / 0.32))
                 } else {
-                    counter_pull.lerp(left_rest, smooth((u - 0.58) / 0.42))
+                    counter_pull.lerp(left_rest, smooth((u - 0.56) / 0.44))
                 };
                 l = left_throw;
             } else {
@@ -1230,7 +1282,7 @@ impl Operator {
         // Physically pull `pin_ring` out of the fuze while `grenade_pin_t` advances (`u_pin < 0.84`),
         // and spring `safety_spoon` open & flying off while `grenade_cook_t` advances (`u_spoon < 0.90`).
         // Static states with elapsed == 0 hide immediately to preserve snapshot/remote contract.
-        let animating_pin = self.grenade_pin && self.grenade_pin_t > 0.0 && u_pin < 0.84;
+        let animating_pin = self.grenade_pin && self.grenade_pin_t > 0.0 && u_pin < 0.80;
         let animating_spoon = self.grenade_cook && self.grenade_cook_t > 0.0 && u_spoon < 0.90;
         let hide_pin = self.grenade_cook
             || self.grenade_throw > 0.001
@@ -1246,14 +1298,21 @@ impl Operator {
             let mut local_shift = Vec3::ZERO;
             let q = match b.name.as_str() {
                 "pin_ring" | "pin" if self.grenade_pin => {
-                    let s = smooth(((u_pin - 0.26) / 0.56).clamp(0.0, 1.0));
-                    // Mirrored Bedrock -5.2 u X -> +5.2 / 32 m local +X (camera left into pulling hand).
-                    local_shift = Vec3::new((5.2 / 32.0) * s, (0.8 / 32.0) * s, 0.0);
+                    // 2-stage pull matching the left hand: twist/tug cotter resistance (u=0.22..0.42),
+                    // then pull ring completely out of the fuze (+8.6 u local +X = camera-left, u=0.42..0.78).
+                    let tug = smooth(((u_pin - 0.22) / 0.20).clamp(0.0, 1.0));
+                    let yank = smooth(((u_pin - 0.42) / 0.36).clamp(0.0, 1.0));
+                    let pull_u = 1.25 * tug + 7.35 * yank;
+                    local_shift = Vec3::new(
+                        pull_u / 32.0,
+                        (0.35 * tug - 0.95 * yank) / 32.0,
+                        (0.45 * yank) / 32.0,
+                    );
                     Quat::from_euler(
                         glam::EulerRot::XYZ,
-                        0.0,
-                        (28.0_f32 * s).to_radians(),
-                        (22.0_f32 * s).to_radians(),
+                        (16.0_f32 * yank).to_radians(),
+                        (24.0_f32 * tug + 34.0_f32 * yank).to_radians(),
+                        (18.0_f32 * tug + 28.0_f32 * yank).to_radians(),
                     )
                 }
                 "safety_spoon" | "spoon" if self.grenade_cook => {
@@ -1744,22 +1803,41 @@ mod tests {
             grenade_pin: true,
             ..Default::default()
         };
-        // Mid pin-pull (u_pin ≈ 0.55): pin_ring must slide visibly out (not zeroed on frame 1).
+        // Mid pin-pull (u_pin ≈ 0.405 -> tug, u_pin ≈ 0.65 -> full pull clear of fuze).
         for _ in 0..18 {
             op.advance_grenade_blends(1.0 / 60.0);
         }
         let mid_bones = op.bones(&mesh);
         assert_ne!(mid_bones[pin_idx], Mat4::ZERO, "pin_ring must still be animating mid-pull");
         assert!(mid_bones[pin_idx].w_axis.x > 0.02, "pin_ring must pull outward along +X");
+        for _ in 0..11 {
+            op.advance_grenade_blends(1.0 / 60.0);
+        }
+        let yank_bones = op.bones(&mesh);
+        assert_ne!(yank_bones[pin_idx], Mat4::ZERO, "pin_ring must visibly clear fuze before drop");
+        assert!(
+            yank_bones[pin_idx].w_axis.x > 0.14,
+            "pin_ring must detach far out along +X ({:.3}m)",
+            yank_bones[pin_idx].w_axis.x
+        );
         assert!(sample_grenade_body(op).is_some(), "3P torso must animate during pin pull");
 
         // Complete pin pull: pin hides cleanly, spoon still seated until cook starts.
-        for _ in 0..24 {
+        for _ in 0..18 {
             op.advance_grenade_blends(1.0 / 60.0);
         }
         let done_pin_bones = op.bones(&mesh);
         assert_eq!(done_pin_bones[pin_idx], Mat4::ZERO);
         assert_ne!(done_pin_bones[spoon_idx], Mat4::ZERO);
+
+        // Held ready stance: left hand must stay alive with breathing motion instead of freezing static.
+        let (_, _, l_t0) = op.pose(dev, Vec3::ZERO, true, 0.0, HandMotion::default());
+        let (_, _, l_t1) = op.pose(dev, Vec3::ZERO, true, 0.75, HandMotion::default());
+        assert!(
+            l_t0.distance(l_t1) > 0.010,
+            "left hand should breathe organically while holding pin-pulled grenade, delta={:.4}m",
+            l_t0.distance(l_t1)
+        );
 
         // Start cook: spoon flips off cleanly before disappearing.
         op.grenade_cook = true;

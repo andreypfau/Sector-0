@@ -10,6 +10,42 @@ fn yxz(pitch: f32, yaw: f32, roll: f32) -> Quat {
     Quat::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll)
 }
 
+#[inline]
+fn mirror_joint(j: RangeJoint) -> RangeJoint {
+    RangeJoint {
+        p: Vec3::new(-j.p.x, j.p.y, j.p.z),
+        q: Quat::from_xyzw(j.q.x, -j.q.y, -j.q.z, j.q.w).normalize(),
+        scale: j.scale,
+    }
+}
+
+/// True YZ-plane anatomical mirror of a Studio frame: reflects positions and orientations across
+/// `X = 0` and swaps all paired right/left limbs and bipod legs so left-shoulder play uses genuine
+/// mirrored animations instead of a linear hand swap.
+pub(super) fn mirror_frame(frame: &mut Frame) {
+    for j in frame.iter_mut() {
+        *j = mirror_joint(*j);
+    }
+    for (r, l) in [
+        (bone::SHOULDER_R, bone::SHOULDER_L),
+        (bone::ELBOW_R, bone::ELBOW_L),
+        (bone::WRIST_R, bone::WRIST_L),
+        (bone::HIP_R, bone::HIP_L),
+        (bone::KNEE_R, bone::KNEE_L),
+        (bone::FOOT_R, bone::FOOT_L),
+        (bone::UPPER_R_END, bone::UPPER_L_END),
+        (bone::LOWER_R_START, bone::LOWER_L_START),
+        (ROOT + 1, ROOT + 2),
+    ] {
+        frame.swap(r, l);
+    }
+}
+
+fn mirrored_frame(mut frame: Frame) -> Frame {
+    mirror_frame(&mut frame);
+    frame
+}
+
 /// Keep the palm exactly on the animated prop. The shoulder travels for
 /// long fore-ends, leaving the elbow a little bend at maximum extension.
 pub(super) fn fit_arm(frame: &mut Frame, left: bool, wrist: Vec3) {
@@ -285,6 +321,32 @@ impl Library {
                 input.clip,
                 RangeClip::ReloadEmpty | RangeClip::ReloadTactical
             );
+        if let Some((swap_u, to_left)) = live.swap
+            && support.is_none()
+            && let Some(src) = self.extra.get("swap")
+        {
+            let u = unit(swap_u);
+            let mut gesture = sample(src, u);
+            if !to_left {
+                mirror_frame(&mut gesture);
+            }
+            stride.sway(&mut gesture, 0.72);
+            let start_carry = if to_left { carry } else { mirrored_frame(carry) };
+            let end_carry = if to_left { mirrored_frame(carry) } else { carry };
+            let enter = ease(u / 0.14);
+            let leave = ease((1. - u) / 0.16);
+            if u < 0.14 {
+                joints = start_carry;
+                dissolve(&mut joints, gesture, enter);
+            } else if u > 0.84 {
+                joints = gesture;
+                dissolve(&mut joints, end_carry, 1. - leave);
+            } else {
+                joints = gesture;
+            }
+            focus *= 1. - enter * leave * 0.92;
+            return (joints, focus, moving);
+        }
         if let Some((track, t)) = support
             && let Some(src) = self.extra.get(track)
         {
@@ -359,6 +421,30 @@ impl Library {
         } else if input.clip != RangeClip::Idle {
             joints = self.action(set, input.clip, live.reload, unit(input.phase));
         }
+        // Apply true mirrored left-shoulder posture across all clips and actions.
+        // Belt-fed LMGs (`self.belt.is_some()`) keep asymmetric feed-tray reloads on their real side
+        // with smooth entry/exit transitions so brass belt links stay seated on the feed tray.
+        let mirror_active = live.left_hand && support.is_none();
+        if mirror_active {
+            let belt_reload_suppress = if self.belt.is_some() && reloading_or_check {
+                if let Some(sec) = live.check {
+                    let f = unit(sec / COUNT_GESTURE_S);
+                    ease(f * 3.8) * ease((1. - f) * 3.8)
+                } else {
+                    let t = unit(input.phase);
+                    ease(t * 4.5) * ease((1. - t) * 4.5)
+                }
+            } else {
+                0.0
+            };
+            let mirror_w = (1.0 - belt_reload_suppress).clamp(0.0, 1.0);
+            if mirror_w >= 0.999 {
+                mirror_frame(&mut joints);
+            } else if mirror_w > 1e-4 {
+                let mir = mirrored_frame(joints);
+                dissolve(&mut joints, mir, mirror_w);
+            }
+        }
         let resting = live.support == BODY_ACTION_BIPOD_REST;
         if (input.clip == RangeClip::Idle
             && support.is_none()
@@ -392,7 +478,7 @@ impl Library {
                     None,
                 ),
             };
-            let (prev, old_ads) = self.action_pose(
+            let (mut prev, old_ads) = self.action_pose(
                 set,
                 carry,
                 &stride,
@@ -407,6 +493,9 @@ impl Library {
                     ..live
                 },
             );
+            if mirror_active && self.belt.is_none() {
+                mirror_frame(&mut prev);
+            }
             let w = unit(end.weight());
             dissolve(&mut joints, prev, w);
             focus += (old_ads - focus) * w;

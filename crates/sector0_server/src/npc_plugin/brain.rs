@@ -165,6 +165,9 @@ pub struct NpcBrainState {
     pub reload_duration_s: f32,
     pub squad_grenade_lockout_s: f32,
     pub primary_ammo_id: Option<String>,
+    /// Latched hazard-escape destination so rolling grenades or nearby walls never make NPCs flip-flop in place.
+    pub evade_goal: Option<glam::DVec3>,
+    pub evade_latch_s: f32,
 }
 
 /// Pure utility scorer inputs decoupled from ECS so 10-state transitions, hysteresis,
@@ -1346,6 +1349,8 @@ struct NpcTickDecision {
     rng_state: u32,
     nearby_allies_count: u8,
     heard_sound_kind: Option<AiSoundKind>,
+    evade_goal: Option<glam::DVec3>,
+    evade_latch_s: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -1388,9 +1393,10 @@ fn range_rng_f32(state: &mut u32, lo: f32, hi: f32) -> f32 {
 fn evaluate_immediate_hazards(
     pos: glam::DVec3,
     hazards: &NavHazardField,
-) -> (f64, bool, bool, Option<glam::DVec3>) {
+) -> (f64, bool, bool, Option<(glam::DVec3, glam::DVec3)>) {
     let mut nearest_grenade_m = f64::INFINITY;
     let mut best_escape_vec = glam::DVec3::ZERO;
+    let mut primary_hazard_pos = glam::DVec3::ZERO;
     let mut hazard_priority = 0_u8;
 
     for &(gpos, _) in &hazards.grenade_centers {
@@ -1407,6 +1413,7 @@ fn evaluate_immediate_hazards(
                 } else {
                     glam::DVec3::X
                 };
+                primary_hazard_pos = gpos;
                 hazard_priority = 3;
             }
         }
@@ -1429,6 +1436,7 @@ fn evaluate_immediate_hazards(
                 } else {
                     glam::DVec3::Z
                 };
+                primary_hazard_pos = fpos;
                 hazard_priority = 2;
             }
         }
@@ -1465,13 +1473,93 @@ fn evaluate_immediate_hazards(
                 let perp = glam::DVec3::new(-vz / speed, 0.0, vx / speed);
                 let side_dot = dx * perp.x + dz * perp.z;
                 best_escape_vec = if side_dot >= 0.0 { perp } else { -perp };
+                primary_hazard_pos = glam::DVec3::new(cx, vpos.y, cz);
                 hazard_priority = 1;
             }
         }
     }
 
-    let escape_goal = (hazard_priority > 0).then(|| pos + best_escape_vec * 9.5);
-    (nearest_grenade_m, in_fire, in_vehicle_corridor, escape_goal)
+    let escape_hint = (hazard_priority > 0).then_some((best_escape_vec, primary_hazard_pos));
+    (nearest_grenade_m, in_fire, in_vehicle_corridor, escape_hint)
+}
+
+/// Resolves a stable, walkable escape destination away from an immediate hazard (grenade/fire/vehicle).
+/// Reuses the latched `prev_goal` while it remains safe and walkable so rolling grenades or adjacent
+/// walls cannot flip-flop the escape vector tick-to-tick and make bots twitch in place.
+fn resolve_hazard_escape_goal_with<F>(
+    pos: glam::DVec3,
+    escape_hint: Option<(glam::DVec3, glam::DVec3)>,
+    prev_goal: Option<glam::DVec3>,
+    prev_latch_s: f32,
+    dt: f32,
+    preferred_sign: f32,
+    mut walkable: F,
+) -> (Option<glam::DVec3>, f32)
+where
+    F: FnMut(f64, f64, f64) -> Option<f64>,
+{
+    let Some((away_dir, hazard_pos)) = escape_hint else {
+        return (None, 0.0);
+    };
+    let cur_haz_d = (pos.x - hazard_pos.x).hypot(pos.z - hazard_pos.z);
+    let decayed_latch = (prev_latch_s - dt.max(0.0)).max(0.0);
+    if let Some(pg) = prev_goal
+        && decayed_latch > 0.0
+    {
+        let dist_to_goal = (pg.x - pos.x).hypot(pg.z - pos.z);
+        let goal_haz_d = (pg.x - hazard_pos.x).hypot(pg.z - hazard_pos.z);
+        if dist_to_goal > 1.15
+            && (goal_haz_d >= cur_haz_d + 1.5 || goal_haz_d >= 5.5)
+            && walkable(pg.x, pg.y, pg.z).is_some()
+        {
+            return (Some(pg), decayed_latch);
+        }
+    }
+
+    let sign = if preferred_sign < 0.0 { -1.0_f64 } else { 1.0_f64 };
+    let angles_deg: [f64; 9] = [
+        0.0,
+        35.0 * sign,
+        -35.0 * sign,
+        70.0 * sign,
+        -70.0 * sign,
+        105.0 * sign,
+        -105.0 * sign,
+        140.0 * sign,
+        -140.0 * sign,
+    ];
+    let mut best_goal: Option<glam::DVec3> = None;
+    let mut best_score = f64::NEG_INFINITY;
+    for &deg in &angles_deg {
+        let rad = deg.to_radians();
+        let (s, c) = rad.sin_cos();
+        let dir = glam::DVec3::new(
+            away_dir.x * c - away_dir.z * s,
+            0.0,
+            away_dir.x * s + away_dir.z * c,
+        )
+        .normalize_or(away_dir);
+        let step_clear = walkable(pos.x + dir.x * 1.25, pos.y, pos.z + dir.z * 1.25).is_some();
+        for &dist in &[9.5_f64, 7.5, 5.5, 4.0, 2.6] {
+            let cx = pos.x + dir.x * dist;
+            let cz = pos.z + dir.z * dist;
+            let Some(gy) = walkable(cx, pos.y, cz) else {
+                continue;
+            };
+            let cand_haz_d = (cx - hazard_pos.x).hypot(cz - hazard_pos.z);
+            if cand_haz_d <= cur_haz_d + 0.5 && cand_haz_d < 4.5 {
+                continue;
+            }
+            let score = cand_haz_d * 2.0 + c * 1.8 + if step_clear { 3.0 } else { 0.0 };
+            if score > best_score {
+                best_score = score;
+                best_goal = Some(glam::DVec3::new(cx, gy, cz));
+            }
+            break;
+        }
+    }
+    let chosen = best_goal.unwrap_or_else(|| pos + away_dir * 4.5);
+    (Some(chosen), 1.10)
 }
 
 fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) -> NpcTickDecision {
@@ -1856,8 +1944,17 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
     }
 
     // 6) Immediate hazards + cover validation/budgeted search + grenade arc feasibility.
-    let (nearest_grenade_m, in_fire_hazard, in_vehicle_corridor, evade_goal) =
+    let (nearest_grenade_m, in_fire_hazard, in_vehicle_corridor, evade_hint) =
         evaluate_immediate_hazards(input.pos, ctx.hazards);
+    let (evade_goal, next_evade_latch_s) = resolve_hazard_escape_goal_with(
+        input.pos,
+        evade_hint,
+        input.brain.evade_goal,
+        input.brain.evade_latch_s,
+        ctx.dt,
+        strafe_sign,
+        |x, ref_y, z| is_tile_walkable(ctx.vision.voxel_query, x, ref_y, z),
+    );
 
     let threat_pos = primary_threat.map(|p| {
         if has_direct_los {
@@ -2477,6 +2574,7 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
             desired_vel_xz = glam::Vec2::new(steer.x, steer.z);
             actively_steering = true;
             if next_state == TacticalState::Patrol
+                || next_state == TacticalState::EvadeHazard
                 || (next_state == TacticalState::FlankReposition && !has_direct_los && !close_cqb)
             {
                 desired_yaw_rad = angle_of_xz(steer);
@@ -2555,6 +2653,8 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
         rng_state: rng,
         nearby_allies_count,
         heard_sound_kind,
+        evade_goal,
+        evade_latch_s: next_evade_latch_s,
     }
 }
 
@@ -3250,6 +3350,8 @@ pub fn step_npc_tactical_ai(
         npc.lod_tier = dec.lod_tier;
         npc.brain.state = dec.state;
         npc.brain.state_commit_s = dec.state_commit_s;
+        npc.brain.evade_goal = dec.evade_goal;
+        npc.brain.evade_latch_s = dec.evade_latch_s;
         npc.brain.last_in_dark_env = dec.in_dark_env;
         npc.brain.search_waypoints = dec.search_waypoints;
         npc.perception.beliefs = dec.beliefs;
@@ -3540,6 +3642,8 @@ pub fn step_npc_tactical_ai(
                     npc.ai.last_progress_pos = npc.pos;
                     npc.ai.strafe_sign = -npc.ai.strafe_sign;
                     npc.nav.path = None;
+                    npc.brain.evade_goal = None;
+                    npc.brain.evade_latch_s = 0.0;
                     if dec.state == TacticalState::Patrol {
                         npc.ai.patrol_target = None;
                         npc.ai.patrol_wait_s = 0.6;
@@ -5953,5 +6057,37 @@ mod tests {
                 "VOCAL_COMBAT_DEATH must never repeat on subsequent ticks"
             );
         }
+    }
+
+    #[test]
+    fn grenade_evade_goal_latches_past_rolling_grenade_and_avoids_blocking_wall() {
+        let npc_pos = glam::DVec3::new(0.0, 64.0, 0.0);
+        // Solid wall directly behind the NPC at x <= -2.0 (so straight away from a grenade at +X is blocked).
+        let walkable = |x: f64, ref_y: f64, _z: f64| -> Option<f64> {
+            (x > -2.0).then_some(ref_y)
+        };
+        let mut hazards = NavHazardField::default();
+        hazards.grenade_centers.push((glam::DVec3::new(0.5, 64.0, 0.0), 8.0));
+        let (_, _, _, hint1) = evaluate_immediate_hazards(npc_pos, &hazards);
+        let (goal1, latch1) =
+            resolve_hazard_escape_goal_with(npc_pos, hint1, None, 0.0, 0.05, 1.0, walkable);
+        let g1 = goal1.expect("should pick an unobstructed lateral escape goal");
+        assert!(g1.x > -2.0, "escape goal must not land inside blocking wall: {g1:?}");
+        assert!(
+            g1.distance(glam::DVec3::new(0.5, 64.0, 0.0)) > 4.0,
+            "escape goal must move safely away from grenade: {g1:?}"
+        );
+        assert!(latch1 > 0.8);
+
+        // Grenade rolls right past NPC feet from +0.5 X to -0.4 X: latched goal must NOT flip 180 deg!
+        hazards.grenade_centers[0].0 = glam::DVec3::new(-0.4, 64.0, 0.0);
+        let (_, _, _, hint2) = evaluate_immediate_hazards(npc_pos, &hazards);
+        let (goal2, latch2) =
+            resolve_hazard_escape_goal_with(npc_pos, hint2, goal1, latch1, 0.05, 1.0, walkable);
+        assert_eq!(
+            goal2, goal1,
+            "rolling grenade must not flip-flop latched evade goal tick-to-tick"
+        );
+        assert!(latch2 < latch1 && latch2 > 0.0);
     }
 }

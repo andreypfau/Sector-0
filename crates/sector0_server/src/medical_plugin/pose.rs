@@ -170,7 +170,29 @@ pub(crate) fn corpse_contact(
     let to = end - anchor;
     let nearest = from.min(to);
     let farthest = from.max(to);
-    if nearest.max_element() > 3.5 || farthest.min_element() < -3.5 {
+    // Compute the actual AABB of the posed ragdoll frames instead of a fixed +-3.5 m box so
+    // blast-flung corpses (e.g. Shahed 45 kg shockwave) remain 100% shootable wherever they land.
+    let mut lo = glam::Vec3::splat(f32::INFINITY);
+    let mut hi = glam::Vec3::splat(f32::NEG_INFINITY);
+    for m in skin {
+        let p = m.w_axis.truncate();
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let lo_d = (lo - glam::Vec3::splat(0.75)).as_dvec3();
+    let hi_d = (hi + glam::Vec3::splat(0.75)).as_dvec3();
+    if nearest.x > hi_d.x
+        || nearest.y > hi_d.y
+        || nearest.z > hi_d.z
+        || farthest.x < lo_d.x
+        || farthest.y < lo_d.y
+        || farthest.z < lo_d.z
+    {
         return Some(None);
     }
     Some(
@@ -221,7 +243,7 @@ pub(super) fn sample(
         &broken,
     );
     for npc in &npcs {
-        if !npc.is_dead() || npc.is_obliterated() {
+        if !npc.is_dead() {
             continue;
         }
         let s0_yaw = std::f32::consts::PI + npc.yaw_rad;

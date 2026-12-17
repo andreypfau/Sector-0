@@ -948,7 +948,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // 3. True HDR Dual-Kawase bloom composite (strongly occluded behind dense smoke).
+    // 3. True HDR Dual-Kawase bloom composite (strongly occluded behind dense smoke and dark scope bezel).
     if (u.weather_combat.w > 0.001 && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let bloom = textureSampleLevel(bloom_tex, linear_sampler, sensor_uv, 0.0).rgb;
         let bloom_vis = mix(0.02, 1.0, smoke_trans * smoke_trans);
@@ -957,7 +957,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             1.0 + clamp(u.tank_fire_fx.w, 0.0, 1.0) * 1.45,
             rev_depth > 0.000001,
         );
-        atmos_add += bloom * (u.weather_combat.w * bloom_vis * fire_bloom_boost);
+        // Prevent bright muzzle-flash bloom from leaking a golden haze onto the opaque black foreground scope bezel.
+        let scoped_bezel = select(0.0, clamp(max(u.status_fx.w, u.scope_center.z), 0.0, 1.0), raw_scene_a >= 2.0 && u.scope.x > 0.0);
+        let bezel_damp = mix(1.0, 0.10, scoped_bezel);
+        atmos_add += bloom * (u.weather_combat.w * bloom_vis * fire_bloom_boost * bezel_damp);
     }
     color += atmos_add;
 
@@ -1075,7 +1078,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             var sum = vec3<f32>(0.0);
             for (var i = 0u; i < 8u; i++) {
                 let uv = clamp(sample_uv + offsets[i] * px_step, vec2<f32>(0.0), vec2<f32>(1.0));
-                sum += textureSampleLevel(scene_tex, linear_sampler, uv, 0.0).rgb;
+                let tap_rad = length((uv - sc_center) * size / r_px);
+                // Keep bright sky/muzzle-flash pixels inside the ocular glass from bleeding outward onto the dark scope bezel.
+                let tap = select(color, textureSampleLevel(scene_tex, linear_sampler, uv, 0.0).rgb, tap_rad >= 1.03);
+                sum += tap;
             }
             color = mix(color, sum * 0.125 + atmos_add * 0.85, blur_w * 0.92);
         }
