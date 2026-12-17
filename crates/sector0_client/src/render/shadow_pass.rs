@@ -2631,8 +2631,8 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
                 constant: 0,
-                slope_scale: 0.35,
-                clamp: 0.0004,
+                slope_scale: 0.85,
+                clamp: 0.0012,
             },
         }),
         multisample: wgpu::MultisampleState::default(),
@@ -2676,8 +2676,8 @@ fn create_shadow_atlas(device: &wgpu::Device) -> ShadowAtlasGpu {
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState {
                 constant: 0,
-                slope_scale: 0.35,
-                clamp: 0.0004,
+                slope_scale: 0.85,
+                clamp: 0.0012,
             },
         }),
         multisample: wgpu::MultisampleState::default(),

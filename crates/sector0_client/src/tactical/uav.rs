@@ -2847,12 +2847,13 @@ pub(crate) fn poll_uav_controls(
         }
     }
 
+    // Allow crouching players (Shift) to place UAV launchers reliably on first RMB click.
+    let shift_held = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let use_prop = cursor_grabbed
         && !uav.is_live_feed()
         && !uav.tablet_open
         && buttons.just_pressed(MouseButton::Right)
-        && !keys.pressed(KeyCode::ShiftLeft)
-        && !keys.pressed(KeyCode::ShiftRight);
+        && (!shift_held || uav.held_launcher.is_some());
     if use_prop
         && let Some(mut conn) = connections.iter_mut().next()
         && let Some(p) = player_q.iter().next()

@@ -88,7 +88,8 @@ pub const DEFAULT_FUEL_FIRE_DURATION_S: f32 = 12.0;
 pub const DEFAULT_FUEL_FIRE_DPS: f32 = 14.0;
 pub const DEFAULT_FUEL_FIRE_RADIUS_M: f32 = 1.65;
 const FUEL_FIRE_TICK_DT_S: f32 = 0.05;
-const MAX_SERVER_BLAST_SMOKE_CLOUDS: usize = 32;
+const MAX_SERVER_BLAST_SMOKE_CLOUDS: usize = 48;
+const MAX_SAME_CRATER_MERGE_DIST_M: f64 = 3.5;
 const BLAST_SMOKE_CLOUD_ID_BIT: u32 = 0x8000_0000;
 const MAX_MERGED_BLAST_SMOKE_RADIUS_M: f32 = 15.0;
 const MAX_MERGED_BLAST_SMOKE_DURATION_S: f32 = 30.0;
@@ -1097,12 +1098,12 @@ fn build_blast_smoke_lobes(
 
 fn push_blast_smoke_lobes(
     clouds: &mut crate::vehicle_plugin::SmokeClouds,
-    mut env_clock: Option<&mut crate::net_bridge::environment::EnvironmentClock>,
+    _env_clock: Option<&mut crate::net_bridge::environment::EnvironmentClock>,
     lobes: Vec<crate::vehicle_plugin::SmokeCloudEntry>,
 ) -> Vec<SmokeCloudMsg> {
     let mut emitted = Vec::with_capacity(lobes.len());
-    // Only merge into pre-existing blast clouds from earlier detonations so sibling lobes
-    // from the same explosion keep their multi-tier vertical structure.
+    // Only merge lobes landing practically on top of the exact same crater (<= 3.5 m) so nearby
+    // MLRS rockets always keep independent smoke plumes instead of stealing/vanishing Rocket 1's smoke.
     let mut pre_existing_len = clouds.0.len();
     let mut merged_ids: Vec<u32> = Vec::with_capacity(lobes.len());
 
@@ -1117,10 +1118,8 @@ fn push_blast_smoke_lobes(
                     && !merged_ids.contains(&c.cloud_id)
                     && c.center.is_finite()
                     && entry.center.is_finite()
-                    && {
-                        let sum_r = f64::from(c.radius_m + entry.radius_m);
-                        c.center.distance_squared(entry.center) <= sum_r * sum_r
-                    }
+                    && c.center.distance_squared(entry.center)
+                        <= MAX_SAME_CRATER_MERGE_DIST_M * MAX_SAME_CRATER_MERGE_DIST_M
             })
             .min_by(|(_, a), (_, b)| {
                 a.center
@@ -1131,23 +1130,14 @@ fn push_blast_smoke_lobes(
         if let Some(existing) = merge_idx.and_then(|idx| clouds.0.get_mut(idx)) {
             let r_max = existing.radius_m.max(entry.radius_m);
             let r_min = existing.radius_m.min(entry.radius_m);
-            let center_blend = (f64::from(entry.radius_m)
-                / f64::from((existing.radius_m + entry.radius_m).max(1e-3))
-                * 0.5)
-                .clamp(0.1, 0.35);
-            existing.center = existing.center.lerp(entry.center, center_blend);
-            existing.radius_m = (r_max.powi(3) + 0.5 * r_min.powi(3))
+            // Keep existing center and age untouched so Rocket 1's plume never teleports or re-flashes!
+            existing.radius_m = (r_max.powi(3) + 0.35 * r_min.powi(3))
                 .cbrt()
                 .min(MAX_MERGED_BLAST_SMOKE_RADIUS_M.max(r_max));
             existing.remaining_s = (existing.remaining_s + entry.remaining_s * 0.25)
                 .max(entry.remaining_s)
                 .min(MAX_MERGED_BLAST_SMOKE_DURATION_S);
-            existing.velocity = existing.velocity.lerp(entry.velocity, 0.5);
-            let merged_id = existing.cloud_id;
-            merged_ids.push(merged_id);
-            if let Some(clock) = env_clock.as_deref_mut() {
-                clock.replenish_blast_cloud(merged_id);
-            }
+            merged_ids.push(existing.cloud_id);
             continue;
         }
 
@@ -2477,7 +2467,7 @@ mod tests {
                 blocks_thermal: true,
             },
         ]);
-        for i in 0..8_u64 {
+        for i in 0..11_u64 {
             let lobes = build_blast_smoke_lobes(
                 center + glam::DVec3::new(i as f64 * 45.0, 0.0, 0.0),
                 14.5,
@@ -2486,6 +2476,10 @@ mod tests {
             );
             let msgs = push_blast_smoke_lobes(&mut clouds, None, lobes);
             assert_eq!(msgs.len(), 5);
+            if i == 7 {
+                // 8 separate MLRS/Shahed impacts (40 blast lobes + 2 vehicle clouds) must coexist without stealing.
+                assert_eq!(clouds.0.len(), 42);
+            }
         }
         assert_eq!(clouds.0.len(), MAX_SERVER_BLAST_SMOKE_CLOUDS);
         assert_eq!(
@@ -2577,7 +2571,7 @@ mod tests {
         assert_eq!(msgs1.len(), 2);
         assert_eq!(clouds.0.len(), 3);
 
-        // Simulate aging before a second overlapping Grad rocket lands 6 m away.
+        // Rocket 2 landing 6 m away must spawn independent smoke without stealing Rocket 1's smoke.
         let init_centers = [clouds.0[1].center, clouds.0[2].center];
         let init_radii = [clouds.0[1].radius_m, clouds.0[2].radius_m];
         clouds.0[1].remaining_s = 4.0;
@@ -2586,19 +2580,32 @@ mod tests {
         let lobes2 =
             build_blast_smoke_lobes(center + glam::DVec3::new(6.0, 0.0, 0.0), 8.84, Some(6.4), 2);
         let msgs2 = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), lobes2);
-        assert!(
-            msgs2.is_empty(),
-            "overlapping Grad detonation must merge into existing blast clouds"
+        assert_eq!(
+            msgs2.len(),
+            2,
+            "nearby Grad detonation 6 m away must keep independent smoke lobes"
         );
-        assert_eq!(clouds.0.len(), 3);
+        assert_eq!(clouds.0.len(), 5);
+        for idx in 0..2 {
+            assert_eq!(
+                clouds.0[idx + 1].center, init_centers[idx],
+                "Rocket 1 smoke must not teleport when Rocket 2 lands 6 m away"
+            );
+        }
+
+        // Exact same-crater hit (1.0 m away) merges in-place without teleporting center.
+        let lobes_same =
+            build_blast_smoke_lobes(center + glam::DVec3::new(1.0, 0.0, 0.0), 8.84, Some(6.4), 3);
+        let msgs_same = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), lobes_same);
+        assert!(msgs_same.is_empty(), "same-crater hit must merge in place");
         for idx in 0..2 {
             let c = &clouds.0[idx + 1];
             assert!(c.radius_m > init_radii[idx], "merged cloud must expand");
             assert!(c.radius_m <= MAX_MERGED_BLAST_SMOKE_RADIUS_M);
             assert!(c.remaining_s >= 19.0, "merged cloud must replenish lifetime");
-            assert!(
-                c.center.x > init_centers[idx].x,
-                "merged cloud center must blend slightly toward the new blast"
+            assert_eq!(
+                c.center, init_centers[idx],
+                "same-crater merge must never teleport existing smoke center"
             );
         }
         // Non-blast tactical smoke grenade must never be merged or altered by blast merging.
@@ -2607,7 +2614,7 @@ mod tests {
         assert!((clouds.0[0].remaining_s - 12.0).abs() < 1e-5);
         assert_eq!(clouds.0[0].center, center);
 
-        // Full 20-rocket Grad salvo across a 20 m x 15 m target zone stays far below the 32-cloud cap.
+        // Full 20-rocket Grad salvo stays bounded cleanly by MAX_SERVER_BLAST_SMOKE_CLOUDS.
         for i in 2..20_u64 {
             let dx = ((i % 5) as f64 - 2.0) * 5.0;
             let dz = ((i / 5) as f64 - 1.5) * 5.0;
@@ -2621,21 +2628,21 @@ mod tests {
         }
         let blast_count = clouds.0.iter().filter(|c| is_blast_smoke_entry(c)).count();
         assert!(
-            blast_count < MAX_SERVER_BLAST_SMOKE_CLOUDS && blast_count <= 12,
-            "20-rocket Grad salvo must merge overlapping clouds instead of saturating 32 cap (got {blast_count})"
+            blast_count <= MAX_SERVER_BLAST_SMOKE_CLOUDS,
+            "20-rocket Grad salvo must respect cap (got {blast_count})"
         );
         for c in clouds.0.iter().filter(|c| is_blast_smoke_entry(c)) {
             assert!(c.radius_m <= MAX_MERGED_BLAST_SMOKE_RADIUS_M);
             assert!(c.remaining_s <= MAX_MERGED_BLAST_SMOKE_DURATION_S);
         }
 
-        // A distant detonation outside r1 + r2 still spawns 2 fresh lobes normally.
+        // A distant detonation outside merge distance still spawns 2 fresh lobes normally.
         let before_far = clouds.0.len();
         let far_lobes =
             build_blast_smoke_lobes(center + glam::DVec3::new(60.0, 0.0, 0.0), 8.84, Some(6.4), 99);
         let far_msgs = push_blast_smoke_lobes(&mut clouds, Some(&mut env_clock), far_lobes);
         assert_eq!(far_msgs.len(), 2);
-        assert_eq!(clouds.0.len(), before_far + 2);
+        assert_eq!(clouds.0.len(), (before_far + 2).min(MAX_SERVER_BLAST_SMOKE_CLOUDS));
     }
 
     #[test]

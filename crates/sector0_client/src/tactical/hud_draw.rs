@@ -2199,7 +2199,7 @@ fn draw_artillery_tactical_map(
             }
         }
     });
-    let feasible = sol_ref.is_none_or(|sol| sol.feasible);
+    let feasible = sol_ref.is_none_or(super::artillery::solution_allows_fire);
     let ret_col = if feasible {
         theme.accent
     } else {
@@ -2389,7 +2389,13 @@ fn draw_artillery_tactical_map(
     // Compact target pill near reticle (strictly inside safe_map_rect and never saying ГОТОВ without live solution).
     let dist_m = (aim_target[0] - caps.own_pos[0]).hypot(aim_target[2] - caps.own_pos[2]);
     let ret_tag = if let Some(sol) = sol_ref {
-        let st = if !sol.feasible { "НЕТ РЕШ." } else { "ЦЕЛЬ" };
+        let st = if sol.feasible {
+            "ЦЕЛЬ"
+        } else if super::artillery::solution_allows_fire(sol) {
+            "ПРЕПЯТСТВИЕ · ПУСК"
+        } else {
+            "НЕТ РЕШ."
+        };
         format!("{dist_m:.0}М · {:.1}С · {st}", sol.flight_time_s)
     } else {
         format!("{dist_m:.0}М")

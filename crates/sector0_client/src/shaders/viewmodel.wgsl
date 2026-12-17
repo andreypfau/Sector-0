@@ -4,11 +4,17 @@
 struct ViewmodelUniforms {
     clip_from_model: mat4x4<f32>,
     view_from_model: mat4x4<f32>,
-    sun_dir_light: vec4<f32>, // xyz = sun_dir_view * (1.0 + sun_spec_weight), w = sky_light_01
-    tint_emissive: vec4<f32>, // rgb = tint, w = emissive_boost
-    flags: vec4<f32>,         // x = use_bones (>0.5) or arm tag (<-0.5), y = mode/flash, z = flash_alpha/part, w = field lighting
-    lens: vec4<f32>,          // center and clear aperture in physical pixels
-    muzzle_light: vec4<f32>,  // xyz = view-space muzzle position, w = flash light strength
+    sun_dir_light: vec4<f32>,       // xyz = sun_dir_view * (1.0 + sun_spec_weight), w = sky_light_01
+    tint_emissive: vec4<f32>,       // rgb = tint, w = emissive_boost
+    flags: vec4<f32>,               // x = use_bones (>0.5) or arm tag (<-0.5), y = mode/flash, z = flash_alpha/part, w = field lighting (1=field, 2=ui)
+    lens: vec4<f32>,                // center and clear aperture in physical pixels
+    muzzle_light: vec4<f32>,        // xyz = view-space muzzle position, w = flash light strength
+    sun_color_shadow: vec4<f32>,    // rgb = calibrated world sun_color, w = voxel/cloud sun_shadow_01
+    sky_color_wet: vec4<f32>,       // rgb = calibrated sky_ambient, w = rain wetness_01
+    horizon_color_block: vec4<f32>, // rgb = calibrated sky_horizon_rgb, w = local voxel block_light_01
+    world_up_day: vec4<f32>,        // xyz = world_up in view space, w = calibrated day_factor
+    world_light_pos: vec4<f32>,     // xyz = strongest nearby world dynamic light (view space), w = radius_m (0 = none)
+    world_light_col: vec4<f32>,     // rgb = dynamic light linear color * intensity, w = local voxel sky_open_01
 }
 
 struct GeoVertexIn {
@@ -149,7 +155,9 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         return vec4<f32>(mix(albedo, vec3<f32>(0.95, 0.53, 0.10), 0.65) * (0.72 + 0.38 * ndl), 4.0);
     }
 
-    let hemi = 0.50 + 0.50 * n.y;
+    let world_up = safe_normalize(u.world_up_day.xyz, vec3<f32>(0.0, 1.0, 0.0));
+    let n_up = dot(n, world_up);
+    let hemi = 0.50 + 0.50 * n_up;
     let sky_l = clamp(u.sun_dir_light.w, 0.14, 1.0);
     let is_arm = u.flags.x < -0.5;
     let is_persp = (in.view_pos.z < -0.01) && (u.flags.w >= 0.0) && (u.flags.w < 1.5);
@@ -161,27 +169,27 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
     let fresnel_base = safe_pow(1.0 - ndv, 4.0);
 
-    // Dark-gunmetal / machined-steel heuristic from raw sRGB texel: cool low-saturation tones read as
-    // blued/parkerized steel, while warm skin/wood/tan/olive polymer and tagged arms stay matte/satin.
+    // Gunmetal / machined-steel heuristic calibrated for both legacy and arsenal20 atlas palettes:
+    // dark parkerized charcoal and brushed steel get crisp GGX/IBL response; skin/wood/FDE stay satin/matte.
     let c_max = max(texel.r, max(texel.g, texel.b));
     let c_min = min(texel.r, min(texel.g, texel.b));
     let sat = (c_max - c_min) / max(c_max, 0.001);
     let srgb_luma = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let low_sat = 1.0 - smoothstep(0.10, 0.28, sat);
-    let cool_neutral = 1.0 - smoothstep(0.03, 0.11, texel.r - texel.b);
-    let dark_gunmetal = smoothstep(0.04, 0.13, srgb_luma)
-        * (1.0 - smoothstep(0.38, 0.65, srgb_luma))
+    let low_sat = 1.0 - smoothstep(0.14, 0.36, sat);
+    let cool_neutral = 1.0 - smoothstep(0.05, 0.15, texel.r - texel.b);
+    let dark_gunmetal = smoothstep(0.015, 0.085, srgb_luma)
+        * (1.0 - smoothstep(0.42, 0.70, srgb_luma))
         * low_sat
         * cool_neutral;
-    let bright_steel = (1.0 - smoothstep(0.04, 0.13, sat))
-        * smoothstep(0.34, 0.56, srgb_luma)
-        * (1.0 - smoothstep(0.84, 0.96, srgb_luma));
+    let bright_steel = (1.0 - smoothstep(0.05, 0.18, sat))
+        * smoothstep(0.32, 0.56, srgb_luma)
+        * (1.0 - smoothstep(0.86, 0.97, srgb_luma));
     let steel = select(clamp(max(dark_gunmetal, bright_steel * 0.92), 0.0, 1.0), 0.0, is_arm);
 
     // Subtle cavity contrast: deepen downward ledges and painted grooves while keeping crests crisp.
     let recess = (1.0 - smoothstep(0.03, 0.22, srgb_luma)) * (1.0 - 0.5 * hemi);
-    let under_occ = clamp(-n.y, 0.0, 1.0) * 0.14;
-    let cavity = select(1.0 - under_occ - recess * 0.14, 1.0, is_arm);
+    let under_occ = clamp(-n_up, 0.0, 1.0) * 0.18;
+    let cavity = select(1.0 - under_occ - recess * 0.16, 1.0 - clamp(-n_up, 0.0, 1.0) * 0.10, is_arm);
 
     let h_sun = safe_normalize(sun_dir + view_dir, n);
     let ndh_sun = clamp(dot(n, h_sun), 0.0, 1.0);
@@ -190,36 +198,102 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
         * select(mix(0.048, 0.34, steel), 0.010, is_arm);
     let tight_sun = safe_pow(ndh_sun, 48.0) * select(steel * 0.42, 0.0, is_arm);
 
-    if (u.flags.w > 0.5) {
-        // The atlas uses unorm, so decode the linear toe of sRGB as well.
-        // Preserve the difference between black texels and adjacent dark paint.
+    if (u.flags.w > 1.5) {
+        // UI focus (tactical radio / weapon bench): clean neutral studio lighting.
         let base = select(pow((texel.rgb + 0.055) / 1.055, vec3<f32>(2.4)),
             texel.rgb / 12.92, texel.rgb <= vec3<f32>(0.04045)) * u.tint_emissive.rgb;
         let day = smoothstep(0.0, 0.82, u.sun_dir_light.w);
         let sky = mix(vec3<f32>(0.045, 0.060, 0.095), vec3<f32>(0.96, 0.95, 0.91), day);
         let bounce = mix(vec3<f32>(0.48, 0.46, 0.43), vec3<f32>(0.82, 0.85, 0.82), hemi);
         let diffuse = bounce + vec3<f32>(0.50, 0.48, 0.44) * ndl * (0.22 + 0.78 * day);
-        let edge = 1.0 - clamp(abs(n.z), 0.0, 1.0);
-        let luma = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let dark = 1.0 - smoothstep(0.025, 0.17, luma);
-        let fill = vec3<f32>(0.99, 1.0, 0.95) * (0.0025 + 0.005 * hemi + 0.004 * edge * edge);
-        // The soft fill on dark texels is bounced local light too. Leaving it
-        // untinted made hands and objects stay blue in a torch-lit room.
-        let shaded = (base * diffuse * cavity + dark * fill * u.tint_emissive.rgb) * sky;
-
-        let f0_steel = mix(vec3<f32>(0.16, 0.18, 0.21), base * 1.45 + vec3<f32>(0.05), 0.50);
+        let shaded = (base * diffuse * cavity) * sky;
+        let f0_steel = mix(vec3<f32>(0.18, 0.20, 0.23), base * 1.45 + vec3<f32>(0.05), 0.50);
         let f0 = select(mix(vec3<f32>(0.04), f0_steel, steel), vec3<f32>(0.02), is_arm);
         let fresnel = f0 + (vec3<f32>(1.0) - f0) * fresnel_base;
-        let sun_spec_col = vec3<f32>(1.06, 1.00, 0.90) * sun_spec_weight * (0.15 + 0.85 * day);
-        let direct_spec = fresnel * (broad_sun + tight_sun) * sun_vis * sun_spec_col;
-        let sky_hemi_w = 0.32 + 0.68 * hemi;
-        let rim_tint = mix(u.tint_emissive.rgb, vec3<f32>(0.86, 0.93, 1.04), sun_spec_weight * 0.72);
-        let rim_gain = select(mix(0.024, 0.16, steel), 0.005, is_arm);
-        let grazing_rim = fresnel * fresnel_base * rim_gain * sky_hemi_w * rim_tint * sky * (0.28 + 0.72 * sun_spec_weight);
+        let direct_spec = fresnel * (broad_sun + tight_sun) * sun_vis * vec3<f32>(1.06, 1.00, 0.90) * sun_spec_weight * (0.20 + 0.80 * day);
+        return vec4<f32>(shaded + direct_spec + base * u.tint_emissive.w, 6.0);
+    }
 
-        let flash_lit = compute_muzzle_glint(base, n, view_dir, in.view_pos, f0, fresnel_base, ndv, steel, is_arm);
-        let vm_alpha = select(4.0, 6.0, u.flags.w > 1.5);
-        return vec4<f32>(shaded + direct_spec + grazing_rim + flash_lit + base * u.tint_emissive.w, vm_alpha);
+    if (u.flags.w > 0.5) {
+        // World-synced HDR field shading: matches hdr_lighting.wgsl sun/sky/horizon/shadow/rain/block/dynamic lights.
+        let base = select(pow((texel.rgb + 0.055) / 1.055, vec3<f32>(2.4)),
+            texel.rgb / 12.92, texel.rgb <= vec3<f32>(0.04045)) * u.tint_emissive.rgb;
+        let sky_open = clamp(u.world_light_col.w, 0.0, 1.0);
+        let block_l = clamp(u.horizon_color_block.w, 0.0, 1.0);
+        let day_factor = clamp(u.world_up_day.w, 0.0, 1.0);
+        let sun_shadow = clamp(u.sun_color_shadow.w, 0.0, 1.0);
+        let wetness = clamp(u.sky_color_wet.w, 0.0, 1.0) * smoothstep(0.60, 0.96, sky_open);
+
+        let sun_sky_exposure = smoothstep(0.45, 0.92, sky_open);
+        let sun_wrap = mix(0.18, 0.06, day_factor);
+        let sun_direct = u.sun_color_shadow.rgb
+            * mix(sun_wrap, 1.0, ndl)
+            * sun_vis
+            * sun_shadow
+            * sun_sky_exposure
+            * 0.68;
+
+        let ground_bounce = vec3<f32>(0.15, 0.16, 0.15) * mix(0.14, 1.0, day_factor);
+        let horizon_ring = (1.0 - abs(n_up)) * (1.0 - abs(n_up));
+        let sky_bounce = mix(
+            mix(ground_bounce, u.sky_color_wet.rgb, hemi),
+            u.horizon_color_block.rgb,
+            horizon_ring * 0.30,
+        );
+        let shadow_cool = mix(vec3<f32>(0.88, 0.93, 1.06), vec3<f32>(1.0), sun_shadow);
+        let sky_hemi_weight = select(0.0, pow(sky_open, 1.35), sky_open > 0.0);
+        let indoor_fill = (1.0 - sky_open) * mix(0.011, 0.028, day_factor);
+        let skin_fill = select(0.0, 0.11 * sky_open * day_factor * (1.0 - sun_vis * sun_shadow), is_arm);
+        let block_glow = vec3<f32>(1.15, 0.84, 0.52) * pow(block_l, 1.7) * 0.95;
+
+        let diffuse_irrad = (sun_direct + sky_bounce * shadow_cool * sky_hemi_weight + vec3<f32>(indoor_fill)) * cavity
+            + vec3<f32>(skin_fill)
+            + block_glow;
+        let damp_albedo = base * (1.0 - 0.14 * wetness * smoothstep(-0.1, 0.7, n_up));
+        let shaded = damp_albedo * diffuse_irrad;
+
+        // GGX direct sun specular + sky/horizon/ground IBL reflection.
+        let rough_base = select(mix(0.56, 0.24, steel), 0.78, is_arm);
+        let rough = clamp(rough_base * (1.0 - 0.38 * wetness), 0.14, 0.92);
+        let a2 = rough * rough * rough * rough;
+        let denom = ndh_sun * ndh_sun * (a2 - 1.0) + 1.0;
+        let ggx_d = a2 / max(3.14159265 * denom * denom, 1e-4);
+        let f0_steel = mix(vec3<f32>(0.22, 0.24, 0.28), base * 1.45 + vec3<f32>(0.06), 0.50);
+        let f0 = select(mix(vec3<f32>(0.04 + 0.03 * wetness), f0_steel, steel), vec3<f32>(0.02), is_arm);
+        let fresnel = f0 + (vec3<f32>(1.0) - f0) * fresnel_base;
+        let direct_spec = fresnel * min(ggx_d * 0.18, 2.4) * sun_vis * sun_shadow * sun_sky_exposure * u.sun_color_shadow.rgb * (0.20 + 0.80 * sun_spec_weight);
+
+        let refl = reflect(-view_dir, n);
+        let r_up = dot(refl, world_up);
+        let r_hor = (1.0 - abs(r_up)) * (1.0 - abs(r_up));
+        let ibl_col = mix(
+            mix(ground_bounce * 0.85, u.sky_color_wet.rgb * 1.35, 0.5 + 0.5 * r_up),
+            u.horizon_color_block.rgb * 1.15,
+            r_hor * 0.45,
+        );
+        let ibl_gain = select(mix(0.18, 0.85, steel) + 0.35 * wetness, 0.06, is_arm);
+        let env_spec = fresnel * ibl_col * (1.0 - rough * 0.65) * ibl_gain * (sky_hemi_weight + 0.12 * block_l);
+
+        // Strongest nearby world dynamic light (fires, explosions, headlights, lamps, flashlights).
+        var world_dyn = vec3<f32>(0.0);
+        if (u.world_light_pos.w > 0.05) {
+            let to_wl = u.world_light_pos.xyz - in.view_pos;
+            let wl_dist = length(to_wl);
+            let wl_r = max(u.world_light_pos.w, 0.1);
+            if (wl_dist < wl_r) {
+                let wdir = safe_normalize(to_wl, vec3<f32>(0.0, 0.0, -1.0));
+                let fall = 1.0 - wl_dist / wl_r;
+                let atten = (fall * fall) / (1.0 + wl_dist * wl_dist * 0.25);
+                let ndw = clamp((dot(n, wdir) + 0.20) / 1.20, 0.0, 1.0);
+                let hw = safe_normalize(wdir + view_dir, n);
+                let ndhw = clamp(dot(n, hw), 0.0, 1.0);
+                let w_spec = fresnel * safe_pow(ndhw, select(mix(12.0, 32.0, steel), 8.0, is_arm)) * select(mix(0.12, 0.55, steel), 0.03, is_arm);
+                world_dyn = (damp_albedo * ndw + w_spec) * u.world_light_col.rgb * atten;
+            }
+        }
+
+        let flash_lit = compute_muzzle_glint(damp_albedo, n, view_dir, in.view_pos, f0, fresnel_base, ndv, steel, is_arm);
+        return vec4<f32>(shaded + direct_spec + env_spec + world_dyn + flash_lit + base * u.tint_emissive.w, 4.0);
     }
 
     // Retain the original forward and sensor response with gunmetal specular & point-light muzzle glint.

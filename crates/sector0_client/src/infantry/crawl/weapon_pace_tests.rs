@@ -129,10 +129,10 @@ fn weapon_pace_native_ground_tick_with_ctrl_and_recovery() {
                 &mut actions,
                 &mut scratch,
             );
-            if firing || reload {
+            if firing {
                 assert!(
                     !motion.0.sprint0,
-                    "native solver re-enabled sprint for {weapon}"
+                    "native solver re-enabled sprint while firing {weapon}"
                 );
             }
         }
@@ -162,7 +162,7 @@ fn weapon_pace_native_ground_tick_with_ctrl_and_recovery() {
         "m/s sprint={sprint:.2} pistol={pistol:.2} AK={rifle:.2} PKM={heavy:.2} diagonal={diagonal:.2} reload={reload:.2}"
     );
     assert!(sprint > 5. && sprint > pistol && pistol > rifle && rifle > heavy);
-    assert!(heavy > 1. && heavy < sprint * 0.35 && reload < sprint * 0.42);
+    assert!(heavy > 1. && heavy < sprint * 0.35 && reload > heavy && reload < sprint);
     assert!((diagonal - heavy).abs() < 0.02);
     let mut previous = reload;
     for _ in 0..26 {

@@ -21,6 +21,26 @@ const C: f64 = SPEED_OF_SOUND_MPS as f64;
 const RANGE: f64 = 155.0;
 const MEMORY: f64 = RANGE / C + 0.15;
 
+/// Per-UAV acoustic propagation parameters `(max_range_m, ref_dist_m, air_absorb_ref_m)`.
+/// Long-range fixed-wing loitering munitions (Shahed 2-stroke moped engine, Lancet pusher whine)
+/// carry physically delayed, Doppler-shifted, air-absorbed waves across 500-1200 m instead of
+/// cutting off at the 155 m quadcopter range.
+pub(super) fn acoustic_profile(spec: &str) -> (f64, f32, f32) {
+    match spec {
+        "shahed_136" => (1200.0, 38.0, 185.0),
+        "lancet_3" => (540.0, 22.0, 115.0),
+        _ => (RANGE, 8.0, 58.0),
+    }
+}
+
+pub(super) fn max_range(spec: &str) -> f64 {
+    acoustic_profile(spec).0
+}
+
+fn memory_for(spec: &str) -> f64 {
+    max_range(spec) / C + 0.25
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     time: f64,
@@ -35,11 +55,12 @@ struct History {
 }
 
 impl History {
-    fn push(&mut self, time: f64, pos: DVec3, vel: DVec3, rpm: f32) {
+    fn push_with_memory(&mut self, time: f64, pos: DVec3, vel: DVec3, rpm: f32, memory_s: f64) {
         if let Some(last) = self.frames.back() {
             let dt = time - last.time;
             // Do not play a phantom flyby across a teleport or a reused entity id.
-            if !(0.0..=0.25).contains(&dt) || pos.distance(last.pos) > 6. + 165. * dt {
+            // Allow up to 220 m/s for diving Shahed/Lancet munitions.
+            if !(0.0..=0.25).contains(&dt) || pos.distance(last.pos) > 6. + 220. * dt {
                 self.frames.clear();
             }
         }
@@ -58,9 +79,14 @@ impl History {
             vel,
             rpm,
         });
-        while self.frames.front().is_some_and(|v| time - v.time > MEMORY) {
+        while self.frames.front().is_some_and(|v| time - v.time > memory_s) {
             self.frames.pop_front();
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn push(&mut self, time: f64, pos: DVec3, vel: DVec3, rpm: f32) {
+        self.push_with_memory(time, pos, vel, rpm, MEMORY);
     }
 
     fn arrive(&self, now: f64, ear: DVec3) -> Option<Sample> {
@@ -187,7 +213,16 @@ impl<'a> Terrain<'a> {
         if self.0.is_none() {
             return 0.;
         }
-        trace(a, b, |c| self.surface(c).map_or(0., |(_, depth)| depth))
+        // For high-altitude long-range UAVs (>140 m), trace near-listener structures (buildings/roofs)
+        // along the first 140 m toward the airborne source so occlusion stays O(1) and accurate.
+        let delta = b - a;
+        let len = delta.length();
+        let end = if len > 140.0 {
+            a + delta * (140.0 / len)
+        } else {
+            b
+        };
+        trace(a, end, |c| self.surface(c).map_or(0., |(_, depth)| depth))
     }
 }
 
@@ -197,17 +232,27 @@ pub(super) struct Path {
     pub cutoff: f64,
 }
 
-pub(super) fn path(distance: f32, cover: f32, cabin: bool) -> Path {
-    // Game mix: near-field rolloff, then roughly -6 dB per distance doubling.
-    // The low pass additionally models atmospheric high frequency loss.
-    let fade = (1. - (distance / RANGE as f32).powi(4)).max(0.);
+pub(super) fn path_with_profile(
+    distance: f32,
+    cover: f32,
+    cabin: bool,
+    max_range_m: f32,
+    ref_dist_m: f32,
+    air_ref_m: f32,
+) -> Path {
+    // Physical spherical spreading beyond near-field ref_dist + atmospheric high-frequency absorption.
+    let fade = (1. - (distance / max_range_m.max(1.0)).powi(4)).max(0.);
     let loss = cover + if cabin { 1.15 } else { 0. };
-    let gain = fade / (1. + (distance / 8.).powi(2)).sqrt() * (-0.94 * loss).exp();
-    let air = 17600. / (1. + (distance / 58.).powf(1.35));
+    let gain = fade / (1. + (distance / ref_dist_m.max(1.0)).powi(2)).sqrt() * (-0.94 * loss).exp();
+    let air = 17600. / (1. + (distance / air_ref_m.max(1.0)).powf(1.35));
     Path {
         gain,
         cutoff: f64::from((air / (1. + 10. * loss)).clamp(310., 17600.)),
     }
+}
+
+pub(super) fn path(distance: f32, cover: f32, cabin: bool) -> Path {
+    path_with_profile(distance, cover, cabin, RANGE as f32, 8.0, 58.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,7 +297,8 @@ impl Field {
             s.history.frames.clear();
             s.next_trace = 0.;
         }
-        s.history.push(now, pos, velocity, rpm);
+        let mem = memory_for(spec);
+        s.history.push_with_memory(now, pos, velocity, rpm, mem);
     }
     pub fn listen(
         &mut self,
@@ -277,18 +323,20 @@ impl Field {
         self.ear = Some((ear, now));
         let mut voices = Vec::new();
         self.sources.retain(|_, s| {
+            let mem = memory_for(&s.spec);
             s.history
                 .frames
                 .back()
-                .is_some_and(|p| now - p.time <= MEMORY)
+                .is_some_and(|p| now - p.time <= mem)
         });
         for (&id, s) in &mut self.sources {
             let Some(frame) = s.history.arrive(now, ear) else {
                 continue;
             };
+            let (max_r, ref_d, air_r) = acoustic_profile(&s.spec);
             let offset = frame.pos - ear;
             let distance = offset.length();
-            if distance >= RANGE || frame.rpm <= 0. {
+            if distance >= max_r || frame.rpm <= 0. {
                 continue;
             }
             let (level, rate) = super::rotor_mix(&s.spec, frame.rpm);
@@ -296,7 +344,7 @@ impl Field {
                 s.cover = cover(ear, frame.pos);
                 s.next_trace = now + 0.045 + f64::from(id % 11) * 0.001;
             }
-            let p = path(distance as f32, s.cover, cabin);
+            let p = path_with_profile(distance as f32, s.cover, cabin, max_r as f32, ref_d, air_r);
             let gain = level * 1.52 * p.gain;
             if gain > 0.0011 {
                 voices.push(Voice {
@@ -427,5 +475,37 @@ mod tests {
         }
         assert!(path(24., 2., false).gain < path(24., 1., false).gain);
         assert!(path(24., blocked, false).gain > 0.);
+    }
+    #[test]
+    fn shahed_and_lancet_propagate_at_long_range_with_retarded_time_and_doppler() {
+        assert!(max_range("shahed_136") >= 1000.0);
+        assert!(max_range("lancet_3") >= 500.0);
+        let mem = memory_for("shahed_136");
+        let mut history = History::default();
+        // Shahed flying toward ear from 600 m at 50 m/s: retarded sound arrives at t ≈ 600 / 343 ≈ 1.75 s.
+        for i in 0..=40 {
+            let t = f64::from(i) * 0.05;
+            history.push_with_memory(
+                t,
+                DVec3::new(600.0 - 50.0 * t, 90.0, 0.0),
+                DVec3::new(-50.0, 0.0, 0.0),
+                4200.0,
+                mem,
+            );
+        }
+        assert!(history.arrive(1.20, DVec3::ZERO).is_none());
+        let arrived = history
+            .arrive(1.90, DVec3::ZERO)
+            .expect("Shahed retarded wave must arrive after ~1.77 s");
+        assert!(arrived.pos.x > 580.0);
+        // Approaching Shahed shifts pitch up; receding shifts pitch down.
+        let approaching = shift(arrived.pos, arrived.vel, DVec3::ZERO);
+        let receding = shift(arrived.pos, -arrived.vel, DVec3::ZERO);
+        assert!(approaching > 1.12 && receding < 0.90);
+        // Long-range air absorption keeps Shahed audible at 600 m while rolling off highs smoothly.
+        let (max_r, ref_d, abs_ref) = acoustic_profile("shahed_136");
+        let far = path_with_profile(600.0, 0.0, false, max_r as f32, ref_d, abs_ref);
+        let near = path_with_profile(80.0, 0.0, false, max_r as f32, ref_d, abs_ref);
+        assert!(far.gain > 0.03 && far.gain < near.gain && far.cutoff < near.cutoff);
     }
 }

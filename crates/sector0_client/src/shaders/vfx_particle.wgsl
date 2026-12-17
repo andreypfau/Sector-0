@@ -381,12 +381,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let ang = atan2(q.y, q.x);
         let seed_off = vec2<f32>(cos(rot * 4.1) * 3.1, sin(rot * 3.3) * 3.1);
         let n = voxel_fbm(cell_uv * 1.4 + seed_off);
+        // Organic pixel-art flame silhouette (avoids artificial static 5-pointed star shapes).
         let petals = clamp(
-            0.72
-                + 0.14 * sin(ang * 5.0 + rot)
-                + 0.09 * cos(ang * 7.0 - rot * 1.6)
-                + (n - 0.5) * 0.22,
-            0.48,
+            0.76
+                + 0.06 * sin(ang * 5.0 + rot)
+                + 0.05 * cos(ang * 3.0 - rot * 1.4)
+                + (n - 0.5) * 0.26,
+            0.52,
             0.94,
         );
         let rd = qd / petals;
@@ -617,11 +618,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             smoke_vis = occ.g;
         }
     } else if (kind == 1u) {
-        // Offset Fireball occlusion by +3.0 m so a blast's own fresh fireball punches through
-        // its surrounding volumetric blast smoke instead of self-occluding.
+        // Offset Fireball occlusion smoothly so fuel flames & blast cores blend cleanly with smoke
+        // instead of popping on/off across drifting billow edges.
         let fb_occ_r = occ.r + 3.0;
         if (part_dist_m > fb_occ_r) {
-            smoke_vis = mix(1.0, occ.g, smoothstep(fb_occ_r, max(occ.b + 3.0, fb_occ_r + 0.35), part_dist_m));
+            let fade_end = max(occ.b + 4.5, fb_occ_r + 2.5);
+            smoke_vis = mix(1.0, max(occ.g, 0.12), smoothstep(fb_occ_r, fade_end, part_dist_m));
         }
     } else if (part_dist_m > occ.r) {
         smoke_vis = mix(1.0, occ.g, smoothstep(occ.r, max(occ.b, occ.r + 0.35), part_dist_m));
@@ -630,11 +632,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_additive = (kind == 1u) || (kind == 2u) || (kind == 3u)
         || (kind == 5u) || (kind == 6u) || (kind == 11u)
         || (kind == 13u) || (kind == 14u);
-    if (is_additive) {
-        col = col * smoke_vis;
-    }
-
+    // Apply smoke_vis once via alpha (not squared via both col*smoke_vis and alpha*smoke_vis for SrcAlpha additive!).
     let alpha = clamp(shape * in.color_alpha.w * soft * near_fade * smoke_vis, 0.0, 1.0);
+    if (is_additive && alpha < 0.002) {
+        discard;
+    }
     let alpha_min = select(0.012, 0.002, is_laser);
     if (alpha < alpha_min) {
         discard;

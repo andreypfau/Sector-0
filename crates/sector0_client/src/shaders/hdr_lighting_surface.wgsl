@@ -113,25 +113,9 @@ fn eval_terrain_micro_surface(
     let grad_mag = length(vec2<f32>(dl_x * dx_coplanar, dl_y * dy_coplanar));
     out.rough_delta = (clamp(grad_mag * 3.0, 0.0, 1.0) - 0.25) * 0.14 * micro_fade;
 
-    // Delicate voxel-edge bevel within 0.035 m of block edges, fading cleanly out by 18 m.
-    var bevel_off = vec3<f32>(0.0);
-    if (dist_cam < 18.0) {
-        let px_footprint = max(wp_dx_len, wp_dy_len);
-        let bevel_fade = (1.0 - smoothstep(6.0, 18.0, dist_cam))
-            * (1.0 - smoothstep(0.014, 0.034, px_footprint));
-        if (bevel_fade > 0.001) {
-            let f_pos = fract(world_pos);
-            let lo_edge = vec3<f32>(1.0) - smoothstep(vec3<f32>(0.0), vec3<f32>(0.035), f_pos);
-            let hi_edge = smoothstep(vec3<f32>(0.965), vec3<f32>(1.0), f_pos);
-            let axis_mask = clamp(vec3<f32>(1.0) - abs(n_geom) * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
-            let bevel_dir = (hi_edge - lo_edge) * axis_mask;
-            bevel_off = bevel_dir * (0.10 * bevel_fade);
-            let edge_w = clamp(max(max(abs(bevel_dir.x), abs(bevel_dir.y)), abs(bevel_dir.z)), 0.0, 1.0) * bevel_fade;
-            cavity = cavity * (1.0 - 0.04 * edge_w);
-        }
-    }
-
-    let n_pert = n_geom + bump_off + bevel_off;
+    // Keep flat coplanar block surfaces seamless: do not inject unconditional fract(world_pos)
+    // bevel/cavity lines on every integer block boundary (those painted 1-block grid stripes on roads).
+    let n_pert = n_geom + bump_off;
     let n_pert_len = length(n_pert);
     out.n_shade = select(n_geom, n_pert / max(n_pert_len, 1e-5), n_pert_len > 1e-5);
     out.cavity = clamp(cavity, 0.68, 1.08);

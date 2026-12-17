@@ -5676,7 +5676,7 @@ fn extract_vfx(
     main: Res<MainWorld>,
     dim: bevy::render::Extract<Query<&CurrentDimension>>,
     mut extracted: ResMut<ExtractedVfx>,
-    uploads: Option<Res<Uploads>>,
+    uploads: Option<ResMut<Uploads>>,
     mut sprite_cache: ResMut<BlockSpriteCache>,
 ) {
     extracted.particles.clear();

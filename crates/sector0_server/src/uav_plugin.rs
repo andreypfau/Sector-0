@@ -3309,7 +3309,8 @@ fn handle_equipment_action(
                 return;
             }
 
-            let max_dist = f64::from(spec.operation.interact_range_m.max(3.5));
+            // Match quad placement ergonomics: 6 m reach, side-face snap to block top, and ground fallback ahead of feet.
+            let max_dist = f64::from(spec.operation.interact_range_m.max(6.0));
             let hit_opt = if let (Some(dim_view), Some(blocks_ref)) = (view, aux.blocks.as_deref())
             {
                 if let Some(vhit) = raycast_voxels(
@@ -3321,59 +3322,86 @@ fn handle_equipment_action(
                     max_dist,
                 ) {
                     let min_ny = spec.operation.max_slope_deg.to_radians().cos();
-                    if vhit.normal.y < min_ny {
-                        return;
+                    if vhit.normal.y >= min_ny {
+                        Some(vhit.pos)
+                    } else {
+                        // Grazing a side face of a step/curb snaps cleanly onto that block's top surface if clear.
+                        let top = DVec3::new(
+                            f64::from(vhit.voxel[0]) + 0.5,
+                            f64::from(vhit.voxel[1]) + 1.0,
+                            f64::from(vhit.voxel[2]) + 0.5,
+                        );
+                        if raycast_voxels(
+                            dim_view,
+                            blocks_ref,
+                            Some(&aux.tick_broken.0),
+                            top + DVec3::Y * 0.15,
+                            DVec3::Y,
+                            1.8,
+                        )
+                        .is_none()
+                        {
+                            Some(top)
+                        } else {
+                            None
+                        }
                     }
-                    Some(vhit.pos)
                 } else {
                     None
                 }
             } else {
                 None
             };
+            let fwd_h =
+                DVec3::new(f64::from(look.x), 0.0, f64::from(look.z)).normalize_or(DVec3::NEG_Z);
             let place_pos = match hit_opt {
                 Some(p) => p,
                 None => {
-                    // Allow unloaded flat ground fallback only if chunk is unloaded and look points down.
-                    let ground_y = f64::from(GROUND_SURFACE_Y);
-                    if look.y < -0.05 && view.is_none_or(|dv| !is_pos_chunk_loaded(dv, eye)) {
-                        let t = (ground_y - eye.y) / f64::from(look.y);
-                        if t > 0.0 && t <= max_dist {
-                            eye + look.as_dvec3() * t
-                        } else {
-                            return;
-                        }
-                    } else {
-                        return;
+                    // Always resolve a ground position 1.8 m ahead of player feet when aiming level/shallow.
+                    let mut ahead_dist = 1.8_f64;
+                    if let (Some(dv), Some(b)) = (view, aux.blocks.as_deref())
+                        && let Some(wall) =
+                            raycast_voxels(dv, b, Some(&aux.tick_broken.0), eye, fwd_h, 2.2)
+                    {
+                        ahead_dist = (wall.dist - 0.45).clamp(0.4, 1.8);
                     }
+                    let feet = player_body_pos(tf);
+                    let fallback_xz = feet + fwd_h * ahead_dist;
+                    let probe = DVec3::new(fallback_xz.x, feet.y + 2.0, fallback_xz.z);
+                    let surf_y = if view.is_some_and(|dv| is_pos_chunk_loaded(dv, probe)) {
+                        raycast_ground_surface_y(
+                            probe,
+                            view,
+                            aux.blocks.as_deref(),
+                            &aux.tick_broken.0,
+                        )
+                        .clamp(feet.y - 3.0, feet.y + 2.5)
+                    } else {
+                        feet.y
+                    };
+                    DVec3::new(fallback_xz.x, surf_y, fallback_xz.z)
                 }
             };
 
             let yaw_rad = look_dir_to_yaw(look);
             let fwd = DVec3::new(-f64::from(yaw_rad.sin()), 0.0, -f64::from(yaw_rad.cos()));
             if let (Some(dim_view), Some(blocks_ref)) = (view, aux.blocks.as_deref()) {
-                let probe = place_pos + DVec3::Y * 0.85;
-                if spec.operation.clear_forward_m > 0.5
+                // Check immediate clearance along the actual upward launch rail angle (+18°..+22°)
+                // instead of shooting a brutal 12 m horizontal knee-height laser that fails on curbs/slopes.
+                let rail_pitch = spec.model.rail_pitch_deg.clamp(12.0, 45.0).to_radians();
+                let (sp, cp) = rail_pitch.sin_cos();
+                let launch_dir = DVec3::new(fwd.x * f64::from(cp), f64::from(sp), fwd.z * f64::from(cp))
+                    .normalize_or(DVec3::Y);
+                let probe = place_pos + DVec3::Y * 1.15;
+                let fwd_clear = f64::from(spec.operation.clear_forward_m).clamp(0.0, 3.2);
+                if fwd_clear > 0.5
                     && raycast_voxels(
                         dim_view,
                         blocks_ref,
                         Some(&aux.tick_broken.0),
-                        probe + fwd * 1.2,
-                        fwd,
-                        f64::from(spec.operation.clear_forward_m),
-                    )
-                    .is_some()
-                {
-                    return;
-                }
-                if spec.operation.clear_rear_m > 0.5
-                    && raycast_voxels(
-                        dim_view,
-                        blocks_ref,
-                        Some(&aux.tick_broken.0),
-                        probe - fwd * 1.2,
-                        -fwd,
-                        f64::from(spec.operation.clear_rear_m),
+                        probe + launch_dir * 0.9,
+                        launch_dir,
+                        fwd_clear,
                     )
                     .is_some()
                 {

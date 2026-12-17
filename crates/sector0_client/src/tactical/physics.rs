@@ -2801,37 +2801,49 @@ pub(crate) fn step_secondary_physics(
         }
     }
 
-    // 5. Render active fuel-fire patches via Slice 1 VFX & transient fire lights.
+    // 5. Render active fuel-fire patches via Slice 1 VFX & steady warm fire lights (no 5.5 Hz strobe).
     phys.fuel_fire_vfx_accum_s += dt;
-    if phys.fuel_fire_vfx_accum_s >= 0.18 && !world_state.fuel_fire_patches.is_empty() {
+    if phys.fuel_fire_vfx_accum_s >= 0.14 && !world_state.fuel_fire_patches.is_empty() {
         phys.fuel_fire_vfx_accum_s = 0.0;
-        for patch in world_state.fuel_fire_patches.iter().take(8) {
+        let tick_seed = (time.elapsed_secs() * 19.0) as u32;
+        for (idx, patch) in world_state.fuel_fire_patches.iter().take(8).enumerate() {
             if !patch.pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
+            let h = tick_seed
+                .wrapping_mul(747796405)
+                .wrapping_add((idx as u32).wrapping_mul(2891336453))
+                ^ (patch.pos[0].to_bits() as u32);
+            let h2 = h.wrapping_mul(277803737).rotate_left(11);
+            let u1 = (h & 0xFFFF) as f32 / 65535.0;
+            let u2 = ((h >> 16) & 0xFFFF) as f32 / 65535.0;
+            let u3 = (h2 & 0xFFFF) as f32 / 65535.0;
+            let jx = f64::from((u1 - 0.5) * patch.radius_m.clamp(0.4, 2.0) * 0.45);
+            let jz = f64::from((u2 - 0.5) * patch.radius_m.clamp(0.4, 2.0) * 0.45);
             vfx.push(Particle {
-                pos_world: [patch.pos[0], patch.pos[1] + 0.35, patch.pos[2]],
-                vel: [0.0, 1.4, 0.0],
-                size: patch.radius_m.clamp(0.4, 2.5) * 0.55,
-                grow_rate: 0.6,
-                color_hdr: [3.6, 1.4, 0.25],
-                alpha: 0.85,
+                pos_world: [patch.pos[0] + jx, patch.pos[1] + 0.25, patch.pos[2] + jz],
+                vel: [(u1 - 0.5) * 0.45, 0.95 + u3 * 0.65, (u2 - 0.5) * 0.45],
+                size: patch.radius_m.clamp(0.4, 2.5) * (0.44 + 0.24 * u3),
+                grow_rate: 0.45,
+                color_hdr: [2.8, 1.05, 0.20],
+                alpha: 0.78,
                 kind: ParticleKind::Fireball,
-                rot_rad: 0.0,
-                gravity: -0.4,
-                drag: 1.5,
+                rot_rad: u3 * std::f32::consts::TAU,
+                gravity: -0.35,
+                drag: 1.6,
                 age: 0.0,
-                lifetime: 0.55,
-                soft_fade: 0.8,
+                lifetime: 0.68,
+                soft_fade: 0.9,
             });
+            // Smooth overlapping TTL (0.52 s) prevents 93% sawtooth light strobing inside blast smoke.
             lights.push_transient(
                 DynamicLightInput::point(
                     [patch.pos[0], patch.pos[1] + 0.8, patch.pos[2]],
-                    patch.radius_m.clamp(3.0, 10.0) * 2.5,
-                    [1.0, 0.48, 0.14],
-                    2.2,
+                    patch.radius_m.clamp(3.0, 10.0) * 2.2,
+                    [1.0, 0.46, 0.14],
+                    1.35 + 0.25 * u1,
                 ),
-                0.22,
+                0.52,
             );
         }
     }

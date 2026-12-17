@@ -72,6 +72,7 @@ fn decoration(seed: u64) -> u32 {
 
 const BLAST_SMOKE_CLOUD_ID_BIT: u32 = 0x8000_0000;
 const BLAST_SMOKE_BURST_IMMUNE_TICKS: u16 = 2;
+#[cfg(test)]
 const REPLENISHED_BLAST_SMOKE_MAX_AGE_TICKS: u16 = 20;
 
 fn is_blast_smoke_cloud(cloud_id: u32, vehicle_id: u32) -> bool {
@@ -91,6 +92,7 @@ impl EnvironmentClock {
     /// Refreshes an existing explosion smoke cloud merged with a new overlapping detonation:
     /// clears prior carved holes, caps age so opacity/underglow refresh without shrinking,
     /// grants brief immunity to the replenishing detonation's own `Ripple::Burst`, and bumps revision.
+    #[cfg(test)]
     pub(crate) fn replenish_blast_cloud(&mut self, cloud_id: u32) {
         self.fields.remove(&cloud_id);
         if let Some(age) = self.ages.get_mut(&cloud_id) {

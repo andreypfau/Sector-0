@@ -31,7 +31,7 @@ const MAX_LIGHTS_PER_CLOUD: usize = 4;
 const SMOKE_TILE_COLS: usize = 16;
 const SMOKE_TILE_ROWS: usize = 8;
 const SMOKE_TILE_COUNT: usize = SMOKE_TILE_COLS * SMOKE_TILE_ROWS;
-const MAX_CLOUDS_PER_TILE: usize = 6;
+const MAX_CLOUDS_PER_TILE: usize = 16;
 const WORLEY_TEX_SIZE: u32 = 32;
 // Matches `hdr_lighting::HORIZON_NIGHT` so night smoke melts into the true dark horizon.
 const HORIZON_NIGHT: Vec3 = Vec3::new(0.0028, 0.0046, 0.0085);
@@ -1044,7 +1044,8 @@ fn extract(mut main: ResMut<MainWorld>, mut frame: ResMut<Frame>) {
             lights
                 .transient_lights
                 .iter()
-                .filter(|l| l.is_finite())
+                // Skip ultra-short gunfire muzzle flashes (<= 0.14 s) so shooting never flashes smoke clouds.
+                .filter(|l| l.is_finite() && (l.ttl_sec.is_none() || l.initial_ttl > 0.14))
                 .cloned(),
         );
         frame
@@ -2091,14 +2092,14 @@ mod tests {
         assert!(!cloud_in_frustum(&vp, Vec3::ZERO, Vec3::new(0.0, 0.0, 30.0), 4.0));
         assert!(!cloud_in_frustum(&vp, Vec3::ZERO, Vec3::new(90.0, 0.0, -25.0), 4.0));
 
-        // 10 stacked clouds at screen center: center tile caps at MAX_CLOUDS_PER_TILE (6) closest,
+        // 20 stacked clouds at screen center: center tile caps at MAX_CLOUDS_PER_TILE (16) closest,
         // while far corner tiles stay empty (0 clouds).
         let mut clouds = [Layer::zeroed(); LIMIT];
-        for (i, c) in clouds.iter_mut().take(10).enumerate() {
+        for (i, c) in clouds.iter_mut().take(20).enumerate() {
             c.sphere = [0.0, 0.0, -40.0 - i as f32 * 4.0, 2.5];
             c.shape = [1.0, 0.0, 1.0, 0.0];
         }
-        let tiles = bin_clouds_to_screen_tiles(&vp, Vec3::ZERO, &clouds, 10);
+        let tiles = bin_clouds_to_screen_tiles(&vp, Vec3::ZERO, &clouds, 20);
         let center_tile = tiles[4 * SMOKE_TILE_COLS + 8];
         let center_count = (center_tile[0].count_ones() + center_tile[1].count_ones()) as usize;
         assert_eq!(center_count, MAX_CLOUDS_PER_TILE);

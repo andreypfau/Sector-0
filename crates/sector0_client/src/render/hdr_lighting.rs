@@ -198,18 +198,18 @@ fn snow_veil_fog_rgb(fog_rgb: [f32; 3], day_factor: f32, snow_veil: f32) -> [f32
     lerp3(fog_rgb, snow_col, blend)
 }
 
-struct CalibratedLighting {
-    sun_color: [f32; 3],
-    sky_ambient: [f32; 3],
-    sky_horizon_rgb: [f32; 3],
-    atmos_scatter: [f32; 4],
-    mist_layers: [f32; 4],
-    true_sun_cos: f32,
-    true_sun_sin: f32,
-    day_factor: f32,
+pub(super) struct CalibratedLighting {
+    pub(super) sun_color: [f32; 3],
+    pub(super) sky_ambient: [f32; 3],
+    pub(super) sky_horizon_rgb: [f32; 3],
+    pub(super) atmos_scatter: [f32; 4],
+    pub(super) mist_layers: [f32; 4],
+    pub(super) true_sun_cos: f32,
+    pub(super) true_sun_sin: f32,
+    pub(super) day_factor: f32,
 }
 
-fn compute_calibrated_lighting(
+pub(super) fn compute_calibrated_lighting(
     sun_angle: f32,
     sky_light_factor: f32,
     field_lighting: bool,
@@ -571,6 +571,28 @@ pub struct Sector0HdrLightingPlugin;
 impl ExtractedHdrEnv {
     pub(super) fn render_plan(&self) -> super::config::ResolvedRenderPlan {
         self.config.resolve()
+    }
+
+    pub(super) fn viewmodel_env(
+        &self,
+        sun_angle: f32,
+        sky_light_factor: f32,
+    ) -> (CalibratedLighting, f32, f32) {
+        let plan = self.render_plan();
+        let cal = compute_calibrated_lighting(
+            sun_angle,
+            sky_light_factor,
+            self.field_lighting(),
+            self.rain,
+            self.thunder,
+            self.cloud_cover,
+            plan.enable_atmosphere,
+        );
+        (
+            cal,
+            clamp_finite(self.wetness, 0.0, 1.0, 0.0),
+            clamp_finite(self.lightning_flash, 0.0, 2.0, 0.0),
+        )
     }
 
     pub(super) fn cab_vehicle(&self) -> Option<u32> {

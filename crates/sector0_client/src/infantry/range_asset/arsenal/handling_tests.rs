@@ -145,3 +145,124 @@ fn pump_moves_under_sights_without_rotating_the_eye() {
     assert!(cycle.bone_mats[6].w_axis.z > 0.07);
     assert!(cycle.joints[bone::WRIST_L].p.z - idle.joints[bone::WRIST_L].p.z > 0.07);
 }
+
+#[test]
+fn bipod_reload_keeps_legs_planted_while_moving_mechanism_and_hands() {
+    for id in ["s0_pkm", "s0_m249", "s0_sv98", "awm_338"] {
+        let w = rig(id);
+        let rest_live = Live {
+            support: BODY_ACTION_BIPOD_REST,
+            progress: 1.,
+            ..Default::default()
+        };
+        let idle = w.live(
+            RangeEvalInput {
+                clip: RangeClip::Idle,
+                ..Default::default()
+            },
+            None,
+            rest_live,
+        );
+        let mut max_part_motion = 0_f32;
+        let mut max_hand_motion = 0_f32;
+        for step in 1..=16 {
+            let p = w.live(
+                RangeEvalInput {
+                    clip: RangeClip::ReloadTactical,
+                    phase: step as f32 / 16.,
+                    ..Default::default()
+                },
+                None,
+                rest_live,
+            );
+            // Weapon root & deployed bipod legs stay anchored on the support ledge.
+            assert!(
+                p.weapon_body_mat().abs_diff_eq(idle.weapon_body_mat(), 1e-4),
+                "{id} step={step}: bipod reload shifted planted weapon body"
+            );
+            for leg in [1usize, 2usize] {
+                assert!(
+                    p.bone_mats[leg].abs_diff_eq(idle.bone_mats[leg], 1e-4),
+                    "{id} step={step}: bipod leg {leg} moved during reload"
+                );
+            }
+            for bone_i in 3..RANGE_PART_COUNT {
+                let d = p.bone_mats[bone_i]
+                    .w_axis
+                    .truncate()
+                    .distance(idle.bone_mats[bone_i].w_axis.truncate());
+                max_part_motion = max_part_motion.max(d);
+            }
+            for hand in [bone::WRIST_L, bone::WRIST_R] {
+                max_hand_motion = max_hand_motion.max(p.joints[hand].p.distance(idle.joints[hand].p));
+            }
+        }
+        assert!(
+            max_part_motion > 0.03,
+            "{id}: bipod reload mechanism stayed frozen ({max_part_motion})"
+        );
+        assert!(
+            max_hand_motion > 0.04,
+            "{id}: bipod reload hands stayed frozen ({max_hand_motion})"
+        );
+    }
+}
+
+#[test]
+fn manual_bolt_cycle_right_wrist_clears_receiver_and_waits_for_shot_kick() {
+    let root = default_assets_root();
+    for id in ["awm_338", "s0_sv98", "s0_m24"] {
+        let weapon = load_range10_weapon(&root, id).unwrap();
+        let w = &weapon.motion;
+        // Measure right-hand side half-width of the weapon body (bone 0) in body space.
+        let body_max_x = weapon
+            .baked
+            .vertices
+            .iter()
+            .filter(|v| v.bone_idx == 0)
+            .map(|v| v.pos[0])
+            .fold(0.0_f32, f32::max);
+        let idle = w.live(RangeEvalInput::default(), None, Live::default());
+        // Right after firing (0.12 s), recoil plays BEFORE the hand detaches to work the bolt.
+        let early = w.live(
+            RangeEvalInput::default(),
+            None,
+            Live {
+                shot_age: Some(0.12),
+                ..Default::default()
+            },
+        );
+        assert!(
+            early.joints[bone::WRIST_R].p.distance(idle.joints[bone::WRIST_R].p) < 0.002,
+            "{id}: bolt hand detached too early during shot recoil"
+        );
+        // During active bolt throw (0.30..2.10 s), the right wrist must swing strictly outside the receiver body.
+        let mut peak_x = f32::NEG_INFINITY;
+        let mut min_x_while_cycling = f32::INFINITY;
+        let mut peak_bolt_z = 0_f32;
+        for step in 0..=80 {
+            let age = 0.26 + step as f32 * 0.025;
+            let p = w.live(
+                RangeEvalInput::default(),
+                None,
+                Live {
+                    shot_age: Some(age),
+                    ..Default::default()
+                },
+            );
+            let inv_body = p.weapon_body_mat().inverse();
+            let wrist_local = inv_body.transform_point3(p.joints[bone::WRIST_R].p);
+            let bolt_z = p.bone_mats[part::SLIDER].w_axis.z;
+            peak_bolt_z = peak_bolt_z.max(bolt_z);
+            if bolt_z > 0.015 {
+                peak_x = peak_x.max(wrist_local.x);
+                min_x_while_cycling = min_x_while_cycling.min(wrist_local.x);
+            }
+        }
+        assert!(peak_bolt_z > 0.06, "{id}: bolt did not cycle ({peak_bolt_z})");
+        assert!(
+            min_x_while_cycling > body_max_x + 0.065,
+            "{id}: right wrist clipped into receiver during bolt cycle (min_x={min_x_while_cycling:.4}, body_max_x={body_max_x:.4}, peak_x={peak_x:.4})"
+        );
+    }
+}

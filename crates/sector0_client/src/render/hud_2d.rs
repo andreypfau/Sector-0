@@ -5141,7 +5141,9 @@ fn draw_mlrs_quadrant_optic(
                 .map(|s| (-s.target_yaw_rad).to_degrees().rem_euclid(360.0))
         });
     let map_target_pitch_deg: Option<f32> = sol_for_veh
-        .filter(|s| s.feasible && s.target_pitch_rad.is_finite())
+        .filter(|s| {
+            (s.feasible || s.reject_reason == 3) && s.target_pitch_rad.is_finite()
+        })
         .map(|s| s.target_pitch_rad.to_degrees());
 
     let min_pitch_deg = spec

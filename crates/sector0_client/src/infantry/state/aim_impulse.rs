@@ -44,13 +44,19 @@ impl Rise {
             _ => match def.weapon_class {
                 WeaponClass::Rifle => (1.28 + 0.48 * sustained, 1.12, 0.043),
                 WeaponClass::Pistol => (1.09 + 0.12 * sustained, 1., 0.041),
-                WeaponClass::Sniper => (1.21, 1.08, 0.059),
+                WeaponClass::Sniper => (1.58, 1.18, 0.056),
                 WeaponClass::Shotgun => (1.04, 1., 0.058),
             },
         };
         let (gain, side, drift) = if supported {
             // The common solver has already applied MOUNTED_RECOIL_MULT.
-            (1., 0.65, 0.)
+            // Keep heavy snipers feeling grounded yet punchy in the shoulder on bipods.
+            let sup_gain = if def.weapon_class == WeaponClass::Sniper {
+                1.24
+            } else {
+                1.0
+            };
+            (sup_gain, 0.65, 0.)
         } else {
             // Torque builds over several shots before changing direction.
             let drift = (0.53 * n).sin() + 0.35 * (0.91 * n).sin();

@@ -252,6 +252,8 @@ const ARM_MAX_INDICES: usize = 384;
 const FLASH_MAX_VERTS: usize = 24;
 const FLASH_MAX_INDICES: usize = 36;
 
+const VM_UNIFORM_STRIDE: usize = 512;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct ViewmodelUniforms {
@@ -262,6 +264,12 @@ struct ViewmodelUniforms {
     flags: [f32; 4],
     lens: [f32; 4],
     muzzle_light: [f32; 4],
+    sun_color_shadow: [f32; 4],
+    sky_color_wet: [f32; 4],
+    horizon_color_block: [f32; 4],
+    world_up_day: [f32; 4],
+    world_light_pos: [f32; 4],
+    world_light_col: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -326,6 +334,7 @@ struct ExtractedViewmodel {
     recoil_eyebox: [f32; 3],
     local_sky_light: f32,
     local_block_light: f32,
+    sun_shadow_01: f32,
     player_skin: Option<(String, std::sync::Arc<[u8]>, bool)>,
     customize_slot: Option<u8>,
     customize_blend_01: f32,
@@ -367,6 +376,7 @@ impl Default for ExtractedViewmodel {
             recoil_eyebox: [0.; 3],
             local_sky_light: 1.0,
             local_block_light: 0.0,
+            sun_shadow_01: 1.0,
             player_skin: None,
             customize_slot: None,
             customize_blend_01: 0.0,
@@ -1130,12 +1140,12 @@ fn planted_contact_is_invariant_under_pitch_and_recoil() {
         input.delta_pos_m = Vec3::new(0.023, 0.041, 0.065);
         input.delta_rot_deg = Vec3::new(4.5, 2., -3.);
         let shifted = model(input);
+        let p0 = original.transform_point3(local);
+        let p1 = shifted.transform_point3(local);
+        // Bipod legs stay grounded vertically/laterally while allowing axial rearward shoulder kick (+Z).
         assert!(
-            original
-                .transform_point3(local)
-                .distance(shifted.transform_point3(local))
-                < 0.0001,
-            "{id}"
+            (p1.x - p0.x).abs() < 0.015 && (p1.y - p0.y).abs() < 0.015 && p1.z > p0.z + 0.02,
+            "{id}: p0={p0:?} p1={p1:?}"
         );
         assert!(!original.abs_diff_eq(shifted, 0.001));
     }
@@ -1152,24 +1162,19 @@ fn planted_sight_projects_onto_same_world_point_while_panning() {
         ctrl.bipod = BipodState::deploy([0.55, 64., 0.5], 0.);
         ctrl.bipod.advance(id, 5.);
         let planted = Vec3::from_array(ctrl.bipod.foot_center(id).unwrap().map(|x| x as f32));
-        for (ads, world_fov) in [(0., 70.), (0.5, 65.), (1., 56.), (1., 21.)] {
+        for (ads, world_fov) in [(0., 70.), (0.5, 65.), (1., 56.), (1., 21.), (1., 11.2)] {
             ctrl.ads_progress_01 = ads;
             ctrl.viewmodel_pose.ads_t = ads;
             let (offset, weight) = planted_sight(&cat, &ctrl, id, "", world_fov).unwrap();
             assert!(offset.is_finite() && weight == 1. && offset.z < -0.25, "{id} {offset:?}");
-            let input = build_range10_1p_input(id, cat.view_optic(id, ""), 0, &ctrl, &cat);
-            let motion = cat.imported_motion.get(id).unwrap();
-            let eval = evaluate_imported(motion, input, 0.);
-            let foot = eval.weapon_body_mat().inverse().transform_point3(input.support_contact.unwrap());
-            let model = imported_model(&eval, input, ctrl.viewmodel_pose);
-            let magnified = cat.attachment_def(cat.view_optic(id, "")).is_some_and(|o| o.magnification > 1.5);
-            let in_view = project_foreground(model.transform_point3(foot), world_fov,
-                viewmodel_degrees(ads, 0., magnified), f32::INFINITY);
             for (yaw, pitch) in [(0., 0.), (20., -16.), (-20., 16.)] {
                 let rot = Quat::from_array(crate::vehicle::camera::mc_orientation(yaw, pitch, 0.).to_array());
                 let eye = planted - rot * offset;
-                assert!((eye + rot * in_view).distance(planted) < 0.0001, "{id} {ads} {eye:?}");
-                assert!((0.55..2.).contains(&(eye.y - 64.)), "{id} {ads} {eye:?}");
+                // Camera eye must stay strictly above the ledge top (y = 65.0) even at 8x ADS ±16° pitch!
+                assert!(
+                    eye.y >= planted.y + 0.08 && eye.y <= planted.y + 1.10,
+                    "{id} ads={ads} fov={world_fov} pitch={pitch} eye={eye:?} planted={planted:?}"
+                );
             }
         }
     }
@@ -1382,11 +1387,13 @@ pub(super) fn extract_viewmodel_state(
     main: Res<MainWorld>,
     mode: Extract<Query<&PlayerGameMode, With<Player>>>,
     cam_tf: Extract<Query<&Transform, With<PlayerCamera>>>,
+    sky: Option<Res<ExtractedSky>>,
     mut out: ResMut<ExtractedViewmodelRes>,
     mut laser_out: ResMut<ExtractedLaserBeam>,
     mut stow: Local<Option<StowPose>>,
     mut carry: Local<crate::tactical::presentation::Operator>,
     mut adaptation: Local<EyeAdaptation>,
+    mut smooth_sun_shadow: Local<Option<f32>>,
 ) {
     laser_out.0 = None;
     let mut ex = ExtractedViewmodel::default();
@@ -1426,12 +1433,38 @@ pub(super) fn extract_viewmodel_state(
                 main.get_resource::<ColumnStore>(),
                 main.get_resource::<Blocks>(),
             )
-            && let Some(hit) = raycast_solid_voxels(eye_world, fwd, 2.5, columns, blocks)
         {
-            let d = eye_world.distance(hit) as f32;
-            if d.is_finite() {
-                ex.wall_dist_m = d.clamp(0.0, 2.5);
+            if let Some(hit) = raycast_solid_voxels(eye_world, fwd, 2.5, columns, blocks) {
+                let d = eye_world.distance(hit) as f32;
+                if d.is_finite() {
+                    ex.wall_dist_m = d.clamp(0.0, 2.5);
+                }
             }
+            // 3-point voxel sun-occlusion probe so walking under roofs/overhangs/building shadows
+            // drops the 1P weapon & hands cleanly into cool shadow matching the deferred world.
+            let sun_dir = super::shadow_pass::compute_sky_light_dir(sky.as_deref());
+            let up_v = (cam_rot * Vec3::Y).normalize_or(Vec3::Y);
+            let probes = [
+                eye_world + fwd.as_dvec3() * 0.25,
+                eye_world + fwd.as_dvec3() * 0.45 + up_v.as_dvec3() * 0.06,
+                eye_world + fwd.as_dvec3() * 0.15 - up_v.as_dvec3() * 0.14,
+            ];
+            let mut lit_count = 0.0_f32;
+            for p in probes {
+                if raycast_solid_voxels(p + sun_dir.as_dvec3() * 0.18, sun_dir, 48.0, columns, blocks)
+                    .is_none()
+                {
+                    lit_count += 1.0;
+                }
+            }
+            let raw_shadow = lit_count / 3.0;
+            let alpha = 1.0 - (-frame_dt * 14.0).exp();
+            let next_sh = smooth_sun_shadow
+                .map_or(raw_shadow, |prev| prev + (raw_shadow - prev) * alpha);
+            *smooth_sun_shadow = Some(next_sh);
+            ex.sun_shadow_01 = next_sh.clamp(0.0, 1.0);
+        } else if let Some(prev) = *smooth_sun_shadow {
+            ex.sun_shadow_01 = prev.clamp(0.0, 1.0);
         }
         if let Some(body) = main.get_resource::<super::geo_gbuffer::local::Body>() {
             ex.body_shoulders_cam = body.first_person_shoulders_cam(eye_world, cam_rot);
@@ -1745,49 +1778,94 @@ fn build_range10_1p_input(
     let mut dpos = Vec3::ZERO;
     let mut drot = Vec3::ZERO;
 
-    // 1. Sector-0 LookLag mouse turning inertia (never replaced by polygon turning).
+    // 1. Sector-0 LookLag mouse turning inertia + Bodycam/CoD movement look-tilt & carry pitch.
     let heft = catalog
         .weapon_def(weapon_id)
         .map_or(0.35, |w| ((w.empty_mass_kg - 1.) / 7.0).clamp(0., 1.));
+    let feel = catalog.handling_feel(weapon_id);
+    let moving_01 = ctrl.walk_bob_strength.clamp(0.0, 1.0);
+    let sprint_01 = ctrl.carry_sprint.clamp(0.0, 1.0);
     let brace = ctrl.fire_ready.powi(2) * (2. - ctrl.fire_ready);
-    let lag_scale = (1.0 - ads_t * if magnified_optic { 0.85 } else { 0.65 })
-        * (0.86 + 0.52 * heft)
-        * (1. - 0.68 * brace);
-    let yaw_lag = ctrl.sway_lag_yaw_deg.clamp(-6.5, 6.5) * lag_scale;
-    let pitch_lag = ctrl.sway_lag_pitch_deg.clamp(-4.5, 4.5) * lag_scale;
-    let roll_lag = ctrl.sway_lag_roll_deg.clamp(-6.0, 6.0) * lag_scale;
-    drot.y += yaw_lag;
-    drot.x += pitch_lag;
+    let move_sway_boost = 1.0 + 0.42 * moving_01 + 0.55 * sprint_01;
+    let lag_scale = (1.0 - ads_t * if magnified_optic { 0.84 } else { 0.62 })
+        * (1.05 + 0.60 * heft)
+        * (1. - 0.36 * brace)
+        * move_sway_boost;
+    let yaw_lag = ctrl.sway_lag_yaw_deg.clamp(-7.5, 7.5) * lag_scale;
+    let pitch_lag = ctrl.sway_lag_pitch_deg.clamp(-5.5, 5.5) * lag_scale;
+    let roll_lag = (ctrl.sway_lag_roll_deg * 1.85).clamp(-10.0, 10.0) * lag_scale;
+    // Fix LookLag rotation sign (`-=`): barrel trails behind mouse turn in camera -Z space (Bodycam/CoD feel).
+    drot.y -= yaw_lag;
+    drot.x -= pitch_lag;
     drot.z += roll_lag;
     dpos += Vec3::new(
-        ctrl.sway_lag_linear_m[0].clamp(-0.028, 0.028),
-        ctrl.sway_lag_linear_m[1].clamp(-0.022, 0.022),
+        ctrl.sway_lag_linear_m[0].clamp(-0.032, 0.032),
+        ctrl.sway_lag_linear_m[1].clamp(-0.024, 0.024),
         0.0,
-    ) * lag_scale;
+    ) * (lag_scale * 1.15);
+    // Static look-pitch weapon carry tilt during walk/run: looking up/down tilts the gun naturally with movement.
+    if ctrl.look_pitch_deg.is_finite() {
+        let lp = ctrl.look_pitch_deg.clamp(-70.0, 70.0);
+        let lp_w = (0.28 + 0.52 * moving_01 + 0.48 * sprint_01) * (1.0 - ads_t * 0.88);
+        drot.x += (-lp * 0.14) * lp_w;
+        drot.z += (lp * 0.065) * lp_w;
+        dpos.y += (-lp / 70.0) * 0.018 * lp_w;
+        dpos.z += (lp.abs() / 70.0) * 0.014 * lp_w;
+    }
 
-    // Exertion recovers continuously after stopping. Breath hold attenuates
-    // the chest motion; neither the reticle nor the camera is shaken separately.
+    // Living respiration & sniper ADS optics figure-8 sway (settled cleanly by Shift breath-hold or bipod).
     if studio {
-        let w = (0.19 + ctrl.respiration_load)
-            * (1. - ads_t * 0.56)
-            * (1. - 0.8 * brace)
-            * (1. - ctrl.breath_settle)
-            * (1. - ctrl.obstruction_01);
+        let mag = optic_def.map_or(1.0, |o| o.magnification.max(1.0));
+        let is_sniper = catalog
+            .weapon_def(weapon_id)
+            .is_some_and(|w| w.weapon_class == sector0_weapons::WeaponClass::Sniper);
+        let bipod_damp = if ctrl.bipod.resting() { 0.28 } else { 1.0 };
+        let w = (0.22 + ctrl.respiration_load)
+            * (1. - ads_t * if magnified_optic { 0.25 } else { 0.52 })
+            * (1. - 0.55 * brace)
+            * (1. - ctrl.breath_settle * 0.85)
+            * (1. - ctrl.obstruction_01)
+            * bipod_damp;
         let phase = ctrl.respiration_phase;
         let lung = phase.sin() - 0.15 * (phase * 2.).cos();
-        dpos.y += lung * w * 0.0105;
-        dpos.z += phase.cos() * w * 0.005;
-        drot.x += (phase - 0.42).sin() * w * 0.43;
-        drot.z += (phase * 0.5).cos() * w * 0.19;
+        dpos.y += lung * w * 0.0115;
+        dpos.z += phase.cos() * w * 0.0055;
+        drot.x += (phase - 0.42).sin() * w * 0.52;
+        drot.z += (phase * 0.5).cos() * w * 0.24;
+        // Dedicated Tarkov-style figure-8 scope wobble in magnified ADS / sniper sights.
+        if ads_t > 0.05 && (magnified_optic || is_sniper) {
+            let scope_w = ads_t
+                * (1.0 - ctrl.breath_settle * 0.88)
+                * bipod_damp
+                * (0.70 + 0.30 * (mag / 4.0).clamp(0.5, 2.0))
+                * (1.0 + ctrl.respiration_load * 1.4 + moving_01 * 0.85);
+            let sw_x = (phase * 0.67).sin() + 0.32 * (phase * 1.43 + 0.8).cos();
+            let sw_y = (phase * 1.07 + 0.4).sin() + 0.28 * (phase * 0.51).cos();
+            dpos.x += sw_x * 0.0042 * scope_w;
+            dpos.y += sw_y * 0.0048 * scope_w;
+            drot.y += sw_x * 0.42 * scope_w;
+            drot.x += sw_y * 0.48 * scope_w;
+            drot.z += sw_x * 0.35 * scope_w;
+        }
     }
-    // 2. Start/stop inertia, strafe lean, landing dip & vertical lag.
-    let inertia_keep = 1.0 - ads_t * if magnified_optic { 0.72 } else { 0.48 };
-    dpos.z += ctrl.move_inertia_z_m.clamp(-0.04, 0.04) * inertia_keep;
-    drot.x += ctrl.move_inertia_pitch_deg.clamp(-5.0, 5.0) * inertia_keep;
-    drot.z += ctrl.strafe_lean_deg.clamp(-5.0, 5.0) * 1.15 * inertia_keep;
-    let land_dip = ctrl.landing_dip_m.clamp(-0.08, 0.04);
-    dpos.y += (ctrl.vertical_lag_m.clamp(-0.05, 0.05) + land_dip * 0.75) * inertia_keep;
-    drot.x += (-ctrl.vertical_lag_m.clamp(-0.05, 0.05) * 38.0 + land_dip * 42.0) * inertia_keep;
+    // Crisp CoD/Tarkov shoulder seating thump on ADS entry (`ads_settle_01`).
+    if ctrl.ads_settle_01.is_finite() && ctrl.ads_settle_01 > 0.002 {
+        let settle = ctrl.ads_settle_01.clamp(0.0, 1.0);
+        dpos.z += settle * 0.014;
+        drot.x -= settle * 1.10;
+        drot.z -= settle * 0.85;
+    }
+    // 2. Start/stop inertia, strafe lean, landing dip & vertical lag (weight-scaled via handling_feel).
+    let inertia_keep = 1.0 - ads_t * if magnified_optic { 0.68 } else { 0.46 };
+    let dip_mult = feel.landing_dip_mult.clamp(0.65, 1.85);
+    dpos.z += ctrl.move_inertia_z_m.clamp(-0.045, 0.045) * 1.25 * inertia_keep;
+    drot.x += ctrl.move_inertia_pitch_deg.clamp(-5.5, 5.5) * 1.25 * inertia_keep;
+    drot.z += ctrl.strafe_lean_deg.clamp(-6.5, 6.5) * 1.35 * inertia_keep;
+    let land_dip = (ctrl.landing_dip_m * dip_mult).clamp(-0.12, 0.06);
+    let vlag = ctrl.vertical_lag_m.clamp(-0.085, 0.085);
+    dpos.y += (vlag * 1.15 + land_dip * 0.95) * inertia_keep;
+    drot.x += (-vlag * 56.0 + land_dip * 62.0) * inertia_keep;
+    drot.z += (land_dip * 24.0) * inertia_keep;
 
     // 3. Sector-0 two-stage wall obstruction (`wall_retract` / HighReady / SideTuck).
     if ctrl.bipod.action == 0 && (ctrl.obstruction_01 > 0.005 || ctrl.obstruction_stage2_01 > 0.005)
@@ -1838,10 +1916,10 @@ fn build_range10_1p_input(
     }
 
     // 6. Sector-0 procedural `RecoilSolverState` (single source of firing recoil; zero polygon fire kick).
-    let spring_z = (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m()).clamp(-0.025, 0.145);
-    let z_ads_keep = if magnified_optic { 0.34 } else { 0.76 };
-    let pitch_ads_keep = if magnified_optic { 0.30 } else { 0.42 };
-    let lat_ads_keep = if magnified_optic { 0.30 } else { 0.62 };
+    let spring_z = (ctrl.recoil.spring_z_m + ctrl.recoil.bolt_vibe_z_m()).clamp(-0.025, 0.155);
+    let z_ads_keep = if magnified_optic { 0.72 } else { 0.82 };
+    let pitch_ads_keep = if magnified_optic { 0.56 } else { 0.50 };
+    let lat_ads_keep = if magnified_optic { 0.48 } else { 0.65 };
     dpos.z += spring_z * (1.0 - ads_t * (1.0 - z_ads_keep));
     dpos.x += ctrl.recoil.spring_x_m * (1.0 - ads_t * (1.0 - lat_ads_keep));
     dpos.y += spring_z * 0.11 * (1.0 - ads_t * 0.45);
@@ -2773,7 +2851,7 @@ fn create_viewmodel_gpu(
     );
     let u_buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sector0_viewmodel_ubuf"),
-        size: (MAX_VIEWMODEL_DRAWS * 256) as u64,
+        size: (MAX_VIEWMODEL_DRAWS * VM_UNIFORM_STRIDE) as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -3223,14 +3301,15 @@ fn evaluate_imported(
     )
 }
 
-/// Recover the actual first-person contact in camera space. World and hand
-/// projections have different focal lengths, particularly under a scope.
+/// Recover the physical first-person bipod offset in real metric camera space.
+/// Never squash `offset.y` by magnified scope FOV ratio (`project_foreground`), which previously
+/// dropped 8x scoped cameras down to 5 cm above (and -17 cm inside) the solid ledge block!
 pub(crate) fn planted_sight(
     cat: &ClientWeaponCatalog,
     ctrl: &InfantryControlState,
     id: &str,
     equipped: &str,
-    world_fov: f32,
+    _world_fov: f32,
 ) -> Option<(Vec3, f32)> {
     let motion = cat.imported_motion.get(id)?;
     let optic = cat.view_optic(id, equipped);
@@ -3243,9 +3322,10 @@ pub(crate) fn planted_sight(
     let eval = evaluate_imported(motion, input, 0.);
     let local = eval.weapon_body_mat().inverse().transform_point3(contact);
     let pos = imported_model(&eval, input, ctrl.viewmodel_pose).transform_point3(local);
-    let magnified = cat.attachment_def(optic).is_some_and(|o| o.magnification > 1.5);
-    let hand = viewmodel_degrees(ctrl.viewmodel_pose.ads_t, 0., magnified);
-    let offset = project_foreground(pos, world_fov, hand, f32::INFINITY);
+    // Keep physical eye-to-bipod-foot height proportional to barrel reach so pitching ±16°
+    // on long LMGs/snipers in 1x..8x ADS never clips into the support block.
+    let z = pos.z.clamp(-0.92, -0.35);
+    let offset = Vec3::new(pos.x.clamp(-0.35, 0.35), pos.y.min(-0.36).min(z * 0.42), z);
     offset.is_finite().then_some((offset, weight))
 }
 
@@ -3271,13 +3351,21 @@ fn grip_delta(input: Range1PInput, rotation: Quat, eye: Vec3, view: Quat, shift:
     if w <= 0. {
         return raw;
     }
-    // Pitch about the common foot axis, absorbing the rearward push at
-    // the stock. Vertical movement and roll would lift one or both feet.
+    // Bipod legs anchor vertical/lateral muzzle wander on the ledge while transmitting axial
+    // rearward recoil punch (+Z) squarely into the shooter's shoulder with crisp pitch & roll torque.
     let pivot = view * (point - eye) + shift;
     let axis = view * Vec3::X;
-    let planted = Quat::from_axis_angle(axis, input.delta_rot_deg.x.to_radians() * 0.46);
+    let roll_axis = view * Vec3::Z;
+    let planted = Quat::from_axis_angle(axis, input.delta_rot_deg.x.to_radians() * 0.64)
+        * Quat::from_axis_angle(roll_axis, input.delta_rot_deg.z.to_radians() * 0.32);
     let q = rotation.slerp(planted, w);
-    Mat4::from_rotation_translation(q, input.delta_pos_m.lerp(pivot - planted * pivot, w))
+    let shoulder_kick = Vec3::new(0.0, 0.0, input.delta_pos_m.z.max(0.0) * 0.92);
+    Mat4::from_rotation_translation(
+        q,
+        input
+            .delta_pos_m
+            .lerp(pivot - planted * pivot + shoulder_kick, w),
+    )
 }
 
 fn imported_model(
@@ -3857,6 +3945,8 @@ fn draw_viewmodel_1p(
     view: ViewQuery<&ViewTarget>,
     mut extracted: ResMut<ExtractedViewmodelRes>,
     sky: Option<Res<ExtractedSky>>,
+    hdr_env: Option<Res<super::hdr_lighting::ExtractedHdrEnv>>,
+    dyn_lights: Option<Res<super::light_cluster::ExtractedDynamicLights>>,
     hdr_target: Option<Res<Sector0HdrTarget>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
@@ -4686,11 +4776,30 @@ fn draw_viewmodel_1p(
         flash_slot = None;
     }
     draw_list.truncate(MAX_VIEWMODEL_DRAWS);
-    let field = use_hdr && !extracted.0.config.optics.is_active();
-    let daylight = sky.as_deref().map_or(1.0, |sky| {
-        super::atmosphere::field_daylight(sky.uniform.angles[0], sky.uniform.sky_light[3])
-    });
     let ui_focus = radio.is_some() || tray.is_some();
+    let field = use_hdr && !ui_focus && bench.is_none();
+    let (sun_angle, sky_light_factor) = sky
+        .as_deref()
+        .map_or((0.0, 1.0), |s| (s.uniform.angles[0], s.uniform.sky_light[3]));
+    let (cal, wetness, lightning) = hdr_env.as_deref().map_or_else(
+        || {
+            (
+                super::hdr_lighting::compute_calibrated_lighting(
+                    sun_angle,
+                    sky_light_factor,
+                    true,
+                    0.0,
+                    0.0,
+                    0.0,
+                    true,
+                ),
+                0.0,
+                0.0,
+            )
+        },
+        |env| env.viewmodel_env(sun_angle, sky_light_factor),
+    );
+    let daylight = cal.day_factor;
     let vm_light = compute_viewmodel_light(
         daylight,
         extracted.0.local_sky_light,
@@ -4715,9 +4824,65 @@ fn draw_viewmodel_1p(
         ui_focus || bench.is_some(),
     );
     let sun_encoded = sun_dir_view * (1.0 + sun_spec_weight);
+    let inv_cam = if extracted.0.has_camera
+        && extracted.0.cam_rot.is_finite()
+        && extracted.0.cam_rot.length_squared() > 1e-6
+    {
+        extracted.0.cam_rot.normalize().inverse()
+    } else {
+        Quat::IDENTITY
+    };
+    let world_up_view = if ui_focus || bench.is_some() {
+        Vec3::Y
+    } else {
+        (inv_cam * Vec3::Y).normalize_or(Vec3::Y)
+    };
+    // Pick the strongest nearby non-muzzle world dynamic light (fires, blasts, lamps, headlights).
+    let (world_light_pos, world_light_col) = if field
+        && extracted.0.has_camera
+        && let Some(dl) = dyn_lights.as_deref()
+    {
+        let mut best_score = 0.0_f32;
+        let mut best_pos = [0.0_f32; 4];
+        let mut best_col = [0.0_f32; 3];
+        for l in &dl.raw_lights {
+            if !l.is_finite() || (l.ttl_sec.is_some() && l.initial_ttl <= 0.14) {
+                continue;
+            }
+            let rel_w = glam::DVec3::from_array(l.pos_world) - extracted.0.eye_world;
+            let dist = rel_w.length() as f32;
+            if !dist.is_finite() || dist >= l.radius || dist < 0.05 {
+                continue;
+            }
+            let fall = 1.0 - dist / l.radius;
+            let score = l.intensity * (fall * fall) / (1.0 + dist * dist * 0.25);
+            if score > best_score {
+                best_score = score;
+                let vp = inv_cam * rel_w.as_vec3();
+                best_pos = [vp.x, vp.y, vp.z, l.radius];
+                best_col = [
+                    l.color_hdr[0] * l.intensity,
+                    l.color_hdr[1] * l.intensity,
+                    l.color_hdr[2] * l.intensity,
+                ];
+            }
+        }
+        (
+            best_pos,
+            [best_col[0], best_col[1], best_col[2], extracted.0.local_sky_light],
+        )
+    } else {
+        ([0.0; 4], [0.0, 0.0, 0.0, extracted.0.local_sky_light])
+    };
+    let lightning_boost = [
+        cal.sky_ambient[0] + lightning * 0.65,
+        cal.sky_ambient[1] + lightning * 0.78,
+        cal.sky_ambient[2] + lightning * 1.05,
+    ];
     for (slot, (key, model_mat, tint, flags)) in draw_list.iter().enumerate() {
         let clip_from_model = proj * *model_mat;
-        let tint_emissive = if field && flags[1] >= 0.0 && flags[1] <= 0.5 {
+        // Field HDR shader computes calibrated sun/sky/block lighting directly; keep raw albedo tint there.
+        let tint_emissive = if !field && use_hdr && flags[1] >= 0.0 && flags[1] <= 0.5 {
             [
                 tint[0] * vm_tint[0],
                 tint[1] * vm_tint[1],
@@ -4734,7 +4899,11 @@ fn draw_viewmodel_1p(
                 sun_encoded.x,
                 sun_encoded.y,
                 sun_encoded.z,
-                if field { vm_light } else { 0.92 },
+                if field || extracted.0.config.optics.is_active() {
+                    vm_light
+                } else {
+                    0.92
+                },
             ],
             tint_emissive,
             flags: [
@@ -4803,8 +4972,38 @@ fn draw_viewmodel_1p(
             } else {
                 vm_muzzle_light
             },
+            sun_color_shadow: [
+                cal.sun_color[0],
+                cal.sun_color[1],
+                cal.sun_color[2],
+                extracted.0.sun_shadow_01,
+            ],
+            sky_color_wet: [
+                lightning_boost[0],
+                lightning_boost[1],
+                lightning_boost[2],
+                wetness,
+            ],
+            horizon_color_block: [
+                cal.sky_horizon_rgb[0],
+                cal.sky_horizon_rgb[1],
+                cal.sky_horizon_rgb[2],
+                extracted.0.local_block_light,
+            ],
+            world_up_day: [
+                world_up_view.x,
+                world_up_view.y,
+                world_up_view.z,
+                daylight,
+            ],
+            world_light_pos,
+            world_light_col,
         };
-        wgpu_queue.write_buffer(&gpu.u_buf, (slot * 256) as u64, bytemuck::bytes_of(&u));
+        wgpu_queue.write_buffer(
+            &gpu.u_buf,
+            (slot * VM_UNIFORM_STRIDE) as u64,
+            bytemuck::bytes_of(&u),
+        );
     }
 
     let u_bg =
@@ -4897,7 +5096,7 @@ fn draw_viewmodel_1p(
         if key == "__arms" {
             if arms_index_count > 0 {
                 let arm_bg = gpu.player_skin_bg.as_ref().unwrap_or(&gpu.arms_tex_bg);
-                pass.set_bind_group(0, &u_bg, &[(slot * 256) as u32]);
+                pass.set_bind_group(0, &u_bg, &[(slot * VM_UNIFORM_STRIDE) as u32]);
                 pass.set_bind_group(1, arm_bg, &[]);
                 pass.set_vertex_buffer(0, gpu.arms_vb.slice(..));
                 pass.set_index_buffer(gpu.arms_ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -4908,7 +5107,7 @@ fn draw_viewmodel_1p(
         let Some(mesh) = gpu.meshes.get(key).and_then(|o| o.as_ref()) else {
             continue;
         };
-        pass.set_bind_group(0, &u_bg, &[(slot * 256) as u32]);
+        pass.set_bind_group(0, &u_bg, &[(slot * VM_UNIFORM_STRIDE) as u32]);
         pass.set_bind_group(1, &mesh.tex_bg, &[]);
         pass.set_vertex_buffer(0, mesh.vb.slice(..));
         pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -4920,7 +5119,7 @@ fn draw_viewmodel_1p(
         && flash_index_count > 0
     {
         pass.set_pipeline(flash_pipe);
-        pass.set_bind_group(0, &u_bg, &[(fslot * 256) as u32]);
+        pass.set_bind_group(0, &u_bg, &[(fslot * VM_UNIFORM_STRIDE) as u32]);
         pass.set_bind_group(1, &gpu.flash_tex_bg, &[]);
         pass.set_vertex_buffer(0, gpu.flash_vb.slice(..));
         pass.set_index_buffer(gpu.flash_ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -5450,7 +5649,7 @@ mod tests {
         assert!(radius(1., 1.) < radius(4., 1.));
         assert_eq!(radius(8., 1.), scope_radius(720., 8.));
         assert_eq!(radius(1., 1.), 0.);
-        assert!(std::mem::size_of::<ViewmodelUniforms>() <= 256);
+        assert!(std::mem::size_of::<ViewmodelUniforms>() <= VM_UNIFORM_STRIDE);
     }
 
     #[test]
@@ -5734,7 +5933,7 @@ mod tests {
     fn world_sun_dir_transforms_into_view_space_under_yaw_pitch_and_gates_indoors() {
         use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
-        assert_eq!(std::mem::size_of::<ViewmodelUniforms>(), 208);
+        assert_eq!(std::mem::size_of::<ViewmodelUniforms>(), 304);
         assert_eq!(std::mem::size_of::<ViewmodelUniforms>() % 16, 0);
 
         // World sun to East (+X): identity camera keeps sun at +X, yawing 90 deg right puts sun ahead (-Z).

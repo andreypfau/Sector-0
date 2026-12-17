@@ -875,7 +875,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let smear = mix(inner, outer, vec3<f32>(0.30, 0.50, 0.70));
             color = mix(color, smear, hit * 0.63);
         }
-        let light = u.feed_horizon.w * smoothstep(0.04, 0.36, rad_med);
+        // Depth-gate gunshot exposure flash so sky & sky clouds (rev_depth == 0) never light up during gunfire.
+        let world_flash_mask = select(0.0, 1.0, rev_depth > 0.000001 || raw_scene_a >= 2.0);
+        let light = u.feed_horizon.w * smoothstep(0.04, 0.36, rad_med) * world_flash_mask;
         color = color * (1.0 + light - 0.115 * hit) + max(0.0, light) * vec3<f32>(0.068, 0.041, 0.018);
     }
     if (morph > 0.005) {
@@ -933,7 +935,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (u.weather_combat.w > 0.001 && optics == 0u && u.camera_offset_pad.w > 0.5) {
         let bloom = textureSampleLevel(bloom_tex, linear_sampler, sensor_uv, 0.0).rgb;
         let bloom_vis = mix(0.02, 1.0, smoke_trans * smoke_trans);
-        let fire_bloom_boost = 1.0 + clamp(u.tank_fire_fx.w, 0.0, 1.0) * 1.45;
+        let fire_bloom_boost = select(
+            1.0,
+            1.0 + clamp(u.tank_fire_fx.w, 0.0, 1.0) * 1.45,
+            rev_depth > 0.000001,
+        );
         atmos_add += bloom * (u.weather_combat.w * bloom_vis * fire_bloom_boost);
     }
     color += atmos_add;

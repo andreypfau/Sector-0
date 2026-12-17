@@ -218,7 +218,19 @@ export function solve(db,sceneState,clip,seconds){
   const shift=cycle*(pistol?.061:manual?.105:pump?.094:heavy?.055:.067)/s;
   const part=parts.bolt;if(part){
    part.position.z+=shift;
-   if(manual){part.rotation.z=.87*handle;rh.lerp(V(part.position.x+.06/s,part.position.y-.039/s,part.position.z-.01/s),handle);rh.x+=.066/s*4*handle*(1-handle)}
+   if(manual){
+    part.rotation.z=.87*handle;
+    const bp=it.parts.find(x=>x.name==='bolt');
+    if(bp&&bp.bounds){
+     const b=bp.bounds,piv=bp.pivot;
+     const knob=V(b[3]-piv[0],(b[1]+b[4])*.5-piv[1],b[5]-.36-piv[2]).applyAxisAngle(V(0,0,1),part.rotation.z).add(part.position);
+     rh.lerp(V(knob.x+2.95,knob.y-.65,knob.z+1.25),handle);
+     rh.x+=2.1*4*handle*(1-handle);
+    }else{
+     rh.lerp(V(part.position.x+.13/s,part.position.y+.018/s,part.position.z+.033/s),handle);
+     rh.x+=.056/s*4*handle*(1-handle);
+    }
+   }
   }
   if(pump&&parts.pump){parts.pump.position.z+=shift;lh.z+=shift}
   if(parts.belt){parts.belt.position.x+=cycle*Math.sign(-parts.belt.position.x)*.21;parts.belt.rotation.z+=.044*cycle}

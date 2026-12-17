@@ -476,7 +476,9 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             if transmittance < 0.02 {
                 transmittance = 0.0;
             }
-            if front_t_m >= 9999.0 && transmittance < 0.35 {
+            // Record front depth smoothly on initial smoke entry (< 0.84) rather than snapping at a
+            // harsh 0.35 cliff that causes fire sprites inside Shahed smoke to flicker on/off.
+            if front_t_m >= 9999.0 && transmittance < 0.84 {
                 front_t_m = at;
             }
             if transmittance <= 0.0 {

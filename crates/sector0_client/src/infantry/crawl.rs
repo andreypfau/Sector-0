@@ -30,7 +30,7 @@ struct WeaponStep {
 }
 
 impl WeaponStep {
-    fn apply(motion: &mut LocalMotion, reduction: f32, diagonal: bool) -> Self {
+    fn apply(motion: &mut LocalMotion, reduction: f32, diagonal: bool, allow_sprint: bool) -> Self {
         let p = &mut motion.0;
         // The native square projection boosts a diagonal by sqrt(2).
         let applied = (1. - reduction)
@@ -44,18 +44,20 @@ impl WeaponStep {
             old_permit: p.item_use.permits_sprint,
             applied,
         };
-        // Cancel an existing sprint as well as a fresh Ctrl/double-tap.
-        p.sprint0 = false;
-        p.sprint_timer = 0;
+        if !allow_sprint {
+            // Cancel an existing sprint as well as a fresh Ctrl/double-tap when firing.
+            p.sprint0 = false;
+            p.sprint_timer = 0;
+        }
         p.item_use.using = true;
-        p.item_use.permits_sprint = false;
+        p.item_use.permits_sprint = allow_sprint;
         p.item_use.speed_multiplier = applied;
         saved
     }
 
     fn restore(self, motion: &mut LocalMotion) {
         let item = &mut motion.0.item_use;
-        if item.using && !item.permits_sprint && item.speed_multiplier == self.applied {
+        if item.using && item.speed_multiplier == self.applied {
             item.using = false;
             item.permits_sprint = self.old_permit;
             item.speed_multiplier = self.old_multiplier;
@@ -63,24 +65,27 @@ impl WeaponStep {
     }
 }
 
-fn weapon_reduction(state: &InfantryControlState, catalog: &ClientWeaponCatalog) -> f32 {
+fn weapon_reduction(state: &InfantryControlState, catalog: &ClientWeaponCatalog) -> (f32, bool) {
     // fire_anim_s is reset only by an accepted shot, never by a dry click.
     let id = state.last_weapon_id.as_str();
-    let (fire, reload, hold) = match Carry::from_item(catalog, id) {
-        Carry::Sidearm => (0.82, 0.87, 0.14),
-        Carry::Compact => (0.63, 0.72, 0.18),
-        Carry::Standard if id == "s0_rpk74" => (0.43, 0.52, 0.24),
-        Carry::Standard => (0.55, 0.64, 0.20),
-        Carry::Wide => (0.48, 0.59, 0.24),
-        Carry::Long => (0.42, 0.51, 0.26),
-        Carry::Heavy => (0.32, 0.41, 0.27),
+    let hip = state.ads_progress_01 < 0.45;
+    let (fire_hip, fire_ads, reload, hold) = match Carry::from_item(catalog, id) {
+        Carry::Sidearm => (0.86, 0.80, 0.92, 0.14),
+        Carry::Compact => (0.78, 0.65, 0.88, 0.18),
+        Carry::Standard if id == "s0_rpk74" => (0.56, 0.46, 0.76, 0.24),
+        Carry::Standard => (0.72, 0.58, 0.85, 0.20),
+        Carry::Wide => (0.60, 0.50, 0.82, 0.24),
+        Carry::Long => (0.52, 0.44, 0.78, 0.26),
+        Carry::Heavy => (0.34, 0.30, 0.70, 0.27),
     };
     if state.fire_anim_s < hold {
-        1. - fire
+        let fire = if hip { fire_hip } else { fire_ads };
+        (1. - fire, false)
     } else if reload_state_phase(state.last_reload_state) != RELOAD_PHASE_IDLE {
-        1. - reload
+        // Keep reloading brisk and allow tactical jogging/sprinting at a moderate weight penalty.
+        (1. - reload, true)
     } else {
-        0.
+        (0., true)
     }
 }
 
@@ -203,6 +208,7 @@ impl Pace {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     state: Res<InfantryControlState>,
     catalog: Res<ClientWeaponCatalog>,
@@ -270,13 +276,16 @@ pub(super) fn prepare(
     {
         return;
     }
-    let target = weapon_reduction(&state, &catalog);
+    let (target, allow_sprint) = weapon_reduction(&state, &catalog);
     let rate = if target > previous { 23. } else { 10. };
     let next = target + (previous - target) * (-rate * fixed.timestep().as_secs_f32()).exp();
     if next > 0.012 {
         backup.reduction = next;
         if motion.0.body.flags.on_ground {
-            backup.weapon = Some((entity, WeaponStep::apply(&mut motion, next, diagonal)));
+            backup.weapon = Some((
+                entity,
+                WeaponStep::apply(&mut motion, next, diagonal, allow_sprint),
+            ));
         }
     }
 }

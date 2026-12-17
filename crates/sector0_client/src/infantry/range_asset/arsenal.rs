@@ -496,16 +496,32 @@ impl Library {
         } else {
             5.
         });
-        if last.is_none() && age >= manual.map_or(0.15, |c| c.duration_s - 0.23) {
+        // On manual bolt-action rifles (AWM, SV-98, M24), wait ~0.26 s after trigger pull so
+        // the full shot recoil kick & follow-through play out cleanly before the right hand
+        // detaches to cycle the bolt (fixes SV-98 hipfire recoil feeling swallowed immediately).
+        let bolt_delay_s = if manual.is_some() && set.weapon_id != "s0_rift" {
+            0.26
+        } else {
+            0.0
+        };
+        let eff_age = age - bolt_delay_s;
+        if manual.is_some() && eff_age < 0.0 {
+            return;
+        }
+        if last.is_none()
+            && eff_age >= manual.map_or(0.15, |c| (c.duration_s - 0.23 - bolt_delay_s).max(0.25))
+        {
             return;
         }
         let source = manual.or(last).unwrap_or(basic);
+        let cycle_span = (source.duration_s - 0.30 - bolt_delay_s).max(0.30);
         let t = if manual.is_some() {
-            0.07 + age
+            let norm = (eff_age / cycle_span).clamp(0.0, 1.0);
+            0.07 + norm * (source.duration_s - 0.30)
         } else {
             0.38 + age.min(0.16)
         };
-        let frame = sample(source, t / source.duration_s);
+        let frame = sample(source, (t / source.duration_s).clamp(0.0, 1.0));
         for idx in [ROOT + 4, ROOT + 6, ROOT + 8] {
             if let (Some(a), Some(b)) = (joints.get_mut(idx), frame.get(idx)) {
                 *a = *b;
@@ -529,7 +545,7 @@ impl Library {
             return;
         }
         let start = bone::SHOULDER_R;
-        let cycle = (age / (source.duration_s - 0.3)).clamp(0., 1.);
+        let cycle = (eff_age / cycle_span).clamp(0., 1.);
         let w = ease(cycle / 0.145) * ease((1. - cycle) / 0.14);
         let transform = live_root.rigid_mat4() * ref_root.rigid_mat4().inverse();
         for index in [start + 1, start + 2] {
@@ -539,11 +555,13 @@ impl Library {
             }
         }
         if let Some(eye) = joints.get_mut(CAMERA) {
-            eye.p += Vec3::new(-0.094, 0.038, 0.078) * w * input.ads;
+            // Gate bolt-cycle head/eye tilt strictly by ADS so hipfire recoil never gets tilted away.
+            let ads_w = w * input.ads;
+            eye.p += Vec3::new(-0.094, 0.038, 0.078) * ads_w;
             eye.q = eye.q.slerp(
                 Quat::from_rotation_y(-0.14)
                     * Quat::from_rotation_x(if resting { -0.24 } else { -0.18 }),
-                w,
+                ads_w,
             );
         }
     }

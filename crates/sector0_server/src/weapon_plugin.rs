@@ -1269,9 +1269,17 @@ pub fn resolve_safe_muzzle_origin_with_aim(
     muzzle_world: DVec3,
     aim_dir: DVec3,
 ) -> Option<DVec3> {
-    const MAX_LEAN_LATERAL_M: f64 = 0.44;
-    const MAX_LEAN_VERT_M: f64 = 0.22;
+    resolve_safe_muzzle_origin_with_aim_bounds(query, eye_pos, muzzle_world, aim_dir, 0.44, 0.22)
+}
 
+pub fn resolve_safe_muzzle_origin_with_aim_bounds(
+    query: Option<&dyn SmallArmsVoxelQuery>,
+    eye_pos: DVec3,
+    muzzle_world: DVec3,
+    aim_dir: DVec3,
+    max_lean_lateral_m: f64,
+    max_lean_vert_m: f64,
+) -> Option<DVec3> {
     if !eye_pos.is_finite() || !muzzle_world.is_finite() {
         return None;
     }
@@ -1295,7 +1303,7 @@ pub fn resolve_safe_muzzle_origin_with_aim(
         return Some(muzzle_world);
     }
 
-    // Corner-peek L-path: decompose `delta` into forward along `aim_dir` and perpendicular lean offset.
+    // Corner-peek / deployed-bipod L-path: decompose `delta` into forward along `aim_dir` and perpendicular offset.
     if aim_dir.is_finite() && aim_dir.length_squared() > 1e-8 {
         let aim_unit = aim_dir.normalize();
         let fwd_len = delta.dot(aim_unit);
@@ -1303,8 +1311,8 @@ pub fn resolve_safe_muzzle_origin_with_aim(
         let lat_len = lateral.length();
         if fwd_len >= -0.10
             && lat_len > 0.04
-            && lat_len <= MAX_LEAN_LATERAL_M
-            && lateral.y.abs() <= MAX_LEAN_VERT_M
+            && lat_len <= max_lean_lateral_m
+            && lateral.y.abs() <= max_lean_vert_m
         {
             let leaned_eye = eye_pos + lateral;
             let lat_dir = lateral / lat_len;
@@ -2614,7 +2622,11 @@ fn build_body_anim_sync_msg(
     {
         flags = pack_body_action_cycle(flags, stage.cycle_index());
     }
-    let (action_kind, action_progress_q) = if runtime.bipod.action != BODY_ACTION_NONE {
+    let (action_kind, action_progress_q) = if runtime.reload.is_some()
+        && runtime.active_action_kind != BODY_ACTION_NONE
+    {
+        (runtime.active_action_kind, runtime.body_action_progress_q())
+    } else if runtime.bipod.action != BODY_ACTION_NONE {
         (
             runtime.bipod.action,
             (runtime.bipod.progress * 255.0).round() as u8,
@@ -3144,8 +3156,20 @@ fn handle_weapon_fire_request(
     // rejecting WALL_OBSTRUCTED (never bypassing anti-cheat forged-reach or non-transition wall clips).
     let in_stance_transition = stance.controller.transition_duration_s > 0.0
         && stance.controller.transition_elapsed_s < stance.controller.transition_duration_s;
-    let safe_muzzle =
-        resolve_safe_muzzle_origin_with_aim(voxel_query, eye_pos, muzzle, aim).or_else(|| {
+    let (max_lat, max_vert) = if runtime.bipod.resting() {
+        (0.78, 0.48)
+    } else {
+        (0.44, 0.22)
+    };
+    let safe_muzzle = resolve_safe_muzzle_origin_with_aim_bounds(
+        voxel_query,
+        eye_pos,
+        muzzle,
+        aim,
+        max_lat,
+        max_vert,
+    )
+    .or_else(|| {
             if !in_stance_transition || muzzle.distance(eye_pos) > MAX_MUZZLE_EYE_DIST_M {
                 return None;
             }
@@ -3439,7 +3463,7 @@ fn handle_weapon_action_request(
 
     match req.action {
         ACTION_RELOAD_START => {
-            if runtime.reload.is_some() || runtime.bipod.action != BODY_ACTION_NONE {
+            if runtime.reload.is_some() || runtime.bipod.busy() {
                 send_sector0_to_player(
                     packets,
                     sender_session,
@@ -6684,7 +6708,7 @@ pub(crate) fn tick_weapon_runtimes(
         if !able {
             runtime.bipod = BipodState::default();
         } else if runtime.bipod.action != BODY_ACTION_NONE {
-            if stance.is_rolling() || runtime.reload.is_some() {
+            if stance.is_rolling() {
                 runtime.bipod.fold();
             }
             runtime.bipod.advance(held_id, FIXED_TICK_DT_S);

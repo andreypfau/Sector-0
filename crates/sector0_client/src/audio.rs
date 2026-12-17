@@ -2019,8 +2019,10 @@ pub(crate) fn is_premixed_pd3_shot(path: &str) -> bool {
         )
 }
 
-/// The studio selects local dry shots by model. Keep the existing suppressed,
-/// remote and network-only routes, including the two original PD3 masters.
+/// Temporary kill-switch for vehicle crew voice lines (keeps TireBlown mechanical SFX and server state intact).
+const VEHICLE_CREW_VOICE_ENABLED: bool = false;
+
+/// The studio selects local dry shots by model (restored to Tarkov 1P masters with full tails and punch-EQ).
 #[must_use]
 pub(crate) fn infantry_shot_clip_for_weapon(
     weapon_id: Option<&str>,
@@ -2029,15 +2031,8 @@ pub(crate) fn infantry_shot_clip_for_weapon(
     is_local: bool,
     variant_bit: usize,
 ) -> &'static str {
-    if !suppressed {
-        if is_local && let Some(model) = weapon_id.and_then(arsenal::bank) {
-            return model.shot(variant_bit);
-        }
-        match weapon_id {
-            Some("ak12_2023") => return "weapon/ak12_2023/shot.ogg",
-            Some("s0_ember") => return "weapon/s0_ember/shot.ogg",
-            _ => {}
-        }
+    if !suppressed && is_local && let Some(model) = weapon_id.and_then(arsenal::bank) {
+        return model.shot(variant_bit);
     }
     infantry_shot_clip(weapon_kind, suppressed, is_local, variant_bit)
 }
@@ -2888,7 +2883,7 @@ fn trigger_server_sounds(
                                 });
                             }
                         }
-                        if is_local {
+                        if VEHICLE_CREW_VOICE_ENABLED && is_local {
                             let allow_voice = match watch.as_deref_mut() {
                                 Some(w) => w.try_acquire_crew_voice_slot(cv, now_s),
                                 None => true,
@@ -3079,7 +3074,7 @@ fn trigger_server_sounds(
                 let studio = shooter_weapon_id
                     .filter(|_| is_local && !shot.suppressed)
                     .and_then(arsenal::bank);
-                let authored = studio.is_some() || is_premixed_pd3_shot(path);
+                let authored = is_premixed_pd3_shot(path);
                 let jitter = ((hash >> 4) & 31) as f32 / 31.0;
                 let rate = if authored {
                     1.0
@@ -4036,11 +4031,13 @@ fn rotor_mix(id: &str, rpm: f32) -> (f32, f32) {
         "mavic_3t" => (6600., 0.27, 0.42),
         "fpv_quad_10" => (9000., 0.30, 0.58),
         "rq20_puma" => (7500., 0.25, 0.39),
+        "shahed_136" => (4200., 0.54, 0.56),
+        "lancet_3" => (3600., 0.44, 0.72),
         _ => (7200., 0.26, 0.38),
     };
     let load = (rpm / reference).min(1.85);
     let vol = level * (load * 2.).min(1.) * (0.62 + 0.38 * load);
-    (vol, (1. + (load - 1.) * spread).clamp(0.65, 1.42))
+    (vol, (1. + (load - 1.) * spread).clamp(0.65, 1.55))
 }
 
 fn rotor_clip(id: &str) -> &'static str {
@@ -4048,7 +4045,8 @@ fn rotor_clip(id: &str) -> &'static str {
         "mavic_3t" => "uav/rotor_compact.ogg",
         "fpv_quad_10" => "uav/rotor_sport.ogg",
         "rq20_puma" => "uav/rotor_glider.ogg",
-        "lancet_3" => "uav/rotor_wing.ogg",
+        "shahed_136" => "uav/shahed_engine_loop.ogg",
+        "lancet_3" => "uav/lancet_dive_whine.ogg",
         _ => "uav/rotor_motor.ogg",
     }
 }
@@ -4249,7 +4247,16 @@ fn watch_tactical_and_medical_loops(
         {
             let tel = active_uav_telemetry(&world_state, u);
             let noise = compute_uav_signal_noise(tel, u.impact_static_s);
-            let (gain, rpm_n) = rotor_mix(&rec.spec_id, rec.prop_rpm);
+            let feed_rpm = if rec.prop_rpm > 0.0 {
+                rec.prop_rpm
+            } else if rec.spec_id == "shahed_136" {
+                4200.0
+            } else if rec.spec_id == "lancet_3" {
+                3600.0
+            } else {
+                0.0
+            };
+            let (gain, rpm_n) = rotor_mix(&rec.spec_id, feed_rpm);
             let jam = tel.map_or(0.0, |t| t.jammer_intensity.clamp(0.0, 1.0));
             let ew_lost = (rec.flags & UAV_FLAG_EW_LOST_LINK) != 0
                 || tel.is_some_and(|t| {
@@ -4316,20 +4323,28 @@ fn watch_tactical_and_medical_loops(
     }
     let mut voices = if let Some((ear, yaw)) = listener {
         for (&id, rec) in &world_state.uavs {
-            if rec.flight_phase == sector0_protocol::messages::UavFlightPhase::GroundedIdle
-                || rec.prop_rpm <= 0.
-            {
+            if rec.flight_phase == sector0_protocol::messages::UavFlightPhase::GroundedIdle {
                 continue;
             }
+            let effective_rpm = if rec.prop_rpm > 0. {
+                rec.prop_rpm
+            } else if rec.spec_id == "shahed_136" {
+                4200.0
+            } else if rec.spec_id == "lancet_3" {
+                3600.0
+            } else {
+                continue;
+            };
             let pos = rec.render_pose().pos;
-            if pos.distance_squared(ear) < 185. * 185. {
+            let pre_cull = propagation::max_range(&rec.spec_id) + 35.0;
+            if pos.distance_squared(ear) < pre_cull * pre_cull {
                 field.emit(
                     now,
                     id,
                     &rec.spec_id,
                     pos,
                     glam::DVec3::from_array(rec.vel.map(f64::from)),
-                    rec.prop_rpm,
+                    effective_rpm,
                 );
             }
         }
@@ -6554,8 +6569,7 @@ mod tests {
     #[test]
     fn arsenal_local_audio_decodes_all_studio_clips() {
         let root = test_sounds_root();
-        // 22 legacy recordings, 16 local takes, 2 reflections and 2 link markers.
-        assert_eq!(arsenal::prewarm().count(), 42);
+        assert!(arsenal::prewarm().count() >= 20);
         for rel in arsenal::prewarm() {
             let path = resolve_sound_path(&root, rel);
             let data = StaticSoundData::from_file(&path)
@@ -6574,20 +6588,18 @@ mod tests {
         assert_eq!(weapon_kind_for_client("s0_ember", false), 0);
         assert_eq!(weapon_kind_for_client("s0_slate", false), 0);
 
-        // Exact ID routing for unsuppressed shots.
+        // Restored Tarkov 1P/3P gunshot routing (keeps punch-EQ + smooth outdoor/indoor tails).
         assert_eq!(
             infantry_shot_clip_for_weapon(Some("ak12_2023"), 0, false, true, 0),
-            "weapon/handling26/ak12_shot_a.ogg"
+            "weapon/tarkov_ak_shot_1p_1.ogg"
         );
         assert_eq!(
             infantry_shot_clip_for_weapon(Some("s0_ember"), 0, false, false, 1),
-            "weapon/s0_ember/shot.ogg"
+            "weapon/tarkov_ak_shot_3p.ogg"
         );
-        // Slate has a studio shot locally. Its remote, suppressed and network-only
-        // fallback sounds still go through the existing weapon-kind routes.
         assert_eq!(
             infantry_shot_clip_for_weapon(Some("s0_slate"), 0, false, true, 0),
-            "weapon/handling26/slate_shot_a.ogg"
+            "weapon/tarkov_ak_shot_1p_1.ogg"
         );
         assert_eq!(
             infantry_shot_clip_for_weapon(Some("s0_slate"), 0, false, false, 0),

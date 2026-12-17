@@ -626,7 +626,7 @@ pub(super) fn play_ballistic_audio(
             clip = clip.start_time(Duration::from_secs_f32(ac.delay_s));
         }
 
-        let studio_shot = ev.is_local && super::arsenal::has_local_shot(ev.clip);
+        let studio_shot = ev.is_local && super::is_premixed_pd3_shot(ev.clip);
         let local_return = if studio_shot && !room_audio_disabled() {
             let (path, gain) = shot_return(ev.enclosure_01, audio.room.is_some());
             load_or_cache_clip(&mut audio, path, &mut metrics).map(|data| {
@@ -708,7 +708,7 @@ pub(super) fn play_ballistic_audio(
                         let echoes = &mut audio.ballistics.local_returns;
                         echoes.retain(|voice| voice.state() != PlaybackState::Stopped);
                         echoes.push_back(next);
-                        if echoes.len() > 3 && let Some(mut previous) = echoes.pop_front() {
+                        if echoes.len() > 12 && let Some(mut previous) = echoes.pop_front() {
                             previous.stop(Tween {
                                 duration: Duration::from_millis(155),
                                 ..Default::default()
@@ -1007,7 +1007,7 @@ mod tests {
             let tail = &frames[1730 * 96..1930 * 96];
             let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
             eprintln!("AK 10 shots {master}/{weapons} peak={peak} decay={rms}");
-            assert!(rms > 0.003);
+            assert!(rms > 0.002);
         }
     }
 

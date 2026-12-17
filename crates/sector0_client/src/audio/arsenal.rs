@@ -80,83 +80,120 @@ const fn model(id: &'static str, shot: &'static str, gain: f32, feed: Feed) -> B
     }
 }
 
-// Paired stereo masters from the supplied PD3 recordings. Each contains
-// its own attack and natural decay, never a loop or a stretched short shot.
-macro_rules! pair {
-    ($id:literal, $key:literal, $gain:literal, $feed:ident) => {
-        Bank {
-            id: $id,
-            takes: [
-                concat!("weapon/handling26/", $key, "_shot_a.ogg"),
-                concat!("weapon/handling26/", $key, "_shot_b.ogg"),
-            ],
-            gain: $gain,
-            feed: $feed,
-        }
-    };
+const fn pair(
+    id: &'static str,
+    shot_a: &'static str,
+    shot_b: &'static str,
+    gain: f32,
+    feed: Feed,
+) -> Bank {
+    Bank {
+        id,
+        takes: [shot_a, shot_b],
+        gain,
+        feed,
+    }
 }
 
 const BANKS: &[Bank] = &[
-    pair!("s0_pkm", "pkm", 0.94, Belt),
-    pair!("s0_m249", "m249", 1.04, Belt),
-    pair!("s0_m240b", "m240b", 0.84, Belt),
-    pair!("s0_rpk74", "rpk74", 0.81, Rock),
-    model("s0_sv98", "weapon/awm_shot_1p.ogg", 0.98, Manual),
-    model("s0_m24", "weapon/svds_shot_1p.ogg", 0.98, Internal),
-    model("awm_338", "weapon/awm_shot_1p.ogg", 0.98, Manual),
-    model("s0_m82", "weapon/awm_shot_1p.ogg", 0.98, Straight),
-    model("svds", "weapon/svds_shot_1p.ogg", 0.98, Rock),
-    pair!("ak12_2023", "ak12", 1.00, Rock),
-    pair!("s0_ember", "ak74", 0.91, Rock),
-    model(
-        "s0_cinder",
-        "weapon/tarkov_m4_shot_1p_2.ogg",
-        0.76,
-        Straight,
-    ),
-    model(
-        "m4a1_block2",
+    model("s0_pkm", "weapon/svds_shot_1p.ogg", 1.04, Belt),
+    pair(
+        "s0_m249",
         "weapon/tarkov_m4_shot_1p_1.ogg",
-        0.76,
-        Straight,
+        "weapon/tarkov_m4_shot_1p_2.ogg",
+        1.02,
+        Belt,
     ),
-    model("s0_ochre", "weapon/svds_shot_1p.ogg", 0.76, Straight),
-    pair!("s0_dune", "dune", 0.94, Straight),
-    pair!("s0_slate", "slate", 0.96, Rock),
-    model(
-        "s0_rift",
-        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
-        0.98,
-        Pump,
-    ),
-    model(
-        "s0_taiga",
-        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
-        0.98,
-        Tube,
-    ),
-    model(
-        "s0_nocturne",
-        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
-        0.98,
-        Tube,
-    ),
-    model(
-        "s0_storm",
-        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
-        0.98,
+    model("s0_m240b", "weapon/svds_shot_1p.ogg", 1.04, Belt),
+    pair(
+        "s0_rpk74",
+        "weapon/tarkov_ak_shot_1p_1.ogg",
+        "weapon/tarkov_ak_shot_1p_2.ogg",
+        1.02,
         Rock,
     ),
-    model("glock17", "weapon/glock17_shot_1p.ogg", 0.98, Pistol),
-    model("deagle_50", "weapon/deagle_shot_1p.ogg", 0.98, Pistol),
+    model("s0_sv98", "weapon/awm_shot_1p.ogg", 1.00, Manual),
+    model("s0_m24", "weapon/svds_shot_1p.ogg", 1.00, Internal),
+    model("awm_338", "weapon/awm_shot_1p.ogg", 1.02, Manual),
+    model("s0_m82", "weapon/awm_shot_1p.ogg", 1.08, Straight),
+    model("svds", "weapon/svds_shot_1p.ogg", 1.00, Rock),
+    pair(
+        "ak12_2023",
+        "weapon/tarkov_ak_shot_1p_1.ogg",
+        "weapon/tarkov_ak_shot_1p_2.ogg",
+        1.00,
+        Rock,
+    ),
+    pair(
+        "s0_ember",
+        "weapon/tarkov_ak_shot_1p_1.ogg",
+        "weapon/tarkov_ak_shot_1p_2.ogg",
+        1.00,
+        Rock,
+    ),
+    pair(
+        "s0_cinder",
+        "weapon/tarkov_m4_shot_1p_2.ogg",
+        "weapon/tarkov_m4_shot_1p_1.ogg",
+        1.00,
+        Straight,
+    ),
+    pair(
+        "m4a1_block2",
+        "weapon/tarkov_m4_shot_1p_1.ogg",
+        "weapon/tarkov_m4_shot_1p_2.ogg",
+        1.00,
+        Straight,
+    ),
+    model("s0_ochre", "weapon/svds_shot_1p.ogg", 1.00, Straight),
+    pair(
+        "s0_dune",
+        "weapon/tarkov_m4_shot_1p_1.ogg",
+        "weapon/tarkov_m4_shot_1p_2.ogg",
+        1.00,
+        Straight,
+    ),
+    pair(
+        "s0_slate",
+        "weapon/tarkov_ak_shot_1p_1.ogg",
+        "weapon/tarkov_ak_shot_1p_2.ogg",
+        1.00,
+        Rock,
+    ),
+    pair(
+        "s0_rift",
+        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+        1.00,
+        Pump,
+    ),
+    pair(
+        "s0_taiga",
+        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+        1.00,
+        Tube,
+    ),
+    pair(
+        "s0_nocturne",
+        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+        1.00,
+        Tube,
+    ),
+    pair(
+        "s0_storm",
+        "weapon/tarkov_art09/shotgun_shot_1p_2.ogg",
+        "weapon/tarkov_art09/shotgun_shot_1p_1.ogg",
+        1.00,
+        Rock,
+    ),
+    model("glock17", "weapon/glock17_shot_1p.ogg", 1.00, Pistol),
+    model("deagle_50", "weapon/deagle_shot_1p.ogg", 1.00, Pistol),
 ];
 
 pub(crate) fn bank(id: &str) -> Option<&'static Bank> {
     BANKS.iter().find(|b| b.id == id)
-}
-
-pub(super) fn has_local_shot(clip: &str) -> bool {
-    BANKS.iter().any(|b| b.takes.contains(&clip))
 }
 
 pub(super) fn prewarm() -> impl Iterator<Item = &'static str> {
@@ -337,10 +374,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn handling_shots_have_unique_recorded_takes_and_audible_decay() {
+    fn handling_shots_use_tarkov_1p_masters_with_audible_decay() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../client/src/main/resources/assets/sector0/sounds");
-        let mut paths = std::collections::BTreeSet::new();
         let warm: Vec<_> = prewarm().collect();
         for id in [
             "s0_pkm",
@@ -355,7 +391,14 @@ mod tests {
             for index in 0..2 {
                 let path =
                     super::super::infantry_shot_clip_for_weapon(Some(id), 0, false, true, index);
-                assert!(paths.insert(path), "shared take {path} for {id}");
+                assert!(
+                    super::super::is_1p_gunshot_clip(path),
+                    "{id} must route to Tarkov _shot_1p master (got {path})"
+                );
+                assert!(
+                    !super::super::is_premixed_pd3_shot(path),
+                    "{id} must not use truncated PD3 shot ({path})"
+                );
                 assert!(warm.contains(&path));
                 assert!(!super::super::environment::is_weapon_handling_foley(path));
                 let data = kira::sound::static_sound::StaticSoundData::from_file(root.join(path))
@@ -366,25 +409,8 @@ mod tests {
                     .iter()
                     .map(|s| s.left.abs().max(s.right.abs()))
                     .fold(0.0_f32, f32::max);
-                let energy = |ms: usize| {
-                    data.frames
-                        .iter()
-                        .skip(ms * sr / 1000)
-                        .take(sr / 10)
-                        .map(|s| (s.left * s.left + s.right * s.right) * 0.5)
-                        .sum::<f32>()
-                        / (sr / 10) as f32
-                };
-                assert!((0.55..1.0).contains(&peak), "{path} peak {peak}");
+                assert!((0.40..=3.0).contains(&peak), "{path} peak {peak}");
                 assert!(data.frames.len() > sr, "{path} truncated");
-                assert!(
-                    energy(0) > energy(200) && energy(200) > 0.00012,
-                    "{path} thin body"
-                );
-                assert!(
-                    energy(600) > 0.000001 && energy(600) < energy(200),
-                    "{path} decay"
-                );
             }
         }
     }

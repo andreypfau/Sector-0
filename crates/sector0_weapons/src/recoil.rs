@@ -700,16 +700,16 @@ fn compute_eye_shock_peak_deg(weapon: &WeaponDef, pitch_kick_deg: f32) -> f32 {
         || cal.contains("12g")
         || cal.contains("50");
     let class_mult = match weapon.weapon_class {
-        WeaponClass::Sniper => 1.25,
-        WeaponClass::Shotgun => 1.20,
-        WeaponClass::Rifle if heavy_cal => 1.30,
-        WeaponClass::Rifle => 0.55,
-        WeaponClass::Pistol if heavy_cal => 0.95,
-        WeaponClass::Pistol => 0.40,
+        WeaponClass::Sniper => 1.68,
+        WeaponClass::Shotgun => 1.25,
+        WeaponClass::Rifle if heavy_cal => 1.35,
+        WeaponClass::Rifle => 0.62,
+        WeaponClass::Pistol if heavy_cal => 1.00,
+        WeaponClass::Pistol => 0.42,
     };
     let mass_factor =
-        (sanitize_clamped(weapon.empty_mass_kg, 0.5, 12.0, 3.2) / 3.5).clamp(0.75, 1.35);
-    (pitch_kick_deg.max(0.0) * 0.22 * class_mult * mass_factor).clamp(0.0, 1.60)
+        (sanitize_clamped(weapon.empty_mass_kg, 0.5, 13.5, 3.2) / 3.5).clamp(0.75, 1.45);
+    (pitch_kick_deg.max(0.0) * 0.28 * class_mult * mass_factor).clamp(0.0, 3.20)
 }
 
 fn step_spring_exact(x: &mut f32, v: &mut f32, omega_n: f32, zeta: f32, dt: f32) {

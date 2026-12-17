@@ -454,9 +454,9 @@ fn step_ground_and_vertical_motion(
         inf.peak_air_fall_mps = if vy_now < 0.0 { -vy_now } else { 0.0 };
         inf.air_time_s = inf.air_coyote_s.min(1.0);
         if vy_now > 1.8 {
-            let jump_scale = (vy_now / 8.5).clamp(0.35, 1.15);
-            inf.landing_dip_vel -= 0.28 * jump_scale;
-            inf.cam_pitch_kick_vel -= 15.0 * jump_scale;
+            let jump_scale = (vy_now / 8.5).clamp(0.40, 1.25);
+            inf.landing_dip_vel -= 0.72 * jump_scale;
+            inf.cam_pitch_kick_vel -= 24.0 * jump_scale;
         }
     }
     if !on_ground_now {
@@ -468,14 +468,14 @@ fn step_ground_and_vertical_motion(
         // Use peak air fall speed + air time so 20 Hz touchdown ticks and 1-block hops
         // always trigger weighty 1P + 3P landing shock absorption (matching Java WeaponProceduralPhysics).
         let fall_speed = inf.peak_air_fall_mps.max((-inf.vy_mps).max(0.0));
-        if fall_speed > 1.4 || inf.air_time_s > 0.16 {
+        if fall_speed > 1.4 || inf.air_time_s > 0.14 {
             let visual_speed = fall_speed.max(inf.air_time_s * 5.2);
-            let impact = ((visual_speed - 1.2) / 9.5).clamp(0.28, 1.0);
+            let impact = ((visual_speed - 1.2) / 9.0).clamp(0.32, 1.0);
             inf.vertical_lag_m *= 0.20;
-            inf.landing_dip_m = (inf.landing_dip_m - 0.018 * impact).clamp(-0.18, 0.05);
-            inf.landing_dip_vel -= 1.35 * impact;
-            inf.cam_pitch_kick_deg = (inf.cam_pitch_kick_deg + 0.85 * impact).clamp(-3.5, 6.0);
-            inf.cam_pitch_kick_vel += 32.0 * impact;
+            inf.landing_dip_m = (inf.landing_dip_m - 0.034 * impact).clamp(-0.18, 0.06);
+            inf.landing_dip_vel -= 2.35 * impact;
+            inf.cam_pitch_kick_deg = (inf.cam_pitch_kick_deg + 1.35 * impact).clamp(-3.5, 6.0);
+            inf.cam_pitch_kick_vel += 46.0 * impact;
             inf.landing_body_comp_01 = inf.landing_body_comp_01.max((impact * 0.62).min(1.0));
             inf.landing_body_comp_vel = inf.landing_body_comp_vel.max(6.2 * impact);
             inf.landing_pulse_01 = inf.landing_pulse_01.max(impact);
@@ -501,7 +501,7 @@ fn step_ground_and_vertical_motion(
     inf.air_blend_01 +=
         (f32::from(!on_ground_now) - inf.air_blend_01) * (1.0 - (-air_rate * dt).exp());
     inf.landing_pulse_01 *= (-7.5 * dt).exp();
-    let target_vlag = (-vy_now * 0.0075).clamp(-0.055, 0.055);
+    let target_vlag = (-vy_now * 0.0135).clamp(-0.085, 0.085);
     inf.vertical_lag_m += (target_vlag - inf.vertical_lag_m) * (1.0 - (-12.0 * dt).exp());
     (on_ground_now, land_sfx)
 }
@@ -925,15 +925,27 @@ fn clear_weapon_motion(inf: &mut InfantryControlState) {
     inf.bipod = BipodState::default();
     inf.bipod_confirmed = false;
     inf.bipod_reload_queued = false;
+    inf.bipod_eye_world = None;
     inf.mounted = false;
 }
 
 // The last submitted socket belongs to the visible frame, including F5.
 // Reject stale poses after a teleport, a fast turn, or an occluded switch.
+#[cfg(test)]
 fn shot_origin(eye: DVec3, dir: Vec3, live: Option<DVec3>, fallback: DVec3) -> DVec3 {
+    shot_origin_with_reach(eye, dir, live, fallback, 1.85)
+}
+
+fn shot_origin_with_reach(
+    eye: DVec3,
+    dir: Vec3,
+    live: Option<DVec3>,
+    fallback: DVec3,
+    max_reach_m: f64,
+) -> DVec3 {
     live.filter(|p| {
         let v = *p - eye;
-        v.is_finite() && v.length_squared() < 1.85 * 1.85 && v.dot(dir.as_dvec3()) > 0.035
+        v.is_finite() && v.length_squared() < max_reach_m * max_reach_m && v.dot(dir.as_dvec3()) > 0.035
     })
     .unwrap_or(fallback)
 }
@@ -977,7 +989,8 @@ fn hand_inputs(
     let secondary = buttons.pressed(MouseButton::Right);
     let cycling = cycle_s(&inf.last_weapon_id).is_some_and(|s| inf.fire_anim_s < s);
     let hands_free = !inf.bipod.resting() && !cycling;
-    let reload = hands_free && keys.just_pressed(KeyCode::KeyR);
+    // Allow reloading directly on a deployed bipod without forcing it to fold off the ledge.
+    let reload = !cycling && keys.just_pressed(KeyCode::KeyR);
     let melee = hands_free && keys.just_pressed(KeyCode::KeyV);
     let free = hands_free
         && !primary
@@ -3388,8 +3401,14 @@ pub fn poll_infantry_controls(
     } else {
         0.0
     };
-    let target_lean = -strafe_input * 2.8;
+    let target_lean = -strafe_input * 4.6;
     inf.strafe_lean_deg += (target_lean - inf.strafe_lean_deg) * (1.0 - (-10.0 * dt).exp());
+    if let Some((ptf, _)) = player_info {
+        let lp = ptf.rotation.pitch();
+        if lp.is_finite() {
+            inf.look_pitch_deg += (lp - inf.look_pitch_deg) * (1.0 - (-14.0 * dt).exp());
+        }
+    }
 
     let active_class = active_ws
         .as_ref()
@@ -3754,10 +3773,10 @@ pub fn poll_infantry_controls(
             let denied = !inf.bipod_confirmed
                 && prev_bipod.action == BODY_ACTION_BIPOD_DEPLOY
                 && prev_bipod.progress >= 0.80;
-            if reload {
+            if reload && !prev_bipod.resting() {
                 inf.bipod_reload_queued = true;
             }
-            if (lost || denied || reloading || (!cycling && (toggle || inf.bipod_reload_queued)))
+            if (lost || denied || (!cycling && (toggle || (inf.bipod_reload_queued && !prev_bipod.resting()))))
                 && inf.bipod.fold()
             {
                 event = Some(MOVEMENT_EVENT_BIPOD_FOLD);
@@ -4757,13 +4776,32 @@ pub fn poll_infantry_controls(
                         .unwrap_or(600.0);
                     inf.fire_cooldown_s = (60.0 / rpm).max(cycle_s(&ws.weapon_id).unwrap_or(0.0));
                     inf.shot_seq = inf.shot_seq.wrapping_add(1);
-                    let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
+                    // Light Bodycam/Insurgency hipfire free-aim: rapid hip turns let the shot follow
+                    // the lagging barrel up to ±2.8° yaw / ±2.0° pitch; ADS & bipods stay 100% centered.
+                    let hip_free_w = if inf.bipod.action == 0 && inf.ads_progress_01 < 0.35 {
+                        1.0 - (inf.ads_progress_01 / 0.35).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let free_yaw = (inf.sway_lag_yaw_deg * 0.42).clamp(-2.8, 2.8) * hip_free_w;
+                    let free_pitch = (inf.sway_lag_pitch_deg * 0.38).clamp(-2.0, 2.0) * hip_free_w;
+                    let dir = mc_look_dir(
+                        ptf.rotation.yaw() + free_yaw,
+                        (ptf.rotation.pitch() + free_pitch).clamp(-89.0, 89.0),
+                    );
                     let eye = leaned_eye_world(
                         ptf.translation.to_array(),
                         inf.smooth_eye_offset_m,
                         inf.lean_01,
                         inf.lean_offset_world,
                     );
+                    // On a deployed bipod, converge from the actual shifted bipod camera origin rather
+                    // than unshifted player feet (which sit 35-65 cm laterally away and pull shots off-target).
+                    let aim_eye = if inf.bipod.action != 0 {
+                        inf.bipod_eye_world.unwrap_or(eye)
+                    } else {
+                        eye
+                    };
                     // Retract muzzle safely from any tight center-ray wall hit; use 0.42 m when prone
                     // (< server 0.45 m pen_depth cap) so slabs/curbs/slopes never trigger wall rejects.
                     let max_muzzle = if inf.stance == PlayerStance::Prone {
@@ -4775,10 +4813,12 @@ pub fn poll_infantry_controls(
                         .columns
                         .as_deref()
                         .zip(world.blocks.as_deref())
-                        .and_then(|(cols, blks)| raycast_solid_voxels(eye, dir, max_muzzle, cols, blks))
-                        .map(|hit| ((hit.distance(eye) as f32) - 0.04).clamp(0.05, max_muzzle))
+                        .and_then(|(cols, blks)| {
+                            raycast_solid_voxels(aim_eye, dir, max_muzzle, cols, blks)
+                        })
+                        .map(|hit| ((hit.distance(aim_eye) as f32) - 0.04).clamp(0.05, max_muzzle))
                         .unwrap_or(max_muzzle);
-                    let fallback = eye + (dir * muzzle_dist).as_dvec3();
+                    let fallback = aim_eye + (dir * muzzle_dist).as_dvec3();
                     let first_person = world
                         .camera_mode
                         .as_deref()
@@ -4802,7 +4842,14 @@ pub fn poll_infantry_controls(
                     let socket = live_pose
                         .map(|(p, _)| p)
                         .or_else(|| world_fx.map(|s| s.flash));
-                    let muzzle = shot_origin(eye, dir, socket, fallback);
+                    let max_reach = if inf.bipod.action != 0 { 2.35 } else { 1.85 };
+                    let mut muzzle = shot_origin_with_reach(aim_eye, dir, socket, fallback, max_reach);
+                    // Keep deployed bipod muzzles clear of the ledge top so bullets never graze & ricochet off the block.
+                    if inf.bipod.action != 0
+                        && let Some(point) = inf.bipod.foot_center(&ws.weapon_id)
+                    {
+                        muzzle.y = muzzle.y.max(point[1] + 0.14);
+                    }
                     // Converge on the world crosshair. Only the server validates
                     // the muzzle path and decides whether a block stops a shot.
                     let target = world
@@ -4810,10 +4857,10 @@ pub fn poll_infantry_controls(
                         .as_deref()
                         .zip(world.blocks.as_deref())
                         .and_then(|(cols, blocks)| {
-                            raycast_solid_voxels(eye, dir, 64., cols, blocks)
+                            raycast_solid_voxels(aim_eye, dir, 64., cols, blocks)
                         })
                         .filter(|p| (*p - muzzle).dot(dir.as_dvec3()) > 0.5)
-                        .unwrap_or(eye + dir.as_dvec3() * 64.);
+                        .unwrap_or(aim_eye + dir.as_dvec3() * 64.);
                     let shot_dir = (target - muzzle).as_vec3().normalize_or(dir);
                     let _ = send_sector0_client_message(
                         &mut conn,
@@ -4860,8 +4907,7 @@ pub fn poll_infantry_controls(
                         (shot_hash & 1) as usize,
                     );
                     let studio_shot = studio_audio.filter(|_| !suppressed);
-                    let authored =
-                        studio_shot.is_some() || crate::audio::is_premixed_pd3_shot(shot_clip);
+                    let authored = crate::audio::is_premixed_pd3_shot(shot_clip);
                     let shot_jitter = ((shot_hash >> 4) & 31) as f32 / 31.0;
                     let shot_rate = if authored {
                         1.0
@@ -5631,7 +5677,15 @@ pub fn handle_infantry_server_events(
                     BODY_ACTION_BIPOD_DEPLOY | BODY_ACTION_BIPOD_REST
                 ) {
                     match s.action_kind {
-                        BODY_ACTION_BIPOD_DEPLOY | BODY_ACTION_BIPOD_REST => {
+                        BODY_ACTION_BIPOD_DEPLOY
+                        | BODY_ACTION_BIPOD_REST
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_TAC
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_DRY
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_START
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_EMPTY_START
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_LOOP
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_END
+                        | sector0_protocol::messages::BODY_ACTION_RELOAD_CANCEL => {
                             inf.bipod_confirmed = true;
                         }
                         BODY_ACTION_BIPOD_FOLD => {
@@ -7094,6 +7148,41 @@ pub fn apply_infantry_camera_effects(
         } else {
             0.0
         };
+        // Living Tarkov-style ADS figure-8 breathing sway for snipers & magnified optics
+        // (settled cleanly by holding breath [Shift] or resting on a deployed bipod).
+        let (scope_sway_yaw, scope_sway_pitch) = if ads_t > 0.15
+            && let Some(ws) = active_weapon_state(&world_state, &inf)
+        {
+            let optic_id = catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]);
+            let mag = catalog
+                .attachment_def(optic_id)
+                .map_or(1.0, |o| o.magnification.max(1.0));
+            let is_sniper = catalog
+                .weapon_def(&ws.weapon_id)
+                .is_some_and(|w| w.weapon_class == WeaponClass::Sniper);
+            if mag > 1.5 || is_sniper {
+                let bipod_mult = if inf.bipod.resting() { 0.24 } else { 1.0 };
+                let stance_mult = match inf.stance {
+                    PlayerStance::Prone => 0.42,
+                    PlayerStance::Crouching => 0.72,
+                    PlayerStance::Standing => 1.0,
+                };
+                let amp = ads_t
+                    * (1.0 - inf.breath_settle * 0.88)
+                    * bipod_mult
+                    * stance_mult
+                    * (0.34 + 0.16 * (mag / 4.0).clamp(0.5, 2.5))
+                    * (1.0 + inf.respiration_load * 1.45 + inf.walk_bob_strength * 0.85);
+                let ph = inf.respiration_phase;
+                let sy = ((ph * 0.67).sin() + 0.34 * (ph * 1.41 + 0.7).cos()) * amp * 0.62;
+                let sp = ((ph * 1.09 + 0.35).sin() + 0.28 * (ph * 0.53).cos()) * amp * 0.74;
+                (sy, sp)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
         // Visual-only eye-shock pitch subtracts from MC pitch (upward kick) without modifying player aim.
         let extra_pitch = pk_pitch
             + inf.flinch_pitch_deg
@@ -7102,6 +7191,7 @@ pub fn apply_infantry_camera_effects(
             + step_pitch
             + aim.signum() * (aim.abs() - (pitch * aim.signum()).max(0.)).max(0.)
             + treat_pitch
+            + scope_sway_pitch
             - eye_shock_pitch;
         let downed_roll_deg = joined
             .iter()
@@ -7124,7 +7214,7 @@ pub fn apply_infantry_camera_effects(
             + lean_roll_deg
             + inf.recoil.camera_shock_roll_deg * 1.35)
             .to_radians();
-        let extra_yaw = inf.flinch_yaw_deg;
+        let extra_yaw = inf.flinch_yaw_deg + scope_sway_yaw;
         if inf.bipod.action != 0
             || extra_pitch.abs() > 1e-3
             || extra_yaw.abs() > 1e-3
@@ -7150,12 +7240,17 @@ pub fn apply_infantry_camera_effects(
             // Cancel roll with the same seating curve as the legs.
             tf.rotation *= Quat::from_rotation_z(-weight * extra_roll_rad);
             let boom = tf.rotation * bevy::math::Vec3::from_array(offset.to_array());
-            let target = bevy::math::DVec3::from_array(point) - boom.as_dvec3();
+            let mut target = bevy::math::DVec3::from_array(point) - boom.as_dvec3();
+            // Keep the 1P camera strictly above the bipod support block surface even at full pitch/zoom.
+            target.y = target.y.max(point[1] + 0.24);
             let next = current.lerp(target, f64::from(weight));
             if next.is_finite() && next.distance_squared(current) < 2.25 {
                 tf.translation += (next - current).as_vec3();
                 origin.set_if_neq(CameraOrigin::of(next));
+                inf.bipod_eye_world = Some(glam::DVec3::new(next.x, next.y, next.z));
             }
+        } else {
+            inf.bipod_eye_world = None;
         }
         if let Some(action) = &inf.parkour
             && let Some(origin) = origin_res.as_deref()

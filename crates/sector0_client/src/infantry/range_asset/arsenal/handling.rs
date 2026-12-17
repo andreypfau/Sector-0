@@ -94,18 +94,18 @@ impl Stride {
         let angle = unit(input.step) * std::f32::consts::TAU;
         let beat = angle - (0.48 + 0.53 * heft);
         let travel = 0.53 * moving + 0.47 * run;
-        let sway = travel * (0.029 - 0.008 * heft) * beat.sin();
+        let sway = travel * (0.037 - 0.008 * heft) * beat.sin();
         let lift = travel
-            * (0.021 + 0.006 * heft)
+            * (0.025 + 0.004 * heft)
             * (0.82 * (2. * beat - 0.26).sin() + 0.18 * (beat + 0.86).sin());
-        let roll = travel * (0.039 - 0.009 * heft) * beat.cos();
+        let roll = travel * (0.064 - 0.013 * heft) * beat.cos();
         Self {
             heft,
             travel,
             run,
             angle,
-            shift: Vec3::new(sway, lift, 0.26 * lift),
-            swing: yxz(0.43 * lift, 0.29 * sway, roll),
+            shift: Vec3::new(sway, lift, 0.30 * lift),
+            swing: yxz(0.68 * lift, 0.45 * sway, roll),
         }
     }
 
@@ -118,15 +118,16 @@ impl Stride {
             root.p += self.shift * weight;
             root.q = (root.q * Quat::IDENTITY.slerp(self.swing, weight)).normalize();
         }
+        // Keep camera follow minimal so eye motion doesn't subtract out weapon stride sway.
         if let Some(eye) = frame.get_mut(CAMERA) {
             let gain = self.travel * weight;
-            eye.p.y += gain * 0.013 * (2. * self.angle - 0.92).sin();
-            eye.p.x += gain * 0.012 * (self.angle - 0.29).sin();
+            eye.p.y += gain * 0.004 * (2. * self.angle - 0.92).sin();
+            eye.p.x += gain * 0.004 * (self.angle - 0.29).sin();
             eye.q = (eye.q
                 * yxz(
-                    gain * 0.0044 * (2. * self.angle - 1.42).sin(),
+                    gain * 0.0022 * (2. * self.angle - 1.42).sin(),
                     0.,
-                    gain * 0.007 * (self.angle - 0.48).sin(),
+                    gain * 0.0035 * (self.angle - 0.48).sin(),
                 ))
             .normalize();
         }
@@ -279,18 +280,61 @@ impl Library {
             _ => None,
         };
         let (mut joints, mut focus, mut moving) = (carry, ads, unit(input.motion));
+        let reloading_or_check = live.check.is_some()
+            || matches!(
+                input.clip,
+                RangeClip::ReloadEmpty | RangeClip::ReloadTactical
+            );
         if let Some((track, t)) = support
             && let Some(src) = self.extra.get(track)
         {
             let u = if track == "fold" { 1. - t } else { t };
             dissolve(&mut joints, sample(src, t), ease(u / 0.14));
             let seated = ease((u - 0.59) / 0.38);
-            let low = seated * (1. - ease(ads));
+            let reload_on_bipod = live.support == BODY_ACTION_BIPOD_REST && reloading_or_check;
+            let low = seated * if reload_on_bipod { 1.0 } else { 1. - ease(ads) };
             if let Some(eye) = joints.get_mut(CAMERA) {
                 eye.p += Vec3::new(-0.15, 0.091, 0.078) * low;
                 eye.q = eye.q.slerp(Quat::from_rotation_x(-0.125), low);
             }
-            focus *= seated;
+            if reload_on_bipod {
+                // Keep the weapon & deployed bipod legs (ROOT+1, ROOT+2) anchored on the ledge
+                // while retargeting animated reload hands and non-leg weapon parts (lid, belt, mag, bolt).
+                let (anim, _) = self.action_pose(set, carry, &stride, input, live);
+                if let (Some(live_root), Some(anim_root)) = (joints.get(ROOT), anim.get(ROOT)) {
+                    let to_planted = live_root.rigid_mat4() * anim_root.rigid_mat4().inverse();
+                    for idx in [
+                        ROOT + 3,
+                        ROOT + 4,
+                        ROOT + 5,
+                        ROOT + 6,
+                        ROOT + 8,
+                        ROOT + 9,
+                        ROOT + 10,
+                    ] {
+                        if let (Some(dst), Some(src_j)) = (joints.get_mut(idx), anim.get(idx)) {
+                            *dst = *src_j;
+                        }
+                    }
+                    for (left, elbow_idx, wrist_idx) in [
+                        (false, bone::ELBOW_R, bone::WRIST_R),
+                        (true, bone::ELBOW_L, bone::WRIST_L),
+                    ] {
+                        if let Some(aw) = anim.get(wrist_idx) {
+                            let target_w = to_planted.transform_point3(aw.p);
+                            if let Some(ae) = anim.get(elbow_idx)
+                                && let Some(dst_e) = joints.get_mut(elbow_idx)
+                            {
+                                dst_e.p = dst_e.p.lerp(to_planted.transform_point3(ae.p), 0.72);
+                            }
+                            fit_arm(&mut joints, left, target_w);
+                        }
+                    }
+                }
+                focus = 0.;
+            } else {
+                focus *= seated;
+            }
             moving = 0.;
         } else if live.check.is_some()
             || matches!(
@@ -307,7 +351,9 @@ impl Library {
             joints = self.action(set, input.clip, live.reload, unit(input.phase));
         }
         let resting = live.support == BODY_ACTION_BIPOD_REST;
-        if (input.clip == RangeClip::Idle && support.is_none() && live.check.is_none()) || resting {
+        if (input.clip == RangeClip::Idle && support.is_none() && live.check.is_none())
+            || (resting && !reloading_or_check)
+        {
             self.mechanism(set, &mut joints, input, live, resting);
         }
         if let Some(end) = exit {

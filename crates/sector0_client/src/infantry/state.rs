@@ -376,6 +376,10 @@ pub struct InfantryControlState {
     pub bipod: sector0_protocol::arsenal::BipodState,
     pub bipod_confirmed: bool,
     pub bipod_reload_queued: bool,
+    /// Last live world-space camera origin while mounted on a deployed bipod (keeps aim convergence locked to view).
+    /// Current smoothed player look pitch in degrees (drives locomotion weapon look-tilt).
+    pub look_pitch_deg: f32,
+    pub bipod_eye_world: Option<glam::DVec3>,
     pub obstruction_01: f32,
     pub infantry_nvg_active: bool,
     pub tactical_mode: TacticalMode,
@@ -590,6 +594,8 @@ impl Default for InfantryControlState {
             bipod: Default::default(),
             bipod_confirmed: false,
             bipod_reload_queued: false,
+            look_pitch_deg: 0.0,
+            bipod_eye_world: None,
             obstruction_01: 0.0,
             infantry_nvg_active: false,
             tactical_mode: TacticalMode::Off,
@@ -1466,13 +1472,13 @@ fn studio_impulse(
     }
     // Seconds to crest / recover / settle, then unscaled rear travel, lift and cant.
     // The solver applies recoil_profile_scale, posture and attachments exactly once.
-    let (peak, recovery, residual, travel, pitch, roll) = match def.id.as_str() {
-        "ak12_2023" => (0.056, 0.132, 0.056, 0.044, 3.85, 2.05),
-        "m4a1_block2" => (0.036, 0.105, 0.048, 0.044, 4.2, 1.90),
-        "svds" => (0.052, 0.203, 0.080, 0.045, 4.6, 1.85),
-        "awm_338" => (0.066, 0.285, 0.110, 0.048, 4.8, 1.40),
-        "glock17" => (0.032, 0.118, 0.042, 0.038, 7.8, 3.10),
-        "deagle_50" => (0.058, 0.235, 0.090, 0.042, 8.6, 2.75),
+    let (peak, recovery, residual, travel, pitch, roll, hand_lag) = match def.id.as_str() {
+        "ak12_2023" => (0.056, 0.132, 0.056, 0.046, 3.85, 2.05, 0.012),
+        "m4a1_block2" => (0.036, 0.105, 0.048, 0.046, 4.20, 1.90, 0.010),
+        "svds" => (0.054, 0.230, 0.095, 0.068, 6.20, 2.35, 0.024),
+        "awm_338" => (0.068, 0.310, 0.125, 0.082, 7.60, 2.40, 0.034),
+        "glock17" => (0.032, 0.118, 0.042, 0.038, 7.80, 3.10, 0.0),
+        "deagle_50" => (0.058, 0.235, 0.090, 0.046, 8.60, 2.75, 0.014),
         _ => return None,
     };
     Some(sector0_weapons::VisualRecoilProfile {
@@ -1484,11 +1490,23 @@ fn studio_impulse(
         model_kick_yaw_deg: 1.75,
         model_kick_roll_deg: roll,
         asymmetry_bias: 0.24,
-        camera_pitch_mult: 1.0,
-        camera_recovery_fraction: sector0_weapons::CAMERA_RECOVERY_FRACTION,
+        camera_pitch_mult: if def.weapon_class == WeaponClass::Sniper {
+            1.10
+        } else {
+            1.0
+        },
+        camera_recovery_fraction: if def.weapon_class == WeaponClass::Sniper {
+            0.50
+        } else {
+            sector0_weapons::CAMERA_RECOVERY_FRACTION
+        },
         camera_recovery_s: sector0_weapons::CAMERA_RECOVERY_DURATION_S,
-        camera_vibration_mult: 0.12,
-        hand_lag_s: 0.,
+        camera_vibration_mult: if def.weapon_class == WeaponClass::Sniper {
+            0.32
+        } else {
+            0.14
+        },
+        hand_lag_s: hand_lag,
         suppress_clip_recoil: true,
     })
 }

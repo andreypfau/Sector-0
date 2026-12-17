@@ -170,6 +170,8 @@ fn section_patch(
     (!patch.mask.is_empty()).then_some(patch)
 }
 
+const NO_SLOT: u32 = u32::MAX;
+
 #[derive(Resource, Default)]
 struct Cache {
     kinds: Vec<Plant>,
@@ -177,6 +179,7 @@ struct Cache {
     center: IVec3,
     revision: u64,
     live: HashSet<IVec3>,
+    live_slots: HashMap<IVec3, u32>,
     forgotten: Vec<IVec3>,
     laid: Vec<IVec3>,
     pending: HashSet<IVec3>,
@@ -236,10 +239,24 @@ fn rebuild(
     // light changes). Follow those completions, not the camera every frame.
     for msg in drawn.read() {
         match *msg {
-            SectionDrawn::Laid { section, .. } => {
+            SectionDrawn::Laid { section, slot: s, .. } => {
                 let at = IVec3::from_array(section);
+                if s == NO_SLOT {
+                    // Emptied section frees its vertex arena range without pushing a Placement.
+                    cache.forgotten.push(at);
+                    cache.live.remove(&at);
+                    cache.live_slots.remove(&at);
+                    cache.pending.remove(&at);
+                    changed |= cache.patches.remove(&at).is_some();
+                    let below = at - IVec3::Y;
+                    if slot(below - center).is_some() && cache.live.contains(&below) {
+                        cache.pending.insert(below);
+                    }
+                    continue;
+                }
                 cache.laid.push(at);
                 cache.live.insert(at);
+                cache.live_slots.insert(at, s);
                 for target in [at, at - IVec3::Y] {
                     if slot(target - center).is_some()
                         && (target == at || cache.live.contains(&target))
@@ -252,6 +269,7 @@ fn rebuild(
                 let at = IVec3::from_array(section);
                 cache.forgotten.push(at);
                 cache.live.remove(&at);
+                cache.live_slots.remove(&at);
                 cache.pending.remove(&at);
                 changed |= cache.patches.remove(&at).is_some();
                 let below = at - IVec3::Y;

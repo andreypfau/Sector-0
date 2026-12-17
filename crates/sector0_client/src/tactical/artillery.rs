@@ -1121,7 +1121,9 @@ pub fn artillery_disabled_reason(
     if (caps.ext_flags & EXT_FLAG_POD_DISABLED) != 0 {
         return Some("ПУСКОВАЯ ПОВРЕЖДЕНА");
     }
-    if (caps.ext_flags & EXT_FLAG_CAB_HAZARD) != 0 {
+    // Keep cab-hazard block strictly active when aiming into the cab (or with no valid off-cab target).
+    let target_is_cab = solution.is_none_or(|s| s.reject_reason == 5 || !solution_allows_fire(s));
+    if (caps.ext_flags & EXT_FLAG_CAB_HAZARD) != 0 && target_is_cab {
         return Some("УГРОЗА КАБИНЕ — ПОВЕРНИТЕ КОРПУС");
     }
     if (caps.ext_flags & EXT_FLAG_FCC_DISABLED) != 0 && fire_mode == 1 {
@@ -1149,7 +1151,7 @@ pub fn artillery_disabled_reason(
         return Some("НУЖНО РАЗВЕРНУТЬ ОПОРЫ [N]");
     }
     if let Some(sol) = solution
-        && !sol.feasible
+        && !solution_allows_fire(sol)
     {
         return Some(localized_reject_reason(sol.reject_reason));
     }
@@ -1157,6 +1159,14 @@ pub fn artillery_disabled_reason(
         return Some("ПЕРЕЗАРЯДКА ОРУДИЯ");
     }
     None
+}
+
+/// Matches server `solution_allows_execution`: allows firing through `ObstacleBlocked` (code 3)
+/// while strictly keeping the cab-hazard block (code 5) and range/sector/damage gates.
+#[must_use]
+pub(crate) fn solution_allows_fire(sol: &IndirectSolutionMsg) -> bool {
+    sol.feasible
+        || (sol.reject_reason == 3 && sol.flight_time_s.is_finite() && sol.flight_time_s > 0.0)
 }
 
 #[must_use]
@@ -2552,7 +2562,7 @@ pub fn poll_artillery_controls(
         .and_then(|s| s.indirect_fire.as_ref())
         .map_or(2.5, |i| i.aim_settle_time_s);
     let stationary_aligned = live_solution.as_ref().is_some_and(|sol| {
-        sol.feasible
+        solution_allows_fire(sol)
             && world_state.vehicles.get(&caps.vehicle_id).is_some_and(|rec| {
                 if rec.vel[0].hypot(rec.vel[2]) >= 0.25 {
                     return false;
@@ -3257,5 +3267,51 @@ mod tests {
         assert!((veh_dir[0] - expected.x).abs() < 1e-5);
         assert!((veh_dir[1] - expected.y).abs() < 1e-5);
         assert!((veh_dir[2] - expected.z).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mlrs_solution_allows_obstacle_blocked_but_blocks_cab_hazard() {
+        let mut grad = ArtyCapabilities {
+            vehicle_id: 4,
+            spec_id: "bm21_grad".to_owned(),
+            allow_high_angle: false,
+            deploy_kind: DeployKind::RearSpade,
+            can_fire_undeployed: false,
+            ammo_remaining: 40,
+            ext_flags: EXT_FLAG_DEPLOYED,
+            ..Default::default()
+        };
+        let make_sol = |reject_reason: u8| IndirectSolutionMsg {
+            vehicle_id: 4,
+            feasible: false,
+            reject_reason,
+            resolved_charge: 0,
+            target_yaw_rad: 0.0,
+            target_pitch_rad: 0.45,
+            flight_time_s: 14.5,
+            apex_y: 240.0,
+            disp_long_m: 18.0,
+            disp_lat_m: 12.0,
+            aim_bloom: 0.0,
+            obstacle_hit: Some([12.0, 70.0, 12.0]),
+            mrsi_schedule: Vec::new(),
+            salvo_first_impact_s: 14.5,
+            salvo_last_impact_s: 20.0,
+        };
+        let obstacle = make_sol(3); // ObstacleBlocked
+        assert!(solution_allows_fire(&obstacle));
+        assert!(
+            artillery_disabled_reason(&grad, 1, true, false, Some(&obstacle)).is_none(),
+            "ObstacleBlocked with finite trajectory must still allow MLRS firing"
+        );
+        let cab_hazard = make_sol(5); // CabHazard
+        assert!(!solution_allows_fire(&cab_hazard));
+        assert!(
+            artillery_disabled_reason(&grad, 1, true, false, Some(&cab_hazard))
+                .is_some_and(|r| r.contains("КАБИН")),
+            "CabHazard must strictly remain blocked"
+        );
+        grad.ammo_remaining = 0;
+        assert!(artillery_disabled_reason(&grad, 1, true, false, Some(&obstacle)).is_some());
     }
 }

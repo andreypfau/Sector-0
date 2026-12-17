@@ -745,7 +745,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // A fixed filter orientation keeps a stationary shadow edge stable while panning.
     // Skip per-pixel IGN contact shadows on thin swaying foliage so grass blades never speckle or shimmer.
     let shadow_dist = distance(world_pos, shadow_u.focus_relative.xyz);
-    let csm_shadow = eval_sun_shadow(world_pos, n_geom, shadow_dist, 0.0, is_foliage);
+    let csm_shadow = eval_sun_shadow(world_pos, n_geom, shadow_dist, rot_angle, is_foliage);
     let contact_shadow = select(
         eval_contact_shadow(world_pos, n_geom, sun_dir, dist_cam, ign),
         1.0,

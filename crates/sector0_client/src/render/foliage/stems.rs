@@ -11,7 +11,7 @@ use bevy::prelude::{Res, ResMut, Resource};
 use bevy::render::MainWorld;
 use bytemuck::{Pod, Zeroable};
 use mcrs_minecraft_client_world::column_store::ColumnStore;
-use mcrs_minecraft_render::{CameraOrigin, Placement, Terrain, Upload, Uploads};
+use mcrs_minecraft_render::{CameraOrigin, Placement, SectionDesc, Terrain, Upload, Uploads};
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
 
@@ -55,6 +55,7 @@ struct Batch {
     start: u64,
     end: u64,
     hash: u64,
+    slot: u32,
     shown: bool,
     faces: Vec<Face>,
 }
@@ -179,12 +180,27 @@ impl Stream {
         }
     }
 
+    #[cfg(test)]
     fn observe(&mut self, p: &Placement, relaid: bool, classify: impl Fn(IVec3) -> Plant) {
+        self.observe_checked(p, relaid, None, classify);
+    }
+
+    fn observe_checked(
+        &mut self,
+        p: &Placement,
+        relaid: bool,
+        expected_slot: Option<u32>,
+        classify: impl Fn(IVec3) -> Plant,
+    ) {
         // Our sparse updates and the renderer's draw-table refreshes don't
         // carry a section record. They must never be treated as a new mesh.
         let [desc] = p.sections.1.as_slice() else {
             return;
         };
+        let slot = (p.sections.0 / size_of::<SectionDesc>() as u64) as u32;
+        if expected_slot.is_some_and(|live| live != slot) {
+            return;
+        }
         let at = IVec3::from_array(desc.section);
         let (start, vertices) = &p.vertices;
         let start = *start;
@@ -202,7 +218,7 @@ impl Stream {
             && self
                 .sections
                 .get(&at)
-                .is_some_and(|b| b.start == start && b.end == end && b.hash == hash)
+                .is_some_and(|b| b.start == start && b.end == end && b.hash == hash && b.slot == slot)
         {
             return;
         }
@@ -258,6 +274,7 @@ impl Stream {
                     start,
                     end,
                     hash,
+                    slot,
                     shown: false,
                     faces,
                 },
@@ -332,7 +349,7 @@ impl Stream {
 pub(super) fn extract(
     main: Res<MainWorld>,
     data: Res<Extracted>,
-    queue: Res<Uploads>,
+    queue: ResMut<Uploads>,
     terrain: Option<Res<Terrain>>,
     gpu: Option<Res<FoliageGpu>>,
     mut stream: ResMut<Stream>,
@@ -355,26 +372,41 @@ pub(super) fn extract(
         stream.seed = cache.seed;
         stream.dirty = true;
     }
-    // Only drop sections on true SectionDrawn::Forgotten; Upload::Geometry overwrites laid sections
-    // atomically without racing and freezing native stem sway.
     for &at in &cache.forgotten {
+        stream.forget(at);
+    }
+    // Evict any tracked section whose live slot disappeared or changed (catches NO_SLOT and
+    // pipelined apply_uploads consuming a relaid Placement before stems::extract ran, preventing
+    // stale MARK writes from corrupting recycled brick-slab Model vertices).
+    let stale: Vec<IVec3> = stream
+        .sections
+        .iter()
+        .filter(|(at, batch)| cache.live_slots.get(*at).copied() != Some(batch.slot))
+        .map(|(&at, _)| at)
+        .collect();
+    for at in stale {
         stream.forget(at);
     }
     for _ in 0..queue.waiting() {
         let Some(upload) = queue.pop() else { break };
         if let Upload::Geometry(p) = &upload {
-            let relaid = p
+            let at = p
                 .sections
                 .1
                 .first()
-                .is_some_and(|d| cache.laid.contains(&IVec3::from_array(d.section)));
-            stream.observe(p, relaid, |pos| {
-                columns
-                    .block(BlockPos::new(pos.x, pos.y, pos.z))
-                    .ok()
-                    .and_then(|b| cache.kinds.get(b.index()).copied())
-                    .unwrap_or(Plant::Other)
-            });
+                .map(|d| IVec3::from_array(d.section));
+            let relaid = at.is_some_and(|a| cache.laid.contains(&a));
+            let expected_slot = at.and_then(|a| cache.live_slots.get(&a).copied());
+            // Never resurrect a batch for a section not currently resident with a matching slot.
+            if at.is_none() || expected_slot.is_some() {
+                stream.observe_checked(p, relaid, expected_slot, |pos| {
+                    columns
+                        .block(BlockPos::new(pos.x, pos.y, pos.z))
+                        .ok()
+                        .and_then(|b| cache.kinds.get(b.index()).copied())
+                        .unwrap_or(Plant::Other)
+                });
+            }
         }
         queue.push(upload);
     }
@@ -770,5 +802,47 @@ mod tests {
         assert!(in_near(IVec3::new(4, 4, 2), eye, HIGH_GRASS_RANGE_M));
         assert!(!in_near(IVec3::new(4, 4, 3), eye, HIGH_GRASS_RANGE_M));
         assert!(!in_near(IVec3::new(5, 4, 0), eye, HIGH_GRASS_RANGE_M));
+    }
+
+    #[test]
+    fn stale_slot_placement_is_ignored_and_slot_mismatch_evicts_old_grass() {
+        let mut stream = Stream::default();
+        let uploads = Uploads::default();
+        let at = IVec3::new(1, 0, 1);
+        let b = IVec3::new(4, 0, 4);
+        let eye = at * 16 + b;
+        let grass = [
+            make_quad(b, [[4, 0, 4], [4, 32, 4], [28, 32, 28], [28, 0, 28]]),
+            make_quad(b, [[28, 0, 4], [28, 32, 4], [4, 32, 28], [4, 0, 28]]),
+        ]
+        .concat();
+        // Placement carries slot 0 (`p.sections.0 == 0`), but live slot already moved to 7 -> ignore!
+        stream.observe_checked(&placement(at, 0, grass.clone()), true, Some(7), |_| Plant::Grass);
+        assert!(stream.sections.is_empty());
+
+        // Matching slot 0 records grass and tracks its slot.
+        stream.observe_checked(&placement(at, 0, grass), true, Some(0), |_| Plant::Grass);
+        assert_eq!(stream.sections.get(&at).map(|s| s.slot), Some(0));
+        stream.select(Some(eye), 56.0, &uploads);
+        assert_eq!(stream.active.len(), 2);
+        let _ = update(&uploads);
+
+        // Once live slot for `at` changes or disappears (e.g., remeshed to slab in a new slot),
+        // evicting mismatched batches prevents restore from overwriting the new slab vertices.
+        let mut live = HashMap::new();
+        live.insert(at, 3);
+        let stale: Vec<IVec3> = stream
+            .sections
+            .iter()
+            .filter(|(sec, batch)| live.get(sec).copied() != Some(batch.slot))
+            .map(|(&sec, _)| sec)
+            .collect();
+        for sec in stale {
+            stream.forget(sec);
+        }
+        assert!(stream.sections.is_empty());
+        stream.select(Some(eye), 56.0, &uploads);
+        assert!(stream.active.is_empty());
+        assert_eq!(uploads.waiting(), 0);
     }
 }

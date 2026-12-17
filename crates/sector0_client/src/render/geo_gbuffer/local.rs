@@ -800,15 +800,15 @@ pub(super) fn extract(
                 .map_or((Vec3::ZERO, Vec3::ZERO, false), |inf| {
                     let p = crate::infantry::world_interact::punch_swing_offset(inf.punch_swing_s);
                     let fall_lift = ((-inf.vy_mps - 1.0) / 12.0).clamp(0.0, 1.0) * inf.air_blend_01;
-                    let sway_x = (-inf.sway_lag_yaw_deg * 0.0032).clamp(-0.04, 0.04);
-                    let sway_y = (inf.sway_lag_pitch_deg * 0.0028).clamp(-0.04, 0.04);
+                    let sway_x = (-inf.sway_lag_yaw_deg * 0.0068).clamp(-0.065, 0.065);
+                    let sway_y = (inf.sway_lag_pitch_deg * 0.0056).clamp(-0.055, 0.055);
                     let a = Vec3::new(
-                        sway_x + 0.035 * fall_lift,
+                        sway_x + 0.042 * fall_lift,
                         sway_y
-                            + inf.vertical_lag_m * 0.90
-                            + inf.landing_dip_m * 0.78
-                            + 0.085 * fall_lift,
-                        -0.04 * fall_lift,
+                            + inf.vertical_lag_m * 1.25
+                            + inf.landing_dip_m * 1.15
+                            + 0.105 * fall_lift,
+                        -0.045 * fall_lift,
                     );
                     (p, a, inf.punch_swing_s > 0.0)
                 });

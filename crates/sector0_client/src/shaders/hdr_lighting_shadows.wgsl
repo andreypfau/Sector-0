@@ -146,12 +146,12 @@ fn sh_eval_cascade(
 ) -> f32 {
     let z_span = max(84.0, cascade_r * 2.3);
     let texel_m = 2.0 * cascade_r * (1.0 / 1024.0);
-    let solid_off = n * (texel_m * (0.10 + 0.22 * slope));
+    let solid_off = n * (texel_m * (0.22 + 0.42 * slope));
     // Push foliage samples slightly toward the sun instead of along forced +Y so vertical
     // swaying blades receive building/tree shadows without self-shadowing across wind sway.
     let foliage_off = sun_dir * (texel_m * 1.45) + vec3<f32>(0.0, texel_m * 0.35, 0.0);
     let receiver_offset = select(solid_off, foliage_off, is_foliage);
-    let base_bias = texel_m * select(0.06 + 0.14 * slope, 0.65, is_foliage) / max(z_span, 1e-5);
+    let base_bias = texel_m * select(0.14 + 0.28 * slope, 0.65, is_foliage) / max(z_span, 1e-5);
     let radius = kernel_texels * sh_one_texel();
     if (use_9tap) {
         return sample_shadow_tile_rpdb(
@@ -477,7 +477,7 @@ fn eval_contact_shadow(
 
     var occ = 0.0;
     for (var i = 0u; i < steps; i = i + 1u) {
-        let u_t = (f32(i) + 0.5 + 0.25 * (jitter - 0.5)) * inv_steps;
+        let u_t = (f32(i) + 0.5 + 0.85 * (jitter - 0.5)) * inv_steps;
         let t = mix(u_t, u_t * u_t, 0.35) * max_len;
         let sample_pos = start_pos + sdir * t;
         let clip = u.clip_from_relative * vec4<f32>(sample_pos, 1.0);
