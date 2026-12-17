@@ -1,0 +1,23 @@
+[
+  "head_top",
+  "head_base",
+  "collar",
+  "spine",
+  "pelvis",
+  "shoulder_r",
+  "elbow_r",
+  "wrist_r",
+  "shoulder_l",
+  "elbow_l",
+  "wrist_l",
+  "hip_r",
+  "knee_r",
+  "foot_r",
+  "hip_l",
+  "knee_l",
+  "foot_l",
+  "upper_r_end",
+  "lower_r_start",
+  "upper_l_end",
+  "lower_l_start"
+]

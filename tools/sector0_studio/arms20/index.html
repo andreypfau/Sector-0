@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Сектор 0 · Арсенал 20</title>
+<style>
+*{box-sizing:border-box} :root{font:14px "Segoe UI",Arial,sans-serif;color:#1c313d;--dark:#172b36;--paper:#f7f6f1;--red:#c3431d;--line:#d6d9d4;--orange:#f77945;--mono:Consolas,"Courier New",monospace}
+body{margin:0;background:#e8e7e0;height:100dvh;overflow:hidden;display:grid;grid-template-rows:56px auto 1fr 76px}
+button,select{font:inherit;color:inherit;cursor:pointer;background:transparent;border:0;border-radius:5px;height:34px;padding:0 12px;white-space:nowrap;transition:background .1s}
+button:hover,select:hover{background:#172b3612}
+button:focus-visible,select:focus-visible{outline:2px solid #ec794d}
+button.active,button.active:hover{color:white;background:var(--dark)}
+header,.line,.row,footer,.seg,.viewLabel{display:flex;align-items:center;gap:8px}
+header{background:var(--dark);padding:0 20px;gap:16px;color:#fafaf7}
+.logo{font:900 19px var(--mono);letter-spacing:.3px;display:flex;gap:11px;align-items:center}
+.logo:before{content:'';height:19px;width:7px;transform:skewX(-11deg);background:var(--orange)}
+.sub{border-left:1px solid #ffffff37;padding-left:17px;font-weight:600;letter-spacing:1.9px;font-size:12px}
+.sub b{color:#f18a5e;font:700 13px var(--mono)}
+.push{flex:1}
+.seg{background:#ffffff13;border-radius:6px;gap:2px;padding:3px}
+.seg button{height:28px;font-size:13px;font-weight:600}
+.seg button.active{background:#f9f8f2;color:#182b36}
+header button:hover{background:#ffffff1a}
+#sound{border:1px solid #ffffff44;font-size:13px}
+#sound.on{color:#ffc19e;border-color:#eeaa82}
+.line{background:var(--paper);padding:12px 19px;border-bottom:1px solid var(--line);gap:10px}
+#weapon{font-size:19px;font-weight:750;width:193px;padding:0 4px;letter-spacing:-.4px}
+#count{font:700 13px var(--mono);color:var(--red)}
+.nav{border:1px solid #bcc4c4;height:32px;width:32px;padding:0;font:20px/1 Arial}
+#type{font-size:13px;color:#617078;border-left:1px solid var(--line);padding-left:17px}
+#cats{display:flex;gap:2px}
+#cats button{font-size:13px;font-weight:600}
+#cats button.active{background:#dfe4e1;color:#182d37}
+main{display:grid;grid-template-columns:235px minmax(0,1fr);overflow:hidden}
+aside{padding:8px 11px 20px;background:#f0efe9;border-right:1px solid #c8cfcf;overflow:auto;scrollbar-width:thin;scrollbar-color:#b5bcba transparent}
+summary{font:700 11px var(--mono);text-transform:uppercase;letter-spacing:1.05px;color:#556769;cursor:pointer;list-style:none;padding:13px 10px 7px;display:flex;gap:8px;align-items:center}
+summary::before{content:"+";font:bold 15px var(--mono);color:#bf411d}details[open] summary::before{content:"−"}
+summary span{margin-left:auto;letter-spacing:0;font-size:11px;color:#778588}
+details+details{border-top:1px solid #d5dad6;margin-top:8px}
+aside button{width:100%;text-align:left;display:flex;align-items:center;gap:7px;padding:0 10px;height:33px;font-weight:500;font-size:13px}
+aside button.active:before{content:'';width:5px;height:5px;background:#ff895b;border-radius:50%}
+aside kbd{font:11px var(--mono);color:inherit;opacity:.63;margin-left:auto}
+#panel{position:relative;min-width:0;min-height:0;overflow:hidden;isolation:isolate}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+.viewLabel{position:absolute;top:15px;left:15px;background:#102732e8;color:#fff;padding:6px 10px 6px 7px;border-radius:4px;pointer-events:none;font-size:12px;font-weight:600}
+.viewLabel i{font:700 12px var(--mono);background:#f47844;color:#142834;padding:3px 5px;border-radius:2px}
+#v3{left:calc(50% + 15px)}#v3 i{background:#dce7dc}#seam{position:absolute;top:0;bottom:0;left:50%;width:2px;background:#f8f6f0;pointer-events:none}
+#reset{position:absolute;right:14px;top:15px;background:#f7f8f3eb;font-size:19px;width:35px;padding:0}
+#cap{position:absolute;left:16px;bottom:16px;max-width:80%;background:#102732e8;padding:10px 14px;border-radius:5px;color:#fafbf8;font-size:15px;font-weight:620;pointer-events:none}
+#cap b{font:700 13px var(--mono);color:#ffa675;margin-right:10px}
+#hud{position:absolute;pointer-events:none;transform:translate(-50%,-50%);border:1px solid #e96537a6;color:#ff7037;background:#120d09ad;padding:4px 10px;font:900 italic 20px var(--mono);text-shadow:1px 2px #15110d}
+footer{padding:0 20px;background:var(--paper);border-top:1px solid #bac4c6;gap:12px}
+#play{background:var(--dark);color:white;width:44px;height:42px;font-size:18px}
+#shoot{background:var(--red);font-weight:650;color:white;height:42px;display:flex;align-items:center;gap:9px}
+#shoot span{color:#fff7;font:11px var(--mono)}
+#shoot:active{background:#992e13}
+#speed{border:1px solid #b9c3c0}
+#clock{font:600 13px var(--mono);white-space:nowrap}
+#time{width:100%;margin:0;position:relative;z-index:2;accent-color:#be451e;cursor:pointer;vertical-align:middle}
+.track{position:relative;flex:1;min-width:32px}
+#marks i{position:absolute;width:6px;height:6px;background:#c4471a;transform:translate(-50%,1px) rotate(45deg);border:1px solid #b34622;top:100%;cursor:pointer}
+#status{position:absolute;inset:0;display:grid;place-items:center;z-index:5;background:#d8dfdf;font:700 16px var(--mono)}
+#mobile{display:none}
+[hidden]{display:none!important}
+@media(min-width:1450px){main{grid-template-columns:264px 1fr}aside button{height:36px;font-size:14px}}
+@media(max-width:1150px){#type{display:none}#cats button{padding:0 8px}main{grid-template-columns:213px 1fr}header,.line,footer{padding-left:12px;padding-right:12px;gap:6px}.line{padding-block:8px}.sub{padding-left:9px}}
+@media(max-width:910px){#cats,.sub,#count{display:none}main{grid-template-columns:194px 1fr}#clock{font-size:11px}aside{padding:3px 6px 10px}#shoot span{display:none}}
+@media(max-width:760px){body{grid-template-rows:45px auto 1fr auto}header,.line,footer{padding:5px 8px;gap:4px}.logo{font-size:13px;gap:4px}.logo:before{height:14px;width:4px}.seg button{padding:0 6px;font-size:11px}#sound{font-size:11px;padding:0 5px}main{display:block;position:relative}aside{display:none}#mobile{display:block;font-size:12px;max-width:46%;background:#e8eae6;font-weight:600;padding:0 4px}#weapon{width:32%;min-width:86px;font-size:15px}.nav{width:27px;height:30px}#panel{width:100%;height:100%}.viewLabel{font-size:11px;left:9px;top:9px;padding:4px 6px}#panel.stack #v3{left:9px;top:calc(50% + 8px)}#panel.stack #seam{left:0;right:0;width:100%;top:50%;height:2px}#cap{font-size:12px;padding:7px 10px;bottom:9px;left:9px}#reset{top:9px;right:9px;height:29px;width:29px}footer{flex-wrap:wrap;padding:6px 9px 10px;justify-content:space-between}#play,#shoot{height:33px;padding:0 9px;font-size:13px}.track{order:-1;flex:0 0 100%;height:26px}#marks i{top:69%}#speed{padding:0 3px;width:63px}footer button{padding:0 6px}}
+@media(max-width:390px){.logo{font-size:0}#clock{font-size:10px}#repeat{display:none}.nav{width:24px}}
+</style></head>
+<body>
+<header><div class="logo">SECTOR–0</div><div class="sub">АРСЕНАЛ <b>20</b></div><div class="push"></div>
+<div class="seg" id="modes"><button data-mode="pair" class="active">Оба вида</button><button data-mode="fp">От глаз</button><button data-mode="tp">Со стороны</button></div><button id="sound" title="Включить звуковое сопровождение">Звук выкл.</button></header>
+<div class="line"><span id="count"></span><button class="nav" id="prev" title="Предыдущая модель">‹</button><select id="weapon" aria-label="Оружие"></select><button class="nav" id="next" title="Следующая модель">›</button><span id="type"></span><div class="push"></div><div id="cats"></div><select id="mobile" aria-label="Действие"></select></div>
+<main><aside id="list"></aside><div id="panel"><canvas id="screen"></canvas><div id="seam"></div><div class="viewLabel" id="v1"><i>1Л</i> От глаз</div><div class="viewLabel" id="v3"><i>3Л</i> Со стороны</div>
+<button id="reset" title="Сбросить ракурс и масштаб">↺</button><div id="hud" hidden></div><div id="cap"></div><div id="status">Загрузка моделей…</div></div></main>
+<footer><button id="shoot" title="ЛКМ по сцене или F">Стрелять <span>ЛКМ</span></button><button id="play" title="Пуск или пауза · Пробел">Ⅱ</button><button id="before" title="Кадр назад · ←">◂│</button><button id="after" title="Кадр вперёд · →">│▸</button><button id="repeat" class="active" title="Повтор">↻</button>
+<div class="track"><input type="range" min="0" max="10000" value="0" step="1" id="time" aria-label="Время"><div id="marks"></div></div>
+<span id="clock"></span><select id="speed" aria-label="Скорость"><option value=".15">0,15×</option><option value=".25">0,25×</option><option value=".5">0,5×</option><option value="1" selected>1×</option><option value="1.5">1,5×</option></select></footer>
+<script id="data" type="application/octet-stream">@@DATA@@</script>
+<script>@@JS@@</script></body></html>
