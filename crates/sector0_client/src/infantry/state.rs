@@ -513,6 +513,9 @@ pub struct InfantryControlState {
     pub med_limp_mode: u8,
     pub med_pk_suppressed: bool,
     pub med_pain_wince_deg: f32,
+    /// Tarkov-style left-shoulder weapon carry toggle (`F`) and smooth `[0, 1]` transition.
+    pub left_shoulder: bool,
+    pub left_shoulder_t: f32,
     /// Signed tactical lean spring state (`-1.0` = left `Q`, `+1.0` = right `E`).
     pub lean_01: f32,
     pub lean_vel: f32,
@@ -718,6 +721,8 @@ impl Default for InfantryControlState {
             med_limp_mode: 0,
             med_pk_suppressed: false,
             med_pain_wince_deg: 0.0,
+            left_shoulder: false,
+            left_shoulder_t: 0.0,
             lean_01: 0.0,
             lean_vel: 0.0,
             eff_lean_01: 0.0,
@@ -1899,7 +1904,7 @@ pub fn compute_viewmodel_pose(
         rot.x += breath_y * ads_breath_scale;
     }
 
-    // Broken/blacked-out arm sag, cant, and pain tremor (matching Java WeaponProceduralPhysics.stepPhysioAim).
+    // Broken/blacked-out arm sag, cant, and unmistakable unsteady tremor.
     let arm_count = ctrl.med_impaired_arm_flags.count_ones() as f32;
     let pain_tremor = if ctrl.med_pk_suppressed {
         0.0
@@ -1908,21 +1913,23 @@ pub fn compute_viewmodel_pose(
     };
     if arm_count > 0.0 || pain_tremor > 0.01 {
         let t = ctrl.breath_phase_s;
-        let hold_damp = if ctrl.hold_breath_active { 0.45 } else { 1.0 };
-        let ads_tremor_scale = (1.0 - ads_t * 0.45) * hold_damp;
-        let tremor = (pain_tremor * 0.65 + arm_count * 0.55).min(1.6) * ads_tremor_scale;
-        let hi_x = (t * 36.0).sin() * 0.6 + (t * 47.0 + 1.1).cos() * 0.4;
-        let hi_y = (t * 31.0 + 0.7).cos() * 0.6 + (t * 53.0).sin() * 0.4;
-        pos.x += hi_x * 0.0022 * tremor;
-        pos.y += hi_y * 0.0020 * tremor - arm_count * 0.007 * (1.0 - ads_t * 0.75);
-        rot.x += hi_y * 0.65 * tremor - arm_count * 0.9 * (1.0 - ads_t * 0.6);
-        rot.y += hi_x * 0.72 * tremor;
+        let hold_damp = if ctrl.hold_breath_active { 0.55 } else { 1.0 };
+        let ads_tremor_scale = (1.0 - ads_t * 0.25) * hold_damp;
+        let tremor = (pain_tremor * 0.75 + arm_count * 1.15).min(2.6) * ads_tremor_scale;
+        let hi_x = (t * 28.0).sin() * 0.6 + (t * 39.0 + 1.1).cos() * 0.4;
+        let hi_y = (t * 24.0 + 0.7).cos() * 0.6 + (t * 43.0).sin() * 0.4;
+        let drift_x = (t * 2.1).sin() * 0.7 + (t * 3.7 + 0.5).cos() * 0.3;
+        let drift_y = (t * 1.8 + 0.9).cos() * 0.7 + (t * 3.1).sin() * 0.3;
+        pos.x += (hi_x * 0.0042 + drift_x * 0.0065) * tremor;
+        pos.y += (hi_y * 0.0038 + drift_y * 0.0060) * tremor - arm_count * 0.011 * (1.0 - ads_t * 0.72);
+        rot.x += (hi_y * 1.25 + drift_y * 1.45) * tremor - arm_count * 1.35 * (1.0 - ads_t * 0.55);
+        rot.y += (hi_x * 1.35 + drift_x * 1.55) * tremor;
         let cant_sign = if (ctrl.med_impaired_arm_flags & 0x02) != 0 {
             -1.0
         } else {
             1.0
         };
-        rot.z += cant_sign * (2.6 * arm_count) * (1.0 - ads_t * 0.62) + hi_x * 0.9 * tremor;
+        rot.z += cant_sign * (4.2 * arm_count) * (1.0 - ads_t * 0.50) + hi_x * 1.6 * tremor;
     }
 
     let sway_ads_keep = if magnified_optic { 0.45 } else { 0.68 };

@@ -804,30 +804,34 @@ pub(super) fn over_lip(
         let arm = supported_limb(root, target, pole, arm_floor);
         [body[a], body[a + 1], body[a + 2]] = limb(root, arm.mid, arm.tip);
         if kind == 3 {
-            // The arm goes straight up on the catch. Transport both square
-            // rings from forward so the up direction is never an antipode.
+            // The arm goes straight up on the catch. Transport all three square
+            // rings from forward without spurious `axis.inverse()` axial twist.
             let toward = axis * Vec3::NEG_Z;
-            let rest = axis * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * axis.inverse();
+            let rest = axis * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
             let upper = (arm.mid - root).normalize_or(Vec3::NEG_Y);
             let forearm = (arm.tip - arm.mid).normalize_or(upper);
             let swing = Quat::from_rotation_arc(toward, upper) * rest;
             let bisector = (upper + forearm).normalize_or(toward);
             let elbow = Quat::from_rotation_arc(toward, bisector) * rest;
+            let wrist_q = Quat::from_rotation_arc(toward, forearm) * rest;
             let contact = ease(t / 0.06) * ease((1. - t) / 0.15);
-            for (j, q) in [(a, swing), (a + 1, elbow)] {
+            for (j, q) in [(a, swing), (a + 1, elbow), (a + 2, wrist_q)] {
                 let rot = Quat::from_mat4(&body[j]).slerp(q, contact);
                 body[j] = frame(body[j].w_axis.truncate(), rot);
             }
         }
-        // In the world view the lower edge of the square wrist rests on
-        // the block. The close camera has its own palm orientation.
-        let contact = if eye.is_none() {
-            axis * Quat::from_rotation_x(std::f32::consts::PI - (0.115_f32 / 0.125).asin())
+        // In 3P world view the lower edge of the square wrist rests on the block.
+        // In 1P (`eye.is_some()`), keep the parallel-transported forearm ring orientation
+        // so the close-up forearm never twists 107°–150° into an inside-out bowtie wedge.
+        if eye.is_none() {
+            let contact =
+                axis * Quat::from_rotation_x(std::f32::consts::PI - (0.115_f32 / 0.125).asin());
+            let base_wrist = Quat::from_mat4(&body[a + 2]);
+            let wrist = base_wrist.slerp(contact, grip);
+            body[a + 2] = frame(arm.tip, wrist);
         } else {
-            axis
-        };
-        let wrist = Quat::from_mat4(&steady[a + 2]).slerp(contact, grip);
-        body[a + 2] = frame(arm.tip, wrist);
+            body[a + 2] = frame(arm.tip, Quat::from_mat4(&body[a + 2]));
+        }
     }
     true
 }
@@ -920,7 +924,11 @@ mod tests {
                                 .distance(edge + Vec3::Y * 0.115 + Vec3::X * side * 0.28)
                                 < 0.0001
                         );
-                        assert!(eye[id].y_axis.y > 0.999);
+                        assert!(
+                            eye[id].y_axis.dot(eye[id - 1].y_axis) > 0.45
+                                && eye[id].z_axis.dot(eye[id - 1].z_axis) > 0.45,
+                            "1P forearm twisted on climb kind={kind} id={id} t={progress}"
+                        );
                         let contact = world[id].w_axis.y - 0.125 * world[id].z_axis.y.abs();
                         assert!(
                             (contact - edge.y).abs() < 0.001,

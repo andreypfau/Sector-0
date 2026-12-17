@@ -4663,7 +4663,8 @@ fn step_vfx_pool(
     // Keep the emitter threshold independent from the much higher simulation
     // overheat limit. Pause during service so smoke cannot trail through a hand.
     let visual_heat = inf.as_deref().map_or(0., |i| {
-        if i.fire_anim_s < 0.14
+        if i.displayed_weapon.is_none()
+            || i.fire_anim_s < 0.14
             || i.viewmodel_pose.reload_progress_01 > 0.
             || i.stow_remaining_s > 0.
         {

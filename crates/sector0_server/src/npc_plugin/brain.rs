@@ -27,11 +27,13 @@ use sector0_medical::{
     AnatomicalHit, BodyZone, DamageCause, LifeState, LimpMode, apply_anatomical_damage,
 };
 use sector0_protocol::messages::{
-    NPC_AI_EXT_HEALING, NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_SHIFT, NPC_AI_EXT_PEEK_LEFT,
-    NPC_AI_EXT_PEEK_RIGHT, NPC_AI_EXT_THROW_SMOKE, NPC_AI_EXT_THROWING_GRENADE,
-    NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_FIRING,
-    NPC_AI_FLAG_FLASHLIGHT, NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING, NPC_AI_FLAG_SPRINTING,
-    NpcPosture, PlayerCombatFlinchMsg, PlayerVocalEventMsg, ServerMessage, VOCAL_COMBAT_CONTACT,
+    NPC_AI_EXT_HEALING, NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_SHIFT, NPC_AI_EXT_PARKOUR_CLIMB_2B,
+    NPC_AI_EXT_PARKOUR_MANTLE_1B, NPC_AI_EXT_PARKOUR_MASK, NPC_AI_EXT_PARKOUR_SHIFT,
+    NPC_AI_EXT_PARKOUR_VAULT_1B, NPC_AI_EXT_PEEK_LEFT, NPC_AI_EXT_PEEK_RIGHT,
+    NPC_AI_EXT_THROW_SMOKE, NPC_AI_EXT_THROWING_GRENADE, NPC_AI_FLAG_AIMING,
+    NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED, NPC_AI_FLAG_FIRING, NPC_AI_FLAG_FLASHLIGHT,
+    NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING, NPC_AI_FLAG_SPRINTING, NpcPosture,
+    PlayerCombatFlinchMsg, PlayerVocalEventMsg, ServerMessage, VOCAL_COMBAT_CONTACT,
     VOCAL_COMBAT_DEATH, VOCAL_COMBAT_FLANKING, VOCAL_COMBAT_GRENADE_INCOMING,
     VOCAL_COMBAT_GRENADE_OUT, VOCAL_COMBAT_HEALING, VOCAL_COMBAT_HEARD_SOLO,
     VOCAL_COMBAT_HEARD_SQUAD, VOCAL_COMBAT_HURT, VOCAL_COMBAT_MAN_DOWN, VOCAL_COMBAT_RELOADING,
@@ -1719,15 +1721,26 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
 
     for (d2, tid, t_team, t_session, t_vel, sample) in &candidate_threats {
         let dist = d2.sqrt();
-        // Close physical bump detection (< 2.2 m crouched, < 2.5 m standing) even outside FOV,
-        // strictly blocked by solid walls and never downgrading a fresher high-confidence visual lock.
-        let bump_r = if sample.crouching { 2.2 } else { 2.5 };
+        // Close physical bump detection ONLY when colliding/touching (<= 1.15 m unalerted,
+        // <= 1.65 m during active CQB) OR when a moving player brushes right behind the NPC,
+        // strictly blocked by solid walls AND glass panes so stationary players behind walls stay safe.
+        let bump_r = if sample.speed_mps > 0.25 {
+            if sample.crouching { 1.45 } else { 2.0 }
+        } else if input.alerted || input.brain.state != TacticalState::Patrol {
+            1.65
+        } else {
+            1.15
+        };
         if dist <= bump_r {
             let bump_clear = ctx.vision.voxel_query.is_none_or(|q| {
                 let eye = input.pos + glam::DVec3::new(0.0, 1.55, 0.0);
+                let waist = input.pos + glam::DVec3::new(0.0, 0.85, 0.0);
                 let cand_chest = sample.pos
                     + glam::DVec3::new(0.0, if sample.crouching { 0.76 } else { 1.08 }, 0.0);
-                trace_voxel_dda(q, eye, cand_chest).clear
+                // Acoustic/solid ray (`count_occluding_voxels`) treats glass & doors as solid
+                // walls so an NPC outside a window never magically senses someone inside.
+                super::perception::count_occluding_voxels(q, eye, cand_chest, 1) == 0
+                    && super::perception::count_occluding_voxels(q, waist, cand_chest, 1) == 0
             });
             let keep_stronger_belief = beliefs
                 .entries
@@ -1819,7 +1832,10 @@ fn evaluate_npc_phase1(ctx: &Phase1SharedCtx<'_>, input: &NpcPhase1Input<'_>) ->
                 if !ctx.try_reserve_optical_rays(1) {
                     break;
                 }
-                let has_beam_los = has_voxel_los(ctx.vision.voxel_query, beam.eye_pos, eye_pos);
+                let has_beam_los = ctx
+                    .vision
+                    .voxel_query
+                    .is_some_and(|q| trace_voxel_dda(q, beam.eye_pos, eye_pos).clear);
                 if evaluate_flashlight_blind_on_npc_3d(
                     beam.eye_pos,
                     beam.mc_yaw_deg,
@@ -2773,16 +2789,16 @@ pub fn step_npc_tactical_ai(
         let flashlight_active = weapon_rt.is_some_and(|rt| {
             !rt.last_held_weapon_id.is_empty() && is_visible_flashlight_flags(rt.last_tactical_flags)
         });
-        if flashlight_active {
-            let eye_h = if crouching { 1.15 } else { 1.55 };
-            active_flashlights.push(FlashlightBeamInfo {
-                eye_pos: p + glam::DVec3::new(0.0, eye_h, 0.0),
-                mc_yaw_deg: tf.rotation.yaw(),
-                mc_pitch_deg: tf.rotation.pitch(),
-                foot_pos: p,
-            });
-        }
         if is_survival {
+            if flashlight_active {
+                let eye_h = if crouching { 1.15 } else { 1.55 };
+                active_flashlights.push(FlashlightBeamInfo {
+                    eye_pos: p + glam::DVec3::new(0.0, eye_h, 0.0),
+                    mc_yaw_deg: tf.rotation.yaw(),
+                    mc_pitch_deg: tf.rotation.pitch(),
+                    foot_pos: p,
+                });
+            }
             if let Some(rt) = weapon_rt {
                 let prev_seq = ai_params.prev_player_fire_seq.insert(owner.0, rt.fire_seq);
                 if prev_seq.is_some_and(|s| s != rt.fire_seq) {
@@ -2819,7 +2835,7 @@ pub fn step_npc_tactical_ai(
                     source_entity: Some(p_entity),
                     base_range_m: 16.5,
                 });
-            } else if !crouching && speed_mps > 0.35 {
+            } else if !crouching && speed_mps > 0.65 {
                 tick_sounds.push(AiSoundEvent {
                     pos: p,
                     kind: AiSoundKind::Footstep { sprinting: false },
@@ -3066,6 +3082,7 @@ pub fn step_npc_tactical_ai(
         }
 
         if !npc.ai.enabled || !npc.can_steer() {
+            npc.nav.active_parkour = None;
             if npc.is_dead() && npc.corpse_age_s < 0.15 {
                 newly_dead_positions.push((npc.team_id, npc.pos));
             }
@@ -3329,8 +3346,68 @@ pub fn step_npc_tactical_ai(
         }
         npc.ai.cover_pos = npc.cover.slot.map(|s| s.stand_pos);
 
-        // Steering velocity & yaw smoothing.
-        if dec.actively_steering {
+        // Active timed NPC parkour traversal (`Mantle1B` / `Vault1B` / `Climb2B`):
+        // smoothly animate over the ledge instead of teleporting in 1 tick.
+        if let Some(mut pk) = npc.nav.active_parkour {
+            pk.elapsed_s += dt;
+            let u = (pk.elapsed_s / pk.duration_s.max(0.1)).clamp(0.0, 1.0);
+            let smooth = |x: f32| {
+                let c = x.clamp(0.0, 1.0);
+                c * c * (3.0 - 2.0 * c)
+            };
+            let (xz_t, y_pos) = if pk.kind == NPC_AI_EXT_PARKOUR_VAULT_1B {
+                let t = smooth(u);
+                let crest = pk.start_pos.y.max(pk.end_pos.y) + 0.65;
+                let base_y = pk.start_pos.y + (pk.end_pos.y - pk.start_pos.y) * f64::from(t);
+                let arch = f64::from((std::f32::consts::PI * u).sin()) * (crest - base_y).max(0.0);
+                (t, base_y + arch)
+            } else {
+                // Rise up alongside the block first, then pull forward over the lip.
+                let y_t = smooth((u - 0.10) / 0.60);
+                let xz_t = smooth((u - 0.32) / 0.62);
+                (
+                    xz_t,
+                    pk.start_pos.y + (pk.end_pos.y - pk.start_pos.y) * f64::from(y_t),
+                )
+            };
+            npc.pos = glam::DVec3::new(
+                pk.start_pos.x + (pk.end_pos.x - pk.start_pos.x) * f64::from(xz_t),
+                y_pos,
+                pk.start_pos.z + (pk.end_pos.z - pk.start_pos.z) * f64::from(xz_t),
+            );
+            npc.vel = glam::Vec3::ZERO;
+            npc.yaw_rad = pk.facing_yaw_rad;
+            npc.ai.actively_steering = false;
+            npc.ai_flags &= !(NPC_AI_FLAG_CROUCHING
+                | NPC_AI_FLAG_AIMING
+                | NPC_AI_FLAG_FIRING
+                | NPC_AI_FLAG_SPRINTING
+                | NPC_AI_FLAG_RELOADING);
+            npc.ai_ext_flags = (pk.kind << NPC_AI_EXT_PARKOUR_SHIFT) & NPC_AI_EXT_PARKOUR_MASK;
+            npc.anim_progress = u;
+            if u >= 1.0 {
+                npc.pos = pk.end_pos;
+                npc.nav.active_parkour = None;
+                npc.nav.parkour_cooldown_s = 0.65;
+                npc.ai_ext_flags = 0;
+                npc.anim_progress = 0.0;
+                if pk.advance_waypoint
+                    && let Some(path) = npc.nav.path.as_mut()
+                {
+                    path.cursor = path.cursor.saturating_add(1);
+                }
+            } else {
+                npc.nav.active_parkour = Some(pk);
+            }
+            continue;
+        }
+
+        // Steering velocity & yaw smoothing (preserve fresh melee/bullet knockback impulse).
+        let fresh_knockback = npc.impulse.x.hypot(npc.impulse.z) > 1.2 && npc.ai.hurt_recently_s > 5.25;
+        if fresh_knockback {
+            npc.impulse *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+            npc.ai.actively_steering = false;
+        } else if dec.actively_steering {
             npc.vel.x = dec.desired_vel_xz.x;
             npc.vel.z = dec.desired_vel_xz.y;
             npc.ai.actively_steering = true;
@@ -3369,19 +3446,42 @@ pub fn step_npc_tactical_ai(
                         opened_door_this_tick = true;
                     }
                 }
-                NavEdgeKind::Vault1B | NavEdgeKind::Climb2B => {
-                    let trigger_r = if wp.edge == NavEdgeKind::Vault1B { 2.45 } else { 1.65 };
-                    if npc.nav.parkour_cooldown_s <= 0.0
+                NavEdgeKind::Vault1B | NavEdgeKind::Climb2B | NavEdgeKind::StepUp1B => {
+                    let trigger_r = match wp.edge {
+                        NavEdgeKind::Vault1B => 2.45,
+                        NavEdgeKind::Climb2B => 1.65,
+                        _ => 1.35,
+                    };
+                    let dy = wp.pos.y - npc.pos.y;
+                    let needs_climb = wp.edge != NavEdgeKind::StepUp1B || dy > 0.56;
+                    if needs_climb
+                        && npc.nav.parkour_cooldown_s <= 0.0
                         && (wp.pos.x - npc.pos.x).hypot(wp.pos.z - npc.pos.z) <= trigger_r
                     {
                         let (leg_cost, arm_cost) = parkour_stamina_costs(wp.edge);
                         if npc.stamina.try_consume_parkour(leg_cost, arm_cost) {
-                            npc.pos = wp.pos;
-                            npc.vel.y = 0.0;
-                            npc.nav.parkour_cooldown_s = 0.65;
-                            if let Some(path) = npc.nav.path.as_mut() {
-                                path.cursor = path.cursor.saturating_add(1);
-                            }
+                            let (kind, duration_s) = match wp.edge {
+                                NavEdgeKind::Vault1B => (NPC_AI_EXT_PARKOUR_VAULT_1B, 0.78),
+                                NavEdgeKind::Climb2B => (NPC_AI_EXT_PARKOUR_CLIMB_2B, 1.45),
+                                _ => (NPC_AI_EXT_PARKOUR_MANTLE_1B, 0.90),
+                            };
+                            let dx = wp.pos.x - npc.pos.x;
+                            let dz = wp.pos.z - npc.pos.z;
+                            let facing_yaw_rad = if dx * dx + dz * dz > 1e-4 {
+                                (dx as f32).atan2(dz as f32)
+                            } else {
+                                npc.yaw_rad
+                            };
+                            npc.nav.active_parkour = Some(super::nav::NpcActiveParkour {
+                                kind,
+                                start_pos: npc.pos,
+                                end_pos: wp.pos,
+                                elapsed_s: 0.0,
+                                duration_s,
+                                facing_yaw_rad,
+                                advance_waypoint: true,
+                            });
+                            npc.vel = glam::Vec3::ZERO;
                         }
                     }
                 }

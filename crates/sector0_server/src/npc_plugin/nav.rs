@@ -91,11 +91,24 @@ pub struct NavPath {
     pub ttl_s: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct NpcActiveParkour {
+    /// `NPC_AI_EXT_PARKOUR_MANTLE_1B` (1), `VAULT_1B` (2), or `CLIMB_2B` (3).
+    pub kind: u8,
+    pub start_pos: glam::DVec3,
+    pub end_pos: glam::DVec3,
+    pub elapsed_s: f32,
+    pub duration_s: f32,
+    pub facing_yaw_rad: f32,
+    pub advance_waypoint: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NpcNavState {
     pub path: Option<NavPath>,
     pub door_cooldown_s: f32,
     pub parkour_cooldown_s: f32,
+    pub active_parkour: Option<NpcActiveParkour>,
 }
 
 #[derive(Debug, Clone, Default)]

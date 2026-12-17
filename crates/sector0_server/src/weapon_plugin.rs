@@ -146,10 +146,10 @@ const DRAW_FIRST_FIRE_LOCKOUT_S: f32 = 1.10;
 const ROLL_DURATION_S: f32 = 0.55;
 const ROLL_COOLDOWN_S: f32 = 1.15;
 const TAC_SPRINT_MAX_DURATION_S: f32 = 4.0;
-const MELEE_BASH_COOLDOWN_S: f32 = 0.48;
-const MELEE_BASH_RANGE_M: f64 = 2.0;
-const MELEE_BASH_HALF_CONE_COS: f64 = 0.866_025_4; // cos(30 deg) -> 60 deg full cone
-const MELEE_BASH_DAMAGE_HP: f32 = 14.0; // Strictly below 15 HP BluntImpact fracture threshold
+const MELEE_BASH_COOLDOWN_S: f32 = 0.45;
+const MELEE_BASH_RANGE_M: f64 = 2.65;
+const MELEE_BASH_HALF_CONE_COS: f64 = 0.82; // ~70 deg cone matching client 1P bash sweep
+const MELEE_BASH_DAMAGE_HP: f32 = 34.0; // Heavy rifle-butt strike (3 hits to down thorax)
 const BODY_SYNC_HEARTBEAT_TICKS: u32 = 4; // 5 Hz at 20 TPS
 pub(crate) const BULLET_MAX_AGE_S: f32 = 4.5;
 const MAX_BULLET_SUBSTEPS_PER_TICK: usize = 4;
@@ -1595,23 +1595,49 @@ fn corpse_anatomical_hit(
     )
 }
 
+/// Encodes exact impact spot on the hit body part into the 2-bit `mutilation_quadrant`:
+/// - `Head` / `Thorax` / `Stomach`: `0 = Front-Center`, `1 = Right`, `2 = Back`, `3 = Left`.
+/// - `LeftArm` / `RightArm` / `LeftLeg` / `RightLeg`: `0/1 = Upper` (`v >= 0.50`), `2/3 = Lower` (`v < 0.50`).
 #[inline]
-fn standing_hit_quadrant(yaw_rad: f32, seg_dir: Vec3) -> u8 {
-    let (sin_y, cos_y) = if yaw_rad.is_finite() {
-        yaw_rad.sin_cos()
+fn anatomical_hit_quadrant(hit: AnatomicalHit) -> u8 {
+    let u = if hit.surface_u.is_finite() {
+        hit.surface_u.clamp(0.0, 1.0)
     } else {
-        (0.0, 1.0)
+        0.5
     };
-    let fwd = Vec3::new(-sin_y, 0.0, -cos_y);
-    let right = Vec3::new(cos_y, 0.0, -sin_y);
-    let safe_dir = if seg_dir.is_finite() {
-        seg_dir
+    let v = if hit.surface_v.is_finite() {
+        hit.surface_v.clamp(0.0, 1.0)
     } else {
-        Vec3::ZERO
+        0.5
     };
-    let q_fwd = u8::from(safe_dir.dot(fwd) >= 0.0);
-    let q_right = u8::from(safe_dir.dot(right) >= 0.0);
-    (q_fwd << 1) | q_right
+    match hit.zone {
+        BodyZone::Head | BodyZone::Thorax | BodyZone::Stomach => match hit.surface_side {
+            1 => 2, // Back
+            2 => 1, // Right / outer side
+            3 => 3, // Left / inner side
+            _ => {
+                // Front face: center band `[0.32..=0.68]` -> `0` (center crater),
+                // outer bands -> `3` (left) or `1` (right).
+                if u < 0.32 {
+                    3
+                } else if u > 0.68 {
+                    1
+                } else {
+                    0
+                }
+            }
+        },
+        BodyZone::LeftArm | BodyZone::RightArm | BodyZone::LeftLeg | BodyZone::RightLeg => {
+            // `1/2` = Upper limb (`v >= 0.50`, front/back), `0/3` = Lower limb (`v < 0.50`).
+            if v >= 0.50 {
+                if hit.surface_side == 1 { 2 } else { 1 }
+            } else if hit.surface_side == 1 {
+                3
+            } else {
+                0
+            }
+        }
+    }
 }
 
 #[inline]
@@ -5438,15 +5464,18 @@ fn handle_player_movement_event(
                     should_sync_stamina = true;
                     let s0_yaw = s0_yaw_from_mc_yaw_deg(tf.rotation.yaw());
                     let (sin_y, cos_y) = f64::from(s0_yaw).sin_cos();
-                    let fwd = DVec3::new(-sin_y, 0.0, -cos_y);
+                    let (sin_p, cos_p) =
+                        f64::from(tf.rotation.pitch().to_radians()).sin_cos();
+                    let look_dir = DVec3::new(-sin_y * cos_p, -sin_p, -cos_y * cos_p)
+                        .normalize_or(DVec3::NEG_Z);
                     melee_ray = Some((
                         DVec3::new(
                             actor_pos.x,
                             actor_pos.y
-                                + f64::from(stance.controller.current_eye_height_m()) * 0.72,
+                                + f64::from(stance.controller.current_eye_height_m()) * 0.85,
                             actor_pos.z,
                         ),
-                        fwd,
+                        look_dir,
                     ));
                 }
             }
@@ -5647,22 +5676,32 @@ fn handle_player_movement_event(
         melee_ray
     };
 
-    // Resolve melee bash hit against nearest unobstructed Player or RagdollNpc inside 60 deg / 2.0 m cone.
+    // Resolve melee bash hit against nearest unobstructed Player or RagdollNpc inside 3D/horizontal cone.
     if let Some((origin, fwd)) = melee_context {
+        let fwd_h = DVec3::new(fwd.x, 0.0, fwd.z).normalize_or_zero();
         let mut best_player: Option<(Entity, PlayerSession, u32, DVec3, f64, bool)> = None;
-        for (ent, owner, _, tf, _, med, _, occ, _, _, _, _) in players.iter() {
+        for (ent, owner, _, tf, _, med, _, occ, _, _, _, target_stance) in players.iter() {
             if ent == sender_entity || occ.is_some() || med.0.life_state == LifeState::Dead {
                 continue;
             }
-            let target_pos = DVec3::new(tf.translation.x, tf.translation.y + 1.1, tf.translation.z);
+            let target_h = match target_stance.controller.current {
+                PlayerStance::Prone => 0.38,
+                PlayerStance::Crouching => 0.82,
+                PlayerStance::Standing => 1.15,
+            };
+            let target_pos =
+                DVec3::new(tf.translation.x, tf.translation.y + target_h, tf.translation.z);
             let delta = target_pos - origin;
             let dist = delta.length();
             if dist <= 1e-4 || dist > MELEE_BASH_RANGE_M {
                 continue;
             }
+            let dir_3d = delta / dist;
             let horiz = DVec3::new(delta.x, 0.0, delta.z);
             let hlen = horiz.length();
-            if hlen > 1e-4 && (horiz / hlen).dot(fwd) < MELEE_BASH_HALF_CONE_COS {
+            let in_3d = dir_3d.dot(fwd) >= MELEE_BASH_HALF_CONE_COS;
+            let in_horiz = hlen <= 0.35 || (horiz / hlen).dot(fwd_h) >= MELEE_BASH_HALF_CONE_COS;
+            if !in_3d && !in_horiz {
                 continue;
             }
             if is_melee_target_occluded(voxel_query, origin, target_pos) {
@@ -5675,7 +5714,7 @@ fn handle_player_movement_event(
                     ent,
                     owner.0,
                     player_network_id(owner.0) as u32,
-                    delta / dist,
+                    dir_3d,
                     dist,
                     will_down,
                 ));
@@ -5687,22 +5726,32 @@ fn handle_player_movement_event(
             if npc.medical.life_state == LifeState::Dead {
                 continue;
             }
-            let target_pos = DVec3::new(npc.pos.x, npc.pos.y + 1.0, npc.pos.z);
+            let target_h = if npc.posture == NpcPosture::KnockedDown {
+                0.38
+            } else if (npc.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
+                0.80
+            } else {
+                1.10
+            };
+            let target_pos = DVec3::new(npc.pos.x, npc.pos.y + target_h, npc.pos.z);
             let delta = target_pos - origin;
             let dist = delta.length();
             if dist <= 1e-4 || dist > MELEE_BASH_RANGE_M {
                 continue;
             }
+            let dir_3d = delta / dist;
             let horiz = DVec3::new(delta.x, 0.0, delta.z);
             let hlen = horiz.length();
-            if hlen > 1e-4 && (horiz / hlen).dot(fwd) < MELEE_BASH_HALF_CONE_COS {
+            let in_3d = dir_3d.dot(fwd) >= MELEE_BASH_HALF_CONE_COS;
+            let in_horiz = hlen <= 0.35 || (horiz / hlen).dot(fwd_h) >= MELEE_BASH_HALF_CONE_COS;
+            if !in_3d && !in_horiz {
                 continue;
             }
             if is_melee_target_occluded(voxel_query, origin, target_pos) {
                 continue;
             }
             if best_npc.as_ref().is_none_or(|b| dist < b.2) {
-                best_npc = Some((npc_ent, delta / dist, dist));
+                best_npc = Some((npc_ent, dir_3d, dist));
             }
         }
 
@@ -5764,9 +5813,11 @@ fn handle_player_movement_event(
                 0.5,
             );
             let horiz = Vec3::new(dir.x as f32, 0.0, dir.z as f32).normalize_or_zero();
-            let imp = horiz * 3.2 + Vec3::Y * 0.45;
+            let imp = horiz * 4.4 + Vec3::Y * 0.55;
             npc.impulse = imp;
-            npc.vel = (npc.vel + imp).clamp_length_max(4.0);
+            npc.vel = (npc.vel + imp).clamp_length_max(5.0);
+            npc.notify_incoming_fire(origin);
+            npc.ai.hurt_recently_s = 5.5;
             if outcome.life_state != LifeState::Alive {
                 npc.lean_dir_rad = angle_of_xz(horiz);
             }
@@ -5780,6 +5831,22 @@ fn handle_player_movement_event(
                     body_zone: BodyZone::Thorax.wire_index(),
                     penetrated_armor: false,
                     target_downed: outcome.life_state != LifeState::Alive,
+                }),
+            );
+            broadcast_within_range(
+                packets,
+                npc.pos,
+                38.0,
+                &peer_positions,
+                &ServerMessage::PlayerVocalEvent(PlayerVocalEventMsg {
+                    entity_id: npc.npc_id | 0x8000_0000,
+                    vocal_kind: if outcome.life_state == LifeState::Dead {
+                        sector0_protocol::messages::VOCAL_COMBAT_DEATH
+                    } else {
+                        sector0_protocol::messages::VOCAL_PAIN_SHARP_HIT
+                    },
+                    pos: [npc.pos.x, npc.pos.y + 1.5, npc.pos.z],
+                    intensity_q: 235,
                 }),
             );
         }
@@ -6622,10 +6689,10 @@ pub(crate) fn tick_weapon_runtimes(
                 stance.controller.mounted = false;
             }
             runtime.bipod = BipodState::default();
-            runtime.last_held_weapon_id = held_id.to_owned();
+            let prev_id = std::mem::replace(&mut runtime.last_held_weapon_id, held_id.to_owned());
             runtime.last_held_weapon_nonce = held_nonce;
             if let Some((ref w, wn)) = held_weapon {
-                if wn != 0 && wn != runtime.active_weapon_nonce {
+                if (wn != 0 && wn != runtime.active_weapon_nonce) || prev_id != held_id {
                     runtime.active_weapon_nonce = wn;
                     runtime.heat_01 = 0.0;
                     runtime.last_shot_ms = 0;
@@ -6644,6 +6711,7 @@ pub(crate) fn tick_weapon_runtimes(
                 );
             } else {
                 runtime.last_drawn_sync_nonce = 0;
+                runtime.heat_01 = 0.0;
                 send_sector0_to_player(
                     &mut packets,
                     owner.0,
@@ -7874,29 +7942,38 @@ pub(crate) fn step_small_arms_bullets(
                         || npc.is_staggering_upright()
                         || tick_upright_capsule.is_some();
                     let (anat, quadrant, body_yaw) = if let Some(exact) = posed_npc_hit {
-                        (exact, exact.surface_side, npc.lean_dir_rad + std::f32::consts::PI)
+                        (
+                            exact,
+                            anatomical_hit_quadrant(exact),
+                            npc.lean_dir_rad + std::f32::consts::PI,
+                        )
                     } else if is_standing {
                         let s0_yaw = npc_s0_yaw(npc.yaw_rad);
+                        let npc_stance = if (npc.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
+                            PlayerStance::Crouching
+                        } else {
+                            PlayerStance::Standing
+                        };
                         let anat = resolve_anatomical_hit_for_stance(
                             npc.pos.to_array(),
                             s0_yaw,
-                            PlayerStance::Standing,
+                            npc_stance,
                             hit_pos.to_array(),
                             seg_dir.as_vec3().to_array(),
                         );
-                        (
-                            anat,
-                            standing_hit_quadrant(s0_yaw, seg_dir.as_vec3()),
-                            s0_yaw,
-                        )
+                        (anat, anatomical_hit_quadrant(anat), s0_yaw)
                     } else {
-                        let (anat, quadrant) = corpse_anatomical_hit(
+                        let (anat, _) = corpse_anatomical_hit(
                             npc.pos,
                             npc.lean_dir_rad,
                             hit_pos,
                             seg_dir.as_vec3(),
                         );
-                        (anat, quadrant, npc.lean_dir_rad + std::f32::consts::PI)
+                        (
+                            anat,
+                            anatomical_hit_quadrant(anat),
+                            npc.lean_dir_rad + std::f32::consts::PI,
+                        )
                     };
                     let ball_input = to_medical_hit_input(
                         &bullet.state,
@@ -10824,7 +10901,7 @@ mod tests {
             .collect();
         assert_eq!(dmg_events.len(), 1);
         assert_eq!(dmg_events[0].player, victim);
-        assert!((dmg_events[0].damage - 14.0).abs() < 1e-4);
+        assert!((dmg_events[0].damage - MELEE_BASH_DAMAGE_HP).abs() < 1e-4);
         assert_eq!(dmg_events[0].cause, DamageCause::BluntImpact);
     }
 

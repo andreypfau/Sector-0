@@ -1050,13 +1050,14 @@ pub(super) fn solve(
 /// Third-person solver for imported weapons. Keep the player's footwork,
 /// stance, lean and traversal while sampling the same articulated weapon
 /// and hand tracks as the first-person view.
+#[cfg(test)]
 pub(super) fn solve_range10(
     p: Pose,
     slim: bool,
     baked: &BakedGeoMesh,
     motion: &crate::infantry::range_asset::RangeMotionSet,
 ) -> Solved {
-    solve_range10_with_grip(p, slim, baked, motion, None, "")
+    solve_range10_with_grip(p, slim, baked, motion, None, "", false)
 }
 
 pub(super) fn solve_range10_with_grip(
@@ -1066,6 +1067,7 @@ pub(super) fn solve_range10_with_grip(
     motion: &crate::infantry::range_asset::RangeMotionSet,
     grip_baked: Option<&BakedGeoMesh>,
     grip_id: &str,
+    hide_irons: bool,
 ) -> Solved {
     use crate::infantry::range_asset::{RANGE_BONE_COUNT, RangeClip, RangeEvalInput, bone};
 
@@ -1158,6 +1160,7 @@ pub(super) fn solve_range10_with_grip(
             last: p.last_round,
             belt_remaining: p.belt_remaining,
             shot_age: p.shot_age,
+            hide_irons,
         },
     );
     // Transfer Kimodo upper-torso twist/lean during 3P melee bash so the voxel

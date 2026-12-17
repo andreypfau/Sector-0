@@ -511,9 +511,17 @@ fn build_skin(
                 }
             }
             MUTILATION_STAGE_PARTIAL => {
-                add_part_upper_only(&mut mesh, first, dim, uv, 0.);
-                add_part_upper_only(&mut mesh, first, dim, overlay, 0.25);
-                add_limb_stage1_gnawed_lower(&mut mesh, first, dim);
+                if matches!(quad, 1 | 2) {
+                    // Upper-limb impact (`v >= 0.50`): keep lower forearm/shin intact and carve
+                    // a deep upper-thigh / upper-arm gunshot cavity with exposed bone.
+                    add_part(&mut mesh, first, dim, uv, 0.);
+                    add_part(&mut mesh, first, dim, overlay, 0.25);
+                    add_limb_stage1_upper_wound(&mut mesh, first, dim, quad == 2);
+                } else {
+                    add_part_upper_only(&mut mesh, first, dim, uv, 0.);
+                    add_part_upper_only(&mut mesh, first, dim, overlay, 0.25);
+                    add_limb_stage1_gnawed_lower(&mut mesh, first, dim);
+                }
             }
             MUTILATION_STAGE_DESTROYED => {
                 add_limb_stage2_skeletonized(&mut mesh, first, dim);
@@ -599,9 +607,10 @@ fn ordered_box(
 }
 
 fn add_head_stage1(mesh: &mut BakedGeoMesh, quadrant: u8) {
-    let blown = quadrant & 0b11;
-    let blown_qx = (blown & 1) != 0;
-    let blown_qz = (blown & 2) != 0;
+    // Hit-localized head gore:
+    // `0` = Front-Center face/forehead crater (keeps BOTH left & right cheeks intact!),
+    // `1` = Right side blown (`+X, -Z`), `2` = Back of head blown (`+Z`), `3` = Left side blown (`-X, -Z`).
+    let mode = quadrant & 0b11;
     let mut emit_quad = |points: [(Vec3, u32); 4], normal: Vec3, rect: [f32; 4], extra: f32| {
         let start = mesh.vertices.len() as u32;
         let [l, t, r, b] = rect;
@@ -619,6 +628,104 @@ fn add_head_stage1(mesh: &mut BakedGeoMesh, quadrant: u8) {
         }
         mesh.indices.extend([0, 3, 2, 0, 2, 1].map(|i| start + i));
     };
+
+    if mode == 0 || mode == 2 {
+        // Center-front (`mode == 0`, crater at `x in [-2.2, 2.2], z in [-4, 0]`) or
+        // Center-back (`mode == 2`, crater at `x in [-2.2, 2.2], z in [0, 4]`):
+        // emit the 3 surviving columns (intact full half + left/right cheeks) with flush meat walls.
+        let rear_crater = mode == 2;
+        let sub_blocks: [([f32; 2], [f32; 2], bool, bool, bool, bool); 3] = if !rear_crater {
+            [
+                ([-4.0, 4.0], [0.0, 4.0], true, true, false, true),    // full back half
+                ([-4.0, -2.2], [-4.0, 0.0], true, false, true, false), // left cheek
+                ([2.2, 4.0], [-4.0, 0.0], false, true, true, false),   // right cheek
+            ]
+        } else {
+            [
+                ([-4.0, 4.0], [-4.0, 0.0], true, true, true, false),   // full front face
+                ([-4.0, -2.2], [0.0, 4.0], true, false, false, true),  // back-left rim
+                ([2.2, 4.0], [0.0, 4.0], false, true, false, true),    // back-right rim
+            ]
+        };
+        for ([x0_px, x1_px], [z0_px, z1_px], ext_nx, ext_px, ext_nz, ext_pz) in sub_blocks {
+            for ([u, v], extra) in [([0.0_f32, 0.0_f32], 0.0_f32), ([32.0, 0.0], 0.5)] {
+                let is_overlay = extra > 0.0;
+                let lx0 = (x0_px - if ext_nx { extra } else { 0.0 }) / 16.0;
+                let lx1 = (x1_px + if ext_px { extra } else { 0.0 }) / 16.0;
+                let lz0 = (z0_px - if ext_nz { extra } else { 0.0 }) / 16.0;
+                let lz1 = (z1_px + if ext_pz { extra } else { 0.0 }) / 16.0;
+                let p = [
+                    Vec3::new(lx1, 0., lz1),
+                    Vec3::new(lx1, 0., lz0),
+                    Vec3::new(lx0, 0., lz0),
+                    Vec3::new(lx0, 0., lz1),
+                ];
+                if ext_px {
+                    emit_quad(
+                        [(p[0], 0), (p[1], 0), (p[1], 1), (p[0], 1)],
+                        Vec3::X,
+                        [u + (4.0 - z1_px), v + 8.0, u + (4.0 - z0_px), v + 16.0],
+                        extra,
+                    );
+                } else if !is_overlay {
+                    emit_quad([(p[0], 0), (p[1], 0), (p[1], 1), (p[0], 1)], Vec3::X, UV_MEAT, 0.0);
+                }
+                if ext_nz {
+                    emit_quad(
+                        [(p[1], 0), (p[2], 0), (p[2], 1), (p[1], 1)],
+                        Vec3::NEG_Z,
+                        [u + 8.0 + (4.0 - x1_px), v + 8.0, u + 8.0 + (4.0 - x0_px), v + 16.0],
+                        extra,
+                    );
+                } else if !is_overlay {
+                    emit_quad([(p[1], 0), (p[2], 0), (p[2], 1), (p[1], 1)], Vec3::NEG_Z, UV_MEAT, 0.0);
+                }
+                if ext_nx {
+                    emit_quad(
+                        [(p[2], 0), (p[3], 0), (p[3], 1), (p[2], 1)],
+                        Vec3::NEG_X,
+                        [u + 16.0 + (z0_px + 4.0), v + 8.0, u + 16.0 + (z1_px + 4.0), v + 16.0],
+                        extra,
+                    );
+                } else if !is_overlay {
+                    emit_quad([(p[2], 0), (p[3], 0), (p[3], 1), (p[2], 1)], Vec3::NEG_X, UV_MEAT, 0.0);
+                }
+                if ext_pz {
+                    emit_quad(
+                        [(p[3], 0), (p[0], 0), (p[0], 1), (p[3], 1)],
+                        Vec3::Z,
+                        [u + 24.0 + (x0_px + 4.0), v + 8.0, u + 24.0 + (x1_px + 4.0), v + 16.0],
+                        extra,
+                    );
+                } else if !is_overlay {
+                    emit_quad([(p[3], 0), (p[0], 0), (p[0], 1), (p[3], 1)], Vec3::Z, UV_MEAT, 0.0);
+                }
+                emit_quad(
+                    [(p[0], 0), (p[3], 0), (p[2], 0), (p[1], 0)],
+                    Vec3::Y,
+                    [u + 8.0 + (4.0 - x1_px), v + (4.0 - z1_px), u + 8.0 + (4.0 - x0_px), v + (4.0 - z0_px)],
+                    extra,
+                );
+                emit_quad(
+                    [(p[1], 1), (p[2], 1), (p[3], 1), (p[0], 1)],
+                    Vec3::NEG_Y,
+                    [u + 16.0 + (4.0 - x1_px), v + (4.0 - z0_px), u + 16.0 + (4.0 - x0_px), v + (4.0 - z1_px)],
+                    extra,
+                );
+            }
+        }
+        let sz = if rear_crater { 1.0_f32 } else { -1.0_f32 };
+        ordered_box(mesh, 1, [-2.0, 3.0, 0.1 * sz], [2.0, 6.4, 3.4 * sz], UV_BRAIN);
+        ordered_box(mesh, 1, [-2.1, 0.1, 0.1 * sz], [2.1, 2.4, 3.5 * sz], UV_MEAT);
+        ordered_box(mesh, 1, [-1.9, 0.1, 0.4 * sz], [1.9, 1.4, 3.2 * sz], UV_BONE);
+        ordered_box(mesh, 1, [-2.1, 6.8, 0.2 * sz], [2.1, 7.8, 2.6 * sz], UV_BONE);
+        return;
+    }
+
+    // Side blow-out: `mode == 1` -> Right (`+X, -Z`, idx=1), `mode == 3` -> Left (`-X, -Z`, idx=0).
+    let blown = if mode == 1 { 1u8 } else { 0u8 };
+    let blown_qx = (blown & 1) != 0;
+    let blown_qz = (blown & 2) != 0;
 
     for idx in 0u8..4 {
         if idx == blown {
@@ -830,8 +937,8 @@ fn add_torso_carved(
     let back = quadrant == 2;
     let carved_face_idx = if back { 3usize } else { 1usize };
     let cx = match quadrant {
-        1 => 0.5_f32,
-        3 => -0.5_f32,
+        1 => 1.35_f32,
+        3 => -1.35_f32,
         _ => 0.0_f32,
     };
 
@@ -983,8 +1090,8 @@ fn add_torso_carved(
 fn add_torso_gore_inserts(mesh: &mut BakedGeoMesh, thorax_s: u8, stomach_s: u8, quadrant: u8) {
     let z_sign = if quadrant == 2 { 1.0_f32 } else { -1.0_f32 };
     let cx = match quadrant {
-        1 => 0.5_f32,
-        3 => -0.5_f32,
+        1 => 1.35_f32,
+        3 => -1.35_f32,
         _ => 0.0_f32,
     };
     match thorax_s {
@@ -1193,6 +1300,30 @@ fn add_skinned_prism(
             (p[0], ring_bot),
         ],
         Vec3::NEG_Y,
+    );
+}
+
+fn add_limb_stage1_upper_wound(
+    mesh: &mut BakedGeoMesh,
+    first: u32,
+    [w, _, d]: [f32; 3],
+    rear: bool,
+) {
+    let z_sign = if rear { 1.0_f32 } else { -1.0_f32 };
+    // Torn meat rim & exposed upper femur/humerus shaft on the hit upper segment (`first`).
+    ordered_box(
+        mesh,
+        first,
+        [-w * 0.46, -5.2, 0.35 * z_sign],
+        [w * 0.46, -1.2, (d * 0.52 + 0.55) * z_sign],
+        UV_MEAT,
+    );
+    ordered_box(
+        mesh,
+        first,
+        [-0.72, -4.8, 0.85 * z_sign],
+        [0.72, -1.6, (d * 0.52 + 0.72) * z_sign],
+        UV_BONE,
     );
 }
 

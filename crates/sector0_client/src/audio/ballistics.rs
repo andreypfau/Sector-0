@@ -240,14 +240,29 @@ pub(crate) fn build_explosion_layers(
     tnt_eq_kg: f32,
     variant_seed: u32,
 ) -> Vec<BallisticSound> {
-    // Only actual detonations (Explosion=0, Shahed=4, Grenade=5); muzzle/backblast/RATO have own cues.
+    // Detonations (Explosion=0, Shahed=4, Grenade=5) plus Backblast (2) so concussion is never silent.
     if !origin.is_finite()
         || !dist_m.is_finite()
         || !tnt_eq_kg.is_finite()
         || tnt_eq_kg <= 0.0
-        || !matches!(source_kind, 0 | 4 | 5)
+        || !matches!(source_kind, 0 | 2 | 4 | 5)
     {
         return Vec::new();
+    }
+    if source_kind == 2 {
+        return if dist_m <= 45.0 {
+            vec![BallisticSound {
+                clip: "abrams/era_detonate.ogg",
+                pos: origin,
+                max_range_m: 48.0,
+                base_gain: 1.05,
+                rate: 0.80 + (((variant_seed & 15) as f32) / 15.0) * 0.12,
+                enclosure_01: 0.0,
+                is_local: false,
+            }]
+        } else {
+            Vec::new()
+        };
     }
     let j0 = ((variant_seed & 31) as f32) / 31.0;
     let j1 = (((variant_seed >> 5) & 31) as f32) / 31.0;
@@ -271,8 +286,8 @@ pub(crate) fn build_explosion_layers(
         layers.push(BallisticSound {
             clip,
             pos: origin,
-            max_range_m: 68.0,
-            base_gain: (0.90 + 0.22 * tnt_norm).clamp(0.85, 1.15),
+            max_range_m: 72.0,
+            base_gain: (1.12 + 0.28 * tnt_norm).clamp(1.08, 1.42),
             rate: 0.94 + j0 * 0.12,
             enclosure_01: 0.0,
             is_local: false,
@@ -298,7 +313,7 @@ pub(crate) fn build_explosion_layers(
             } else {
                 "mlrs/impact_grad.ogg"
             };
-            let gain = if source_kind == 5 { 0.62 } else { 1.08 };
+            let gain = if source_kind == 5 { 0.96 } else { 1.24 };
             (clip, gain)
         };
         layers.push(BallisticSound {
@@ -312,8 +327,9 @@ pub(crate) fn build_explosion_layers(
         });
     }
 
-    // Layer 3: Far Tail (25..1500 m) вЂ” pitched-down low-passed impact + delayed sub-rumble real tail.
-    if (25.0..=1_500.0).contains(&dist_m) && tnt_eq_kg >= 0.05 {
+    // Layer 3: Far Tail (25..1500 m) — pitched-down low-passed impact + delayed sub-rumble real tail.
+    // Lower threshold to 0.015 kg so F-1 / VOG-17 grenades also carry realistic distant thunder tails.
+    if (25.0..=1_500.0).contains(&dist_m) && tnt_eq_kg >= 0.015 {
         layers.push(BallisticSound {
             clip: "artillery/impact_heavy.ogg",
             pos: origin,
@@ -441,13 +457,17 @@ pub(crate) fn compute_ballistic_acoustics(
     let inv_dist = 1.0 / (1.0 + (dist / ref_dist).powf(1.18));
     let tail = (1.0 - (dist / max_range_m).powi(2)).clamp(0.0, 1.0);
     let cover = wall_cover.clamp(0.0, 4.0);
-    let wall_gain = 1.0 - (cover * 0.15).min(0.68);
+    // Strong blasts (`base_gain > 1.05`) diffract around crater lips & low cover much better than
+    // small-arms cracks so a nearby grenade or shell never drops silent behind a 1-block curb.
+    let eff_cover = if base_gain > 1.05 { cover * 0.55 } else { cover };
+    let wall_gain = 1.0 - (eff_cover * 0.15).min(0.68);
     let cab_gain = if seated { 0.48 } else { 1.0 };
     let max_gain = if base_gain > 1.05 { 1.0 } else { 0.76 };
-    let gain = (base_gain * 0.76 * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, max_gain);
+    let scale = if base_gain > 1.05 { 0.92 } else { 0.76 };
+    let gain = (base_gain * scale * inv_dist * tail * wall_gain * cab_gain).clamp(0.0, max_gain);
 
     let air_cutoff = 17_500.0 / (1.0 + (dist / 72.0).powf(1.35));
-    let wall_cutoff = 0.30_f32.powf((cover / 2.1).clamp(0.0, 2.0));
+    let wall_cutoff = 0.30_f32.powf((eff_cover / 2.1).clamp(0.0, 2.0));
     let cab_cutoff = if seated { 0.34 } else { 1.0 };
     let cutoff_hz = f64::from((air_cutoff * wall_cutoff * cab_cutoff).clamp(240.0, 17_500.0));
 

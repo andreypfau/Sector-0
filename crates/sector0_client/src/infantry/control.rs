@@ -44,7 +44,7 @@ use sector0_protocol::messages::{
 };
 use sector0_protocol::{ClientMessage, ServerMessage};
 use sector0_weapons::{
-    HOLD_BREATH_EXHAUST_S, HOLD_BREATH_MAX_S, JUMP_FATIGUE_MAX, OBSTRUCTION_SPAN_M,
+    HOLD_BREATH_EXHAUST_S, HOLD_BREATH_MAX_S, JUMP_FATIGUE_MAX,
     ObstructionPose, PlayerStaminaState, PlayerStance, STAMINA_MAX, TacticalMode, WeaponClass,
     WeaponDispersionInput, WeaponDispersionModel, compute_obstruction_01,
     is_obstruction_fire_blocked, sprint_out_duration_s,
@@ -927,6 +927,7 @@ fn clear_weapon_motion(inf: &mut InfantryControlState) {
     inf.bipod_reload_queued = false;
     inf.bipod_eye_world = None;
     inf.mounted = false;
+    inf.recoil.heat_01 = 0.0;
 }
 
 // The last submitted socket belongs to the visible frame, including F5.
@@ -1215,10 +1216,12 @@ where
     if !origin.is_finite() || d.length_squared() < 0.5 || !weapon_len_m.is_finite() {
         return 0.0;
     }
-    // Compact CQB clearance length so small rooms and 1-block trenches remain playable while
-    // pressing nose-first straight into a solid wall still retracts and raises the barrel.
-    let eff_len = (weapon_len_m * 0.62).clamp(0.28, 0.56);
-    let max_t = f64::from(eff_len + OBSTRUCTION_SPAN_M);
+    // Modulate clearance by wall incidence: glancing trench/doorway walls (<0.55) stay zero,
+    // oblique approaches use compact clearance, and head-on wall stares retract early enough
+    // that full rifle/LMG/sniper barrels never clip into the block.
+    let head_on_len = (weapon_len_m * 0.94).clamp(0.42, 1.12);
+    let oblique_len = (weapon_len_m * 0.62).clamp(0.28, 0.58);
+    let max_t = f64::from(head_on_len + 0.05);
     let mut vx = origin.x.floor() as i32;
     let mut vy = origin.y.floor() as i32;
     let mut vz = origin.z.floor() as i32;
@@ -1258,6 +1261,8 @@ where
             if incidence < 0.55 || is_floor_glance {
                 return 0.0;
             }
+            let inc_t = ((incidence - 0.55) / 0.30).clamp(0.0, 1.0);
+            let eff_len = oblique_len + (head_on_len - oblique_len) * inc_t;
             return compute_obstruction_01(eff_len, hit_t as f32);
         }
         if step_idx > 0 && t_max_x.min(t_max_y).min(t_max_z) > max_t {
@@ -2363,6 +2368,8 @@ pub fn poll_infantry_controls(
         inf.inspect_elapsed_s = None;
         inf.hand_return = None;
         inf.stow_remaining_s = 0.;
+        inf.left_shoulder = false;
+        inf.left_shoulder_t = 0.0;
         inf.displayed_weapon = None;
         inf.delayed_cues.clear();
         inf.delayed_sound_requests.clear();
@@ -2373,6 +2380,8 @@ pub fn poll_infantry_controls(
         inf.parkour = None;
         inf.roll = None;
         inf.roll_facing = None;
+        inf.left_shoulder = false;
+        inf.left_shoulder_t = 0.0;
         inf.last_ground = None;
         inf.free_hands_takeoff = false;
         inf.air_space_released = false;
@@ -2518,6 +2527,7 @@ pub fn poll_infantry_controls(
             inf.bolt_locked_open = ws.bolt_locked_open;
             inf.bolt_lock_optimistic_s = 0.0;
             clear_weapon_motion(&mut inf);
+            inf.recoil.heat_01 = (f32::from(ws.heat_q) / 255.0).clamp(0.0, 1.0);
             inf.dry_fire_anim_s = None;
             inf.mag_check_elapsed_s = None;
             inf.hand_return = None;
@@ -2948,6 +2958,8 @@ pub fn poll_infantry_controls(
         inf.parkour = None;
         inf.roll = None;
         inf.roll_facing = None;
+        inf.left_shoulder = false;
+        inf.left_shoulder_t = 0.0;
         inf.melee_elapsed_s = None;
     }
     // Sync detailed limb-injury/pain modifiers into InfantryControlState for camera, sway, recoil & ADS.
@@ -3642,6 +3654,15 @@ pub fn poll_infantry_controls(
         .rem_euclid(4. * std::f32::consts::PI);
     inf.breath_settle +=
         (f32::from(inf.hold_breath_active) - inf.breath_settle) * (1. - (-dt * 8.).exp());
+    let ls_target = if active_ws.is_some() && inf.left_shoulder {
+        1.0
+    } else {
+        0.0
+    };
+    inf.left_shoulder_t += (ls_target - inf.left_shoulder_t) * (1.0 - (-dt * 11.0).exp());
+    if inf.left_shoulder_t < 1e-4 && ls_target == 0.0 {
+        inf.left_shoulder_t = 0.0;
+    }
     let disp_out = WeaponDispersionModel::evaluate(&WeaponDispersionInput {
         weapon_class: active_class,
         base_moa: 0.0,
@@ -4789,6 +4810,22 @@ pub fn poll_infantry_controls(
                     }),
                 );
             }
+            // Tarkov-style left/right shoulder swap (`F`, unmodified, not near a cab door or UI).
+            let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+            if keys.just_pressed(KeyCode::KeyF)
+                && !shift_held
+                && !reloading
+                && !inf.bipod.busy()
+                && !inf.bipod.resting()
+                && !inf.customize_open
+                && !inf.med_inspect_open
+                && inf.roll.is_none()
+                && inf.parkour.is_none()
+                && inf.melee_elapsed_s.is_none()
+                && inf.stow_remaining_s <= 0.0
+            {
+                inf.left_shoulder = !inf.left_shoulder;
+            }
             // Melee bash (`V`).
             if hands.melee
                 && !reloading
@@ -5429,6 +5466,8 @@ pub fn sync_infantry_visuals_and_fx(
         inf.inspect_elapsed_s = None;
         inf.hand_return = None;
         inf.stow_remaining_s = 0.;
+        inf.left_shoulder = false;
+        inf.left_shoulder_t = 0.0;
         lights.infantry_flashlight = None;
         if *owned_nvg || render_cfg.optics == OpticsMode::Nvg {
             render_cfg.optics = OpticsMode::None;
@@ -7277,38 +7316,63 @@ pub fn apply_infantry_camera_effects(
         } else {
             0.0
         };
-        // Living Tarkov-style ADS figure-8 breathing sway for snipers & magnified optics
-        // (settled cleanly by holding breath [Shift] or resting on a deployed bipod).
-        let (scope_sway_yaw, scope_sway_pitch) = if ads_t > 0.15
-            && let Some(ws) = active_weapon_state(&world_state, &inf)
+        // Living Tarkov-style ADS figure-8 breathing sway for snipers & magnified optics, plus
+        // unmistakable camera aim drift/tremor when an arm is blacked-out (0 HP) or fractured.
+        let (scope_sway_yaw, scope_sway_pitch) = if let Some(ws) =
+            active_weapon_state(&world_state, &inf)
         {
-            let optic_id = catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]);
-            let mag = catalog
-                .attachment_def(optic_id)
-                .map_or(1.0, |o| o.magnification.max(1.0));
-            let is_sniper = catalog
-                .weapon_def(&ws.weapon_id)
-                .is_some_and(|w| w.weapon_class == WeaponClass::Sniper);
-            if mag > 1.5 || is_sniper {
-                let bipod_mult = if inf.bipod.resting() { 0.24 } else { 1.0 };
-                let stance_mult = match inf.stance {
-                    PlayerStance::Prone => 0.42,
-                    PlayerStance::Crouching => 0.72,
-                    PlayerStance::Standing => 1.0,
-                };
-                let amp = ads_t
-                    * (1.0 - inf.breath_settle * 0.88)
-                    * bipod_mult
-                    * stance_mult
-                    * (0.34 + 0.16 * (mag / 4.0).clamp(0.5, 2.5))
-                    * (1.0 + inf.respiration_load * 1.45 + inf.walk_bob_strength * 0.85);
-                let ph = inf.respiration_phase;
-                let sy = ((ph * 0.67).sin() + 0.34 * (ph * 1.41 + 0.7).cos()) * amp * 0.62;
-                let sp = ((ph * 1.09 + 0.35).sin() + 0.28 * (ph * 0.53).cos()) * amp * 0.74;
-                (sy, sp)
+            let bipod_mult = if inf.bipod.resting() { 0.24 } else { 1.0 };
+            let stance_mult = match inf.stance {
+                PlayerStance::Prone => 0.42,
+                PlayerStance::Crouching => 0.72,
+                PlayerStance::Standing => 1.0,
+            };
+            let inj_mult = inf.med_aim_sway_mult.clamp(1.0, 4.0);
+            let (mut sy, mut sp) = if ads_t > 0.15 {
+                let optic_id = catalog.view_optic(&ws.weapon_id, &ws.equipped_attachments[0]);
+                let mag = catalog
+                    .attachment_def(optic_id)
+                    .map_or(1.0, |o| o.magnification.max(1.0));
+                let is_sniper = catalog
+                    .weapon_def(&ws.weapon_id)
+                    .is_some_and(|w| w.weapon_class == WeaponClass::Sniper);
+                if mag > 1.5 || is_sniper {
+                    let amp = ads_t
+                        * (1.0 - inf.breath_settle * 0.88)
+                        * bipod_mult
+                        * stance_mult
+                        * (1.0 + (inj_mult - 1.0) * 0.55)
+                        * (0.34 + 0.16 * (mag / 4.0).clamp(0.5, 2.5))
+                        * (1.0 + inf.respiration_load * 1.45 + inf.walk_bob_strength * 0.85);
+                    // Commensurate half-integer harmonics over `4π` so sniper scope sway loops
+                    // smoothly without jumping when `respiration_phase` wraps.
+                    let ph = inf.respiration_phase;
+                    (
+                        ((ph * 0.5).sin() + 0.34 * (ph * 1.5 + 0.7).cos()) * amp * 0.62,
+                        ((ph * 1.0 + 0.35).sin() + 0.28 * (ph * 0.5).cos()) * amp * 0.74,
+                    )
+                } else {
+                    (0.0, 0.0)
+                }
             } else {
                 (0.0, 0.0)
+            };
+            let arm_count = inf.med_impaired_arm_flags.count_ones() as f32;
+            if arm_count > 0.0 {
+                let t = inf.breath_phase_s;
+                let pk_scale = if inf.med_pk_suppressed { 0.45 } else { 1.0 };
+                let arm_amp = arm_count
+                    * (0.35 + 0.65 * ads_t)
+                    * (1.0 - inf.breath_settle * 0.45)
+                    * bipod_mult
+                    * pk_scale;
+                let tremor_y = ((t * 2.2).sin() * 0.55 + (t * 17.0).sin() * 0.45) * 0.58 * arm_amp;
+                let tremor_p =
+                    ((t * 1.7 + 0.8).cos() * 0.55 + (t * 14.5 + 0.5).cos() * 0.45) * 0.54 * arm_amp;
+                sy += tremor_y;
+                sp += tremor_p;
             }
+            (sy, sp)
         } else {
             (0.0, 0.0)
         };
@@ -8373,5 +8437,21 @@ mod medical_input_tests {
         let nose_eye = DVec3::new(0.5, 1.62, 1.22);
         let ob = probe_barrel_obstruction_with(nose_eye, straight, 0.90, front_wall);
         assert!(ob >= 0.55, "facing wall at 0.22 m must block firing, got {ob}");
+        // Facing straight into a wall at 0.68 m with a 0.95 m rifle must begin retracting before barrel clips.
+        let mid_eye = DVec3::new(0.5, 1.62, 1.68);
+        let ob_mid = probe_barrel_obstruction_with(mid_eye, straight, 0.95, front_wall);
+        assert!(ob_mid > 0.35, "head-on 0.95 m rifle at 0.68 m must retract early, got {ob_mid}");
+        // Sniper ADS respiration sway harmonics must be continuous across the 4*PI wrap.
+        let p_end = 4.0 * std::f32::consts::PI - 1e-4;
+        let p_start = 1e-4_f32;
+        let eval = |ph: f32| {
+            (
+                (ph * 0.5).sin() + 0.34 * (ph * 1.5 + 0.7).cos(),
+                (ph * 1.0 + 0.35).sin() + 0.28 * (ph * 0.5).cos(),
+            )
+        };
+        let (x0, y0) = eval(p_end);
+        let (x1, y1) = eval(p_start);
+        assert!((x0 - x1).abs() < 1e-3 && (y0 - y1).abs() < 1e-3);
     }
 }

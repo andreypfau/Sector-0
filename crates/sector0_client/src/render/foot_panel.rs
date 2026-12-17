@@ -324,6 +324,7 @@ fn fade(b: &mut HudBatch, first: usize, alpha: f32) {
 /// Compact frosted combat armor indicator (`ШЛМ / ЖИЛ / ПЕР / ЗАД`) anchored bottom-right
 /// beside the hotbar (lifts cleanly above `top` on very narrow viewports). Hidden when nothing
 /// is worn or when `st.foot.is_none()` (vehicle, start menu, F1 hidden, modals).
+#[cfg(test)]
 fn draw_combat_armor_hud(
     b: &mut HudBatch,
     st: &ExtractedHudState,
@@ -613,7 +614,6 @@ pub(super) fn draw(b: &mut HudBatch, st: &ExtractedHudState, w: f32, h: f32) -> 
         fade(b, start, foot.alpha);
     }
     vitals(b, st, &l, foot.alpha);
-    draw_combat_armor_hud(b, st, &l, w, h, top);
     draw_gear_action_progress(b, st, &l, w, h, &mut top);
     top
 }
@@ -834,24 +834,17 @@ mod tests {
             total_gear_kg_q: 840,
         });
         let v_t0 = render(&st, 1280.0, 720.0);
-        assert!(v_t0.len() > baseline.len());
-        assert!(v_t0.iter().any(|v| v.mode == 14.0), "combat armor card must be frosted");
-        for lbl in ["ШЛМ", "ЖИЛ", "ПЕР", "ЗАД", "0%"] {
-            assert!(has_text(&v_t0, lbl), "missing combat armor label `{lbl}`");
+        // Compact bottom-right armor HUD (`ШЛМ / ЖИЛ / ПЕР / ЗАД`) is intentionally hidden on foot.
+        assert_eq!(v_t0.len(), baseline.len());
+        for lbl in ["ШЛМ", "ЖИЛ", "ПЕР", "ЗАД"] {
+            assert!(!has_text(&v_t0, lbl), "combat armor label `{lbl}` must remain hidden");
         }
-        assert!(
-            v_t0.iter()
-                .any(|v| v.color[0] > 0.95 && v.color[1] < 0.50 && v.color[3] > 0.75),
-            "broken plate must render red danger highlight"
-        );
-        // Pulse phase shifts color across elapsed_s.
-        st.elapsed_s = 0.21;
-        let v_t1 = render(&st, 1280.0, 720.0);
-        assert_eq!(v_t0.len(), v_t1.len());
-        assert!(
-            v_t0.iter().zip(&v_t1).any(|(a, b)| (a.color[1] - b.color[1]).abs() > 0.05),
-            "broken armor indicator must pulse over time"
-        );
+        // Keep the helper itself callable in tests without dead_code warnings.
+        let mut helper_batch = HudBatch::new();
+        let l = Layout::new(1280.0, 720.0, 1);
+        draw_combat_armor_hud(&mut helper_batch, &st, &l, 1280.0, 720.0, l.top);
+        assert!(has_text(&helper_batch.verts, "ШЛМ"));
+        let _ = st.elapsed_s;
         // Fits in-bounds and clear of hotbar across tiny, standard, and 4K viewports.
         for (w, h) in [(320.0, 240.0), (640.0, 360.0), (1280.0, 720.0), (3840.0, 2160.0)] {
             let verts = render(&st, w, h);

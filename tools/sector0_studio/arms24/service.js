@@ -137,9 +137,16 @@ function openBolt(c,distance,lift=0) {
   b.position.z+=distance;
   if(lift)b.rotation.z+=lift;
 }
-function handle(c,amount,left=false) {
+function handle(c,amount,left=false,manual=false) {
   if(!c.parts.bolt)return;
   const {pivot,bounds:b}=meta(c,'bolt'),side=left?-1:1;
+  if(manual&&!left){
+    const knob=V(b[3]-pivot[0],(b[1]+b[4])*.5-pivot[1],b[5]-.36-pivot[2])
+      .applyAxisAngle(V(0,0,1),c.parts.bolt.rotation.z)
+      .add(c.parts.bolt.position);
+    reach(c.rh,V(knob.x+3.45,knob.y-1.05,knob.z+1.55),amount,V(2.39,.14,.12));
+    return;
+  }
   const contact=V((left?b[0]:b[3])+side*1.72,(b[1]+b[4])*.5-.52,b[5]-.36);
   reach(left?c.lh:c.rh,atPart(c.parts.bolt,pivot,contact),amount,V(side*2.39,.14,.12));
 }
@@ -148,7 +155,7 @@ function rack(c,t,travel,manual=false) {
   const lift=manual?hold(t,.127,.258,.809,.938):0;
   openBolt(c,pull*travel,lift*.75);
   const left=meta(c,'bolt')?.bounds[3]<0;
-  handle(c,hold(t,0,.172,.868,1),left);
+  handle(c,hold(t,0,.172,.868,1),left,manual);
 }
 
 // Measured centre and pitch of the upper angled face in mesh coordinates.

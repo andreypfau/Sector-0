@@ -174,6 +174,7 @@ pub(crate) struct Live {
     pub last: bool,
     pub belt_remaining: Option<u8>,
     pub shot_age: Option<f32>,
+    pub hide_irons: bool,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +206,8 @@ pub(super) struct Library {
     belt: Option<Arc<belt::Belt>>,
     leading: Vec3,
     feed: [Option<[f32; 3]>; 2],
+    iron_rear: Option<(usize, usize)>,
+    iron_front: Option<usize>,
     pub(super) surface: f32,
     pub(super) scoped: bool,
 }
@@ -258,7 +261,7 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     if desc.id != id || !(0.001..0.1).contains(&desc.scale) {
         return None;
     }
-    let (vertices, indices) = mesh_bytes(
+    let (mut vertices, mut indices) = mesh_bytes(
         &std::fs::read(dir.join("mesh.bin")).ok()?,
         desc.vertices,
         desc.belt_links.min(belt::LINKS),
@@ -579,6 +582,63 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     if bones.len() > MAX_WEAPON_BONES {
         return None;
     }
+    // Split raised rear/front flip-up iron sights onto unused marker slots (`sight_iron_aim` and
+    // unused part 7 `camera`) so mounting any slot-0 optic cleanly hides them in 1P and 3P
+    // without adding GPU bones past `MAX_WEAPON_BONES`.
+    if !desc.scoped
+        && let Some(&rear_bone_idx) = bone_by_name.get("sight_iron_aim")
+    {
+        let front_bone_idx: usize = 7;
+        let mut has_rear = false;
+        let mut has_front = false;
+        for tri in indices.chunks_exact_mut(3) {
+            let (a, b, c) = (
+                vertices[tri[0] as usize],
+                vertices[tri[1] as usize],
+                vertices[tri[2] as usize],
+            );
+            let bn = a.bone_idx;
+            if b.bone_idx != bn || c.bone_idx != bn || (bn != optic_bone && bn != 0) {
+                continue;
+            }
+            let max_y = a.pos[1].max(b.pos[1]).max(c.pos[1]);
+            let min_y = a.pos[1].min(b.pos[1]).min(c.pos[1]);
+            if max_y <= rail.y + 0.004 || min_y < rail.y - 0.006 {
+                continue;
+            }
+            let mid_z = (a.pos[2] + b.pos[2] + c.pos[2]) / 3.0;
+            let max_abs_x = a.pos[0].abs().max(b.pos[0].abs()).max(c.pos[0].abs());
+            let target = if bn == optic_bone && (mid_z - iron.z).abs() <= 0.032 && max_abs_x <= 0.024
+            {
+                has_rear = true;
+                Some(rear_bone_idx as u32)
+            } else if !is_pistol
+                && bn == 0
+                && mid_z < rail_z - 0.14
+                && max_abs_x <= 0.021
+                && max_y > rail.y + 0.012
+            {
+                has_front = true;
+                Some(front_bone_idx as u32)
+            } else {
+                None
+            };
+            if let Some(target_bone) = target {
+                for idx in tri.iter_mut() {
+                    let mut v = vertices[*idx as usize];
+                    v.bone_idx = target_bone;
+                    *idx = vertices.len() as u32;
+                    vertices.push(v);
+                }
+            }
+        }
+        if has_rear {
+            lib.iron_rear = Some((rear_bone_idx, optic_bone as usize));
+        }
+        if has_front {
+            lib.iron_front = Some(front_bone_idx);
+        }
+    }
     let baked = BakedGeoMesh {
         vertices,
         indices,
@@ -702,6 +762,20 @@ impl Library {
         if let Some(belt) = &self.belt {
             belt.apply(&mut bone_mats, input, phase, live, exit);
         }
+        if let Some((rear_idx, parent_idx)) = self.iron_rear {
+            bone_mats[rear_idx] = if live.hide_irons {
+                Mat4::ZERO
+            } else {
+                bone_mats[parent_idx]
+            };
+        }
+        if let Some(front_idx) = self.iron_front {
+            bone_mats[front_idx] = if live.hide_irons {
+                Mat4::ZERO
+            } else {
+                Mat4::IDENTITY
+            };
+        }
         let feed_grip = self.belt.as_ref().and_then(|_| {
             let empty = clip == RangeClip::ReloadEmpty;
             if !empty && clip != RangeClip::ReloadTactical {
@@ -807,7 +881,7 @@ impl Library {
         let transform = live_root.rigid_mat4() * ref_root.rigid_mat4().inverse();
         for index in [start + 1, start + 2] {
             if let (Some(a), Some(b)) = (joints.get_mut(index), frame.get(index)) {
-                let k = if index == start + 1 { 0.67 } else { 1. };
+                let k = if index == start + 1 { 0.90 } else { 1. };
                 a.p = a.p.lerp(transform.transform_point3(b.p), w * k);
             }
         }

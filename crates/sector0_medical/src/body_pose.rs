@@ -128,8 +128,8 @@ impl Winding {
 
 fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
     let dot = from.dot(to);
-    if dot < -0.96 {
-        // Near 180° antipode: pitch smoothly around the anatomical flexion axis instead of
+    if dot < -0.999 {
+        // Near exact 180° antipode: pitch around the anatomical flexion axis instead of
         // twisting around an arbitrary perpendicular axis (which creates an hourglass/bowtie limb).
         Quat::from_axis_angle(fallback_axis.normalize_or(Vec3::X), std::f32::consts::PI)
     } else {

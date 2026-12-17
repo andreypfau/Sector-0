@@ -436,10 +436,12 @@ fn traverse_voxel_dda(
                     let path = owner.identifier.path();
                     path.contains("leaves") || path.contains("glass") || path.contains("bush")
                 });
+                // Glass is optically transparent (`stop_on_first_solid == true`) but acoustically
+                // solid (`stop_on_first_solid == false`) so closed windows muffle sound properly.
                 let skip_solid = if stop_on_first_solid {
                     optic_transparent
                 } else {
-                    foliage || optic_transparent
+                    foliage
                 };
                 if !skip_solid {
                     let state = q.blocks.0.state(state_id);
@@ -794,7 +796,17 @@ pub fn evaluate_acoustic_hearing(
     } else {
         0
     };
-    let eff_range = base_eff * 0.72_f32.powi(i32::from(walls));
+    // Quiet footstep/reload/door sounds are strongly muffled by solid walls (and inaudible
+    // through >= 2 solid walls for walking), while gunshots/explosions still carry further.
+    let loud = matches!(
+        sound.kind,
+        AiSoundKind::Gunshot { .. } | AiSoundKind::Explosion { .. }
+    );
+    if !loud && walls >= 2 && matches!(sound.kind, AiSoundKind::Footstep { sprinting: false }) {
+        return None;
+    }
+    let wall_atten = if loud { 0.68_f32 } else { 0.45_f32 };
+    let eff_range = base_eff * wall_atten.powi(i32::from(walls));
     if dist > eff_range || eff_range <= 1e-3 {
         return None;
     }

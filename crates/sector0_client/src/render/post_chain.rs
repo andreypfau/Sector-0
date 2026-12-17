@@ -168,7 +168,8 @@ impl ExtractedPostFrame {
                 || self.feed[0] != 0.0
                 || self.glare_active()
                 || self.shot_optics != [0.; 2]
-                || fire_fx_active)
+                || fire_fx_active
+                || !self.atm.shock_rings.is_empty())
     }
 }
 
@@ -360,14 +361,6 @@ pub(crate) fn project_shock_ring(
     {
         return None;
     }
-    let rc = clip_from_rel * rel.extend(1.0);
-    if !rc.is_finite() || rc.w <= 0.1 {
-        return None;
-    }
-    let ndc = rc.truncate() / rc.w;
-    if !ndc.is_finite() {
-        return None;
-    }
     let frac = if age_sec.is_finite() {
         (age_sec / max_age_sec).clamp(0.0, 1.0)
     } else {
@@ -379,6 +372,24 @@ pub(crate) fn project_shock_ring(
         8.0
     };
     let dist_m = (rel - cam_off).length().max(2.0);
+    let yield_boost = (0.80 + (max_r / 42.0).clamp(0.0, 0.70)).clamp(0.80, 1.50);
+    let atten_r = max_r.max(8.0) * 1.65;
+    let dist_atten = 1.0 / (1.0 + (dist_m / atten_r).powi(2));
+    let strength = ((1.0 - frac).powf(1.55) * dist_atten * yield_boost).clamp(0.0, 1.0);
+    let rc = clip_from_rel * rel.extend(1.0);
+    if !rc.is_finite() || rc.w <= 0.1 {
+        // Strong explosion immediately engulfing the camera (< 6 m): project as a full-screen
+        // expanding pressure wave while keeping distant behind-camera rings culled.
+        if dist_m < 6.0 && max_r >= 10.0 && strength > 0.04 {
+            let radius_uv = (0.08 + frac * 0.92).clamp(0.08, 1.0);
+            return Some([0.5, 0.5, radius_uv, (strength * 0.85).clamp(0.0, 1.0)]);
+        }
+        return None;
+    }
+    let ndc = rc.truncate() / rc.w;
+    if !ndc.is_finite() {
+        return None;
+    }
     let world_r = max_r * (0.12 + 0.88 * frac);
     let proj_raw = clip_from_rel.row(1).truncate().length();
     let proj_scale = if proj_raw.is_finite() {
@@ -386,10 +397,7 @@ pub(crate) fn project_shock_ring(
     } else {
         1.0
     };
-    let radius_uv = (world_r * proj_scale / dist_m).clamp(0.015, 0.85);
-    let atten_r = max_r.max(6.0) * 1.4;
-    let dist_atten = 1.0 / (1.0 + (dist_m / atten_r).powi(2));
-    let strength = ((1.0 - frac).powi(2) * dist_atten).clamp(0.0, 1.0);
+    let radius_uv = (world_r * proj_scale / dist_m).clamp(0.018, 0.98);
     Some([ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5, radius_uv, strength])
 }
 

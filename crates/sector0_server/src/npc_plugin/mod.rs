@@ -759,7 +759,12 @@ impl RagdollNpc {
     pub fn capsule_dimensions(&self) -> (f64, f64) {
         match self.posture {
             NpcPosture::Standing | NpcPosture::Leaning => {
-                (NPC_STANDING_HEIGHT_M, NPC_STANDING_RADIUS_M)
+                let h = if (self.ai_flags & NPC_AI_FLAG_CROUCHING) != 0 {
+                    1.50
+                } else {
+                    NPC_STANDING_HEIGHT_M
+                };
+                (h, NPC_STANDING_RADIUS_M)
             }
             NpcPosture::KnockedDown
             | NpcPosture::GettingUp
@@ -2775,51 +2780,106 @@ fn integrate_npc_ground_motion(
         npc.vel = clamp_vec3_len(npc.vel, MAX_NPC_SPEED_MPS);
     }
 
-    let next_x = npc.pos.x + f64::from(npc.vel.x * dt);
-    let next_z = npc.pos.z + f64::from(npc.vel.z * dt);
+    if npc.nav.active_parkour.is_some() {
+        return None;
+    }
+    let total_dx = f64::from(npc.vel.x * dt);
+    let total_dz = f64::from(npc.vel.z * dt);
     let next_y = npc.pos.y + f64::from(npc.vel.y * dt);
 
     if let Some(q) = query {
         let wall_r = NPC_WALK_RADIUS_M;
         let mut stepped_up = false;
+        // Sub-step high-velocity horizontal knockback (<= 0.22 m/substep) so shooting an NPC
+        // can never tunnel them across a 1-block solid wall in a single 50 ms tick.
+        let steps = ((total_dx.abs().max(total_dz.abs()) / 0.22).ceil() as usize).clamp(1, 8);
+        let sub_dx = total_dx / steps as f64;
+        let sub_dz = total_dz / steps as f64;
 
-        let x_blocked = is_npc_footprint_blocked(q, next_x, npc.pos.y, npc.pos.z, wall_r);
-        if !x_blocked {
-            npc.pos.x = next_x;
-        } else if npc.ai.actively_steering
-            && let Some(step_gy) = npc_ground_height_below(q, next_x, npc.pos.y + 1.08, npc.pos.z, 1.05)
-            && step_gy > npc.pos.y + 0.04
-            && step_gy <= npc.pos.y + 1.05
-            && !is_npc_footprint_blocked(q, next_x, step_gy + 0.02, npc.pos.z, wall_r)
-        {
-            npc.pos.x = next_x;
-            npc.pos.y = step_gy;
-            npc.vel.y = 0.0;
-            stepped_up = true;
-        } else {
-            npc.vel.x = 0.0;
-        }
+        for _ in 0..steps {
+            let next_x = npc.pos.x + sub_dx;
+            let x_blocked = is_npc_footprint_blocked(q, next_x, npc.pos.y, npc.pos.z, wall_r);
+            if !x_blocked {
+                npc.pos.x = next_x;
+            } else if npc.ai.actively_steering
+                && let Some(step_gy) =
+                    npc_ground_height_below(q, next_x, npc.pos.y + 1.08, npc.pos.z, 1.05)
+                && step_gy > npc.pos.y + 0.04
+                && step_gy <= npc.pos.y + 1.05
+                && !is_npc_footprint_blocked(q, next_x, step_gy + 0.02, npc.pos.z, wall_r)
+            {
+                if step_gy - npc.pos.y <= 0.56 {
+                    npc.pos.x = next_x;
+                    npc.pos.y = step_gy;
+                    npc.vel.y = 0.0;
+                    stepped_up = true;
+                } else if npc.nav.parkour_cooldown_s <= 0.0 {
+                    let end = glam::DVec3::new(next_x + sub_dx.signum() * 0.45, step_gy, npc.pos.z);
+                    let facing_yaw_rad = (end.x - npc.pos.x).atan2(end.z - npc.pos.z) as f32;
+                    npc.nav.active_parkour = Some(nav::NpcActiveParkour {
+                        kind: sector0_protocol::messages::NPC_AI_EXT_PARKOUR_MANTLE_1B,
+                        start_pos: npc.pos,
+                        end_pos: end,
+                        elapsed_s: 0.0,
+                        duration_s: 0.90,
+                        facing_yaw_rad,
+                        advance_waypoint: false,
+                    });
+                    npc.vel = glam::Vec3::ZERO;
+                    return Some(step_gy);
+                } else {
+                    npc.vel.x = 0.0;
+                }
+            } else {
+                npc.vel.x = 0.0;
+            }
 
-        let z_blocked = is_npc_footprint_blocked(q, npc.pos.x, npc.pos.y, next_z, wall_r);
-        if !z_blocked {
-            npc.pos.z = next_z;
-        } else if npc.ai.actively_steering
-            && let Some(step_gy) = npc_ground_height_below(q, npc.pos.x, npc.pos.y + 1.08, next_z, 1.05)
-            && step_gy > npc.pos.y + 0.04
-            && step_gy <= npc.pos.y + 1.05
-            && !is_npc_footprint_blocked(q, npc.pos.x, step_gy + 0.02, next_z, wall_r)
-        {
-            npc.pos.z = next_z;
-            npc.pos.y = step_gy;
-            npc.vel.y = 0.0;
-            stepped_up = true;
-        } else {
-            npc.vel.z = 0.0;
+            let next_z = npc.pos.z + sub_dz;
+            let z_blocked = is_npc_footprint_blocked(q, npc.pos.x, npc.pos.y, next_z, wall_r);
+            if !z_blocked {
+                npc.pos.z = next_z;
+            } else if npc.ai.actively_steering
+                && let Some(step_gy) =
+                    npc_ground_height_below(q, npc.pos.x, npc.pos.y + 1.08, next_z, 1.05)
+                && step_gy > npc.pos.y + 0.04
+                && step_gy <= npc.pos.y + 1.05
+                && !is_npc_footprint_blocked(q, npc.pos.x, step_gy + 0.02, next_z, wall_r)
+            {
+                if step_gy - npc.pos.y <= 0.56 {
+                    npc.pos.z = next_z;
+                    npc.pos.y = step_gy;
+                    npc.vel.y = 0.0;
+                    stepped_up = true;
+                } else if npc.nav.parkour_cooldown_s <= 0.0 {
+                    let end = glam::DVec3::new(npc.pos.x, step_gy, next_z + sub_dz.signum() * 0.45);
+                    let facing_yaw_rad = (end.x - npc.pos.x).atan2(end.z - npc.pos.z) as f32;
+                    npc.nav.active_parkour = Some(nav::NpcActiveParkour {
+                        kind: sector0_protocol::messages::NPC_AI_EXT_PARKOUR_MANTLE_1B,
+                        start_pos: npc.pos,
+                        end_pos: end,
+                        elapsed_s: 0.0,
+                        duration_s: 0.90,
+                        facing_yaw_rad,
+                        advance_waypoint: false,
+                    });
+                    npc.vel = glam::Vec3::ZERO;
+                    return Some(step_gy);
+                } else {
+                    npc.vel.z = 0.0;
+                }
+            } else {
+                npc.vel.z = 0.0;
+            }
         }
 
         push_npc_clear_of_walls(q, &mut npc.pos, wall_r);
         if !stepped_up {
-            npc.pos.y = next_y;
+            if next_y > npc.pos.y && is_npc_footprint_blocked(q, npc.pos.x, next_y, npc.pos.z, wall_r)
+            {
+                npc.vel.y = 0.0;
+            } else {
+                npc.pos.y = next_y;
+            }
         }
 
         if let Some(gy) = npc_ground_height_below(q, npc.pos.x, npc.pos.y + 0.65, npc.pos.z, 6.0) {
@@ -2835,7 +2895,7 @@ fn integrate_npc_ground_motion(
         return None;
     }
 
-    npc.pos = glam::DVec3::new(next_x, next_y, next_z);
+    npc.pos = glam::DVec3::new(npc.pos.x + total_dx, next_y, npc.pos.z + total_dz);
     None
 }
 

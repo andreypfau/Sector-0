@@ -1454,6 +1454,7 @@ pub(crate) fn local_vocal_priority(clip: &str) -> Option<u8> {
         || clip.starts_with("med/voice/limp_step_grunt_")
         || clip.starts_with("player/voice/exertion_breath_")
         || clip.starts_with("player/voice/jump_effort_")
+        || clip == "player/feedback/winded.ogg"
     {
         Some(1)
     } else {
@@ -2287,7 +2288,8 @@ impl Plugin for Sector0AudioPlugin {
                     trigger_server_sounds,
                     watch_npc_action_audio,
                     watch_local_vehicle_audio,
-                    watch_tactical_and_medical_loops,
+                    watch_tactical_and_medical_loops
+                        .after(crate::tactical::physics::step_secondary_physics),
                     weather::update_weather_audio,
                     ballistics::play_ballistic_audio
                         .after(crate::tactical::physics::step_secondary_physics)
@@ -4601,12 +4603,22 @@ fn watch_tactical_and_medical_loops(
     );
     inner.tactical_loops.med_heartbeat = hb_h;
 
+    // Never overlap continuous heavy breathing on top of an active wounded groan, gasp, cough, or hit cue.
+    let vocal_busy = poll_local_vocal(&mut inner).is_some()
+        || inner
+            .last_local_vocal_finished_at
+            .is_some_and(|t| t.elapsed().as_secs_f32() < 0.45);
+    let eff_breath_gain = if vocal_busy {
+        0.0
+    } else {
+        breath_gain * world_vol
+    };
     let mut br_h = inner.tactical_loops.med_breath.take();
     update_optional_loop(
         &mut inner,
         &mut br_h,
         "med/voice/heavy_breath_loop.ogg",
-        breath_gain * world_vol,
+        eff_breath_gain,
         1.0,
         &mut metrics,
     );
@@ -4631,10 +4643,19 @@ fn watch_tactical_and_medical_loops(
     inner.tactical_loops.concussion_ring = conc_h;
 }
 
+struct ActiveNpcVoice {
+    handle: StaticSoundHandle,
+    pos: glam::DVec3,
+    base_gain: f32,
+    max_range: f32,
+    clip_vol: f32,
+    is_speech: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_sound_requests(
     world: Res<Sector0ClientWorldState>,
-    mut voices: Local<HashMap<(u32, u16), StaticSoundHandle>>,
+    mut voices: Local<HashMap<(u32, u16), ActiveNpcVoice>>,
     columns: Option<Res<ColumnStore>>,
     blocks: Option<Res<Blocks>>,
     ears: listener::Listener,
@@ -4655,8 +4676,8 @@ fn drain_sound_requests(
         .as_mut()
         .is_some_and(|r| r.read().next().is_some())
     {
-        for (_, mut handle) in voices.drain() {
-            handle.stop(Tween::default());
+        for (_, mut v) in voices.drain() {
+            v.handle.stop(Tween::default());
         }
         if let Some(mut h) = audio.active_crew_voice.take() {
             h.stop(Tween::default());
@@ -4696,19 +4717,66 @@ fn drain_sound_requests(
                 && e.fall.is_some_and(|f| f.generation == generation)
         })
     };
-    voices.retain(|key, handle| {
-        if handle.state() == kira::sound::PlaybackState::Stopped {
+    let live_ear = ears.pose();
+    let live_seated = ears.seated();
+    let live_terrain = propagation::Terrain(columns.as_deref().zip(blocks.as_deref()));
+    voices.retain(|key, voice| {
+        if voice.handle.state() == kira::sound::PlaybackState::Stopped {
             return false;
         }
-        if current(*key) {
-            return true;
+        if !current(*key) {
+            voice.handle.stop(Tween {
+                duration: std::time::Duration::from_millis(60),
+                ..Tween::default()
+            });
+            metrics.npc_voices_cancelled = metrics.npc_voices_cancelled.saturating_add(1);
+            return false;
         }
-        handle.stop(Tween {
-            duration: std::time::Duration::from_millis(60),
-            ..Tween::default()
-        });
-        metrics.npc_voices_cancelled = metrics.npc_voices_cancelled.saturating_add(1);
-        false
+        // Continuously update 3D distance attenuation, wall occlusion, and stereo pan as the
+        // player walks away, turns, or the speaking NPC moves.
+        if let Some((ear, yaw)) = live_ear {
+            if let Some(npc) = world.ragdoll_npcs.get(&key.0)
+                && npc.pos.iter().all(|c| c.is_finite())
+            {
+                voice.pos = glam::DVec3::from_array(npc.pos) + glam::DVec3::Y * 1.5;
+            }
+            let offset = voice.pos - ear;
+            let d = offset.length() as f32;
+            let gain = if !d.is_finite() || d >= voice.max_range {
+                0.0
+            } else {
+                let cover = audio
+                    .ballistics
+                    .cover_cache
+                    .get_or_trace(ear, voice.pos, |a, b| live_terrain.cover(a, b));
+                let mix = if voice.is_speech {
+                    propagation::path_with_profile(d, cover, live_seated, voice.max_range, 2.5, 24.0)
+                } else {
+                    propagation::path(d, cover, live_seated)
+                };
+                voice.base_gain
+                    * mix.gain
+                    * (1.0 - d / voice.max_range).powi(2)
+                    * voice.clip_vol
+            };
+            let pan = propagation::pan(offset, yaw);
+            let tween = Tween {
+                duration: std::time::Duration::from_millis(45),
+                ..Tween::default()
+            };
+            voice
+                .handle
+                .set_volume(Decibels(linear_gain_to_db(gain)), tween);
+            voice.handle.set_panning(
+                kira::Panning(if pan.is_finite() {
+                    pan.clamp(-0.95, 0.95)
+                } else {
+                    0.0
+                }),
+                tween,
+            );
+        }
+        true
     });
     for event in spatial.read() {
         if let Some(key) = event.npc_fall {
@@ -4718,7 +4786,7 @@ fn drain_sound_requests(
                 }
                 // New combat line or death groan immediately cuts off any previous line from this NPC.
                 if let Some(mut prev) = voices.remove(&(key.0, NPC_VOCAL_LIVE_GEN)) {
-                    prev.stop(Tween {
+                    prev.handle.stop(Tween {
                         duration: std::time::Duration::from_millis(50),
                         ..Tween::default()
                     });
@@ -4731,6 +4799,7 @@ fn drain_sound_requests(
             continue;
         };
         let clip_str = event.clip.as_ref();
+        let is_speech = clip_str.starts_with("npc/voice/");
         let offset = event.pos - ear;
         let d = offset.length() as f32;
         let max_range = spatial_max_range_m(clip_str);
@@ -4747,12 +4816,17 @@ fn drain_sound_requests(
             .ballistics
             .cover_cache
             .get_or_trace(ear, event.pos, |a, b| terrain.cover(a, b));
-        let mix = propagation::path(d, cover, ears.seated());
+        let mix = if is_speech {
+            propagation::path_with_profile(d, cover, ears.seated(), max_range, 2.5, 24.0)
+        } else {
+            propagation::path(d, cover, ears.seated())
+        };
+        let clip_vol = audio.volumes.for_clip(clip_str);
         // Real-time cotton-ears LPF + ear-ducking runs on `audio::output::Output`.
         let gain = event.gain
             * mix.gain
             * (1. - d / max_range).powi(2)
-            * audio.volumes.for_clip(clip_str);
+            * clip_vol;
         if gain <= 0.001 {
             continue;
         }
@@ -4797,7 +4871,17 @@ fn drain_sound_requests(
                             }
                         }
                         if let Some(key) = event.npc_fall {
-                            voices.insert(key, handle);
+                            voices.insert(
+                                key,
+                                ActiveNpcVoice {
+                                    handle,
+                                    pos: event.pos,
+                                    base_gain: event.gain,
+                                    max_range,
+                                    clip_vol,
+                                    is_speech,
+                                },
+                            );
                             metrics.npc_voices_started =
                                 metrics.npc_voices_started.saturating_add(1);
                         }

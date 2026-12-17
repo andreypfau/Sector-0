@@ -1104,8 +1104,9 @@ pub(crate) fn read_sector0_hand_keys(
             )
             .is_some()
         });
+    let holding_firearm = inf.displayed_weapon.is_some();
     for action in sector0_hand_actions_for_keys(&keys) {
-        if near_cab_door && action == HandAction::SwapHands {
+        if (near_cab_door || holding_firearm) && action == HandAction::SwapHands {
             continue;
         }
         inputs.write(HandInput { viewer, action });

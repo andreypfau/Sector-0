@@ -702,16 +702,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let raw_scene_a = textureLoad(scene_tex, px, 0).a;
     let fg_guard = select(0.0, 1.0, dist_m > 1.25 && raw_scene_a < 2.0);
 
-    // 1. Depth-guarded shockwave air refraction (up to 4 rings).
+    // 1. Depth-guarded aspect-corrected shockwave air refraction + pressure-front sheen (up to 4 rings).
+    let shock_aspect = f32(dims.x) / max(1.0, f32(dims.y));
     var sample_uv = sensor_uv;
+    var shock_chroma = vec2<f32>(0.0);
+    var shock_sheen = 0.0;
     if (fg_guard > 0.5) {
         for (var i = 0u; i < 4u; i = i + 1u) {
             let ring = u.shock_rings[i];
             if (ring.w > 0.001) {
-                let delta = in.uv - ring.xy;
-                let r = length(delta);
-                let band = exp(-pow((r - ring.z) * 18.0, 2.0)) * ring.w;
-                sample_uv = clamp(sample_uv + normalize(delta + vec2<f32>(1e-5)) * (band * 0.015), vec2<f32>(0.0), vec2<f32>(1.0));
+                let delta_raw = in.uv - ring.xy;
+                let delta_c = vec2<f32>(delta_raw.x * shock_aspect, delta_raw.y);
+                let r = length(delta_c);
+                let sharpness = mix(22.0, 11.5, clamp(ring.z, 0.0, 1.0));
+                let band = exp(-pow((r - ring.z) * sharpness, 2.0)) * ring.w;
+                let dir_c = delta_c / max(r, 1e-4);
+                let dir_uv = vec2<f32>(dir_c.x / shock_aspect, dir_c.y);
+                sample_uv = clamp(sample_uv + dir_uv * (band * 0.042), vec2<f32>(0.0), vec2<f32>(1.0));
+                shock_chroma += dir_uv * (band * 0.011);
+                shock_sheen += band;
             }
         }
     }
@@ -818,6 +827,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     var color = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).rgb;
+    if (shock_sheen > 0.002) {
+        let sc = clamp(shock_sheen, 0.0, 1.0);
+        let r_uv = clamp(sample_uv + shock_chroma, vec2<f32>(0.0), vec2<f32>(1.0));
+        let b_uv = clamp(sample_uv - shock_chroma, vec2<f32>(0.0), vec2<f32>(1.0));
+        color.r = mix(color.r, textureSampleLevel(scene_tex, linear_sampler, r_uv, 0.0).r, 0.72 * sc);
+        color.b = mix(color.b, textureSampleLevel(scene_tex, linear_sampler, b_uv, 0.0).b, 0.72 * sc);
+        color += vec3<f32>(0.11, 0.115, 0.125) * sc * sc;
+    }
     let tint_med = select(0.25, 1.0, optics == 0u);
     // 5-tap Reinhard-weighted Luma CAS (combined cleanly with analgesic/stimulant sharpen).
     if (optics == 0u

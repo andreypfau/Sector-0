@@ -302,7 +302,7 @@ impl ArmorZonePlate {
                 material: spec.material,
                 covers_ears: true,
                 ricochet_max_angle_deg: 20.0,
-                ricochet_base_chance: 0.38,
+                ricochet_base_chance: 0.55,
             }),
             GEAR_ID_HELMET_OPSCORE_FAST => Some(Self {
                 zone_mask: Self::zone_bit(BodyZone::Head),
@@ -313,7 +313,7 @@ impl ArmorZonePlate {
                 material: spec.material,
                 covers_ears: false,
                 ricochet_max_angle_deg: 18.0,
-                ricochet_base_chance: 0.32,
+                ricochet_base_chance: 0.48,
             }),
             GEAR_ID_VEST_6B45 => Some(Self {
                 zone_mask: Self::zone_bit(BodyZone::Thorax) | Self::zone_bit(BodyZone::Stomach),
@@ -430,8 +430,9 @@ fn helmet_covers_head_subzone(helmet: &ArmorZonePlate, surface_side: u8, surface
     } else {
         0.5
     };
-    // Open face (`side == 0` below brow `v <= 0.68`) is ALWAYS unprotected by open-face tactical helmets!
-    if surface_side == 0 && v <= 0.68 {
+    // Open face (`side == 0` below brow `v <= 0.56`) is unprotected by open-face tactical helmets,
+    // while upper forehead/brow (`v > 0.56`) hits the ballistic helmet shell.
+    if surface_side == 0 && v <= 0.56 {
         return false;
     }
     // Ears (`side == 2 || side == 3` lower half `v <= 0.52`) are covered only by full-ear shells (6B47), not high-cut FAST!
@@ -662,7 +663,9 @@ pub fn evaluate_armored_hit_with_angle(
             if ric_max_deg > 0.0 && ric_base > 0.0 && safe_angle <= ric_max_deg {
                 let frac = (1.0 - safe_angle / ric_max_deg).clamp(0.0, 1.0);
                 // Heavy overmatch (sniper / AP vs lighter helmet) strongly suppresses ricochet deflection.
-                let overmatch_mult = if stop_threshold > 1e-4 && pen >= stop_threshold * 1.35 {
+                let overmatch_mult = if stop_threshold > 1e-4 && pen >= stop_threshold * 1.50 {
+                    0.22
+                } else if stop_threshold > 1e-4 && pen >= stop_threshold * 1.35 {
                     0.35
                 } else {
                     1.0
@@ -741,8 +744,11 @@ pub fn evaluate_armored_hit_with_angle(
                     hit_material: Some(mat),
                 }
             } else {
-                // Penetrated plate: slightly attenuated flesh damage with real ammo wound chances.
-                let atten = (1.0 - 0.15 * (stop_threshold / pen.max(1.0))).clamp(0.70, 1.0);
+                // Penetrated plate/helmet: energy bleed-off rises smoothly near the ballistic limit
+                // so borderline penetrations (e.g. 5.45 PP vs intact 6B47) still absorb substantial
+                // energy while overmatching AP/sniper rounds retain full lethality.
+                let ratio = (stop_threshold / pen.max(1.0)).clamp(0.0, 1.0);
+                let atten = (1.0 - 0.34 * ratio * ratio).clamp(0.58, 1.0);
                 EvaluatedArmorHit {
                     surface: ArmorSurfaceResult::PenetratedArmor,
                     exit_armored: false,

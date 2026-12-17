@@ -2102,7 +2102,17 @@ pub(crate) fn handle_secondary_physics_events(
                         bw.tnt_eq_kg,
                         var_seed,
                     ) {
-                        if phys.delayed_ballistics.len() < 128 {
+                        // Never drop immediate explosion audio because debris rain filled the queue:
+                        // evict the oldest delayed (>0) entry if needed so blasts ALWAYS ring out.
+                        if phys.delayed_ballistics.len() >= 128
+                            && let Some(idx) = phys
+                                .delayed_ballistics
+                                .iter()
+                                .position(|(rem, _)| *rem > 0.05)
+                        {
+                            phys.delayed_ballistics.remove(idx);
+                        }
+                        if phys.delayed_ballistics.len() < 160 {
                             phys.delayed_ballistics.push((0.0, layer));
                         }
                     }
@@ -2653,8 +2663,9 @@ pub(crate) fn step_secondary_physics(
         phys.concussion_duration_s = phys.concussion_duration_s.max(new_dur);
         phys.concussion_remaining_s = phys.concussion_remaining_s.max(new_dur);
         phys.concussion_trauma = new_peak;
-        // Let the first 240 ms of the nearby explosion crack ring out unmuffled before ear-ducking sets in.
-        phys.audio_concussion_delay_s = phys.audio_concussion_delay_s.max(0.24);
+        // Let the first 380 ms of the nearby explosion crack/boom (including 150-250 ms onset clips)
+        // ring out unmuffled before cotton-ears ducking closes in.
+        phys.audio_concussion_delay_s = phys.audio_concussion_delay_s.max(0.38);
         if phys.concussion_trauma >= 0.45 && uav.is_live_feed() {
             if let Some(uid) = uav.live_feed_uav_id
                 && let Some(mut conn) = connections.iter_mut().next()

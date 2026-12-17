@@ -483,6 +483,7 @@ impl PeerDraw {
                 rmotion,
                 grip_baked,
                 grip_id,
+                !self.attachments[0].is_empty(),
             )
         } else {
             let scale = pose::weapon_scale_3p(self.length, gun.span);

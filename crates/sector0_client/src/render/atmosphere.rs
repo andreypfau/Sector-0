@@ -416,11 +416,13 @@ impl Sector0AtmosphereState {
         if self.shock_rings.len() >= MAX_SHOCK_RINGS {
             self.shock_rings.remove(0);
         }
+        let clamped_r = max_radius_m.clamp(3.0, 90.0);
+        let max_age_sec = (0.55 + (clamped_r / 90.0) * 0.45).clamp(0.55, 1.0);
         self.shock_rings.push(ShockRing {
             origin_world,
             age_sec: 0.0,
-            max_age_sec: 0.65,
-            max_radius_m: max_radius_m.clamp(2.0, 45.0),
+            max_age_sec,
+            max_radius_m: clamped_r,
         });
         self.combat_haze = (self.combat_haze + 0.18).min(0.85);
         self.blast_dust_veil = (self.blast_dust_veil + 0.25).min(0.75);
@@ -786,8 +788,12 @@ fn is_explosive_projectile_impact(imp: &ProjectileImpactMsg) -> bool {
 fn apply_atmosphere_server_message(atm: &mut Sector0AtmosphereState, msg: &ServerMessage) {
     match msg {
         ServerMessage::BlastWaveEvent(b) => {
-            if b.tnt_eq_kg.is_finite() && b.tnt_eq_kg > 0.01 {
-                atm.push_shock_ring(b.origin, b.max_radius_m);
+            if matches!(b.source_kind, 0 | 4 | 5) && b.tnt_eq_kg.is_finite() && b.tnt_eq_kg > 0.01 {
+                let radius = b
+                    .max_radius_m
+                    .max(b.tnt_eq_kg.cbrt() * 14.0)
+                    .clamp(5.0, 90.0);
+                atm.push_shock_ring(b.origin, radius);
             }
         }
         ServerMessage::ProjectileImpact(imp) if is_explosive_projectile_impact(imp) => {

@@ -946,6 +946,13 @@ pub const NPC_AI_EXT_MED_BANDAGE: u8 = 0;
 pub const NPC_AI_EXT_MED_TOURNIQUET: u8 = 1;
 pub const NPC_AI_EXT_MED_PAINKILLER: u8 = 2;
 pub const NPC_AI_EXT_THROW_SMOKE: u8 = 1 << 4;
+/// 2-bit parkour animation code packed into free bits `6..=7` of `ai_ext_flags`:
+/// `0 = none`, `1 = Mantle1B`, `2 = Vault1B`, `3 = Climb2B`.
+pub const NPC_AI_EXT_PARKOUR_SHIFT: u8 = 6;
+pub const NPC_AI_EXT_PARKOUR_MASK: u8 = 0b11 << 6;
+pub const NPC_AI_EXT_PARKOUR_MANTLE_1B: u8 = 1;
+pub const NPC_AI_EXT_PARKOUR_VAULT_1B: u8 = 2;
+pub const NPC_AI_EXT_PARKOUR_CLIMB_2B: u8 = 3;
 
 pub const NPC_SKIN_VISUAL_DEFAULT: u8 = 0;
 pub const NPC_SKIN_VISUAL_RU_RATNIK: u8 = 1;

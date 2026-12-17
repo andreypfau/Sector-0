@@ -16,9 +16,12 @@ use mcrs_voxel::BlockPos;
 use sector0_medical::body_pose::{TreatmentMotion, balance::recovery};
 use sector0_medical::{BodyZone as MedBodyZone, MedItemKind};
 use sector0_protocol::messages::{
-    BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY, BodyZone as ProtoBodyZone, NPC_AI_EXT_HEALING,
-    NPC_AI_EXT_MED_BANDAGE, NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_PAINKILLER, NPC_AI_EXT_MED_SHIFT,
-    NPC_AI_EXT_MED_TOURNIQUET, NPC_AI_EXT_PEEK_LEFT, NPC_AI_EXT_PEEK_RIGHT, NPC_AI_EXT_THROW_SMOKE,
+    BODY_ACTION_CLIMB_2B, BODY_ACTION_MANTLE_1B, BODY_ACTION_NONE, BODY_ACTION_RELOAD_DRY,
+    BODY_ACTION_VAULT_1B, BodyZone as ProtoBodyZone, NPC_AI_EXT_HEALING, NPC_AI_EXT_MED_BANDAGE,
+    NPC_AI_EXT_MED_MASK, NPC_AI_EXT_MED_PAINKILLER, NPC_AI_EXT_MED_SHIFT,
+    NPC_AI_EXT_MED_TOURNIQUET, NPC_AI_EXT_PARKOUR_CLIMB_2B, NPC_AI_EXT_PARKOUR_MANTLE_1B,
+    NPC_AI_EXT_PARKOUR_MASK, NPC_AI_EXT_PARKOUR_SHIFT, NPC_AI_EXT_PARKOUR_VAULT_1B,
+    NPC_AI_EXT_PEEK_LEFT, NPC_AI_EXT_PEEK_RIGHT, NPC_AI_EXT_THROW_SMOKE,
     NPC_AI_EXT_THROWING_GRENADE, NPC_AI_FLAG_AIMING, NPC_AI_FLAG_CROUCHING, NPC_AI_FLAG_DOWNED,
     NPC_AI_FLAG_FIRING, NPC_AI_FLAG_FLASHLIGHT, NPC_AI_FLAG_LIMPING, NPC_AI_FLAG_RELOADING,
     NPC_AI_FLAG_SPRINTING, NPC_HELMET_VISUAL_6B47, NPC_HELMET_VISUAL_FAST,
@@ -65,6 +68,8 @@ struct Actor {
     heal_progress: f32,
     last_heal: Option<(MedItemKind, MedBodyZone, f32, u8)>,
     throw_progress: f32,
+    parkour_lip: Option<DVec3>,
+    parkour_palm_side: Vec3,
 }
 
 struct Fall {
@@ -344,6 +349,8 @@ impl Actor {
             heal_progress: 0.0,
             last_heal: None,
             throw_progress: 0.0,
+            parkour_lip: None,
+            parkour_palm_side: Vec3::X,
         }
     }
     fn update(&mut self, e: RagdollNpcEntry, dt: f32, visible: bool) {
@@ -749,10 +756,34 @@ impl Actor {
             }
         }
 
-        // Reloading with smooth progress tracking and blend-out on completion/cancel.
-        let reloading = !healing && !throwing && e.ai_flags & NPC_AI_FLAG_RELOADING != 0;
+        // Reloading / Parkour climbing (`Mantle1B`, `Vault1B`, `Climb2B`) state machine.
+        let parkour_code =
+            (e.ai_ext_flags & NPC_AI_EXT_PARKOUR_MASK) >> NPC_AI_EXT_PARKOUR_SHIFT;
+        let prev_parkour_code =
+            (self.prev_ai_ext_flags & NPC_AI_EXT_PARKOUR_MASK) >> NPC_AI_EXT_PARKOUR_SHIFT;
+        let reloading =
+            parkour_code == 0 && !healing && !throwing && e.ai_flags & NPC_AI_FLAG_RELOADING != 0;
         let was_reloading = self.prev_ai_flags & NPC_AI_FLAG_RELOADING != 0;
-        if reloading {
+        if parkour_code != 0 {
+            p.action = match parkour_code {
+                NPC_AI_EXT_PARKOUR_MANTLE_1B => BODY_ACTION_MANTLE_1B,
+                NPC_AI_EXT_PARKOUR_VAULT_1B => BODY_ACTION_VAULT_1B,
+                NPC_AI_EXT_PARKOUR_CLIMB_2B => BODY_ACTION_CLIMB_2B,
+                _ => BODY_ACTION_NONE,
+            };
+            if prev_parkour_code != parkour_code || anim_prog + 0.35 < p.progress {
+                p.progress = anim_prog;
+                self.parkour_lip = None;
+            } else {
+                peer::approach(&mut p.progress, anim_prog, dt_safe, 20.0);
+            }
+            p.progress = p.progress.clamp(0.0, 1.0);
+            p.moving = 0.0;
+            self.reload_blend = 0.0;
+        } else if reloading {
+            self.parkour_lip = None;
+            p.ledge = None;
+            p.palm_side = None;
             peer::approach(&mut self.reload_blend, 1.0, dt_safe, 12.0);
             p.action = BODY_ACTION_RELOAD_DRY;
             if !was_reloading || anim_prog + 0.35 < p.progress {
@@ -762,8 +793,17 @@ impl Actor {
             }
             p.progress = p.progress.clamp(0.0, 1.0);
         } else {
+            self.parkour_lip = None;
+            p.ledge = None;
+            p.palm_side = None;
             peer::approach(&mut self.reload_blend, 0.0, dt_safe, 14.0);
-            if p.action == BODY_ACTION_RELOAD_DRY {
+            if matches!(
+                p.action,
+                BODY_ACTION_MANTLE_1B | BODY_ACTION_VAULT_1B | BODY_ACTION_CLIMB_2B
+            ) {
+                p.action = BODY_ACTION_NONE;
+                p.progress = 0.0;
+            } else if p.action == BODY_ACTION_RELOAD_DRY {
                 if self.reload_blend < 0.02 || p.treatment.is_some() || p.operator.held.is_some() {
                     p.action = BODY_ACTION_NONE;
                     p.progress = 0.0;
@@ -1119,6 +1159,25 @@ pub(in crate::render::geo_gbuffer) fn step(
     };
     let mut solids = Vec::new();
     for (&id, a) in &mut actors.live {
+        if matches!(
+            a.pose.action,
+            BODY_ACTION_MANTLE_1B | BODY_ACTION_VAULT_1B | BODY_ACTION_CLIMB_2B
+        ) && a.fall.is_none()
+        {
+            let facing = glam::Quat::from_rotation_y(a.yaw);
+            if a.parkour_lip.is_none() && a.pose.progress < 0.45 {
+                let fwd = (facing * glam::Vec3::NEG_Z).as_dvec3();
+                a.parkour_palm_side = facing * glam::Vec3::X;
+                a.parkour_lip = peer::find_lip(a.pos, fwd, |x, y, z| {
+                    crate::infantry::control::is_solid_voxel(cols, blocks, x, y, z)
+                });
+            }
+            a.pose.ledge = a.parkour_lip.and_then(|at| {
+                let local = facing.inverse() * (at - a.pos).as_vec3();
+                a.pose.palm_side = Some(facing.inverse() * a.parkour_palm_side);
+                (local.is_finite() && local.length_squared() < 9.).then_some(local)
+            });
+        }
         if let Some((gore_origin, dir, newly_mask, crushed, seed)) = a.take_gore_event() {
             super::spawn_dismemberment_gore(
                 &mut fx.vfx,

@@ -302,6 +302,8 @@ struct Range1PInput {
     delta_rot_deg: Vec3,
     /// Optional body-local eye offset delta when aiming through an attached optic.
     optic_eye_delta_body: Vec3,
+    /// Smooth `[0, 1]` Tarkov-style left-shoulder carry blend (`0` = right, `1` = left).
+    left_shoulder_t: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -1848,13 +1850,46 @@ fn build_range10_1p_input(
                 * bipod_damp
                 * (0.70 + 0.30 * (mag / 4.0).clamp(0.5, 2.0))
                 * (1.0 + ctrl.respiration_load * 1.4 + moving_01 * 0.85);
-            let sw_x = (phase * 0.67).sin() + 0.32 * (phase * 1.43 + 0.8).cos();
-            let sw_y = (phase * 1.07 + 0.4).sin() + 0.28 * (phase * 0.51).cos();
+            // Use exact half-integer harmonics commensurate with `respiration_phase`'s `4π` wrap
+            // so sniper ADS sway loops smoothly forever with zero discontinuity/teleport.
+            let sw_x = (phase * 0.5).sin() + 0.32 * (phase * 1.5 + 0.8).cos();
+            let sw_y = (phase * 1.0 + 0.4).sin() + 0.28 * (phase * 0.5).cos();
             dpos.x += sw_x * 0.0042 * scope_w;
             dpos.y += sw_y * 0.0048 * scope_w;
             drot.y += sw_x * 0.42 * scope_w;
             drot.x += sw_y * 0.48 * scope_w;
             drot.z += sw_x * 0.35 * scope_w;
+        }
+        // Broken / blacked-out (0 HP) arm instability: visible hand tremor, unsteady figure-8
+        // arm fatigue drift, and slight wounded rifle sag/cant across ALL Arsenal-20 firearms.
+        let arm_count = ctrl.med_impaired_arm_flags.count_ones() as f32;
+        let pain_w = if ctrl.med_pk_suppressed {
+            0.0
+        } else {
+            ((ctrl.med_eff_pain_01 - 0.20) / 0.80).clamp(0.0, 1.0)
+        };
+        if arm_count > 0.0 || pain_w > 0.01 {
+            let t = ctrl.breath_phase_s;
+            let hold_damp = if ctrl.hold_breath_active { 0.55 } else { 1.0 };
+            let ads_keep = (1.0 - ads_t * 0.25) * hold_damp * bipod_damp;
+            let tremor = (pain_w * 0.55 + arm_count * 1.15).min(2.6) * ads_keep;
+            let hi_x = (t * 27.0).sin() * 0.6 + (t * 39.0 + 1.1).cos() * 0.4;
+            let hi_y = (t * 23.0 + 0.7).cos() * 0.6 + (t * 43.0).sin() * 0.4;
+            let drift_x = (t * 1.9).sin() * 0.7 + (t * 3.4 + 0.5).cos() * 0.3;
+            let drift_y = (t * 1.6 + 0.9).cos() * 0.7 + (t * 2.9).sin() * 0.3;
+            dpos.x += (hi_x * 0.0036 + drift_x * 0.0062) * tremor;
+            dpos.y += (hi_y * 0.0032 + drift_y * 0.0056) * tremor
+                - arm_count * 0.010 * (1.0 - ads_t * 0.72) * bipod_damp;
+            drot.x += (hi_y * 1.15 + drift_y * 1.40) * tremor
+                - arm_count * 1.25 * (1.0 - ads_t * 0.58) * bipod_damp;
+            drot.y += (hi_x * 1.25 + drift_x * 1.50) * tremor;
+            let cant_sign = if (ctrl.med_impaired_arm_flags & 0x02) != 0 {
+                -1.0
+            } else {
+                1.0
+            };
+            drot.z += cant_sign * (3.8 * arm_count) * (1.0 - ads_t * 0.52) * bipod_damp
+                + hi_x * 1.45 * tremor;
         }
     }
     // Crisp CoD/Tarkov shoulder seating thump on ADS entry (`ads_settle_01`).
@@ -1958,11 +1993,62 @@ fn build_range10_1p_input(
         drot += turn;
     }
     if let Some(roll) = ctrl.roll {
+        // Keep the firearm & hands visibly tucked across the chest throughout the entire 1P
+        // combat roll instead of plunging them off the bottom edge and popping back abruptly.
         let p = roll.progress();
-        let env = ((p / 0.15).clamp(0.0, 1.0)).min(((1.0 - p) / 0.15).clamp(0.0, 1.0));
-        let w = env * env * (3.0 - 2.0 * env);
-        dpos += Vec3::new(-0.02, -0.22 - 0.03 * roll.arch(), -0.08) * w;
-        drot += Vec3::new(-26.0, 52.0, -16.0) * w;
+        let enter = crate::infantry::traversal::smooth(p / 0.24);
+        let exit = crate::infantry::traversal::smooth((1.0 - p) / 0.28);
+        let w = enter * exit;
+        let arch = roll.arch();
+        let side_sign = if roll.side.abs() > 0.15 {
+            roll.side.signum()
+        } else if ctrl.left_shoulder_t > 0.5 {
+            -1.0
+        } else {
+            1.0
+        };
+        let sweep = (std::f32::consts::TAU * p).sin() * w;
+        dpos += Vec3::new(
+            -0.055 * side_sign * w,
+            -0.068 - 0.032 * arch * w,
+            0.062 * w + 0.018 * arch * w,
+        );
+        drot += Vec3::new(
+            -9.5 * w + 10.5 * sweep,
+            34.0 * side_sign * w,
+            -26.0 * side_sign * w - 12.0 * sweep * side_sign,
+        );
+    }
+    // Tarkov-style left-shoulder carry (`F`): smoothly sweeps weapon across the chest to the
+    // left shoulder in hipfire (with natural mid-transfer dip) while keeping ADS sights centered.
+    let ls_raw = if ctrl.left_shoulder_t.is_finite() {
+        ctrl.left_shoulder_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let reload_active_ls = sector0_protocol::messages::reload_state_phase(reload_state)
+        != sector0_protocol::messages::RELOAD_PHASE_IDLE;
+    let ls_allowed = !reload_active_ls
+        && ctrl.bipod.action == 0
+        && ctrl.customize_blend_01 < 0.05
+        && ctrl.mag_check_elapsed_s.is_none()
+        && ctrl.melee_elapsed_s.is_none()
+        && ctrl.inspect_elapsed_s.is_none()
+        && ctrl.roll.is_none();
+    let ls = if ls_allowed {
+        ls_raw * ls_raw * (3.0 - 2.0 * ls_raw)
+    } else {
+        0.0
+    };
+    if ls > 1e-4 {
+        let hip = 1.0 - ads_t;
+        let transfer_arc = 4.0 * ls * (1.0 - ls);
+        dpos.x -= 0.185 * ls * hip;
+        dpos.y -= 0.022 * transfer_arc;
+        dpos.z += 0.030 * transfer_arc;
+        drot.z += 7.5 * ls * hip + 2.2 * ls * ads_t;
+        drot.y -= 3.5 * ls * hip;
+        drot.x -= 3.0 * transfer_arc;
     }
     if ctrl.customize_blend_01.is_finite()
         && ctrl.customize_blend_01 > 1e-4
@@ -2069,6 +2155,7 @@ fn build_range10_1p_input(
                     || (ctrl.fire_anim_is_last_round && ctrl.fire_anim_s < 0.17)),
             shot_age: Some(ctrl.fire_anim_s),
             belt_remaining: None,
+            hide_irons: !optic_id.is_empty(),
         },
         walk_phase: ctrl.walk_bob_phase,
         motion_01: ctrl.walk_bob_strength.clamp(0.0, 1.0),
@@ -2099,6 +2186,7 @@ fn build_range10_1p_input(
         delta_pos_m: dpos,
         delta_rot_deg: drot,
         optic_eye_delta_body,
+        left_shoulder_t: ls,
     }
 }
 
@@ -3939,6 +4027,22 @@ fn build_range10_1p_arms(
     let l_sh_raw = to_cam(rpose.joints[bone::SHOULDER_L].p);
     let l_el_raw = to_cam(rpose.joints[bone::ELBOW_L].p);
     let mut l_wr = support_wrist(pose, to_cam(rpose.joints[bone::WRIST_L].p), -1.);
+    // True left-shoulder grip handoff: left hand takes the rear trigger/pistol grip and right
+    // arm reaches forward across to support the forend while shoulders stay anatomically anchored.
+    let swap_hands_t = if pose.mag_sample.is_none()
+        && rpose.feed_grip.is_none()
+        && pose.traversal.weight < 0.05
+        && cust_t < 0.05
+    {
+        r_in.left_shoulder_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if swap_hands_t > 1e-4 {
+        let (orig_r, orig_l) = (r_wr, l_wr);
+        r_wr = orig_r.lerp(orig_l + Vec3::new(0.015, 0.0, 0.01), swap_hands_t);
+        l_wr = orig_l.lerp(orig_r + Vec3::new(-0.015, 0.0, 0.01), swap_hands_t);
+    }
     // The avatar has a longer hand than the foreground skin. Project the
     // animated leading round onto the actual square palm used by the renderer.
     if let Some((point, left, weight)) = rpose.feed_grip {
@@ -3963,7 +4067,7 @@ fn build_range10_1p_arms(
         }
         *wrist += (tip - *wrist).clamp_length_max(0.102) * weight;
     }
-    let planted = pose.traversal.weight.max(r_in.shoulder_lock);
+    let planted = pose.traversal.weight.max(r_in.shoulder_lock).max(swap_hands_t);
     let fixed = |idx: usize| frame_up * (rpose.joints[idx].p - eye);
 
     // Anchor shoulders to the look-down 1P torso only when pitching downward (>10 deg).
@@ -4042,20 +4146,39 @@ fn build_range10_1p_arms(
     } else {
         elbow(l_sh, l_sh_raw, l_wr, l_el_raw, -1.)
     };
-    // During dramatic cross-body reloads (e.g. LMG belt/lid), extend the shoulder mesh root
-    // cleanly behind the camera near plane without moving the elbow or wrist.
-    let anchor_behind_near = |sh: Vec3, el: Vec3| -> Vec3 {
+    // During dramatic cross-body reloads (e.g. LMG belt/lid), anchor the shoulder root
+    // strictly outward-downward-behind the camera near plane toward the anatomical shoulder
+    // socket so the upper sleeve neither slices open nor swings across the camera lens.
+    let anchor_behind_near = |sh: Vec3, el: Vec3, side: f32| -> Vec3 {
         if look_pitch_deg < 20.0 && cust_t < 0.05 && sh.z < 0.08 && el.z < sh.z - 0.04 {
-            let back = (sh - el).normalize_or(Vec3::Z);
+            let socket = Vec3::new(
+                if side < 0.0 {
+                    sh.x.min(-0.30)
+                } else {
+                    sh.x.max(0.30)
+                },
+                sh.y.min(-0.34),
+                0.10,
+            );
+            let back = (socket - sh).normalize_or(Vec3::Z);
             if back.z > 0.15 {
-                let extra = ((0.08 - sh.z) / back.z).clamp(0.0, 0.24);
-                return sh + back * extra;
+                let extra = ((0.10 - sh.z) / back.z).clamp(0.0, 0.30);
+                let out = sh + back * extra;
+                return Vec3::new(
+                    if side < 0.0 {
+                        out.x.min(-0.28)
+                    } else {
+                        out.x.max(0.28)
+                    },
+                    out.y.min(-0.32),
+                    out.z,
+                );
             }
         }
         sh
     };
-    let r_sh = anchor_behind_near(r_sh, r_el);
-    let l_sh = anchor_behind_near(l_sh, l_el);
+    let r_sh = anchor_behind_near(r_sh, r_el, 1.0);
+    let l_sh = anchor_behind_near(l_sh, l_el, -1.0);
 
     let mut arm_verts = Vec::with_capacity(ARM_MAX_VERTS);
     let mut arm_idxs = Vec::with_capacity(ARM_MAX_INDICES);

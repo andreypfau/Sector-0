@@ -162,11 +162,17 @@ fn sweep(q: &McrsWorldVoxelQuery<'_>, pos: &mut DVec3, axis: DVec3, distance: f6
             let gap = (a - max).dot(axis);
             if gap >= -EPS {
                 allowed = allowed.min(gap.max(0.0));
+            } else if (a - *pos).dot(axis) > -0.15 {
+                // Already overlapping a solid block ahead (e.g. standing 0.30..0.44m from wall
+                // when knocked down): stop penetration instead of ignoring the wall and tunneling!
+                allowed = 0.0;
             }
         } else {
             let gap = (b - min).dot(axis);
             if gap <= EPS {
                 allowed = allowed.max(gap.min(0.0));
+            } else if (*pos - b).dot(axis) > -0.15 {
+                allowed = 0.0;
             }
         }
     };
@@ -342,6 +348,47 @@ mod tests {
             grounded_vel_after_1.x <= MAX_GLIDE_MPS,
             "grounded root must remain clamped by MAX_GLIDE_MPS, got {:?}",
             grounded_vel_after_1
+        );
+    }
+
+    #[test]
+    fn shot_near_wall_never_tunnels_through_solid_block() {
+        let (blocks, _) = test_corpus();
+        let stone = blocks.default_state("minecraft:stone").unwrap();
+        let mut states = SectionStates::homogeneous(BlockStateId::AIR);
+        for x in 0..16 {
+            for z in 0..16 {
+                states.set(LocalPos::new(x, 0, z), stone);
+            }
+        }
+        // Solid 3-block-high wall at x == 5.
+        for z in 6..=10 {
+            for y in 1..=3 {
+                states.set(LocalPos::new(5, y, z), stone);
+            }
+        }
+        let (mut world, dim) = test_world_with_section(states, blocks.clone());
+        let end_x = world
+            .run_system_once(move |wv: WorldView, blocks: Res<Blocks>| {
+                let view = wv.get(dim).unwrap();
+                let q = McrsWorldVoxelQuery {
+                    view: &view,
+                    blocks: &blocks,
+                    tick_broken: None,
+                };
+                // Standing NPC at x=4.68 (0.32 m from x=5 wall) knocked down toward +X at 8.8 m/s.
+                let mut pos = DVec3::new(4.68, 1.0, 8.5);
+                let mut vel = Vec3::new(8.8, 0.8, 0.0);
+                let mut phase = 0.0_f32;
+                for _ in 0..10 {
+                    step_root(&mut pos, &mut vel, &mut phase, Some(&q), false, 0.05);
+                }
+                pos.x
+            })
+            .unwrap();
+        assert!(
+            end_x < 4.95,
+            "shot NPC near wall must not tunnel through x=5 block, ended at x={end_x}"
         );
     }
 }

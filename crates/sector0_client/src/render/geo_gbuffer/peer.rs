@@ -269,7 +269,7 @@ impl Footwork {
 
 // Cache the lip once, in world space. A two-block climb can start at any
 // point in a jump. A fixed shoulder-relative height would float above it.
-fn find_lip(
+pub(super) fn find_lip(
     feet: glam::DVec3,
     forward: glam::DVec3,
     solid: impl Fn(i32, i32, i32) -> bool,

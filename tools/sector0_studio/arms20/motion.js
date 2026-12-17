@@ -254,7 +254,7 @@ export function solve(db,sceneState,clip,seconds){
     if(bp&&bp.bounds){
      const b=bp.bounds,piv=bp.pivot;
      const knob=V(b[3]-piv[0],(b[1]+b[4])*.5-piv[1],b[5]-.36-piv[2]).applyAxisAngle(V(0,0,1),part.rotation.z).add(part.position);
-     rh.lerp(V(knob.x+2.95,knob.y-.65,knob.z+1.25),handle);
+     rh.lerp(V(knob.x+3.35,knob.y-.95,knob.z+1.45),handle);
      rh.x+=2.1*4*handle*(1-handle);
     }else{
      rh.lerp(V(part.position.x+.13/s,part.position.y+.018/s,part.position.z+.033/s),handle);
