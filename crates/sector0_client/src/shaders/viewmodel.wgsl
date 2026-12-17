@@ -107,6 +107,11 @@ fn vs_main(v: GeoVertexIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    // Backface-cull closed 1P arm tubes so near-plane clipping during LMG reloads never
+    // exposes a hollow sleeve interior.
+    if (u.flags.x < -0.5 && !front_facing) {
+        discard;
+    }
     let texel = textureSample(tex, samp, in.uv);
     // Workbench uses the signed one-based bone index to isolate a miniature
     // or to hide the same submesh on the central model.

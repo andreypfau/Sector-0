@@ -143,7 +143,13 @@ fn project_live_scope_aperture(
     let p_ret = optic_model.transform_point3(ret_local_m);
     let raw_ret_uv = project_vm_point_uv(proj, p_ret).unwrap_or(center_uv);
 
-    let r_local_m = (lens_radius_u.max(0.66) * 1.11) / 32.0;
+    let magnified = optic_mag > 1.5;
+    let r_u = if magnified {
+        lens_radius_u.max(0.66) * 1.11
+    } else {
+        lens_radius_u.clamp(0.35, 0.85) * 0.92
+    };
+    let r_local_m = r_u / 32.0;
     let p_right = optic_model.transform_point3(eye_local_m + Vec3::new(r_local_m, 0.0, 0.0));
     let p_up = optic_model.transform_point3(eye_local_m + Vec3::new(0.0, r_local_m, 0.0));
     let right_uv = project_vm_point_uv(proj, p_right);
@@ -172,7 +178,6 @@ fn project_live_scope_aperture(
         };
     }
 
-    let magnified = optic_mag > 1.5;
     let live_radius_h = if magnified {
         let base_r = if radius_h > 1e-4 {
             radius_h
@@ -180,6 +185,8 @@ fn project_live_scope_aperture(
             scope_radius(1.0, optic_mag)
         };
         base_r.clamp(0.09, 0.44) * open_s
+    } else if radius_h > 1e-4 {
+        radius_h.clamp(0.03, 0.22) * open_s
     } else {
         0.0
     };
@@ -1617,7 +1624,9 @@ pub(super) fn extract_viewmodel_state(
     carry.grenade_pin = inf.grenade_pin_pulled;
     carry.grenade_cook = inf.grenade_cooking;
     carry.grenade_underhand = inf.grenade_underhand;
-    carry.grenade_throw = (inf.grenade_throw_anim_s / 0.42).clamp(0.0, 1.0);
+    carry.grenade_throw =
+        (inf.grenade_throw_anim_s / crate::tactical::presentation::GRENADE_THROW_DURATION_S)
+            .clamp(0.0, 1.0);
     carry.grenade_cook_t = inf.grenade_cook_elapsed_s;
     carry.advance_grenade_blends(frame_dt);
     if let Some(device) = carry.held
@@ -2016,7 +2025,7 @@ fn build_range10_1p_input(
         let relief_z = if opt.magnification > 1.5 {
             opt.ads_eye_relief_z_m.clamp(0.08, 0.28)
         } else {
-            0.26
+            opt.ads_eye_relief_z_m.clamp(0.20, 0.30)
         };
         let aim_eye_z = if let Some(m) = imported.filter(|m| m.studio()) {
             let frame = m.clip(crate::infantry::range_asset::RangeClip::Aim);
@@ -2032,11 +2041,13 @@ fn build_range10_1p_input(
             0.293
         };
         let cur_dist_z = aim_eye_z - optic_eye.z;
-        Vec3::new(
-            iron_p.x - optic_eye.x,
-            iron_p.y - optic_eye.y,
-            (cur_dist_z - relief_z).clamp(-0.18, 0.16),
-        )
+        let dz = if opt.magnification <= 1.5 && aim_eye_z > 0.42 {
+            // Keep pistol RMRs at natural extended-arm distance instead of yanking toward face.
+            0.0
+        } else {
+            (cur_dist_z - relief_z).clamp(-0.18, 0.16)
+        };
+        Vec3::new(iron_p.x - optic_eye.x, iron_p.y - optic_eye.y, dz)
     } else {
         Vec3::ZERO
     };
@@ -3535,8 +3546,18 @@ pub(super) fn preview_carry(
         input.reload_is_empty = pose.reload_is_empty;
         let evaluated = evaluate_imported(motion, input, clock);
         let model = imported_model(&evaluated, input, pose);
-        let (v, i) =
-            build_range10_1p_arms(&evaluated, input, pose, Some(false), None, 70., 0., 0., 0.);
+        let (v, i) = build_range10_1p_arms(
+            &evaluated,
+            input,
+            pose,
+            Some(false),
+            None,
+            70.,
+            0.,
+            0.,
+            0.,
+            None,
+        );
         return (model, v, i, fov, evaluated.bone_mats.to_vec());
     }
     let mats = evaluate_weapon_bones(mesh, clips, pose.anim);
@@ -3833,6 +3854,51 @@ fn first_person_arms(
     (arm_verts, arm_idxs)
 }
 
+/// Weapon-space wrist shift & wrist roll when an underbarrel grip with `hand_left_ik` is equipped.
+pub(crate) fn resolve_grip_hand_override(
+    grip_id: &str,
+    grip_baked: &BakedGeoMesh,
+    weapon_baked: &BakedGeoMesh,
+    bone_mats: &[Mat4],
+    rest_wrist_l_body: Vec3,
+) -> Option<(Vec3, f32, Vec3)> {
+    let h_idx = *grip_baked.bone_by_name.get("hand_left_ik")?;
+    let grip_local = grip_baked.bones.get(h_idx)?.pivot_m;
+    if !grip_local.is_finite() {
+        return None;
+    }
+    let ub_idx = *weapon_baked.bone_by_name.get("slot_underbarrel")?;
+    let ub_bone = weapon_baked.bones.get(ub_idx)?;
+    let mat_idx = if ub_idx >= crate::infantry::range_asset::RANGE_PART_COUNT
+        && let Some(p) = ub_bone.parent
+        && p > 0
+    {
+        p
+    } else {
+        ub_idx
+    };
+    let ub_mat = bone_mats
+        .get(mat_idx.min(MAX_WEAPON_BONES - 1))
+        .copied()
+        .unwrap_or(Mat4::IDENTITY);
+    // Track moving fore-ends (e.g. Mossberg 590 pump bone 6) so the hand stays glued during pump strokes.
+    let expected_rest_body = ub_mat.transform_point3(rest_wrist_l_body);
+    let local_shift = Vec3::new(
+        (grip_local.x + 0.014).clamp(-0.045, 0.035),
+        (grip_local.y * 0.85).clamp(-0.065, 0.010),
+        (grip_local.z + (ub_bone.pivot_m.z - rest_wrist_l_body.z)).clamp(-0.055, 0.055),
+    );
+    let body_shift = ub_mat.transform_vector3(local_shift);
+    let roll_rad = match grip_id {
+        "grip_rk1_vert" => 44.0_f32.to_radians(),
+        "grip_b25u_canted" => 36.0_f32.to_radians(),
+        "grip_se5_express" => 24.0_f32.to_radians(),
+        "grip_afg2_angled" => 22.0_f32.to_radians(),
+        _ => 26.0_f32.to_radians(),
+    };
+    Some((body_shift, roll_rad, expected_rest_body))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_range10_1p_arms(
     rpose: &crate::infantry::range_asset::RangeEvalPose,
@@ -3844,6 +3910,7 @@ fn build_range10_1p_arms(
     prone_t: f32,
     cust_t: f32,
     look_pitch_deg: f32,
+    grip_override: Option<(Vec3, f32, Vec3)>,
 ) -> (Vec<GeoVertex>, Vec<u32>) {
     use crate::infantry::range_asset::{RANGE_BONE_COUNT, bone};
 
@@ -3926,6 +3993,26 @@ fn build_range10_1p_arms(
         base_hw
     };
     let mut left_roll = (16.0_f32).to_radians();
+    // Dynamically shift the left hand onto equipped underbarrel grips whenever the hand is
+    // resting on the fore-end; smoothly releases to 0 during reloads, mag checks, or lid lifts.
+    let mut grip_hold_w = 0.0_f32;
+    if let Some((body_shift, target_roll, expected_rest_body)) = grip_override
+        && pose.mag_sample.is_none()
+        && rpose.feed_grip.is_none()
+        && pose.traversal.weight < 0.05
+    {
+        let wrist_l_body = wj.q.inverse() * (rpose.joints[bone::WRIST_L].p - wj.p);
+        let dist = wrist_l_body.distance(expected_rest_body);
+        let hand_on_forend = 1.0 - crate::infantry::traversal::smooth((dist - 0.025) / 0.065);
+        let cust_fade = 1.0 - crate::infantry::traversal::smooth(cust_t / 0.15);
+        grip_hold_w = (hand_on_forend * cust_fade).clamp(0.0, 1.0);
+        if grip_hold_w > 1e-4 {
+            let shifted_world = rpose.joints[bone::WRIST_L].p + wj.q * (body_shift * grip_hold_w);
+            let shifted_cam = support_wrist(pose, to_cam(shifted_world), -1.);
+            l_wr = l_wr.lerp(shifted_cam, grip_hold_w);
+            left_roll += (target_roll - left_roll) * grip_hold_w;
+        }
+    }
     if let Some(check) = pose.mag_sample {
         let prop = imported_model(rpose, r_in, pose);
         let (wrist, angle) = place_glove(
@@ -3943,7 +4030,32 @@ fn build_range10_1p_arms(
     let l_wr = seat_support_glove(pose, l_wr, arm_w, left_roll, |w| {
         elbow(l_sh, l_sh_raw, w, l_el_raw, -1.)
     });
-    let l_el = elbow(l_sh, l_sh_raw, l_wr, l_el_raw, -1.);
+    let l_el = if grip_hold_w > 1e-4 {
+        let ik_el = solve_two_bone_ik(
+            l_sh,
+            l_wr,
+            l_el_raw.lerp(l_sh + Vec3::new(-0.35, -0.62, 0.13), 0.55),
+            0.375,
+            0.375,
+        );
+        elbow(l_sh, l_sh_raw, l_wr, l_el_raw, -1.).lerp(ik_el, grip_hold_w)
+    } else {
+        elbow(l_sh, l_sh_raw, l_wr, l_el_raw, -1.)
+    };
+    // During dramatic cross-body reloads (e.g. LMG belt/lid), extend the shoulder mesh root
+    // cleanly behind the camera near plane without moving the elbow or wrist.
+    let anchor_behind_near = |sh: Vec3, el: Vec3| -> Vec3 {
+        if look_pitch_deg < 20.0 && cust_t < 0.05 && sh.z < 0.08 && el.z < sh.z - 0.04 {
+            let back = (sh - el).normalize_or(Vec3::Z);
+            if back.z > 0.15 {
+                let extra = ((0.08 - sh.z) / back.z).clamp(0.0, 0.24);
+                return sh + back * extra;
+            }
+        }
+        sh
+    };
+    let r_sh = anchor_behind_near(r_sh, r_el);
+    let l_sh = anchor_behind_near(l_sh, l_el);
 
     let mut arm_verts = Vec::with_capacity(ARM_MAX_VERTS);
     let mut arm_idxs = Vec::with_capacity(ARM_MAX_INDICES);
@@ -4329,7 +4441,7 @@ fn draw_viewmodel_1p(
     let mut draw_list: Vec<(String, Mat4, [f32; 4], [f32; 4])> =
         Vec::with_capacity(MAX_VIEWMODEL_DRAWS);
     let hide_thrown_prop = extracted.0.display.is_some_and(|(d, _, _, c)| {
-        (d.is_grenade() && c.grenade_throw > 0.01 && c.grenade_throw < 0.85)
+        (d.is_grenade() && c.grenade_throw_hides_prop())
             || (d == crate::tactical::presentation::Device::Puma && c.puma_launch_hides_prop())
     });
     if !hide_thrown_prop {
@@ -4635,6 +4747,25 @@ fn draw_viewmodel_1p(
             .and_then(|m| m.anims.clips.get("bolt_cycle"))
             .map_or(1.28, |c| c.length_s);
         let cust_t = cust_smooth;
+        let grip_override = if !extracted.0.attachments[2].is_empty()
+            && let Some(wbaked) = weapon_baked
+            && let Some(rmotion) = active_model.and_then(|m| m.range10.as_ref())
+            && let Some(gbaked) = gpu
+                .meshes
+                .get(&format!("attach:{}", extracted.0.attachments[2]))
+                .and_then(|o| o.as_ref())
+                .and_then(|gm| gm.baked.as_ref())
+        {
+            resolve_grip_hand_override(
+                &extracted.0.attachments[2],
+                gbaked,
+                wbaked,
+                &bone_mats,
+                rmotion.rest_wrist_l_body,
+            )
+        } else {
+            None
+        };
         let (arm_verts, arm_idxs) = if let Some((ref rpose, r_in)) = range10_eval {
             build_range10_1p_arms(
                 rpose,
@@ -4646,6 +4777,7 @@ fn draw_viewmodel_1p(
                 extracted.0.prone_t,
                 cust_t,
                 extracted.0.look_pitch_deg,
+                grip_override,
             )
         } else {
             first_person_arms(
@@ -5826,6 +5958,12 @@ mod tests {
             verts.iter().all(|v| v.uv[0] >= 40.0 / 64.0 - 1e-4 && v.uv[0] <= 56.0 / 64.0 + 1e-4),
             "right player skin arm UVs must lie within 64x64 right arm region"
         );
+        // Verify fist cap emits outward +dir1 face and side quads have outward CCW winding.
+        let dir1 = (Vec3::new(0.16, -0.22, -0.36) - Vec3::new(0.29, -0.44, -0.14)).normalize();
+        assert!(
+            verts.iter().any(|v| Vec3::from_array(v.normal).dot(dir1) > 0.99),
+            "fist end cap must emit outward +dir1 face"
+        );
         // Verify 2nd sleeve overlay compositing onto base arm pixels.
         let mut skin = vec![0u8; 64 * 64 * 4];
         let base_px = (20 * 64 + 44) * 4;
@@ -6353,6 +6491,156 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn underbarrel_grips_retarget_left_hand_at_rest_and_release_during_reload() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let loaded = crate::infantry::range_asset::load_range10_weapon(&root, "s0_dune")
+            .expect("s0_dune range10");
+        let rest_pose = loaded.motion.live(
+            crate::infantry::range_asset::RangeEvalInput::default(),
+            None,
+            crate::infantry::range_asset::Live::default(),
+        );
+        let reload_pose = loaded.motion.live(
+            crate::infantry::range_asset::RangeEvalInput {
+                clip: crate::infantry::range_asset::RangeClip::ReloadTactical,
+                phase: 0.35,
+                ..Default::default()
+            },
+            None,
+            crate::infantry::range_asset::Live::default(),
+        );
+        let r_in = Range1PInput::default();
+        let pose = ViewmodelPose::default();
+        let (base_rest_v, _) = build_range10_1p_arms(
+            &rest_pose,
+            r_in,
+            pose,
+            Some(false),
+            None,
+            70.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+        );
+        let (base_rel_v, _) = build_range10_1p_arms(
+            &reload_pose,
+            r_in,
+            pose,
+            Some(false),
+            None,
+            70.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+        );
+        let left_fist_y = |verts: &[GeoVertex]| -> Vec3 {
+            // Left arm is emitted second; last 4 vertices are the left fist cap.
+            let n = verts.len();
+            verts[n - 4..n]
+                .iter()
+                .map(|v| Vec3::from_array(v.pos))
+                .sum::<Vec3>()
+                * 0.25
+        };
+        let base_rest_fist = left_fist_y(&base_rest_v);
+        let base_rel_fist = left_fist_y(&base_rel_v);
+
+        for grip_id in [
+            "grip_rk1_vert",
+            "grip_afg2_angled",
+            "grip_se5_express",
+            "grip_b25u_canted",
+        ] {
+            let raw = std::fs::read_to_string(
+                root.join(format!("weapons/attachments/{grip_id}/{grip_id}.geo.json")),
+            )
+            .expect(grip_id);
+            let parsed = sector0_data::geo::parse_geo_json(&raw).expect(grip_id);
+            let gbaked = crate::geo_mesh::bake_geo_model(&parsed, 32.0);
+            let ov = resolve_grip_hand_override(
+                grip_id,
+                &gbaked,
+                &loaded.baked,
+                &rest_pose.bone_mats,
+                loaded.motion.rest_wrist_l_body,
+            )
+            .expect(grip_id);
+            let (grip_rest_v, _) = build_range10_1p_arms(
+                &rest_pose,
+                r_in,
+                pose,
+                Some(false),
+                None,
+                70.0,
+                0.0,
+                0.0,
+                0.0,
+                Some(ov),
+            );
+            let (grip_rel_v, _) = build_range10_1p_arms(
+                &reload_pose,
+                r_in,
+                pose,
+                Some(false),
+                None,
+                70.0,
+                0.0,
+                0.0,
+                0.0,
+                Some(ov),
+            );
+            let rest_shift = left_fist_y(&grip_rest_v).distance(base_rest_fist);
+            let rel_shift = left_fist_y(&grip_rel_v).distance(base_rel_fist);
+            assert!(
+                rest_shift > 0.015,
+                "{grip_id}: left hand must shift onto grip at rest (shift={rest_shift:.4} m)"
+            );
+            assert!(
+                rel_shift < 0.005,
+                "{grip_id}: left hand must release grip during reload (shift={rel_shift:.4} m)"
+            );
+        }
+
+        // Verify all 12 Blockbench-rebuilt attachments parse, bake cleanly, and have zero NaNs.
+        for att_id in [
+            "optic_okp7",
+            "optic_aimpoint_t2",
+            "optic_vortex_razor_6x",
+            "optic_rmr_pistol",
+            "grip_se5_express",
+            "grip_b25u_canted",
+            "muzzle_salvo12_supp",
+            "muzzle_gk02_brake",
+            "muzzle_762_pbs_supp",
+            "muzzle_lmg_heavy_comp",
+            "tac_x400_ultra",
+            "tac_dbal_pl",
+        ] {
+            let raw = std::fs::read_to_string(
+                root.join(format!("weapons/attachments/{att_id}/{att_id}.geo.json")),
+            )
+            .expect(att_id);
+            let parsed = sector0_data::geo::parse_geo_json(&raw).expect(att_id);
+            let baked = crate::geo_mesh::bake_geo_model(&parsed, 32.0);
+            assert!(!baked.vertices.is_empty() && !baked.indices.is_empty(), "{att_id} empty");
+            assert!(
+                baked
+                    .vertices
+                    .iter()
+                    .all(|v| v.pos.iter().all(|x| x.is_finite()) && v.uv.iter().all(|u| u.is_finite())),
+                "{att_id} non-finite vertex"
+            );
+            let png = image::open(
+                root.join(format!("weapons/attachments/{att_id}/{att_id}.png")),
+            )
+            .expect(att_id);
+            assert!(png.width() >= 64 && png.height() >= 64, "{att_id} tiny texture");
         }
     }
 }

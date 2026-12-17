@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+import hashlib
 from pathlib import Path
 import shutil
+import struct
 import sys
 
 ALL_TAGS = (
@@ -75,16 +77,16 @@ def classify_stalker_ogg(rel_parts: tuple[str, ...]) -> list[str]:
         if sub in ("search", "searching_enemy"):
             return ["searching"]
         if sub == "grenade":
-            if "ready" in stem or "throw" in stem:
-                return ["grenade"]
-            return ["grenade_incoming"]
+            return ["grenade"]
         if sub in ("friendly_grenade", "enemy_grenade"):
             return ["grenade_incoming"]
         if sub == "tolls":
             return ["man_down"]
-        if sub in ("hit", "enemy_hit"):
+        if sub == "hit":
             return ["hurt"]
         if sub == "death":
+            if "anomaly" in stem:
+                return []
             return ["death"]
         if sub in ("reload", "need_backup", "cover_me", "retreat"):
             return ["reloading"]
@@ -123,8 +125,23 @@ def classify_stalker_ogg(rel_parts: tuple[str, ...]) -> list[str]:
     return []
 
 
+def ogg_duration_s(path: Path) -> float:
+    """Return Ogg Vorbis duration in seconds from header sample rate + final granule."""
+    data = path.read_bytes()
+    v_idx = data.find(b"\x01vorbis")
+    if v_idx < 0 or v_idx + 16 > len(data):
+        return 0.0
+    sr = struct.unpack_from("<I", data, v_idx + 12)[0]
+    last = data.rfind(b"OggS")
+    if last < 0 or last + 14 > len(data) or sr == 0:
+        return 0.0
+    gran = struct.unpack_from("<Q", data, last + 6)[0]
+    return gran / sr
+
+
 def collect_mappings(src_root: Path, max_per_tag: int) -> dict[tuple[str, str], list[Path]]:
     buckets: dict[tuple[str, str], list[Path]] = defaultdict(list)
+    seen_hashes: dict[tuple[str, str], set[str]] = defaultdict(set)
     if not src_root.is_dir():
         return buckets
 
@@ -143,13 +160,23 @@ def collect_mappings(src_root: Path, max_per_tag: int) -> dict[tuple[str, str], 
                 tags = classify_stalker_ogg(rel)
                 if not tags:
                     continue
+                dur_s = ogg_duration_s(ogg_path)
+                digest = hashlib.md5(ogg_path.read_bytes()).hexdigest()
                 if len(tags) == 2 and tags == ["heard_squad", "heard_solo"]:
                     # Split hear_noise clips evenly between squad alert and solo mutter.
                     idx = len(buckets[(bank, "heard_squad")]) + len(buckets[(bank, "heard_solo")])
                     chosen = "heard_squad" if idx % 2 == 0 else "heard_solo"
-                    buckets[(bank, chosen)].append(ogg_path)
+                    if digest not in seen_hashes[(bank, chosen)]:
+                        seen_hashes[(bank, chosen)].add(digest)
+                        buckets[(bank, chosen)].append(ogg_path)
                 else:
                     for tag in tags:
+                        # Keep death vocals to brief dying groans/exhales, never multi-second speeches.
+                        if tag == "death" and dur_s > 1.35:
+                            continue
+                        if digest in seen_hashes[(bank, tag)]:
+                            continue
+                        seen_hashes[(bank, tag)].add(digest)
                         buckets[(bank, tag)].append(ogg_path)
 
     if max_per_tag > 0:

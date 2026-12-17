@@ -336,9 +336,14 @@ pub(super) fn animate(
     }
     body.pos = DVec3::from_array(frame.position.to_array());
     let look_yaw = std::f32::consts::PI - frame.yaw.to_radians();
+    let yaw_move_drive = if inf.parkour.is_some() {
+        1.0
+    } else {
+        inf.walk_bob_strength
+    };
     let (follow_yaw, head_yaw_rel, _) = body.yaw_state.update(
         look_yaw,
-        inf.walk_bob_strength,
+        yaw_move_drive,
         inf.ads_progress_01,
         body.pose.prone,
         dt,
@@ -416,7 +421,9 @@ pub(super) fn animate(
     p.operator.grenade_pin = inf.grenade_pin_pulled;
     p.operator.grenade_cook = inf.grenade_cooking;
     p.operator.grenade_underhand = inf.grenade_underhand;
-    p.operator.grenade_throw = (inf.grenade_throw_anim_s / 0.42).clamp(0.0, 1.0);
+    p.operator.grenade_throw =
+        (inf.grenade_throw_anim_s / crate::tactical::presentation::GRENADE_THROW_DURATION_S)
+            .clamp(0.0, 1.0);
     p.operator.grenade_cook_t = inf.grenade_cook_elapsed_s;
     p.operator.advance_grenade_blends(dt);
     if let Some((_, progress)) = uav.as_deref().and_then(|u| u.camera_press) {

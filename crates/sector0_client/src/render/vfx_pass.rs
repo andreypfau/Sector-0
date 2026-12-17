@@ -3386,11 +3386,11 @@ pub(crate) fn step_uav_damage_trails(
     pool.uav_damage_accum_s %= CADENCE_S;
 
     for u in ws.uavs.values() {
-        let on_fire = (u.flags & UAV_FLAG_ON_FIRE) != 0
-            || u.flight_phase == UavFlightPhase::BurningSpiral;
+        let on_fire = (u.flags & UAV_FLAG_ON_FIRE) != 0;
         let fuel_leak = (u.flags & UAV_FLAG_FUEL_LEAK) != 0;
         let engine_damaged = (u.flags & UAV_FLAG_ENGINE_DAMAGED) != 0;
-        if !on_fire && !fuel_leak && !engine_damaged {
+        let damaged_glide = u.flight_phase == UavFlightPhase::BurningSpiral;
+        if !on_fire && !fuel_leak && !engine_damaged && !damaged_glide {
             continue;
         }
         let pose = u.render_pose();
@@ -3401,7 +3401,8 @@ pub(crate) fn step_uav_damage_trails(
             let v = Vec3::from_array(u.vel);
             (-v).normalize_or(Vec3::Z)
         });
-        let tail_off = pose.body * Vec3::new(0.0, 0.0, 0.55);
+        let tail_z = if u.spec_id == "shahed_136" { 1.475 } else { 0.55 };
+        let tail_off = pose.body * Vec3::new(0.0, 0.0, tail_z);
         let emit_pos = [
             pose.pos.x + f64::from(tail_off.x),
             pose.pos.y + f64::from(tail_off.y),

@@ -3016,7 +3016,7 @@ pub fn step_npc_tactical_ai(
         npc.lod_tier = lod_tier;
         tier_counts[lod_tier.index()] += 1;
 
-        // Hurt (2.5 s per-NPC cooldown) and one-shot Death vocals cover all damage sources (bullets, blasts, melee, bleedout).
+        // Hurt (2.5 s per-NPC cooldown) and one-shot brief Death groans cover all damage sources.
         npc.brain.hurt_vocal_cooldown_s = (npc.brain.hurt_vocal_cooldown_s - dt).max(0.0);
         if npc.is_dead() {
             if !npc.brain.death_vocal_emitted
@@ -3024,14 +3024,22 @@ pub fn step_npc_tactical_ai(
                 && (npc.brain.was_alive_for_vocal || npc.ai.enabled)
             {
                 npc.brain.death_vocal_emitted = true;
-                broadcast_npc_vocal_event(
-                    &mut packets,
-                    &peer_positions,
-                    &npc,
-                    VOCAL_COMBAT_DEATH,
-                    240,
-                    VOCAL_BROADCAST_RANGE_M,
-                );
+                // Instant CNS/crushed/obliterated corpses stay silent; intact deaths emit a brief groan.
+                if !npc.is_obliterated()
+                    && !matches!(
+                        npc.posture,
+                        NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
+                    )
+                {
+                    broadcast_npc_vocal_event(
+                        &mut packets,
+                        &peer_positions,
+                        &npc,
+                        VOCAL_COMBAT_DEATH,
+                        210,
+                        VOCAL_BROADCAST_RANGE_M,
+                    );
+                }
             }
         } else {
             npc.brain.was_alive_for_vocal = true;
@@ -3043,14 +3051,15 @@ pub fn step_npc_tactical_ai(
                 .is_some_and(|prev_hp| cur_hp + 0.5 < prev_hp);
             npc.brain.last_hp_for_vocal = Some(cur_hp);
             let hurt_signal = npc.ai.hurt_recently_s >= 5.42 || hp_dropped;
-            if hurt_signal && npc.brain.hurt_vocal_cooldown_s <= 0.0 {
+            // Only conscious standing/fighting NPCs shout hurt callouts (downed bodies on the floor stay quiet).
+            if hurt_signal && npc.can_steer() && npc.brain.hurt_vocal_cooldown_s <= 0.0 {
                 npc.brain.hurt_vocal_cooldown_s = VOCAL_HURT_CD_S;
                 broadcast_npc_vocal_event(
                     &mut packets,
                     &peer_positions,
                     &npc,
                     VOCAL_COMBAT_HURT,
-                    225,
+                    200,
                     VOCAL_BROADCAST_RANGE_M,
                 );
             }

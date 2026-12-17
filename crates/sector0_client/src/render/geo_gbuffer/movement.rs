@@ -106,9 +106,12 @@ impl Pose {
             wire::MANTLE | wire::VAULT | wire::CLIMB => {
                 let inv = Quat::from_rotation_y(-yaw);
                 let lip = inv * (Vec3::from_array(m.anchor) + delta.as_vec3());
-                // Keep the anchor through the push-off and landing, even behind the hips.
-                self.ledge =
-                    (lip.y > -0.30 && lip.z < 2.45 && lip.length_squared() < 8.).then_some(lip);
+                // Keep the anchor through push-off, high jump apex, and landing without mid-vault drops.
+                self.ledge = (lip.y > -1.25
+                    && lip.y < 2.65
+                    && lip.z < 2.8
+                    && lip.length_squared() < 12.)
+                    .then_some(lip);
                 self.palm_side = Some(inv * (Quat::from_rotation_y(m.heading) * Vec3::X));
                 self.item = None;
                 self.roll = None;

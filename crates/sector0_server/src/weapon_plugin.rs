@@ -2878,7 +2878,7 @@ pub(crate) fn process_weapon_client_packets(
                         sender_entity,
                         &mut players,
                         BODY_ACTION_GRENADE_PIN,
-                        0.40,
+                        0.52,
                     ),
                     1 if owns_grenade => {
                         let cook_dur =
@@ -2919,7 +2919,7 @@ pub(crate) fn process_weapon_client_packets(
                                         | BODY_ACTION_GRENADE_WINDUP_UNDERHAND
                                 ))
                         {
-                            runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.32);
+                            runtime.start_body_action(BODY_ACTION_ITEM_THROW, 0.56);
                             runtime.throw_underhand = underhand;
                         }
                     }

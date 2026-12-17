@@ -82,6 +82,68 @@ fn articulated_feed_follows_hand_and_cycles_in_both_reload_tracks() {
         }
     }
 }
+
+#[cfg(test)]
+#[test]
+fn all_non_scoped_weapons_mount_optics_grips_and_tacticals_flush() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let non_scoped = [
+        "ak12_2023",
+        "deagle_50",
+        "glock17",
+        "m4a1_block2",
+        "s0_cinder",
+        "s0_dune",
+        "s0_ember",
+        "s0_m240b",
+        "s0_m249",
+        "s0_nocturne",
+        "s0_ochre",
+        "s0_pkm",
+        "s0_rift",
+        "s0_rpk74",
+        "s0_slate",
+        "s0_storm",
+        "s0_taiga",
+    ];
+    for id in non_scoped {
+        let item = load(&root, id).expect(id);
+        let optic_idx = item.baked.bone_by_name["slot_optic"];
+        let optic_bone = &item.baked.bones[optic_idx];
+        let ub_idx = item.baked.bone_by_name["slot_underbarrel"];
+        let ub_bone = &item.baked.bones[ub_idx];
+        let tac_idx = item.baked.bone_by_name["slot_tactical_side"];
+        let tac_bone = &item.baked.bones[tac_idx];
+        let iron = item.motion.iron_sight_body;
+        // Optic rail must never sink deep into the receiver (> 5.5 cm below iron line).
+        let below_iron = iron.y - optic_bone.pivot_m.y;
+        assert!(
+            below_iron > -0.006 && below_iron < 0.056,
+            "{id}: optic rail y={} is buried or floating vs iron y={}",
+            optic_bone.pivot_m.y,
+            iron.y
+        );
+        if id == "glock17" {
+            assert_eq!(optic_bone.parent, Some(8), "glock17 optic must ride slide bone 8");
+        }
+        if matches!(id, "s0_pkm" | "s0_m249" | "s0_m240b") {
+            assert_eq!(optic_bone.parent, Some(3), "{id} optic must ride feed lid bone 3");
+        }
+        if !matches!(id, "glock17" | "deagle_50" | "s0_rift") {
+            assert!(
+                (ub_bone.pivot_m.z - item.motion.rest_wrist_l_body.z).abs() < 0.06,
+                "{id}: grip z={} drifted off support hand z={}",
+                ub_bone.pivot_m.z,
+                item.motion.rest_wrist_l_body.z
+            );
+            assert!(
+                tac_bone.pivot_m.x >= 0.018 && tac_bone.pivot_m.x <= 0.056,
+                "{id}: tac_side x={} outside handguard bounds",
+                tac_bone.pivot_m.x
+            );
+        }
+    }
+}
 const ROOT: usize = RANGE_BONE_COUNT;
 const CAMERA: usize = ROOT + 7;
 const PARTS: [&str; 11] = [
@@ -279,26 +341,125 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     let has_lid_rail = matches!(id, "s0_pkm" | "s0_m249" | "s0_m240b");
     let is_pump = id == "s0_rift";
 
-    // Measure actual surface-flush mount coordinates directly from baked `mesh.bin` geometry
-    // so optics, grips, and side lasers sit flush on every weapon (never buried or floating).
-    let rail_z = if is_pistol {
-        (iron.z - 0.032).clamp(muzzle.z * 0.55, -0.01)
+    // Measure actual surface-flush mount coordinates directly from baked `mesh.bin`
+    // triangles (not sparse vertices, which miss long flat Picatinny top rails).
+    let tri_max_top_y = |bone_id: u32, z_target: f32, z_tol: f32, x_tol: f32, y_cap: f32| -> f32 {
+        let mut best = f32::NEG_INFINITY;
+        for tri in indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (
+                vertices.get(tri[0] as usize),
+                vertices.get(tri[1] as usize),
+                vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if a.bone_idx != bone_id || b.bone_idx != bone_id || c.bone_idx != bone_id {
+                continue;
+            }
+            if a.normal[1] + b.normal[1] + c.normal[1] <= 1.5 {
+                continue;
+            }
+            let min_z = a.pos[2].min(b.pos[2]).min(c.pos[2]);
+            let max_z = a.pos[2].max(b.pos[2]).max(c.pos[2]);
+            if min_z > z_target + z_tol || max_z < z_target - z_tol {
+                continue;
+            }
+            let min_x = a.pos[0].min(b.pos[0]).min(c.pos[0]);
+            let max_x = a.pos[0].max(b.pos[0]).max(c.pos[0]);
+            if min_x > x_tol || max_x < -x_tol {
+                continue;
+            }
+            let y = (a.pos[1] + b.pos[1] + c.pos[1]) / 3.0;
+            if y <= y_cap && y > best {
+                best = y;
+            }
+        }
+        best
+    };
+    let tri_min_y = |bone_id: u32, z_target: f32, z_tol: f32, x_tol: f32, y_lo: f32, y_hi: f32| -> f32 {
+        let mut best = f32::INFINITY;
+        for tri in indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (
+                vertices.get(tri[0] as usize),
+                vertices.get(tri[1] as usize),
+                vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if a.bone_idx != bone_id || b.bone_idx != bone_id || c.bone_idx != bone_id {
+                continue;
+            }
+            let min_z = a.pos[2].min(b.pos[2]).min(c.pos[2]);
+            let max_z = a.pos[2].max(b.pos[2]).max(c.pos[2]);
+            if min_z > z_target + z_tol || max_z < z_target - z_tol {
+                continue;
+            }
+            let min_x = a.pos[0].min(b.pos[0]).min(c.pos[0]);
+            let max_x = a.pos[0].max(b.pos[0]).max(c.pos[0]);
+            if min_x > x_tol || max_x < -x_tol {
+                continue;
+            }
+            let y = a.pos[1].min(b.pos[1]).min(c.pos[1]);
+            if y >= y_lo && y <= y_hi && y < best {
+                best = y;
+            }
+        }
+        best
+    };
+    let tri_max_x = |bone_id: u32, z_target: f32, z_tol: f32, y_mid: f32, y_tol: f32| -> f32 {
+        let mut best = f32::NEG_INFINITY;
+        for tri in indices.chunks_exact(3) {
+            let (Some(a), Some(b), Some(c)) = (
+                vertices.get(tri[0] as usize),
+                vertices.get(tri[1] as usize),
+                vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if a.bone_idx != bone_id || b.bone_idx != bone_id || c.bone_idx != bone_id {
+                continue;
+            }
+            let min_z = a.pos[2].min(b.pos[2]).min(c.pos[2]);
+            let max_z = a.pos[2].max(b.pos[2]).max(c.pos[2]);
+            if min_z > z_target + z_tol || max_z < z_target - z_tol {
+                continue;
+            }
+            let mid_y = (a.pos[1] + b.pos[1] + c.pos[1]) / 3.0;
+            if (mid_y - y_mid).abs() > y_tol {
+                continue;
+            }
+            let x = a.pos[0].max(b.pos[0]).max(c.pos[0]);
+            if x > best {
+                best = x;
+            }
+        }
+        best
+    };
+
+    let rail_z = if id == "glock17" {
+        -0.045
+    } else if id == "deagle_50" {
+        -0.115
     } else if id == "s0_pkm" {
         -0.145
     } else {
         port.z.clamp(-0.20, -0.095)
     };
-    let optic_bone: u32 = if has_lid_rail { 3 } else { 0 };
-    let rail_y = vertices
-        .iter()
-        .filter(|v| {
-            v.bone_idx == optic_bone
-                && v.pos[0].abs() <= 0.022
-                && (v.pos[2] - rail_z).abs() <= 0.055
-                && v.pos[1] <= iron.y - 0.003
-        })
-        .map(|v| v.pos[1])
-        .fold(f32::NEG_INFINITY, f32::max);
+    // Glock 17 mounts its micro-reflex on the reciprocating slide (`slider`, bone 8);
+    // belt-fed LMGs mount optics on the hinged feed-tray lid (`lid`, bone 3).
+    let optic_bone: u32 = if has_lid_rail {
+        3
+    } else if id == "glock17" {
+        8
+    } else {
+        0
+    };
+    let rail_y_cap = if is_pistol {
+        iron.y + 0.005
+    } else {
+        iron.y - 0.003
+    };
+    let rail_y = tri_max_top_y(optic_bone, rail_z, 0.015, 0.018, rail_y_cap);
     let rail = Vec3::new(
         0.,
         if rail_y.is_finite() {
@@ -310,7 +471,7 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     );
 
     let fore_z = if is_pistol {
-        muzzle.z * 0.52
+        (muzzle.z * 0.56).clamp(muzzle.z + 0.04, -0.08)
     } else if is_pump {
         let (sum, n) = vertices
             .iter()
@@ -323,20 +484,15 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
             (muzzle.z * 0.62).min(port.z - 0.035)
         }
     } else {
-        (muzzle.z * 0.64).min(port.z - 0.045)
+        // Anchor grips at the authored Studio support-hand Z on the handguard rather than bare barrel.
+        let z_hi = (port.z - 0.06).min(-0.24);
+        let z_lo = (muzzle.z + 0.14).min(z_hi);
+        left.z.clamp(z_lo, z_hi)
     };
     let fore = Vec3::new(0., muzzle.y, fore_z);
     let ub_bone: u32 = if is_pump { 6 } else { 0 };
-    let ub_y = vertices
-        .iter()
-        .filter(|v| {
-            v.bone_idx == ub_bone
-                && v.pos[0].abs() <= 0.028
-                && (v.pos[2] - fore_z).abs() <= 0.075
-                && v.pos[1] <= muzzle.y + 0.015
-        })
-        .map(|v| v.pos[1])
-        .fold(f32::INFINITY, f32::min);
+    let ub_y_lo = muzzle.y - if is_pistol { 0.045 } else { 0.090 };
+    let ub_y = tri_min_y(ub_bone, fore_z, 0.018, 0.022, ub_y_lo, muzzle.y + 0.015);
     let underbarrel = Vec3::new(
         0.,
         if ub_y.is_finite() {
@@ -349,21 +505,19 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     let tac_side = if is_pistol {
         underbarrel
     } else {
-        let tac_x = vertices
-            .iter()
-            .filter(|v| {
-                v.bone_idx == 0
-                    && (v.pos[2] - fore_z).abs() <= 0.075
-                    && (v.pos[1] - muzzle.y).abs() <= 0.048
-            })
-            .map(|v| v.pos[0])
-            .fold(f32::NEG_INFINITY, f32::max);
+        let tac_z_fwd = (fore_z - 0.065).max(muzzle.z + 0.11);
+        let tac_x_fwd = tri_max_x(0, tac_z_fwd, 0.015, muzzle.y, 0.045);
+        let (tac_z, tac_x) = if tac_x_fwd.is_finite() && tac_x_fwd >= 0.019 {
+            (tac_z_fwd, tac_x_fwd)
+        } else {
+            (fore_z, tri_max_x(0, fore_z, 0.018, muzzle.y, 0.048))
+        };
         let x = if tac_x.is_finite() {
-            tac_x.clamp(0.016, 0.056)
+            tac_x.clamp(0.018, 0.056)
         } else {
             0.035
         };
-        Vec3::new(x, fore.y - 0.006, fore_z)
+        Vec3::new(x, (muzzle.y + underbarrel.y) * 0.5, tac_z)
     };
 
     let mut bones = Vec::new();
@@ -384,7 +538,13 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     for i in 0..desc.belt_links {
         add_parented(&format!("belt_{i:02}"), Vec3::ZERO, Some(0));
     }
-    let optic_parent = if has_lid_rail { Some(3) } else { Some(0) };
+    let optic_parent = if has_lid_rail {
+        Some(3)
+    } else if id == "glock17" {
+        Some(8)
+    } else {
+        Some(0)
+    };
     let ub_parent = if is_pump { Some(6) } else { Some(0) };
     for (name, pos, parent) in [
         ("receiver", port, Some(0)),

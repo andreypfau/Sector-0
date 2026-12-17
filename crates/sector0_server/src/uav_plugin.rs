@@ -638,7 +638,7 @@ impl ActiveUav {
                 if fw.rato_attached {
                     flags |= UAV_FLAG_RATO_ATTACHED;
                 }
-                if fw.engine_damaged {
+                if fw.engine_damaged || fw.engine_health_01 < 0.75 {
                     flags |= UAV_FLAG_ENGINE_DAMAGED;
                 }
                 if fw.wing_left_destroyed {
@@ -647,7 +647,7 @@ impl ActiveUav {
                 if fw.wing_right_destroyed {
                     flags |= UAV_FLAG_WING_RIGHT_DESTROYED;
                 }
-                if fw.phase == UavFlightPhase::BurningSpiral || self.fire_timer_s.is_some() {
+                if self.fire_timer_s.is_some() {
                     flags |= UAV_FLAG_ON_FIRE;
                 }
                 if fw.fuel_leak {
@@ -7834,9 +7834,16 @@ fn aa_projectile_zone_damage(caliber_mm: f32, max_hp: f32) -> f32 {
     }
     if caliber_mm >= 20.0 {
         max_hp.max(120.0)
+    } else if (18.0..19.2).contains(&caliber_mm) {
+        // 12-gauge shotgun buckshot pellet (18.5 mm bore) — individual pellets deal light damage, not .50 BMG!
+        7.5
     } else if caliber_mm >= 12.0 {
-        32.0
+        36.0
+    } else if caliber_mm >= 7.0 {
+        // 7.62 / .338 rifle rounds: 1 hit detonates warhead_nose (20 HP) or kills engine/damages wing cleanly.
+        22.0
     } else {
+        // 5.45 / 5.56 / 9 mm rounds: 1 hit into wing/engine causes immediate glide/speed loss; 2 hits detonate warhead.
         16.0
     }
 }
@@ -7913,12 +7920,25 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
         let Some(spec) = catalog.get_uav(&uav.spec_id) else {
             continue;
         };
+        // Continuous relative-velocity sweep against the UAV's motion over the tick (`prev_pos -> pos`)
+        // so bullets never tunnel through a 51-82 m/s Shahed between 20 Hz server steps.
+        let uav_delta = match &uav.dynamics {
+            UavFlightDynamics::FixedWing(fw) => fw.pos - fw.prev_pos,
+            UavFlightDynamics::Quad(_) => DVec3::ZERO,
+        };
+        let rel_vec = seg_dir * max_dist - uav_delta;
+        let rel_dist = rel_vec.length();
+        let (test_dir, test_dist) = if rel_dist > 1e-5 {
+            (rel_vec / rel_dist, rel_dist)
+        } else {
+            (seg_dir, max_dist)
+        };
         if !ray_hits_sphere(
             prev_pos,
-            seg_dir,
-            max_dist,
+            test_dir,
+            test_dist,
             uav.pos(),
-            uav.broadphase_radius_m(spec),
+            uav.broadphase_radius_m(spec) + uav_delta.length() * 0.5,
         ) {
             continue;
         }
@@ -7931,10 +7951,12 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
                 continue;
             };
             if let Some((t_hit, norm)) =
-                world_ray_hits_obb(prev_pos, seg_dir, max_dist, center, rot, half)
-                && best.as_ref().is_none_or(|(_, _, bt, _)| t_hit < *bt)
+                world_ray_hits_obb(prev_pos, test_dir, test_dist, center, rot, half)
             {
-                best = Some((u_idx, z_idx, t_hit, norm));
+                let world_t = (t_hit / test_dist.max(1e-6)) * max_dist;
+                if best.as_ref().is_none_or(|(_, _, bt, _)| world_t < *bt) {
+                    best = Some((u_idx, z_idx, world_t, norm));
+                }
             }
         }
     }
@@ -7962,7 +7984,7 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
         return Some((hit_pos, norm, false));
     };
 
-    let (action, zone_id, destroyed_now, below_half) = {
+    let (action, zone_id, destroyed_now, below_half, dmg_frac) = {
         let hz = &mut registry.active_uavs[u_idx].hit_zones[z_idx];
         let dmg = aa_projectile_zone_damage(caliber_mm, hz.max_hp);
         hz.hp = (hz.hp - dmg).max(0.0);
@@ -7971,14 +7993,27 @@ pub(crate) fn resolve_projectile_against_uavs_detailed(
             hz.id.clone(),
             hz.hp <= 0.0,
             hz.hp < hz.max_hp * 0.5,
+            (dmg / hz.max_hp.max(1.0)).clamp(0.25, 1.0),
         )
     };
 
-    if below_half
-        && action == UavHitZoneDestroyAction::FireAndSpiral
-        && let UavFlightDynamics::FixedWing(fw) = &mut registry.active_uavs[u_idx].dynamics
-    {
-        fw.fuel_leak = true;
+    if let UavFlightDynamics::FixedWing(fw) = &mut registry.active_uavs[u_idx].dynamics {
+        if below_half && action == UavHitZoneDestroyAction::FireAndSpiral {
+            fw.fuel_leak = true;
+        }
+        if !destroyed_now {
+            // Even a single rifle bullet hitting a wing or engine immediately degrades flight realistically.
+            match action {
+                UavHitZoneDestroyAction::WingBreakSpiral => {
+                    let (wl, _) = classify_wing_break(&zone_id);
+                    fw.apply_wing_bullet_damage(wl, dmg_frac);
+                }
+                UavHitZoneDestroyAction::EngineKillSpiral => {
+                    fw.apply_engine_bullet_damage(dmg_frac);
+                }
+                _ => {}
+            }
+        }
     }
 
     if !destroyed_now {

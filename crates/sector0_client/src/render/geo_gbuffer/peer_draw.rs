@@ -471,7 +471,19 @@ impl PeerDraw {
             return None;
         }
         let solved = if let Some(ref rmotion) = gun.range10 {
-            pose::solve_range10(self.pose, self.skin.slim, &gun.baked, rmotion)
+            let grip_key = &self.attachments[2];
+            let grip_baked = (!grip_key.is_empty())
+                .then(|| reg.assets.get(grip_key).and_then(Option::as_ref).map(|a| &a.baked))
+                .flatten();
+            let grip_id = grip_key.strip_prefix("attach:").unwrap_or(grip_key);
+            pose::solve_range10_with_grip(
+                self.pose,
+                self.skin.slim,
+                &gun.baked,
+                rmotion,
+                grip_baked,
+                grip_id,
+            )
         } else {
             let scale = pose::weapon_scale_3p(self.length, gun.span);
             pose::solve(

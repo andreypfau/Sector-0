@@ -661,7 +661,7 @@ pub(super) fn over_lip(
     body[3] = frame(neck.lerp(belt, 0.5), trunk);
     body[4] = frame(
         belt,
-        Quat::from_mat4(&steady[4]).slerp(axis.slerp(tilt, 0.48), w),
+        Quat::from_mat4(&steady[4]).slerp(axis.slerp(tilt, 0.72), w),
     );
     let look = Quat::from_mat4(&steady[0]).slerp(
         axis * Quat::from_rotation_x(0.30 * pull - 0.30 * transfer - 0.22 * vault),
@@ -1561,5 +1561,20 @@ mod tests {
                 steady[2].w_axis.z
             );
         }
+    }
+
+    #[test]
+    fn raised_limb_antipode_stays_finite_without_bowtie_flip() {
+        // High-raised leg near +Y antipode must produce smooth unit quaternions with no NaN or twist snap.
+        let raised = crate::body_pose::Limb {
+            root: Vec3::ZERO,
+            mid: Vec3::new(0.0, 0.374, -0.01),
+            tip: Vec3::new(0.0, 0.374, -0.384),
+        };
+        let rots = raised.rotations();
+        for q in rots {
+            assert!(q.is_finite() && (q.length() - 1.0).abs() < 1e-4);
+        }
+        assert!(rots[0].dot(rots[2]) > 0.0, "upper/lower rotations must share hemisphere");
     }
 }

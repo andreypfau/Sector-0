@@ -126,14 +126,30 @@ impl Winding {
     }
 }
 
+fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+    let dot = from.dot(to);
+    if dot < -0.96 {
+        // Near 180° antipode: pitch smoothly around the anatomical flexion axis instead of
+        // twisting around an arbitrary perpendicular axis (which creates an hourglass/bowtie limb).
+        Quat::from_axis_angle(fallback_axis.normalize_or(Vec3::X), std::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(from, to)
+    }
+}
+
 impl Limb {
     /// Parallel transport the section through the joint. The skin and
-    /// bandage share these frames even for a sharply flexed elbow.
+    /// bandage share these frames even for a sharply flexed elbow or high-raised thigh.
     pub fn rotations(self) -> [Quat; 3] {
         let u = (self.mid - self.root).normalize_or(Vec3::NEG_Y);
         let v = (self.tip - self.mid).normalize_or(u);
-        let upper = Quat::from_rotation_arc(Vec3::NEG_Y, u);
-        let lower = Quat::from_rotation_arc(u, v) * upper;
+        let upper = safe_rotation_arc(Vec3::NEG_Y, u, Vec3::X);
+        let lower_raw = safe_rotation_arc(u, v, upper * Vec3::X) * upper;
+        let lower = if upper.dot(lower_raw) < 0.0 {
+            -lower_raw
+        } else {
+            lower_raw
+        };
         [upper, upper.slerp(lower, 0.5), lower]
     }
 }

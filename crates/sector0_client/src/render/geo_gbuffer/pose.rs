@@ -107,30 +107,40 @@ pub(super) fn carrying_device(
     } else {
         0.0
     };
+    let grenade_body = if device.is_grenade() {
+        crate::tactical::presentation::sample_grenade_body(p.operator)
+    } else {
+        None
+    };
     let mut torso_rot = Quat::IDENTITY;
     let mut body_shift = Vec3::ZERO;
     let mut settle_w = 0.0_f32;
     let mut unarmed_rest: Option<[Vec3; 2]> = None;
-    if puma_u > 0.0 {
+    let body_drive = if puma_u > 0.0 {
         let launch = crate::tactical::presentation::sample_puma_launch(puma_u);
+        Some((launch.torso_angles, launch.head_angles, launch.pelvis_shift, true))
+    } else {
+        grenade_body.map(|(t, h, ps)| (t, h, ps, false))
+    };
+    if let Some((torso_angles, head_angles, pelvis_shift_raw, is_puma)) = body_drive {
         let stance_scale = (1.0 - p.prone).clamp(0.0, 1.0);
         let pelvis_scale = stance_scale
             * (1.0 - 0.5 * p.crouch).clamp(0.0, 1.0)
             * (1.0 - p.airborne).clamp(0.0, 1.0);
         torso_rot = Quat::from_euler(
             EulerRot::YXZ,
-            launch.torso_angles.x * stance_scale,
-            launch.torso_angles.y * stance_scale,
-            launch.torso_angles.z * stance_scale,
+            torso_angles.x * stance_scale,
+            torso_angles.y * stance_scale,
+            torso_angles.z * stance_scale,
         );
-        let hips_delta = Quat::from_rotation_y(launch.torso_angles.x * 0.40 * stance_scale);
+        let hips_delta = Quat::from_rotation_y(torso_angles.x * 0.40 * stance_scale);
         let head_delta = Quat::from_euler(
             EulerRot::YXZ,
-            launch.head_angles.x * stance_scale,
-            launch.head_angles.y * stance_scale,
-            launch.head_angles.z * stance_scale,
+            head_angles.x * stance_scale,
+            head_angles.y * stance_scale,
+            head_angles.z * stance_scale,
         );
-        body_shift = launch.pelvis_shift * pelvis_scale;
+        body_shift = pelvis_shift_raw * pelvis_scale;
         let orig_pelvis = body[4].w_axis.truncate();
         let orig_neck = body[2].w_axis.truncate();
         let orig_spine = Quat::from_mat4(&body[2]);
@@ -153,7 +163,7 @@ pub(super) fn carrying_device(
         );
         body[4] = frame(new_pelvis, new_hips);
         if pelvis_scale > 0.01
-            && (body_shift.length_squared() > 1e-8 || launch.torso_angles.x.abs() > 1e-4)
+            && (body_shift.length_squared() > 1e-8 || torso_angles.x.abs() > 1e-4)
         {
             for (side, start) in [(1.0_f32, 11usize), (-1.0_f32, 14usize)] {
                 let foot = body[start + 2].w_axis.truncate();
@@ -168,20 +178,22 @@ pub(super) fn carrying_device(
                 }
             }
         }
-        settle_w = ease((puma_u - 0.62) / 0.38);
-        if settle_w > 0.0001 {
-            let idle_body = unarmed(
-                Pose {
-                    free_hand: None,
-                    roll: None,
-                    ..p
-                },
-                slim,
-            );
-            unarmed_rest = Some([
-                idle_body[7].w_axis.truncate(),
-                idle_body[10].w_axis.truncate(),
-            ]);
+        if is_puma {
+            settle_w = ease((puma_u - 0.62) / 0.38);
+            if settle_w > 0.0001 {
+                let idle_body = unarmed(
+                    Pose {
+                        free_hand: None,
+                        roll: None,
+                        ..p
+                    },
+                    slim,
+                );
+                unarmed_rest = Some([
+                    idle_body[7].w_axis.truncate(),
+                    idle_body[10].w_axis.truncate(),
+                ]);
+            }
         }
     }
     let arm_pivot = body[2].w_axis.truncate();
@@ -250,9 +262,7 @@ pub(super) fn carrying_device(
         Mat4::from_translation(Vec3::Y * lift) * turn
     });
     let wall = fit_core(&mut body, base_motion(p, slim), p.roll.is_some());
-    let hide_thrown = (device.is_grenade()
-        && p.operator.grenade_throw > 0.12
-        && p.operator.grenade_throw < 0.64)
+    let hide_thrown = (device.is_grenade() && p.operator.grenade_throw_hides_prop())
         || (device == crate::tactical::presentation::Device::Puma
             && p.operator.puma_launch_hides_prop());
     let prop_scale = if hide_thrown {
@@ -729,11 +739,18 @@ fn finish_carry(p: Pose, slim: bool, body: &mut Palette, held: &mut Mat4) {
             mid = center + (up * mix.cos() + tangent * mix.sin()) * radius;
         }
         let exact = w.max(plant);
-        let joints = limb(
-            start,
-            at(i + 1).lerp(mid, exact),
-            target.lerp(start + line, exact),
-        );
+        // Preserve exact 0.375 m arm segment lengths through entry/exit blends by running
+        // 2-bone IK onto the blended wrist instead of linearly interpolating the elbow in 3D.
+        let blended_wrist = target.lerp(start + line, exact);
+        let reach_vec = (blended_wrist - start).clamp_length_max(0.7498);
+        let final_wrist = start + reach_vec;
+        let final_elbow = if exact > 0.999 {
+            mid
+        } else {
+            let pole_hint = at(i + 1).lerp(mid, exact);
+            solve_two_bone_ik(start, final_wrist, pole_hint, 0.375, 0.375)
+        };
+        let joints = limb(start, final_elbow, final_wrist);
         for (j, m) in joints.into_iter().enumerate() {
             let mut q = Quat::from_mat4(&incoming[i + j]).slerp(Quat::from_mat4(&m), exact);
             if j == 2 {
@@ -1039,6 +1056,17 @@ pub(super) fn solve_range10(
     baked: &BakedGeoMesh,
     motion: &crate::infantry::range_asset::RangeMotionSet,
 ) -> Solved {
+    solve_range10_with_grip(p, slim, baked, motion, None, "")
+}
+
+pub(super) fn solve_range10_with_grip(
+    p: Pose,
+    slim: bool,
+    baked: &BakedGeoMesh,
+    motion: &crate::infantry::range_asset::RangeMotionSet,
+    grip_baked: Option<&BakedGeoMesh>,
+    grip_id: &str,
+) -> Solved {
     use crate::infantry::range_asset::{RANGE_BONE_COUNT, RangeClip, RangeEvalInput, bone};
 
     use sector0_protocol::messages::{
@@ -1242,14 +1270,43 @@ pub(super) fn solve_range10(
         }
     }
 
+    let grip_override = grip_baked.and_then(|gb| {
+        crate::render::viewmodel_pass::resolve_grip_hand_override(
+            grip_id,
+            gb,
+            baked,
+            &bones,
+            motion.rest_wrist_l_body,
+        )
+    });
     // Drive both 3P arms cleanly from Range-10 joints anchored to Sector-0's torso collar.
     for (start, sh_i, el_i, wr_i, side) in [
         (5, bone::SHOULDER_R, bone::ELBOW_R, bone::WRIST_R, 1.0_f32),
         (8, bone::SHOULDER_L, bone::ELBOW_L, bone::WRIST_L, -1.0_f32),
     ] {
         let sh = to_actor(rpose.joints[sh_i].p) - anchor_rot * shoulder;
-        let el = to_actor(rpose.joints[el_i].p);
-        let wr = to_actor(rpose.joints[wr_i].p);
+        let mut el = to_actor(rpose.joints[el_i].p);
+        let mut wr = to_actor(rpose.joints[wr_i].p);
+        if side < 0.0
+            && rpose.feed_grip.is_none()
+            && let Some((body_shift, _roll, expected_rest_body)) = grip_override
+        {
+            let wrist_l_body = wj.q.inverse() * (rpose.joints[wr_i].p - wj.p);
+            let dist = wrist_l_body.distance(expected_rest_body);
+            let hold_w = (1.0 - ease((dist - 0.025) / 0.065)).clamp(0.0, 1.0);
+            if hold_w > 1e-4 {
+                let shifted_wr = to_actor(rpose.joints[wr_i].p + wj.q * (body_shift * hold_w));
+                let ik_el = solve_two_bone_ik(
+                    sh,
+                    shifted_wr,
+                    el.lerp(sh + Vec3::new(-0.35, -0.62, 0.13), 0.55),
+                    0.375,
+                    0.375,
+                );
+                wr = wr.lerp(shifted_wr, hold_w);
+                el = el.lerp(ik_el, hold_w);
+            }
+        }
         let root = sh + (sh - el).normalize_or_zero() * 0.06;
         let tip = wr + (wr - el).normalize_or_zero() * if side < 0.0 { 0.032 } else { 0.052 };
         if let Some(slice) = body.get_mut(start..start + 3) {

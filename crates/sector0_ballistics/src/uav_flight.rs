@@ -65,7 +65,11 @@ pub struct FixedWingUavState {
     pub gps_cep_dir_xz: [f32; 2],
     pub wing_left_destroyed: bool,
     pub wing_right_destroyed: bool,
+    /// Partial asymmetric wing bullet damage (`+1` = left wing damaged, `-1` = right wing damaged).
+    pub wing_damage_bias: f32,
     pub engine_damaged: bool,
+    /// Normalized engine thrust health (`1.0` nominal -> `0.0` killed); drops smoothly on bullet hits.
+    pub engine_health_01: f32,
     pub fuel_leak: bool,
     pub warhead_armed: bool,
     /// Remaining fuel threshold (`s`) that triggers automatic dive from `LoiterOrbit` (`<= 0` disables).
@@ -200,7 +204,9 @@ impl FixedWingUavState {
             gps_cep_dir_xz: cep_dir_xz,
             wing_left_destroyed: false,
             wing_right_destroyed: false,
+            wing_damage_bias: 0.0,
             engine_damaged: false,
+            engine_health_01: 1.0,
             fuel_leak: false,
             warhead_armed: spec.warhead.is_some(),
             auto_dive_remaining_fuel_s: auto_dive_fuel,
@@ -244,15 +250,50 @@ impl FixedWingUavState {
         }
     }
 
+    /// Applies partial bullet damage to a wing so even a single rifle hit induces a smooth,
+    /// inertial off-course banked descent rather than snapping instantly.
+    pub fn apply_wing_bullet_damage(&mut self, is_left: bool, severity_01: f32) {
+        let sign = if is_left { 1.0 } else { -1.0 };
+        let sev = severity_01.clamp(0.30, 1.0);
+        self.wing_damage_bias = (self.wing_damage_bias + sign * sev).clamp(-1.0, 1.0);
+        self.rato_attached = false;
+        if self.phase != UavFlightPhase::BurningSpiral {
+            self.phase = UavFlightPhase::BurningSpiral;
+            self.phase_time_s = 0.0;
+        }
+    }
+
+    /// Applies bullet damage to the pusher engine so even a single hit degrades thrust and
+    /// bleeds airspeed smoothly into a nose-down glide.
+    pub fn apply_engine_bullet_damage(&mut self, severity_01: f32) {
+        let sev = severity_01.clamp(0.45, 1.0);
+        self.engine_health_01 = (self.engine_health_01 - sev).clamp(0.0, 1.0);
+        if self.engine_health_01 <= 0.15 {
+            self.engine_damaged = true;
+            self.engine_health_01 = 0.0;
+        }
+        self.rato_attached = false;
+        if self.phase != UavFlightPhase::BurningSpiral {
+            self.phase = UavFlightPhase::BurningSpiral;
+            self.phase_time_s = 0.0;
+        }
+    }
+
     /// Marks structural wing/engine damage and switches the UAV into `BurningSpiral` descent.
     pub fn trigger_burning_spiral(&mut self, wing_left: bool, wing_right: bool, engine: bool) {
         self.wing_left_destroyed |= wing_left;
         self.wing_right_destroyed |= wing_right;
+        if wing_left && !wing_right {
+            self.wing_damage_bias = 1.0;
+        } else if wing_right && !wing_left {
+            self.wing_damage_bias = -1.0;
+        }
         self.engine_damaged |= engine;
-        self.rato_attached = false;
         if self.engine_damaged {
+            self.engine_health_01 = 0.0;
             self.prop_rpm = 0.0;
         }
+        self.rato_attached = false;
         if self.phase != UavFlightPhase::BurningSpiral {
             self.phase = UavFlightPhase::BurningSpiral;
             self.phase_time_s = 0.0;
@@ -536,7 +577,15 @@ pub fn step_fixed_wing_uav(
             let (pitch_cmd, roll_cmd) = step_burning_spiral_kinematics(state, spec, dt_s);
             pitch_cmd_rad = pitch_cmd;
             roll_target_rad = roll_cmd;
-            if state.engine_damaged {
+            let target_rpm = if state.engine_damaged || state.engine_health_01 <= 0.05 {
+                0.0
+            } else {
+                spec.model.propeller_rpm_cruise.max(0.0) * state.engine_health_01.clamp(0.0, 1.0)
+            };
+            // Wind prop RPM down naturally (sputter/coast) instead of instant cliff drop.
+            let rpm_alpha = (1.0 - (-2.2 * dt_s).exp()).clamp(0.0, 1.0);
+            state.prop_rpm += (target_rpm - state.prop_rpm) * rpm_alpha;
+            if state.prop_rpm < 80.0 && target_rpm <= 0.0 {
                 state.prop_rpm = 0.0;
             }
             state.phase_time_s += dt_s;
@@ -562,11 +611,13 @@ pub fn step_fixed_wing_uav(
     let bank_tau = spec.flight.bank_tau_s.max(0.05);
     let alpha_roll = (1.0 - (-dt_s / bank_tau).exp()).clamp(0.0, 1.0);
     if state.phase == UavFlightPhase::BurningSpiral
-        && (state.wing_left_destroyed || state.wing_right_destroyed)
+        && (state.wing_left_destroyed ^ state.wing_right_destroyed)
     {
         state.roll_rad = wrap_angle_rad(clamped_roll_target);
     } else {
-        state.roll_rad += alpha_roll * (clamped_roll_target - state.roll_rad);
+        // Shortest wrapped angular delta avoids violent ±π unwinding snaps during damaged flight.
+        let delta_roll = wrap_angle_rad(clamped_roll_target - state.roll_rad);
+        state.roll_rad = wrap_angle_rad(state.roll_rad + alpha_roll * delta_roll);
     }
 
     update_elevons(state, spec, pitch_cmd_rad, clamped_roll_target);
@@ -1105,36 +1156,67 @@ fn step_burning_spiral_kinematics(
     let dt = f64::from(dt_s);
     let prev_vel = state.vel;
     let speed = prev_vel.length().max(1.0);
-    let has_wing_break = state.wing_left_destroyed || state.wing_right_destroyed;
-
-    let (roll_rate_rad_s, target_pitch_rad, target_speed) = if has_wing_break {
-        // Under YXZ (+roll drops -X left wing, +yaw turns left), missing left wing rolls +left-down and spirals left.
-        let sign = if state.wing_left_destroyed && !state.wing_right_destroyed {
-            1.0_f32
-        } else {
-            -1.0_f32
-        };
-        (sign * 175.0_f32.to_radians(), -0.62_f32, 48.0_f32)
-    } else {
-        (115.0_f32.to_radians(), -0.58_f32, 32.0_f32)
-    };
-
-    let next_roll = wrap_angle_rad(state.roll_rad + roll_rate_rad_s * dt_s);
-    let turn_rate = if has_wing_break {
-        (roll_rate_rad_s * 0.45) as f64
-    } else {
-        (roll_rate_rad_s * 0.35) as f64
-    };
-    let next_yaw = wrap_angle_rad(state.yaw_rad + (turn_rate * dt) as f32);
-    let next_pitch =
-        state.pitch_rad + (target_pitch_rad - state.pitch_rad) * (dt_s * 1.4).clamp(0.0, 1.0);
-
+    let both_wings_gone = state.wing_left_destroyed && state.wing_right_destroyed;
+    let one_wing_gone = state.wing_left_destroyed ^ state.wing_right_destroyed;
     let k_d = f64::from(spec.flight.drag_coeff_inv_m.max(0.002));
-    let accel = -GRAVITY_MPS2 * f64::from(next_pitch.sin()) - k_d * speed * speed;
-    let next_speed = if has_wing_break {
-        (speed + accel * dt).clamp(32.0, 65.0)
+
+    let (next_yaw, next_pitch, target_roll, next_speed) = if one_wing_gone {
+        // Snapped-off wing: steep asymmetric roll & spiral into the missing wing.
+        let sign = if state.wing_left_destroyed { 1.0_f32 } else { -1.0_f32 };
+        let roll_rate = sign * 165.0_f32.to_radians();
+        let roll = wrap_angle_rad(state.roll_rad + roll_rate * dt_s);
+        let yaw = wrap_angle_rad(state.yaw_rad + (f64::from(roll_rate * 0.45) * dt) as f32);
+        let pitch = state.pitch_rad + (-0.62 - state.pitch_rad) * (dt_s * 1.4).clamp(0.0, 1.0);
+        let accel = -GRAVITY_MPS2 * f64::from(pitch.sin()) - k_d * speed * speed;
+        let spd = (speed + accel * dt).clamp(32.0, 65.0);
+        (yaw, pitch, roll, spd)
+    } else if both_wings_gone {
+        // Both wings sheared off: ballistic nose-down plunge.
+        let pitch = state.pitch_rad + (-1.10 - state.pitch_rad) * (dt_s * 1.8).clamp(0.0, 1.0);
+        let roll = wrap_angle_rad(state.roll_rad + 0.55 * dt_s);
+        let accel = -GRAVITY_MPS2 * f64::from(pitch.sin()) - k_d * 0.8 * speed * speed;
+        let spd = (speed + accel * dt).clamp(28.0, 78.0);
+        (state.yaw_rad, pitch, roll, spd)
+    } else if state.engine_damaged || state.engine_health_01 < 0.85 {
+        // Engine shot/starved with intact wings: bleed airspeed smoothly under drag and pitch
+        // nose-down into an unpowered glide (plus mild drift if a wing also took bullets).
+        let thrust_frac = if state.engine_damaged {
+            0.0
+        } else {
+            f64::from(state.engine_health_01.clamp(0.0, 1.0))
+        };
+        let v_cruise = f64::from(spec.flight.cruise_speed_mps.max(25.0));
+        let drag_accel = k_d * speed * speed;
+        let thrust_accel = thrust_frac * k_d * v_cruise * v_cruise * 0.72;
+        let stall_frac = (1.0 - (speed / v_cruise).clamp(0.25, 1.0)) as f32;
+        let wing_bias = state.wing_damage_bias.clamp(-1.0, 1.0);
+        let target_pitch = (-0.12 - 0.28 * stall_frac - 0.10 * wing_bias.abs()).clamp(-0.55, -0.06);
+        let pitch = state.pitch_rad + (target_pitch - state.pitch_rad) * (dt_s * 0.85).clamp(0.0, 1.0);
+        let wobble = (state.phase_time_s * 1.35).sin() * 6.0_f32.to_radians();
+        let target_roll = (wing_bias * 24.0_f32.to_radians() + wobble).clamp(-0.62, 0.62);
+        let turn_rate = f64::from(state.roll_rad.sin()) * (GRAVITY_MPS2 / speed.max(12.0)) * 0.42;
+        let yaw = wrap_angle_rad(state.yaw_rad + (turn_rate * dt) as f32);
+        let accel = thrust_accel - drag_accel - GRAVITY_MPS2 * f64::from(pitch.sin());
+        let spd = (speed + accel * dt).clamp(16.0, v_cruise * 1.15);
+        (yaw, pitch, target_roll, spd)
     } else {
-        (speed + (f64::from(target_speed) - speed) * 0.6 * dt).clamp(24.0, 58.0)
+        // Bullet-damaged wing (still structurally attached): gentle asymmetric lift loss,
+        // modest bank into the wounded wing, smooth inertial off-course curve & gradual descent.
+        let bias = if state.wing_damage_bias.abs() > 0.05 {
+            state.wing_damage_bias.clamp(-1.0, 1.0)
+        } else {
+            0.55
+        };
+        let target_roll = (bias * 26.0_f32.to_radians()).clamp(-0.58, 0.58);
+        let target_pitch = (-0.11 - 0.17 * bias.abs()).clamp(-0.36, -0.08);
+        let pitch = state.pitch_rad + (target_pitch - state.pitch_rad) * (dt_s * 0.75).clamp(0.0, 1.0);
+        // Coordinated inertial turn into the wounded wing as lift drops asymmetrically.
+        let turn_rate = f64::from(state.roll_rad.sin()) * (GRAVITY_MPS2 / speed.max(15.0)) * 0.65;
+        let yaw = wrap_angle_rad(state.yaw_rad + (turn_rate * dt) as f32);
+        let v_target = f64::from(spec.flight.cruise_speed_mps.max(25.0))
+            * (1.0 - 0.18 * f64::from(bias.abs()));
+        let spd = (speed + (v_target - speed) * 0.55 * dt).clamp(24.0, 62.0);
+        (yaw, pitch, target_roll, spd)
     };
 
     let new_vel = dir_from_yaw_pitch(next_yaw, next_pitch) * next_speed;
@@ -1142,7 +1224,7 @@ fn step_burning_spiral_kinematics(
     state.pitch_rad = next_pitch;
     state.vel = new_vel;
     state.pos += (prev_vel + new_vel) * 0.5 * dt;
-    (target_pitch_rad, next_roll)
+    (next_pitch, target_roll)
 }
 
 fn update_elevons(
@@ -1455,5 +1537,52 @@ mod tests {
             right_broken.roll_rad,
             right_broken.yaw_rad
         );
+    }
+
+    #[test]
+    fn single_bullet_wing_glides_off_course_and_engine_hit_bleeds_speed_smoothly() {
+        let shahed = parse_uav_spec(SHAHED_UAV_JSON).expect("shahed spec");
+        let make_cruising = || {
+            let mut st = FixedWingUavState::from_launch(
+                &shahed,
+                DVec3::new(0.0, 200.0, 0.0),
+                0.0,
+                0.0,
+                FixedWingTerminalMode::DirectDive,
+                Vec::new(),
+                DVec3::new(0.0, 0.0, -800.0),
+                120.0,
+                200.0,
+                48.0,
+                7,
+            );
+            st.phase = UavFlightPhase::Cruise;
+            st.rato_attached = false;
+            st.vel = DVec3::new(0.0, 0.0, -51.0);
+            st.prop_rpm = 4200.0;
+            st
+        };
+
+        // 1 bullet to left wing: smooth gentle banked descent + inertial yaw drift without barrel rolling.
+        let mut wing_hit = make_cruising();
+        wing_hit.apply_wing_bullet_damage(true, 0.45);
+        for _ in 0..40 {
+            let _ = step_fixed_wing_uav(&mut wing_hit, &shahed, None, 0.0, 0.05);
+        }
+        assert!(wing_hit.pos.y < 195.0 && wing_hit.pos.y > 140.0, "gentle glide y={}", wing_hit.pos.y);
+        assert!(wing_hit.roll_rad > 0.1 && wing_hit.roll_rad < 0.65, "modest bank roll={}", wing_hit.roll_rad);
+        assert!(wing_hit.yaw_rad > 0.025, "inertial drift left yaw={}", wing_hit.yaw_rad);
+        assert!(wing_hit.prop_rpm > 3000.0, "engine still running on wing-only hit");
+
+        // Engine kill: loses airspeed, winds RPM down to 0, glides nose-down without violent spiral roll.
+        let mut eng_hit = make_cruising();
+        eng_hit.apply_engine_bullet_damage(1.0);
+        for _ in 0..60 {
+            let _ = step_fixed_wing_uav(&mut eng_hit, &shahed, None, 0.0, 0.05);
+        }
+        assert!(eng_hit.vel.length() < 46.0, "engine kill must bleed airspeed, got {}", eng_hit.vel.length());
+        assert!(eng_hit.prop_rpm < 500.0, "engine RPM must wind down, got {}", eng_hit.prop_rpm);
+        assert!(eng_hit.roll_rad.abs() < 0.35, "engine-only kill must glide, not corkscrew: roll={}", eng_hit.roll_rad);
+        assert!(eng_hit.pos.y < 192.0, "engine-out glide must lose altitude");
     }
 }

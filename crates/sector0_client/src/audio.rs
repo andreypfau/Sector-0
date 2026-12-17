@@ -92,6 +92,23 @@ pub struct SpatialSound {
 }
 pub(crate) use SpatialSound as FallSound;
 
+// Sentinel generations inside `SpatialSound::npc_fall` so combat NPC voice lines
+// are tracked per-NPC and cut off immediately on death without altering `SpatialSound`.
+const NPC_VOCAL_LIVE_GEN: u16 = u16::MAX;
+const NPC_VOCAL_DEATH_GEN: u16 = u16::MAX - 1;
+
+fn is_npc_vocal_gen(generation: u16) -> bool {
+    generation == NPC_VOCAL_LIVE_GEN || generation == NPC_VOCAL_DEATH_GEN
+}
+
+fn npc_posture_is_dead(posture: sector0_protocol::messages::NpcPosture) -> bool {
+    use sector0_protocol::messages::NpcPosture;
+    matches!(
+        posture,
+        NpcPosture::DeadIntact | NpcPosture::DeadCrushed | NpcPosture::DeadTornOpen
+    )
+}
+
 // The decoded object contact peaks above full scale. Keep headroom for
 // spatial panning and the room return, without rewriting the recording.
 const OBJECT_CONTACT_GAIN: f32 = 0.5;
@@ -585,7 +602,7 @@ fn spatial_max_range_m(clip: &str) -> f32 {
         clip,
         "uav/shahed_dive_scream.ogg" | "uav/lancet_dive_whine.ogg"
     ) {
-        150.0
+        450.0
     } else if clip == "uav/catapult_launch.ogg" {
         90.0
     } else if clip == "uav/drop_servo_click.ogg" {
@@ -3318,6 +3335,13 @@ fn trigger_server_sounds(
                 let n = vocal_state.counters[bucket][slot] as usize;
                 let (path, gain_scale): (Cow<'static, str>, f32) = if is_combat {
                     let npc_entry = world_state.ragdoll_npcs.get(&(v.entity_id & 0x7FFF_FFFF));
+                    // Never start full combat speech on an NPC that is already dead.
+                    if !is_local
+                        && v.vocal_kind != VOCAL_COMBAT_DEATH
+                        && npc_entry.is_some_and(|e| npc_posture_is_dead(e.posture))
+                    {
+                        continue;
+                    }
                     let bank = npc_voice_bank(npc_entry.map(|e| e.skin_visual_id));
                     let root = sounds_root.as_deref().map(|r| r.0.as_path());
                     let Some(resolved) =
@@ -3365,11 +3389,23 @@ fn trigger_server_sounds(
                     }
                 } else {
                     remote_vocals_this_frame += 1;
+                    let npc_tag = if is_combat {
+                        let vocal_gen = if v.vocal_kind == VOCAL_COMBAT_DEATH {
+                            NPC_VOCAL_DEATH_GEN
+                        } else {
+                            NPC_VOCAL_LIVE_GEN
+                        };
+                        Some((v.entity_id & 0x7FFF_FFFF, vocal_gen))
+                    } else {
+                        None
+                    };
+                    let world_scale = if is_combat { 0.78 } else { 1.0 };
                     spatial.write(SpatialSound {
-                        npc_fall: None,
+                        npc_fall: npc_tag,
                         clip: path,
                         pos: glam::DVec3::from_array(v.pos),
-                        gain: ((f32::from(v.intensity_q) / 255.) * gain_scale).clamp(0.0, 1.0),
+                        gain: ((f32::from(v.intensity_q) / 255.) * gain_scale * world_scale)
+                            .clamp(0.0, 1.0),
                         rate: 1.,
                     });
                 }
@@ -4188,7 +4224,9 @@ fn watch_tactical_and_medical_loops(
         0.0
     } else {
         phys.as_deref().map_or(0.0, |p| {
-            if p.concussion_trauma.is_finite() {
+            if p.audio_concussion_delay_s > 0.0 {
+                0.0
+            } else if p.concussion_trauma.is_finite() {
                 p.concussion_trauma.clamp(0.0, 1.0)
             } else {
                 0.0
@@ -4326,8 +4364,19 @@ fn watch_tactical_and_medical_loops(
             if rec.flight_phase == sector0_protocol::messages::UavFlightPhase::GroundedIdle {
                 continue;
             }
+            let engine_dead =
+                (rec.flags & sector0_protocol::messages::UAV_FLAG_ENGINE_DAMAGED) != 0;
             let effective_rpm = if rec.prop_rpm > 0. {
                 rec.prop_rpm
+            } else if engine_dead
+                || matches!(
+                    rec.flight_phase,
+                    sector0_protocol::messages::UavFlightPhase::RatoBoost
+                        | sector0_protocol::messages::UavFlightPhase::BurningSpiral
+                )
+            {
+                // Shot-out engine or RATO boost: let the moped engine genuinely go silent.
+                continue;
             } else if rec.spec_id == "shahed_136" {
                 4200.0
             } else if rec.spec_id == "lancet_3" {
@@ -4632,6 +4681,15 @@ fn drain_sound_requests(
     }
     let current = |(id, generation): (u32, u16)| {
         use sector0_protocol::messages::{NPC_AI_FLAG_DOWNED, NpcPosture};
+        if generation == NPC_VOCAL_LIVE_GEN {
+            return world
+                .ragdoll_npcs
+                .get(&id)
+                .is_none_or(|e| !npc_posture_is_dead(e.posture));
+        }
+        if generation == NPC_VOCAL_DEATH_GEN {
+            return true;
+        }
         world.ragdoll_npcs.get(&id).is_some_and(|e| {
             e.posture == NpcPosture::KnockedDown
                 && e.ai_flags & NPC_AI_FLAG_DOWNED != 0
@@ -4645,16 +4703,29 @@ fn drain_sound_requests(
         if current(*key) {
             return true;
         }
-        handle.stop(Tween::default());
+        handle.stop(Tween {
+            duration: std::time::Duration::from_millis(60),
+            ..Tween::default()
+        });
         metrics.npc_voices_cancelled = metrics.npc_voices_cancelled.saturating_add(1);
         false
     });
     for event in spatial.read() {
-        if event
-            .npc_fall
-            .is_some_and(|key| !current(key) || voices.contains_key(&key))
-        {
-            continue;
+        if let Some(key) = event.npc_fall {
+            if is_npc_vocal_gen(key.1) {
+                if !current(key) {
+                    continue;
+                }
+                // New combat line or death groan immediately cuts off any previous line from this NPC.
+                if let Some(mut prev) = voices.remove(&(key.0, NPC_VOCAL_LIVE_GEN)) {
+                    prev.stop(Tween {
+                        duration: std::time::Duration::from_millis(50),
+                        ..Tween::default()
+                    });
+                }
+            } else if !current(key) || voices.contains_key(&key) {
+                continue;
+            }
         }
         let Some((ear, yaw)) = ears.pose() else {
             continue;

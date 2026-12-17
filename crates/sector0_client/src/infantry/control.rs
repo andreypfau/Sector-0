@@ -1167,7 +1167,118 @@ pub(crate) fn raycast_voxel_dda_with(
     None
 }
 
-/// Exact analytic ray intersection against a vertical capsule (`foot`, `radius`, `height`).
+/// Ray-vs-AABB hit returning `(t_enter, face_normal)` for `[min, max]` in world space.
+fn ray_aabb_hit(origin: DVec3, dir: DVec3, min: DVec3, max: DVec3, max_t: f64) -> Option<(f64, Vec3)> {
+    let mut t_min = 0.0_f64;
+    let mut t_max = max_t;
+    let mut normal = Vec3::ZERO;
+    for axis in 0..3 {
+        let (o, d, b0, b1) = (origin[axis], dir[axis], min[axis], max[axis]);
+        if d.abs() < 1e-9 {
+            if o < b0 || o > b1 {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (b0 - o) * inv;
+        let mut t2 = (b1 - o) * inv;
+        let mut n = Vec3::ZERO;
+        n[axis] = -d.signum() as f32;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+        }
+        if t1 > t_min {
+            t_min = t1;
+            normal = n;
+        }
+        t_max = t_max.min(t2);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    (t_min > 1e-4 && t_min <= max_t && normal.length_squared() > 0.5).then_some((t_min, normal))
+}
+
+/// Center-ray sub-voxel barrel obstruction probe that ignores shallow glancing walls
+/// (1-block trenches, doorways, side walls in small rooms) and downward floor hits.
+fn probe_barrel_obstruction_with<F>(
+    origin: DVec3,
+    dir: Vec3,
+    weapon_len_m: f32,
+    mut cell_boxes: F,
+) -> f32
+where
+    F: FnMut(i32, i32, i32, &mut Vec<([f32; 3], [f32; 3])>),
+{
+    let d = dir.as_dvec3().normalize_or_zero();
+    if !origin.is_finite() || d.length_squared() < 0.5 || !weapon_len_m.is_finite() {
+        return 0.0;
+    }
+    // Compact CQB clearance length so small rooms and 1-block trenches remain playable while
+    // pressing nose-first straight into a solid wall still retracts and raises the barrel.
+    let eff_len = (weapon_len_m * 0.62).clamp(0.28, 0.56);
+    let max_t = f64::from(eff_len + OBSTRUCTION_SPAN_M);
+    let mut vx = origin.x.floor() as i32;
+    let mut vy = origin.y.floor() as i32;
+    let mut vz = origin.z.floor() as i32;
+    let step_x = if d.x > 0.0 { 1 } else if d.x < 0.0 { -1 } else { 0 };
+    let step_y = if d.y > 0.0 { 1 } else if d.y < 0.0 { -1 } else { 0 };
+    let step_z = if d.z > 0.0 { 1 } else if d.z < 0.0 { -1 } else { 0 };
+    let inv_x = if step_x != 0 { 1.0 / d.x.abs() } else { f64::INFINITY };
+    let inv_y = if step_y != 0 { 1.0 / d.y.abs() } else { f64::INFINITY };
+    let inv_z = if step_z != 0 { 1.0 / d.z.abs() } else { f64::INFINITY };
+    let mut t_max_x = if step_x > 0 { (f64::from(vx + 1) - origin.x) * inv_x } else if step_x < 0 { (origin.x - f64::from(vx)) * inv_x } else { f64::INFINITY };
+    let mut t_max_y = if step_y > 0 { (f64::from(vy + 1) - origin.y) * inv_y } else if step_y < 0 { (origin.y - f64::from(vy)) * inv_y } else { f64::INFINITY };
+    let mut t_max_z = if step_z > 0 { (f64::from(vz + 1) - origin.z) * inv_z } else if step_z < 0 { (origin.z - f64::from(vz)) * inv_z } else { f64::INFINITY };
+    let mut boxes = Vec::with_capacity(4);
+    let dir_f = d.as_vec3();
+
+    for step_idx in 0..16 {
+        boxes.clear();
+        cell_boxes(vx, vy, vz, &mut boxes);
+        let mut best: Option<(f64, Vec3)> = None;
+        let base = DVec3::new(f64::from(vx), f64::from(vy), f64::from(vz));
+        for &(bmin, bmax) in &boxes {
+            if let Some((t, n)) = ray_aabb_hit(
+                origin,
+                d,
+                base + Vec3::from_array(bmin).as_dvec3(),
+                base + Vec3::from_array(bmax).as_dvec3(),
+                max_t,
+            ) && best.is_none_or(|(bt, _)| t < bt)
+            {
+                best = Some((t, n));
+            }
+        }
+        if let Some((hit_t, normal)) = best {
+            let incidence = (-dir_f.dot(normal)).max(0.0);
+            // Ignore shallow glancing side walls (trench walls, doorframes) and downward floor views.
+            let is_floor_glance = normal.y > 0.5 && dir_f.y > -0.82;
+            if incidence < 0.55 || is_floor_glance {
+                return 0.0;
+            }
+            return compute_obstruction_01(eff_len, hit_t as f32);
+        }
+        if step_idx > 0 && t_max_x.min(t_max_y).min(t_max_z) > max_t {
+            break;
+        }
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            if t_max_x > max_t { break; }
+            vx += step_x;
+            t_max_x += inv_x;
+        } else if t_max_y <= t_max_z {
+            if t_max_y > max_t { break; }
+            vy += step_y;
+            t_max_y += inv_y;
+        } else {
+            if t_max_z > max_t { break; }
+            vz += step_z;
+            t_max_z += inv_z;
+        }
+    }
+    0.0
+}
 pub(crate) fn ray_intersect_vertical_capsule(
     origin: DVec3,
     dir: DVec3,
@@ -3638,7 +3749,6 @@ pub fn poll_infantry_controls(
             inf.lean_offset_world,
         );
         let dir = mc_look_dir(ptf.rotation.yaw(), ptf.rotation.pitch());
-        let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
         let weapon_len = catalog
             .render_spec(&ws.weapon_id)
             .map(|r| {
@@ -3652,15 +3762,30 @@ pub fn poll_infantry_controls(
                 (r.base_barrel_len_m + muzzle_extra).min(r.length_m + 0.12)
             })
             .unwrap_or(0.68);
-        let probe_len = weapon_len + OBSTRUCTION_SPAN_M;
-        let mut min_dist = probe_len + 1.0;
-        for lat in [0.0_f32, -0.035, 0.035] {
-            let origin = eye + (right * lat).as_dvec3();
-            if let Some(hit) = raycast_solid_voxels(origin, dir, probe_len, cols, blks) {
-                min_dist = min_dist.min(hit.distance(origin) as f32);
+        let ob = probe_barrel_obstruction_with(eye, dir, weapon_len, |vx, vy, vz, out| {
+            let Ok(state_id) = cols.block(BlockPos::new(vx, vy, vz)) else {
+                return;
+            };
+            let state = blks.state(state_id);
+            let flags = state.flags;
+            if flags.contains(BlockStateFlags::IS_AIR) {
+                return;
             }
-        }
-        let ob = compute_obstruction_01(weapon_len, min_dist);
+            let name = blks.owner(state_id).map_or("", |e| e.identifier.path());
+            if matches!(name, "water" | "lava")
+                || crate::infantry::world_interact::is_foliage_block_name(name)
+            {
+                return;
+            }
+            let shapes = blks.shape(state.collision_shape);
+            if !shapes.is_empty() {
+                for b in shapes {
+                    out.push((b.min.to_array(), b.max.to_array()));
+                }
+            } else if flags.contains(BlockStateFlags::IS_SOLID_RENDER) {
+                out.push(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+            }
+        });
         let up_clear = if ob > 0.25 {
             raycast_solid_voxels(eye, Vec3::Y, 1.2, cols, blks)
                 .map_or(1.2, |hit| hit.distance(eye) as f32)
@@ -4547,7 +4672,7 @@ pub fn poll_infantry_controls(
             inf.grenade_underhand = underhand;
             inf.grenade_held_id = None;
             inf.grenade_slot = None;
-            inf.grenade_throw_anim_s = 0.42;
+            inf.grenade_throw_anim_s = crate::tactical::presentation::GRENADE_THROW_DURATION_S;
         }
 
         // Weapon actions when holding a firearm.
@@ -8212,5 +8337,41 @@ mod medical_input_tests {
             step_ground_and_vertical_motion(&mut jump_inf, true, -0.20, -4.0, 0.02);
         assert!(landed && land_sfx.is_some());
         assert!(jump_inf.landing_dip_m < 0.0 && jump_inf.cam_pitch_kick_deg > 0.0);
+    }
+
+    #[test]
+    fn trench_walls_and_slabs_never_obstruct_while_direct_wall_does() {
+        // 1-block-wide trench along Z: solid walls at x == -1 and x == 1, open channel at x == 0.
+        let trench = |vx: i32, _vy: i32, _vz: i32, out: &mut Vec<([f32; 3], [f32; 3])>| {
+            if vx == -1 || vx == 1 {
+                out.push(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+            }
+        };
+        // Player pressed near the right trench wall looking down the trench at 0° and 22° glance.
+        let eye = DVec3::new(0.74, 1.62, 0.5);
+        let straight = Vec3::new(0.0, 0.0, -1.0);
+        let glance_right = Vec3::new(0.38, 0.0, -0.925).normalize();
+        assert_eq!(probe_barrel_obstruction_with(eye, straight, 0.90, trench), 0.0);
+        assert_eq!(
+            probe_barrel_obstruction_with(eye, glance_right, 0.90, trench),
+            0.0,
+            "22-deg glancing look along 1-block trench wall must not raise weapon"
+        );
+        // Aiming over a bottom half-slab at z == -1 (y in 0..0.5) from eye y == 1.62 must stay clear.
+        let slab = |vx: i32, vy: i32, vz: i32, out: &mut Vec<([f32; 3], [f32; 3])>| {
+            if vx == 0 && vy == 1 && vz == -1 {
+                out.push(([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]));
+            }
+        };
+        assert_eq!(probe_barrel_obstruction_with(eye, straight, 0.90, slab), 0.0);
+        // Facing straight into a solid wall 0.22 m away must still obstruct and block firing.
+        let front_wall = |_vx: i32, _vy: i32, vz: i32, out: &mut Vec<([f32; 3], [f32; 3])>| {
+            if vz == 0 {
+                out.push(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+            }
+        };
+        let nose_eye = DVec3::new(0.5, 1.62, 1.22);
+        let ob = probe_barrel_obstruction_with(nose_eye, straight, 0.90, front_wall);
+        assert!(ob >= 0.55, "facing wall at 0.22 m must block firing, got {ob}");
     }
 }

@@ -59,8 +59,8 @@ impl History {
         if let Some(last) = self.frames.back() {
             let dt = time - last.time;
             // Do not play a phantom flyby across a teleport or a reused entity id.
-            // Allow up to 220 m/s for diving Shahed/Lancet munitions.
-            if !(0.0..=0.25).contains(&dt) || pos.distance(last.pos) > 6. + 220. * dt {
+            // Tolerate frame hitches up to 2.5 s so chunk/shader stutters never silence a flying UAV.
+            if !(0.0..=2.5).contains(&dt) || pos.distance(last.pos) > 25. + 220. * dt.max(0.05) {
                 self.frames.clear();
             }
         }
@@ -243,11 +243,17 @@ pub(super) fn path_with_profile(
     // Physical spherical spreading beyond near-field ref_dist + atmospheric high-frequency absorption.
     let fade = (1. - (distance / max_range_m.max(1.0)).powi(4)).max(0.);
     let loss = cover + if cabin { 1.15 } else { 0. };
-    let gain = fade / (1. + (distance / ref_dist_m.max(1.0)).powi(2)).sqrt() * (-0.94 * loss).exp();
+    // High-altitude long-range UAV engines diffract around rooftops/trees better than ground motors.
+    let (occ_k, cutoff_k) = if max_range_m > 300.0 {
+        (0.36, 3.2)
+    } else {
+        (0.94, 10.0)
+    };
+    let gain = fade / (1. + (distance / ref_dist_m.max(1.0)).powi(2)).sqrt() * (-occ_k * loss).exp();
     let air = 17600. / (1. + (distance / air_ref_m.max(1.0)).powf(1.35));
     Path {
         gain,
-        cutoff: f64::from((air / (1. + 10. * loss)).clamp(310., 17600.)),
+        cutoff: f64::from((air / (1. + cutoff_k * loss)).clamp(310., 17600.)),
     }
 }
 
@@ -345,7 +351,8 @@ impl Field {
                 s.next_trace = now + 0.045 + f64::from(id % 11) * 0.001;
             }
             let p = path_with_profile(distance as f32, s.cover, cabin, max_r as f32, ref_d, air_r);
-            let gain = level * 1.52 * p.gain;
+            let spec_boost = if s.spec == "shahed_136" { 2.25 } else { 1.52 };
+            let gain = level * spec_boost * p.gain;
             if gain > 0.0011 {
                 voices.push(Voice {
                     id,

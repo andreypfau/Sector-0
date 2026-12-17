@@ -101,7 +101,7 @@
       "bone": "fuselage",
       "center_u": [0.0, 0.0, -20.8],
       "half_extents_u": [3.2, 3.0, 8.5],
-      "hp": 45.0,
+      "hp": 20.0,
       "on_destroy": "airburst_warhead"
     },
     {
@@ -116,8 +116,8 @@
       "id": "engine_box",
       "bone": "engine",
       "center_u": [0.0, -0.35, 23.6],
-      "half_extents_u": [4.2, 3.1, 2.8],
-      "hp": 55.0,
+      "half_extents_u": [4.2, 3.1, 3.2],
+      "hp": 28.0,
       "on_destroy": "engine_kill_spiral"
     },
     {
@@ -125,7 +125,7 @@
       "bone": "wing_left",
       "center_u": [-10.85, 0.0, 3.6],
       "half_extents_u": [9.1, 1.8, 18.4],
-      "hp": 50.0,
+      "hp": 36.0,
       "on_destroy": "wing_break_spiral"
     },
     {
@@ -133,7 +133,7 @@
       "bone": "wing_right",
       "center_u": [10.85, 0.0, 3.6],
       "half_extents_u": [9.1, 1.8, 18.4],
-      "hp": 50.0,
+      "hp": 36.0,
       "on_destroy": "wing_break_spiral"
     }
   ],

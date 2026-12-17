@@ -238,6 +238,9 @@ pub struct SecondaryPhysicsState {
     pub concussion_peak: f32,
     pub concussion_remaining_s: f32,
     pub concussion_duration_s: f32,
+    /// Brief acoustic grace window so the triggering close-range blast crack plays crisp
+    /// and unmuffled before master-bus cotton-ears LPF engages.
+    pub audio_concussion_delay_s: f32,
     pub suppression_01: f32,
     pub hit_shock_01: f32,
     pub fuel_fire_vfx_accum_s: f32,
@@ -2039,13 +2042,24 @@ pub(crate) fn handle_secondary_physics_events(
                     }
                     let origin = DVec3::from_array(bw.origin);
                     let dist = listener.distance(origin) as f32;
-                    let delay = compute_acoustic_delay_s(dist);
+                    // Align concussion arrival with `audio/ballistics.rs` (`dist < 6 m` instant)
+                    // so cotton-ears never triggers ahead of the explosion sound at 6..8 m.
+                    let delay = if !dist.is_finite() || dist < 6.0 {
+                        0.0
+                    } else {
+                        (dist / SPEED_OF_SOUND_MPS).clamp(0.0, MAX_ACOUSTIC_DELAY_S)
+                    };
+                    let eff_tnt = if bw.source_kind == sector0_protocol::messages::BLAST_SOURCE_RATO_LAUNCH {
+                        (bw.tnt_eq_kg * 0.12).clamp(0.01, 0.04)
+                    } else {
+                        bw.tnt_eq_kg.clamp(0.01, 500.0)
+                    };
                     if phys.pending_blasts.len() < 32 {
                         phys.pending_blasts.push(PendingBlastWave {
                             origin: bw.origin,
                             dir: bw.dir,
                             directivity: bw.directivity,
-                            tnt_eq_kg: bw.tnt_eq_kg.clamp(0.05, 500.0),
+                            tnt_eq_kg: eff_tnt,
                             max_radius_m: bw.max_radius_m.clamp(5.0, 250.0),
                             remaining_s: delay,
                         });
@@ -2626,6 +2640,7 @@ pub(crate) fn step_secondary_physics(
         phys.concussion_duration_s = 0.0;
         phys.concussion_remaining_s = 0.0;
         phys.concussion_trauma = 0.0;
+        phys.audio_concussion_delay_s = 0.0;
         if *owned_concussion {
             render_cfg.concussion_strength = 0.0;
             *owned_concussion = false;
@@ -2638,6 +2653,8 @@ pub(crate) fn step_secondary_physics(
         phys.concussion_duration_s = phys.concussion_duration_s.max(new_dur);
         phys.concussion_remaining_s = phys.concussion_remaining_s.max(new_dur);
         phys.concussion_trauma = new_peak;
+        // Let the first 240 ms of the nearby explosion crack ring out unmuffled before ear-ducking sets in.
+        phys.audio_concussion_delay_s = phys.audio_concussion_delay_s.max(0.24);
         if phys.concussion_trauma >= 0.45 && uav.is_live_feed() {
             if let Some(uid) = uav.live_feed_uav_id
                 && let Some(mut conn) = connections.iter_mut().next()
@@ -2655,6 +2672,7 @@ pub(crate) fn step_secondary_physics(
             uav.detach_feed();
         }
     }
+    phys.audio_concussion_delay_s = (phys.audio_concussion_delay_s - dt).max(0.0);
     if phys.concussion_remaining_s > 0.0 && phys.concussion_duration_s > 0.01 {
         phys.concussion_remaining_s = (phys.concussion_remaining_s - dt).max(0.0);
         let frac = (phys.concussion_remaining_s / phys.concussion_duration_s).clamp(0.0, 1.0);

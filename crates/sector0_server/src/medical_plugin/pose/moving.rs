@@ -133,8 +133,12 @@ impl Track {
         let local = Quat::from_rotation_y(-p.yaw);
         let forward = Quat::from_rotation_y(p.heading);
         let edge = local * p.anchor;
-        // Keep the anchor through the push-off and landing, even behind the hips.
-        m.ledge = (m.climbing && edge.y > -0.30 && edge.z < 2.45 && edge.length_squared() < 8.)
+        // Keep the anchor through push-off, high jump apex, and landing without mid-vault drops.
+        m.ledge = (m.climbing
+            && edge.y > -1.25
+            && edge.y < 2.65
+            && edge.z < 2.8
+            && edge.length_squared() < 12.)
             .then_some(edge);
         let span = m.ledge.map(|_| local * (forward * Vec3::X));
         let turn = match p.action {

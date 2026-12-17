@@ -3080,6 +3080,14 @@ pub fn poll_gear_ui_controls(
                 },
             );
 
+            let integral_optic = active_ws
+                .as_ref()
+                .zip(guard.catalog.as_deref())
+                .is_some_and(|(ws, cat)| {
+                    cat.imported_motion
+                        .get(&ws.weapon_id)
+                        .is_some_and(|m| m.integral_scope())
+                });
             let build_for_slot = |slot_idx: u8| -> (Vec<CustomizeSlotOption>, usize) {
                 let Some(ref ws) = active_ws else {
                     let empty = customize_empty_label_ru(slot_idx).to_owned();
@@ -3094,6 +3102,18 @@ pub fn poll_gear_ui_controls(
                         0,
                     );
                 };
+                if slot_idx == 0 && integral_optic {
+                    return (
+                        vec![CustomizeSlotOption {
+                            label_ru: "ВСТРОЕННАЯ ОПТИКА".to_owned(),
+                            item_id: equipped_ids[0].clone(),
+                            target_inv_slot: -1,
+                            equipped: true,
+                            mag_rounds: None,
+                        }],
+                        0,
+                    );
+                }
                 let eq_id = equipped_ids[usize::from(slot_idx.min(4))].as_str();
                 let inv_items = guard
                     .catalog
@@ -3238,7 +3258,9 @@ pub fn poll_gear_ui_controls(
                     && let Some(opt) = next_customize_cycle_option(&options, active_idx, cycle_dir)
                 {
                     swap_target = Some(opt.target_inv_slot);
-                } else if keys.just_pressed(KeyCode::Backspace) {
+                } else if keys.just_pressed(KeyCode::Backspace)
+                    && !(gear_ui.customize_slot == 0 && integral_optic)
+                {
                     swap_target = Some(-1);
                 }
             }

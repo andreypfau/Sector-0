@@ -824,6 +824,24 @@ impl Rig {
             p.progress = (p.progress
                 + (dt / crate::infantry::state::MELEE_BASH_DURATION_S + delta).max(0.))
             .min(1.);
+        } else if matches!(
+            p.action,
+            sector0_protocol::messages::BODY_ACTION_GRENADE_PIN
+                | sector0_protocol::messages::BODY_ACTION_ITEM_THROW
+        ) {
+            let dur = if p.action == sector0_protocol::messages::BODY_ACTION_GRENADE_PIN {
+                crate::tactical::presentation::GRENADE_PIN_DURATION_S
+            } else {
+                crate::tactical::presentation::GRENADE_THROW_DURATION_S
+            };
+            let delta = self.correction * (1. - (-dt * 12.).exp());
+            self.correction -= delta;
+            p.progress = (p.progress + (dt / dur + delta).max(0.)).min(1.);
+            if p.action == sector0_protocol::messages::BODY_ACTION_ITEM_THROW
+                && p.operator.held.is_some_and(|d| d.is_grenade())
+            {
+                p.operator.grenade_throw = (1.0 - p.progress).clamp(0.0, 1.0);
+            }
         }
         // A native remote transform usually lags the custom pose stream.
         // Use the same timestamp for the body, lip, wall constraint and feet.
