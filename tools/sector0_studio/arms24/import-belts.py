@@ -13,10 +13,10 @@ from scipy.spatial.transform import Rotation
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE.parent/'arms20/export20'
 PALETTES = {
-    's0_pkm': ('363839','82472a','515840'),
-    's0_m249': ('42413b','3c3b33','756442'),
-    's0_m240b': ('35393b','2d3030','535843'),
-    's0_rpk74': ('343539','783520','5b3027')
+    's0_pkm': ('242628','7a3d20','3f4931'),
+    's0_m249': ('2c2d2a','252522','5f5031'),
+    's0_m240b': ('232629','1f2122','414834'),
+    's0_rpk74': ('232528','702e19','4d251e')
 }
 check = runpy.run_path(str(HERE/'check-belts.py'))['check']
 
@@ -40,8 +40,8 @@ def finish(color, xyz, part, piece, id_, low):
         grain*=np.where((part==4)|(part==5),1.,1.-honey*.52)
     else:
         tint[(z<-2)&(z>-11)&(y<7.7)]=wood
-    tint[part==8]*=1.56
-    tint[part==3]*=1.19
+    tint[part==8]*=1.36
+    tint[part==3]*=1.04
     tint[part==5]=box
     tint[(part==5)&((y<low)|(luma<.09))]*=.5
     grain[part==5]*=.64

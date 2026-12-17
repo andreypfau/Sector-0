@@ -1,0 +1,302 @@
+{
+  "format_version": "1.12.0",
+  "minecraft:geometry": [
+    {
+      "description": {
+        "identifier": "geometry.grip_b25u_canted",
+        "texture_width": 64,
+        "texture_height": 64,
+        "visible_bounds_width": 2,
+        "visible_bounds_height": 1.5,
+        "visible_bounds_offset": [
+          0,
+          0.25,
+          0
+        ]
+      },
+      "bones": [
+        {
+          "name": "root",
+          "pivot": [
+            0,
+            0,
+            0
+          ]
+        },
+        {
+          "name": "clamp",
+          "parent": "root",
+          "pivot": [
+            0,
+            -0.2,
+            0
+          ],
+          "cubes": [
+            {
+              "origin": [
+                -0.52,
+                -0.34,
+                -0.9
+              ],
+              "size": [
+                1.04,
+                0.38,
+                1.8
+              ],
+              "uv": {
+                "north": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    14,
+                    10
+                  ]
+                },
+                "south": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    14,
+                    10
+                  ]
+                },
+                "east": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    14,
+                    10
+                  ]
+                },
+                "west": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    14,
+                    10
+                  ]
+                },
+                "up": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    14,
+                    10
+                  ]
+                },
+                "down": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    14,
+                    10
+                  ]
+                }
+              }
+            },
+            {
+              "origin": [
+                -1.35,
+                -0.82,
+                -0.7
+              ],
+              "size": [
+                1.2,
+                0.36,
+                1.4
+              ],
+              "uv": {
+                "north": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    10
+                  ]
+                },
+                "south": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    10
+                  ]
+                },
+                "east": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    10
+                  ]
+                },
+                "west": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    10
+                  ]
+                },
+                "up": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    10
+                  ]
+                },
+                "down": {
+                  "uv": [
+                    34,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    10
+                  ]
+                }
+              },
+              "pivot": [
+                -0.2,
+                -0.25,
+                0
+              ],
+              "rotation": [
+                0,
+                0,
+                -45
+              ]
+            }
+          ]
+        },
+        {
+          "name": "grip",
+          "parent": "root",
+          "pivot": [
+            -0.95,
+            -0.95,
+            0
+          ],
+          "cubes": [
+            {
+              "origin": [
+                -1.38,
+                -2.55,
+                -0.5
+              ],
+              "size": [
+                0.92,
+                2.05,
+                1.0
+              ],
+              "uv": {
+                "north": {
+                  "uv": [
+                    2,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    18
+                  ]
+                },
+                "south": {
+                  "uv": [
+                    2,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    18
+                  ]
+                },
+                "east": {
+                  "uv": [
+                    2,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    18
+                  ]
+                },
+                "west": {
+                  "uv": [
+                    2,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    18
+                  ]
+                },
+                "up": {
+                  "uv": [
+                    2,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    18
+                  ]
+                },
+                "down": {
+                  "uv": [
+                    2,
+                    2
+                  ],
+                  "uv_size": [
+                    12,
+                    18
+                  ]
+                }
+              },
+              "pivot": [
+                -0.92,
+                -0.65,
+                0
+              ],
+              "rotation": [
+                0,
+                0,
+                -45
+              ]
+            }
+          ]
+        },
+        {
+          "name": "hand_left_ik",
+          "parent": "root",
+          "pivot": [
+            -1.25,
+            -1.25,
+            0.0
+          ]
+        }
+      ]
+    }
+  ]
+}

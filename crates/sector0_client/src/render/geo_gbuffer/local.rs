@@ -25,10 +25,10 @@ use mcrs_minecraft_entity_visual::{CameraMode, Equipment, SyncedData};
 use mcrs_minecraft_game_mode::{GameMode, PlayerGameMode};
 use mcrs_minecraft_protocol_game::entity::EquipmentSlot;
 use sector0_protocol::messages::{
-    BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_NONE,
-    BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_EMPTY_START,
-    BODY_ACTION_RELOAD_END, BODY_ACTION_RELOAD_LOOP, BODY_ACTION_RELOAD_START,
-    BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
+    BODY_ACTION_CLIMB_2B, BODY_ACTION_INSPECT, BODY_ACTION_MANTLE_1B, BODY_ACTION_MELEE_BASH,
+    BODY_ACTION_NONE, BODY_ACTION_RELOAD_CANCEL, BODY_ACTION_RELOAD_DRY,
+    BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END, BODY_ACTION_RELOAD_LOOP,
+    BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC, BODY_ACTION_VAULT_1B,
 };
 use sector0_weapons::PlayerStance;
 
@@ -500,6 +500,10 @@ pub(super) fn animate(
                     (vm.anim.time_s / duration.max(0.1)).clamp(0., 1.),
                 )
             }
+            ActiveWeaponClip::MeleeBash => (
+                BODY_ACTION_MELEE_BASH,
+                (vm.anim.time_s / crate::infantry::state::MELEE_BASH_DURATION_S).clamp(0., 1.),
+            ),
             _ => (BODY_ACTION_NONE, 0.),
         }
     };
@@ -515,6 +519,7 @@ pub(super) fn animate(
         && (inf.bipod.action != BODY_ACTION_NONE
             || inf.ads_held
             || p.check_elapsed.is_some()
+            || inf.melee_elapsed_s.is_some()
             || inf.ads_progress_01 >= 0.05
             || inf.lean_01.abs() > 0.05
             || inf.fire_anim_s < 0.36

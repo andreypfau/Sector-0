@@ -170,21 +170,21 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let fresnel_base = safe_pow(1.0 - ndv, 4.0);
 
     // Gunmetal / machined-steel heuristic calibrated for both legacy and arsenal20 atlas palettes:
-    // dark parkerized charcoal and brushed steel get crisp GGX/IBL response; skin/wood/FDE stay satin/matte.
+    // parkerized charcoal and machined steel get satin metallic response; olive/polymer/wood/skin stay matte.
     let c_max = max(texel.r, max(texel.g, texel.b));
     let c_min = min(texel.r, min(texel.g, texel.b));
     let sat = (c_max - c_min) / max(c_max, 0.001);
     let srgb_luma = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let low_sat = 1.0 - smoothstep(0.14, 0.36, sat);
-    let cool_neutral = 1.0 - smoothstep(0.05, 0.15, texel.r - texel.b);
-    let dark_gunmetal = smoothstep(0.015, 0.085, srgb_luma)
-        * (1.0 - smoothstep(0.42, 0.70, srgb_luma))
+    let low_sat = 1.0 - smoothstep(0.08, 0.22, sat);
+    let cool_neutral = 1.0 - smoothstep(0.03, 0.09, texel.r - texel.b);
+    let dark_gunmetal = smoothstep(0.02, 0.09, srgb_luma)
+        * (1.0 - smoothstep(0.36, 0.62, srgb_luma))
         * low_sat
         * cool_neutral;
-    let bright_steel = (1.0 - smoothstep(0.05, 0.18, sat))
-        * smoothstep(0.32, 0.56, srgb_luma)
+    let bright_steel = (1.0 - smoothstep(0.04, 0.14, sat))
+        * smoothstep(0.34, 0.58, srgb_luma)
         * (1.0 - smoothstep(0.86, 0.97, srgb_luma));
-    let steel = select(clamp(max(dark_gunmetal, bright_steel * 0.92), 0.0, 1.0), 0.0, is_arm);
+    let steel = select(clamp(max(dark_gunmetal, bright_steel * 0.90), 0.0, 1.0), 0.0, is_arm);
 
     // Subtle cavity contrast: deepen downward ledges and painted grooves while keeping crests crisp.
     let recess = (1.0 - smoothstep(0.03, 0.22, srgb_luma)) * (1.0 - 0.5 * hemi);
@@ -250,29 +250,31 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0)
             + vec3<f32>(skin_fill)
             + block_glow;
         let damp_albedo = base * (1.0 - 0.14 * wetness * smoothstep(-0.1, 0.7, n_up));
-        let shaded = damp_albedo * diffuse_irrad;
+        // Conserve energy on parkerized steel so reflections never wash dark charcoal out into pale blue-grey.
+        let diffuse_k = select(1.0 - steel * 0.28, 1.0, is_arm);
+        let shaded = damp_albedo * diffuse_k * diffuse_irrad;
 
-        // GGX direct sun specular + sky/horizon/ground IBL reflection.
-        let rough_base = select(mix(0.56, 0.24, steel), 0.78, is_arm);
-        let rough = clamp(rough_base * (1.0 - 0.38 * wetness), 0.14, 0.92);
+        // Satin-parkerized GGX direct sun specular + restrained sky/horizon/ground IBL reflection.
+        let rough_base = select(mix(0.64, 0.42, steel), 0.78, is_arm);
+        let rough = clamp(rough_base * (1.0 - 0.36 * wetness), 0.18, 0.92);
         let a2 = rough * rough * rough * rough;
         let denom = ndh_sun * ndh_sun * (a2 - 1.0) + 1.0;
         let ggx_d = a2 / max(3.14159265 * denom * denom, 1e-4);
-        let f0_steel = mix(vec3<f32>(0.22, 0.24, 0.28), base * 1.45 + vec3<f32>(0.06), 0.50);
-        let f0 = select(mix(vec3<f32>(0.04 + 0.03 * wetness), f0_steel, steel), vec3<f32>(0.02), is_arm);
+        let f0_steel = mix(vec3<f32>(0.055, 0.060, 0.068), base * 1.15 + vec3<f32>(0.025), 0.55);
+        let f0 = select(mix(vec3<f32>(0.032 + 0.025 * wetness), f0_steel, steel), vec3<f32>(0.02), is_arm);
         let fresnel = f0 + (vec3<f32>(1.0) - f0) * fresnel_base;
-        let direct_spec = fresnel * min(ggx_d * 0.18, 2.4) * sun_vis * sun_shadow * sun_sky_exposure * u.sun_color_shadow.rgb * (0.20 + 0.80 * sun_spec_weight);
+        let direct_spec = fresnel * min(ggx_d * 0.14, 1.4) * sun_vis * sun_shadow * sun_sky_exposure * u.sun_color_shadow.rgb * (0.20 + 0.80 * sun_spec_weight);
 
         let refl = reflect(-view_dir, n);
         let r_up = dot(refl, world_up);
         let r_hor = (1.0 - abs(r_up)) * (1.0 - abs(r_up));
         let ibl_col = mix(
-            mix(ground_bounce * 0.85, u.sky_color_wet.rgb * 1.35, 0.5 + 0.5 * r_up),
-            u.horizon_color_block.rgb * 1.15,
-            r_hor * 0.45,
+            mix(ground_bounce * 0.75, u.sky_color_wet.rgb * 0.88, 0.5 + 0.5 * r_up),
+            u.horizon_color_block.rgb * 0.82,
+            r_hor * 0.35,
         );
-        let ibl_gain = select(mix(0.18, 0.85, steel) + 0.35 * wetness, 0.06, is_arm);
-        let env_spec = fresnel * ibl_col * (1.0 - rough * 0.65) * ibl_gain * (sky_hemi_weight + 0.12 * block_l);
+        let ibl_gain = select(mix(0.04, 0.24, steel) + 0.24 * wetness, 0.02, is_arm);
+        let env_spec = fresnel * ibl_col * (1.0 - rough * 0.65) * ibl_gain * cavity * mix(0.50, 1.0, sun_shadow) * (sky_hemi_weight + 0.10 * block_l);
 
         // Strongest nearby world dynamic light (fires, explosions, headlights, lamps, flashlights).
         var world_dyn = vec3<f32>(0.0);

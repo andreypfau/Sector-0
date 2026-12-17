@@ -1,9 +1,9 @@
 import * as T from 'three';
 const guns={
- s0_pkm:['#363839','#82472a','#515840'],
- s0_m249:['#42413b','#3c3b33','#756442'],
- s0_m240b:['#35393b','#2d3030','#535843'],
- s0_rpk74:['#343539','#783520','#5b3027']
+ s0_pkm:['#242628','#7a3d20','#3f4931'],
+ s0_m249:['#2c2d2a','#252522','#5f5031'],
+ s0_m240b:['#232629','#1f2122','#414834'],
+ s0_rpk74:['#232528','#702e19','#4d251e']
 };
 export function finish(source,it,part){
  if(!guns[it.id])return source;
@@ -38,8 +38,8 @@ export function finish(source,it,part){
   ${walnut?`tint=mix(tint,${tone(wood)},honey);
   grain*=1.-honey*.52;
   metal*=1.-honey*.87;`:`if(z < -2. && z > -11. && y<7.7){metal=.18;tint=${tone(wood)};}`}
-  ${part.name==='bolt'?'tint*=1.56;':''}
-  ${part.name==='lid'?'tint*=1.19;':''}
+  ${part.name==='bolt'?'tint*=1.36;':''}
+  ${part.name==='lid'?'tint*=1.04;':''}
  `}
  vec2 f=min(vCorner,1.0-vCorner)/max(fwidth(vCorner),vec2(.0001));
  float bevel=(1.-smoothstep(.08,.84,min(f.x,f.y)))*.13;

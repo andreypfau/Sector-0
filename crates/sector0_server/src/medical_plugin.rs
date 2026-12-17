@@ -2493,26 +2493,24 @@ fn build_and_broadcast_player_corpse(
         }
     };
     let mask = sync_destroyed_mask_from_mutilation(raw_mask, initial_mutilation);
-    let lean_dir_rad = if safe_imp[0] * safe_imp[0] + safe_imp[2] * safe_imp[2] > 1e-4 {
-        crate::npc_plugin::angle_of_xz(glam::Vec3::new(safe_imp[0], 0.0, safe_imp[2]))
-    } else {
-        0.0
-    };
     let mut birth =
         build_corpse_ragdoll_msg(owner_entity_id, pos, safe_imp, kind, spawn_blood_pool);
     let (yaw, prone) = facing;
+    // `yaw_rad` uses Sector-0 convention (`0 = -Z`, matching `CorpseBinding` and `Body::from_pose`),
+    // while `npc_yaw_rad` uses NPC convention (`0 = +Z`, matching `DeathStaggerInput` and `lean_dir_rad`).
     let yaw_rad = if yaw.is_finite() {
         std::f32::consts::PI - yaw.to_radians()
     } else {
         0.0
     };
+    let npc_yaw_rad = yaw_rad - std::f32::consts::PI;
+    let fwd = glam::Vec3::new(npc_yaw_rad.sin(), 0.0, npc_yaw_rad.cos());
+    let right = glam::Vec3::new(-npc_yaw_rad.cos(), 0.0, npc_yaw_rad.sin());
     let imp_vec = glam::Vec3::from_array(safe_imp);
     let imp_xz = imp_vec.with_y(0.0);
     let hit_dir_xz = if imp_xz.length_squared() > 0.04 {
         imp_xz.normalize()
     } else {
-        let fwd = glam::Vec3::new(yaw_rad.sin(), 0.0, yaw_rad.cos());
-        let right = glam::Vec3::new(-yaw_rad.cos(), 0.0, yaw_rad.sin());
         match ctx.hit_surface_side {
             1 => fwd,
             2 => {
@@ -2544,7 +2542,7 @@ fn build_and_broadcast_player_corpse(
             DeathStaggerInput {
                 seed: 0,
                 last_stagger: None,
-                yaw_rad,
+                yaw_rad: npc_yaw_rad,
                 hit_zone: Some(fatal_zone),
                 hit_dir_xz,
                 impulse: imp_vec,
@@ -2562,7 +2560,6 @@ fn build_and_broadcast_player_corpse(
     };
     let mut corpse_vel = if prone { glam::Vec3::ZERO } else { velocity };
     if let Some(k) = chosen_stagger {
-        let fwd = glam::Vec3::new(yaw_rad.sin(), 0.0, yaw_rad.cos());
         if k == 4 {
             let speed = pre_speed.max(2.35).min(6.0);
             corpse_vel = (fwd * speed).with_y(corpse_vel.y.min(0.0));
@@ -2574,6 +2571,8 @@ fn build_and_broadcast_player_corpse(
             corpse_vel = (fwd * speed).with_y(corpse_vel.y.min(0.0));
         }
     }
+    let lean_dir_rad =
+        crate::npc_plugin::stagger_head_dir_rad(npc_yaw_rad, chosen_stagger, prone, safe_imp);
     birth.binding = Some(CorpseBinding {
         corpse_id,
         age_ms: 0,

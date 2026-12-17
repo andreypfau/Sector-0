@@ -118,9 +118,11 @@ use crate::vehicle_plugin::{
 };
 use crate::weapon_items::{
     ITEM_ID_AK12_2023, ITEM_ID_AMMO_BOX_556, ITEM_ID_AWM_338, ITEM_ID_DEAGLE_50, ITEM_ID_GLOCK17,
-    ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_AK12_BRAKE, ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
-    ITEM_ID_MUZZLE_AWM_BRAKE, ITEM_ID_MUZZLE_AWM_SUPPRESSOR, ITEM_ID_MUZZLE_M4_SF3P,
-    ITEM_ID_MUZZLE_PISTOL_9MM_SUPP, ITEM_ID_MUZZLE_SOCOM556_RC2, ITEM_ID_MUZZLE_SVDS_FLASH,
+    ITEM_ID_M4A1_BLOCK2, ITEM_ID_MUZZLE_762_PBS_SUPP, ITEM_ID_MUZZLE_AK12_BRAKE,
+    ITEM_ID_MUZZLE_AK12_SUPPRESSOR, ITEM_ID_MUZZLE_AWM_BRAKE, ITEM_ID_MUZZLE_AWM_SUPPRESSOR,
+    ITEM_ID_MUZZLE_GK02_BRAKE, ITEM_ID_MUZZLE_LMG_HEAVY_COMP, ITEM_ID_MUZZLE_M4_SF3P,
+    ITEM_ID_MUZZLE_PISTOL_9MM_SUPP, ITEM_ID_MUZZLE_SALVO12_SUPP, ITEM_ID_MUZZLE_SOCOM556_RC2,
+    ITEM_ID_MUZZLE_SVDS_FLASH,
     ITEM_ID_S0_CINDER, ITEM_ID_S0_DUNE, ITEM_ID_S0_EMBER, ITEM_ID_S0_NOCTURNE, ITEM_ID_S0_OCHRE,
     ITEM_ID_S0_RIFT, ITEM_ID_S0_SLATE, ITEM_ID_S0_STORM, ITEM_ID_S0_TAIGA, ITEM_ID_SVDS,
     ammo_box_id_for_ammo, build_ammo_box_stack_catalog, build_attachment_stack,
@@ -2199,13 +2201,20 @@ pub(crate) fn weapon_kind_wire_with_catalog(weapon_id: &str, catalog: &WeaponCat
 fn muzzle_kind_wire(muzzle_id: Option<&str>) -> u8 {
     match muzzle_id {
         None | Some("") => 0,
-        Some(ITEM_ID_MUZZLE_AK12_BRAKE | ITEM_ID_MUZZLE_AWM_BRAKE) => 1,
+        Some(
+            ITEM_ID_MUZZLE_AK12_BRAKE
+            | ITEM_ID_MUZZLE_AWM_BRAKE
+            | ITEM_ID_MUZZLE_GK02_BRAKE
+            | ITEM_ID_MUZZLE_LMG_HEAVY_COMP,
+        ) => 1,
         Some(ITEM_ID_MUZZLE_M4_SF3P | ITEM_ID_MUZZLE_SVDS_FLASH) => 2,
         Some(
             ITEM_ID_MUZZLE_AK12_SUPPRESSOR
             | ITEM_ID_MUZZLE_SOCOM556_RC2
             | ITEM_ID_MUZZLE_AWM_SUPPRESSOR
-            | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP,
+            | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP
+            | ITEM_ID_MUZZLE_SALVO12_SUPP
+            | ITEM_ID_MUZZLE_762_PBS_SUPP,
         ) => 3,
         _ => 1,
     }
@@ -7417,7 +7426,31 @@ pub(crate) fn step_small_arms_bullets(
             }
 
             // 4) Nearest non-obliterated RagdollNpc hit (narrowed by NpcSpatialIndex when synced).
-            let mut best_npc: Option<(Entity, f64)> = None;
+            let mut best_npc: Option<(Entity, f64, Option<AnatomicalHit>)> = None;
+            let dead_npc_contact = |n_entity: Entity,
+                                    npc: &RagdollNpc,
+                                    tick_cap: Option<(f64, f64)>|
+             -> Option<(f64, Option<AnatomicalHit>)> {
+                if npc.is_dead()
+                    && !npc.is_obliterated()
+                    && tick_cap.is_none()
+                    && !npc.is_staggering_upright()
+                    && let Some(posed) = crate::medical_plugin::pose::corpse_contact(
+                        world_access.treatment_bodies.as_deref(),
+                        false,
+                        npc.npc_id,
+                        npc.pos,
+                        seg_start,
+                        seg_end,
+                    )
+                {
+                    return posed.map(|(t, hit)| (t, Some(hit)));
+                }
+                ray_hit_ragdoll_npc(
+                    n_entity, npc, npc_src, seg_start, seg_dir, seg_len, tick_cap,
+                )
+                .map(|t| (t, None))
+            };
             if total_npcs > 0 {
                 if let Some(sp) = npc_spatial {
                     let mid = (seg_start + seg_end) * 0.5;
@@ -7431,17 +7464,10 @@ pub(crate) fn step_small_arms_bullets(
                         let tick_cap = tick_npc_impulses
                             .get(&npc.npc_id)
                             .and_then(|s| s.upright_capsule);
-                        if let Some(t) = ray_hit_ragdoll_npc(
-                            cand.entity,
-                            npc,
-                            npc_src,
-                            seg_start,
-                            seg_dir,
-                            seg_len,
-                            tick_cap,
-                        ) && best_npc.is_none_or(|(_, bt)| t < bt)
+                        if let Some((t, hit)) = dead_npc_contact(cand.entity, npc, tick_cap)
+                            && best_npc.is_none_or(|(_, bt, _)| t < bt)
                         {
-                            best_npc = Some((cand.entity, t));
+                            best_npc = Some((cand.entity, t, hit));
                         }
                     }
                 } else {
@@ -7449,40 +7475,47 @@ pub(crate) fn step_small_arms_bullets(
                         let tick_cap = tick_npc_impulses
                             .get(&npc.npc_id)
                             .and_then(|s| s.upright_capsule);
-                        if let Some(t) = ray_hit_ragdoll_npc(
-                            n_entity,
-                            npc,
-                            npc_src,
-                            seg_start,
-                            seg_dir,
-                            seg_len,
-                            tick_cap,
-                        ) && best_npc.is_none_or(|(_, bt)| t < bt)
+                        if let Some((t, hit)) = dead_npc_contact(n_entity, npc, tick_cap)
+                            && best_npc.is_none_or(|(_, bt, _)| t < bt)
                         {
-                            best_npc = Some((n_entity, t));
+                            best_npc = Some((n_entity, t, hit));
                         }
                     }
                 }
             }
 
-            // 5) Nearest resting non-obliterated PlayerCorpseEntity hit (skip severed/destroyed zones).
-            let mut best_corpse: Option<(Entity, f64)> = None;
+            // 5) Nearest resting non-obliterated PlayerCorpseEntity hit (using exact posed ragdoll when simulated).
+            let mut best_corpse: Option<(Entity, f64, Option<AnatomicalHit>)> = None;
             for (c_entity, corpse) in &player_corpses {
                 if (corpse.destroyed_zones_mask & crate::npc_plugin::ZONE_BIT_OBLITERATED) != 0 {
                     continue;
                 }
                 let corpse_pos = DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
-                if let Some(t) = ray_segment_corpse_obb_hit_intact(
-                    seg_start,
-                    seg_dir,
-                    seg_len,
+                let hit_opt = if let Some(posed) = crate::medical_plugin::pose::corpse_contact(
+                    world_access.treatment_bodies.as_deref(),
+                    true,
+                    corpse.corpse_id,
                     corpse_pos,
-                    corpse.lean_dir_rad,
-                    corpse.mutilation_mask,
-                    corpse.destroyed_zones_mask,
-                ) && best_corpse.is_none_or(|(_, bt)| t < bt)
+                    seg_start,
+                    seg_end,
+                ) {
+                    posed.map(|(t, hit)| (t, Some(hit)))
+                } else {
+                    ray_segment_corpse_obb_hit_intact(
+                        seg_start,
+                        seg_dir,
+                        seg_len,
+                        corpse_pos,
+                        corpse.lean_dir_rad,
+                        corpse.mutilation_mask,
+                        corpse.destroyed_zones_mask,
+                    )
+                    .map(|t| (t, None))
+                };
+                if let Some((t, hit)) = hit_opt
+                    && best_corpse.is_none_or(|(_, bt, _)| t < bt)
                 {
-                    best_corpse = Some((c_entity, t));
+                    best_corpse = Some((c_entity, t, hit));
                 }
             }
 
@@ -7490,8 +7523,8 @@ pub(crate) fn step_small_arms_bullets(
             let tv = best_veh.map_or(f64::INFINITY, |(_, t)| t);
             let tw = best_voxel.map_or(f64::INFINITY, |h| h.dist);
             let tp = best_player.map_or(f64::INFINITY, |(_, t)| t);
-            let tn = best_npc.map_or(f64::INFINITY, |(_, t)| t);
-            let tc = best_corpse.map_or(f64::INFINITY, |(_, t)| t);
+            let tn = best_npc.map_or(f64::INFINITY, |(_, t, _)| t);
+            let tc = best_corpse.map_or(f64::INFINITY, |(_, t, _)| t);
             let uav_stop = tv.min(tw).min(tp).min(tn).min(tc).min(seg_len);
             if uav_stop > 0.0
                 && let (Some(uav_reg), Some(uav_cat), Some(next_ids)) = (
@@ -7820,7 +7853,7 @@ pub(crate) fn step_small_arms_bullets(
                     break;
                 }
             } else if tn <= tw && tn <= tc {
-                if let Some((n_entity, t_hit)) = best_npc
+                if let Some((n_entity, t_hit, posed_npc_hit)) = best_npc
                     && let Ok((_, mut npc)) = ragdoll_npcs.get_mut(n_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
@@ -7840,7 +7873,9 @@ pub(crate) fn step_small_arms_bullets(
                     let is_standing = matches!(npc.posture, NpcPosture::Standing | NpcPosture::Leaning)
                         || npc.is_staggering_upright()
                         || tick_upright_capsule.is_some();
-                    let (anat, quadrant, body_yaw) = if is_standing {
+                    let (anat, quadrant, body_yaw) = if let Some(exact) = posed_npc_hit {
+                        (exact, exact.surface_side, npc.lean_dir_rad + std::f32::consts::PI)
+                    } else if is_standing {
                         let s0_yaw = npc_s0_yaw(npc.yaw_rad);
                         let anat = resolve_anatomical_hit_for_stance(
                             npc.pos.to_array(),
@@ -8178,17 +8213,21 @@ pub(crate) fn step_small_arms_bullets(
                     break;
                 }
             } else if tc <= tw {
-                if let Some((c_entity, t_hit)) = best_corpse
+                if let Some((c_entity, t_hit, posed_corpse_hit)) = best_corpse
                     && let Ok((_, mut corpse)) = player_corpses.get_mut(c_entity)
                 {
                     let hit_pos = seg_start + seg_dir * t_hit;
                     let corpse_pos = DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z);
-                    let (anat, quadrant) = corpse_anatomical_hit(
-                        corpse_pos,
-                        corpse.lean_dir_rad,
-                        hit_pos,
-                        seg_dir.as_vec3(),
-                    );
+                    let (anat, quadrant) = if let Some(exact) = posed_corpse_hit {
+                        (exact, exact.surface_side)
+                    } else {
+                        corpse_anatomical_hit(
+                            corpse_pos,
+                            corpse.lean_dir_rad,
+                            hit_pos,
+                            seg_dir.as_vec3(),
+                        )
+                    };
                     let ball_input = to_medical_hit_input(
                         &bullet.state,
                         ammo,

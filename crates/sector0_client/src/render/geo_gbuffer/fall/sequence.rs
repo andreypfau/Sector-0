@@ -90,6 +90,10 @@ impl Fallen {
                 let dir = (local_hit - self.body.contact(super::solver::zone(zone), side))
                     .normalize_or(Vec3::Z);
                 self.body.hit_joint_impulse(local_hit, dir * 1.1, true);
+                let seed = hit.key.id.wrapping_mul(73) ^ (u32::from(side) * 41) ^ self.id;
+                let u = 48u8.saturating_add((seed % 160) as u8);
+                let v = 40u8.saturating_add(((seed >> 3) % 168) as u8);
+                super::paint_wound_mark(&mut self.skin, zone, side, u, v);
             }
             Effect::Kick(v, zone) => {
                 if v.length() >= 4.5 {

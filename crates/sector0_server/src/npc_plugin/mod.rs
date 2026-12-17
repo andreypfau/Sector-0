@@ -935,7 +935,57 @@ impl RagdollNpc {
             ) || (self.destroyed_zones_mask & ZONE_BIT_HEAD) != 0,
         })
     }
+}
 
+/// Authoritative landing head direction (`lean_dir_rad`, `0 = +Z`) matching the exact release
+/// tip vectors in `sector0_medical::body_pose::fall` so fallback corpse hitboxes agree with the
+/// rendered ragdoll across all 18 bodycam staggers, prone deaths, and bleedouts.
+#[must_use]
+pub(crate) fn stagger_head_dir_rad(
+    npc_yaw_rad: f32,
+    stagger: Option<u8>,
+    prone: bool,
+    impulse: [f32; 3],
+) -> f32 {
+    if prone {
+        return npc_yaw_rad;
+    }
+    if let Some(k) = stagger {
+        let tip = match k {
+            0 => glam::Vec3::new(0.24, 0.0, -0.74),
+            1 => glam::Vec3::new(-0.54, 0.0, 0.74),
+            2 => glam::Vec3::new(-0.16, 0.0, -0.56),
+            3 => glam::Vec3::new(0.06, 0.0, -1.25),
+            4 => glam::Vec3::new(0.28, 0.0, -1.35),
+            5 => glam::Vec3::new(0.12, 0.0, -1.25),
+            6 => glam::Vec3::new(-0.20, 0.0, 1.22),
+            7 => glam::Vec3::new(1.18, 0.0, -0.28),
+            8 => glam::Vec3::new(-1.18, 0.0, -0.28),
+            9 => glam::Vec3::new(0.56, 0.0, -0.68),
+            10 => glam::Vec3::new(-0.78, 0.0, 0.88),
+            11 => glam::Vec3::new(-0.34, 0.0, 1.15),
+            12 => glam::Quat::from_rotation_y(-1.85) * glam::Vec3::new(0.45, 0.0, 0.95),
+            13 => glam::Vec3::new(0.24, 0.0, -0.78),
+            14 => glam::Vec3::new(0.68, 0.0, 0.68),
+            15 => glam::Vec3::new(0.10, 0.0, -1.45),
+            16 => glam::Vec3::new(0.12, 0.0, 1.28),
+            _ => glam::Vec3::new(0.32, 0.0, -1.08),
+        };
+        let s0_yaw = std::f32::consts::PI + npc_yaw_rad;
+        let world_tip = glam::Quat::from_rotation_y(s0_yaw) * tip;
+        if world_tip.x * world_tip.x + world_tip.z * world_tip.z > 1e-4 {
+            return angle_of_xz(world_tip);
+        }
+    }
+    if impulse[0] * impulse[0] + impulse[2] * impulse[2] > 1e-4 {
+        angle_of_xz(glam::Vec3::new(impulse[0], 0.0, impulse[2]))
+    } else {
+        // Zero-impulse bleedout falls forward along facing (`Body::from_pose` kicks toward -Z local).
+        npc_yaw_rad
+    }
+}
+
+impl RagdollNpc {
     // A follow-up event changes event_seq, but not the identity or age of
     // the current fall. Only a return to the upright state ends that fall.
     fn sync_fall(&mut self) {
@@ -952,21 +1002,19 @@ impl RagdollNpc {
                     // dying NPC visibly stumbles several steps while clutching their chest.
                     let speed = self.pre_fall_speed_mps.clamp(2.35, 6.0);
                     self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
-                    self.lean_dir_rad = self.yaw_rad;
                 } else if k == 3 && self.pre_fall_speed_mps >= 0.8 {
                     // Sprint face-plant preserves full forward stride slide.
                     let speed = self.pre_fall_speed_mps.clamp(1.2, 5.8);
                     self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
-                    self.lean_dir_rad = self.yaw_rad;
                 } else if k == 15 {
                     // Back-shot sprint trip & skid carries ~85% of sprint momentum forward.
                     let speed = self.pre_fall_speed_mps.clamp(1.8, 4.5) * 0.85;
                     self.vel = (fwd * speed).with_y(self.vel.y.min(0.0));
-                    self.lean_dir_rad = self.yaw_rad;
-                } else if matches!(k, 0 | 1 | 2 | 5 | 9 | 11 | 13 | 14) {
-                    // Forward-pitching staggers land with the head along facing `yaw_rad`.
-                    self.lean_dir_rad = self.yaw_rad;
                 }
+            }
+            if !(self.vel.x.hypot(self.vel.z) > 0.2 && self.impulse.x.hypot(self.impulse.z) < 0.05) {
+                self.lean_dir_rad =
+                    stagger_head_dir_rad(self.yaw_rad, stagger, false, self.impulse.to_array());
             }
             self.fall = Some(sector0_protocol::messages::NpcFall {
                 generation: self.fall_count,
@@ -979,6 +1027,8 @@ impl RagdollNpc {
         {
             // High-impulse knockback (e.g. same-tick multi-pellet shotgun kill) overrides upright stagger.
             f.stagger = None;
+            self.lean_dir_rad =
+                stagger_head_dir_rad(self.yaw_rad, None, false, self.impulse.to_array());
         }
     }
 

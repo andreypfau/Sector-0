@@ -228,6 +228,10 @@ const HELD_PROPS: &[HeldProp] = &[
     prop("optic_acog_ta31", "weapons/attachments", "attach", true, 14, 13, 8, 1050, 32),
     prop("optic_pm2_8x", "weapons/attachments", "attach", true, 17, 16, 10, 820, 32),
     prop("optic_pso1_4x", "weapons/attachments", "attach", true, 10, 14, 8, 860, 32),
+    prop("optic_aimpoint_t2", "weapons/attachments", "attach", true, 11, 13, 6, 1180, 32),
+    prop("optic_okp7", "weapons/attachments", "attach", true, 11, 13, 6, 1180, 32),
+    prop("optic_vortex_razor_6x", "weapons/attachments", "attach", true, 16, 15, 9, 860, 32),
+    prop("optic_rmr_pistol", "weapons/attachments", "attach", true, 10, 12, 5, 1300, 32),
     prop("muzzle_ak12_brake", "weapons/attachments", "attach", true, 0, 8, 0, 1250, 32),
     prop("muzzle_ak12_suppressor", "weapons/attachments", "attach", true, 0, 10, 0, 1050, 32),
     prop("muzzle_m4_sf3p", "weapons/attachments", "attach", true, 0, 8, 0, 1250, 32),
@@ -236,11 +240,19 @@ const HELD_PROPS: &[HeldProp] = &[
     prop("muzzle_awm_suppressor", "weapons/attachments", "attach", true, 0, 12, 0, 920, 32),
     prop("muzzle_svds_flash", "weapons/attachments", "attach", true, 0, 9, 0, 1150, 32),
     prop("muzzle_pistol_9mm_supp", "weapons/attachments", "attach", true, 0, 10, 0, 1050, 32),
+    prop("muzzle_salvo12_supp", "weapons/attachments", "attach", true, 0, 11, 0, 980, 32),
+    prop("muzzle_gk02_brake", "weapons/attachments", "attach", true, 0, 10, 0, 1150, 32),
+    prop("muzzle_762_pbs_supp", "weapons/attachments", "attach", true, 0, 11, 0, 960, 32),
+    prop("muzzle_lmg_heavy_comp", "weapons/attachments", "attach", true, 0, 9, 0, 1180, 32),
     prop("grip_rk1_vert", "weapons/attachments", "attach", true, -16, 10, -16, 1150, 32),
     prop("grip_afg2_angled", "weapons/attachments", "attach", true, -6, 10, -6, 1150, 32),
+    prop("grip_se5_express", "weapons/attachments", "attach", true, -10, 10, -10, 1150, 32),
+    prop("grip_b25u_canted", "weapons/attachments", "attach", true, -14, 10, -14, 1120, 32),
     prop("tac_perst4", "weapons/attachments", "attach", true, 0, 10, 0, 1200, 32),
     prop("tac_peq15", "weapons/attachments", "attach", true, 0, 10, 0, 1180, 32),
     prop("tac_klesh2ps", "weapons/attachments", "attach", true, 0, 10, 0, 1150, 32),
+    prop("tac_x400_ultra", "weapons/attachments", "attach", true, 0, 10, 0, 1160, 32),
+    prop("tac_dbal_pl", "weapons/attachments", "attach", true, 0, 10, 0, 1220, 32),
     prop("mag_ak12_30", "weapons/attachments", "attach", true, -36, 12, -36, 950, 32),
     prop("mag_ak_6l31_60", "weapons/attachments", "attach", true, -36, 14, -36, 920, 32),
     prop("mag_pmag_30", "weapons/attachments", "attach", true, -34, 12, -34, 950, 32),
@@ -1334,7 +1346,7 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 102);
+        assert_eq!(count, 114);
         assert!(Device::for_id("mag_shotgun_tube_8").is_some());
         assert!(Device::for_id("mag_saiga12_8").is_some());
         assert!(Device::for_id("ammo_box_12g").is_some());

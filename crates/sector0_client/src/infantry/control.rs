@@ -2169,7 +2169,7 @@ pub fn poll_infantry_controls(
     Roll::advance(&mut inf.roll, dt);
     if let Some(ref mut mel) = inf.melee_elapsed_s {
         *mel += dt;
-        if *mel >= 0.38 {
+        if *mel >= crate::infantry::state::MELEE_BASH_DURATION_S {
             inf.melee_elapsed_s = None;
         }
     }
@@ -3912,6 +3912,7 @@ pub fn poll_infantry_controls(
             && !is_obstruction_fire_blocked(inf.obstruction_01)
             && inf.parkour.is_none()
             && inf.roll.is_none()
+            && inf.melee_elapsed_s.is_none()
             && local_stamina_decoded.is_none_or(|(s, _)| s.can_ads())
             && hands.secondary
     };
@@ -4665,6 +4666,9 @@ pub fn poll_infantry_controls(
             }
             // Melee bash (`V`).
             if hands.melee
+                && !reloading
+                && inf.bipod.action == 0
+                && inf.stance != PlayerStance::Prone
                 && inf.melee_elapsed_s.is_none()
                 && local_stamina_decoded.is_none_or(|(s, _)| s.can_melee_bash())
             {
@@ -7233,7 +7237,12 @@ pub fn apply_infantry_camera_effects(
             && let Some(point) = inf.bipod.foot_center(&ws.weapon_id)
             && let Some(origin) = origin_res.as_mut()
             && let Some((offset, weight)) = crate::render::viewmodel_pass::planted_sight(
-                &catalog, &inf, &ws.weapon_id, &ws.equipped_attachments[0], out_fov_deg,
+                &catalog,
+                &inf,
+                &ws.weapon_id,
+                &ws.equipped_attachments[0],
+                ws.reload_state,
+                out_fov_deg,
             )
         {
             let current = origin.section.as_dvec3() * 16. + origin.offset.as_dvec3();
@@ -7241,8 +7250,8 @@ pub fn apply_infantry_camera_effects(
             tf.rotation *= Quat::from_rotation_z(-weight * extra_roll_rad);
             let boom = tf.rotation * bevy::math::Vec3::from_array(offset.to_array());
             let mut target = bevy::math::DVec3::from_array(point) - boom.as_dvec3();
-            // Keep the 1P camera strictly above the bipod support block surface even at full pitch/zoom.
-            target.y = target.y.max(point[1] + 0.24);
+            // Emergency near-plane floor only; `planted_sight` naturally keeps eye >= +8 cm at full -16° pitch.
+            target.y = target.y.max(point[1] + 0.05);
             let next = current.lerp(target, f64::from(weight));
             if next.is_finite() && next.distance_squared(current) < 2.25 {
                 tf.translation += (next - current).as_vec3();

@@ -318,12 +318,16 @@ pub fn compute_customize_rail_layout(
             Some([ax, ay])
                 if ax.is_finite()
                     && ay.is_finite()
-                    && ax >= 12.0
-                    && ax <= safe_w - 12.0
-                    && ay >= 12.0
-                    && ay <= safe_h - 12.0 =>
+                    && ax >= -safe_w * 0.25
+                    && ax <= safe_w * 1.25
+                    && ay >= -safe_h * 0.25
+                    && ay <= safe_h * 1.25 =>
             {
-                [ax, ay]
+                // Clamp near-edge weapon pins cleanly instead of teleporting them onto center-screen fallbacks.
+                [
+                    ax.clamp(18.0, safe_w - 18.0),
+                    ay.clamp(18.0, safe_h - 18.0),
+                ]
             }
             _ => fallbacks[i],
         };
@@ -1170,6 +1174,10 @@ pub fn attachment_name_ru(id: &str) -> String {
         "optic_acog_ta31" => "ACOG TA31F 4X".to_owned(),
         "optic_pm2_8x" => "S-B PM II 8X".to_owned(),
         "optic_pso1_4x" => "ПСО-1М2 4X".to_owned(),
+        "optic_aimpoint_t2" => "AIMPOINT T-2 1X".to_owned(),
+        "optic_okp7" => "ОКП-7 1X".to_owned(),
+        "optic_vortex_razor_6x" => "VORTEX RAZOR 6X".to_owned(),
+        "optic_rmr_pistol" => "TRIJICON RMR 1X".to_owned(),
         "muzzle_ak12_brake" => "ДТК АК-12".to_owned(),
         "muzzle_ak12_suppressor" => "ГЛУШИТЕЛЬ ТГП-А".to_owned(),
         "muzzle_m4_sf3p" => "SUREFIRE SF3P".to_owned(),
@@ -1178,11 +1186,19 @@ pub fn attachment_name_ru(id: &str) -> String {
         "muzzle_awm_suppressor" => "ГЛУШИТЕЛЬ AWM .338".to_owned(),
         "muzzle_svds_flash" => "ПЛАМЕГАСИТЕЛЬ СВДС".to_owned(),
         "muzzle_pistol_9mm_supp" => "ГЛУШИТЕЛЬ 9X19".to_owned(),
+        "muzzle_salvo12_supp" => "ГЛУШИТЕЛЬ SALVO 12".to_owned(),
+        "muzzle_gk02_brake" => "ДТК ИЛЬИНА ГК-02".to_owned(),
+        "muzzle_762_pbs_supp" => "ГЛУШИТЕЛЬ ТГП-В 7.62".to_owned(),
+        "muzzle_lmg_heavy_comp" => "ТЯЖЁЛЫЙ ДТК 7.62".to_owned(),
         "grip_rk1_vert" => "ЗЕНИТКА РК-1".to_owned(),
         "grip_afg2_angled" => "MAGPUL AFG-2".to_owned(),
+        "grip_se5_express" => "STARK SE-5 EXPRESS".to_owned(),
+        "grip_b25u_canted" => "РК-1 НА Б-25У (45°)".to_owned(),
         "tac_perst4" => "ЛЦУ ПЕРСТ-4".to_owned(),
         "tac_peq15" => "AN/PEQ-15".to_owned(),
         "tac_klesh2ps" => "ФОНАРЬ КЛЕЩ-2ПС".to_owned(),
+        "tac_x400_ultra" => "SUREFIRE X400 ULTRA".to_owned(),
+        "tac_dbal_pl" => "STEINER DBAL-PL".to_owned(),
         "mag_ak12_30" => "МАГАЗИН АК-12 (30)".to_owned(),
         "mag_ak_6l31_60" => "МАГАЗИН 6Л31 (60)".to_owned(),
         "mag_pmag_30" => "PMAG GEN M3 (30)".to_owned(),

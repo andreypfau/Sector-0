@@ -150,6 +150,35 @@ pub(crate) fn avatar_contact(
     Some((f64::from(t), Some(hit)))
 }
 
+/// Raycast against the server's exact posed ragdoll skin for a dead NPC (`is_player = false`)
+/// or `PlayerCorpseEntity` (`is_player = true`).
+/// Returns `None` if no posed ragdoll exists (caller should fall back to OBB),
+/// `Some(None)` if the ray missed the posed ragdoll, or `Some(Some((t, hit)))` on exact anatomical contact.
+pub(crate) fn corpse_contact(
+    bodies: Option<&TreatmentBodies>,
+    is_player: bool,
+    id: u32,
+    feet: glam::DVec3,
+    start: glam::DVec3,
+    end: glam::DVec3,
+) -> Option<Option<(f64, sector0_medical::AnatomicalHit)>> {
+    let (anchor, skin) = bodies?.falls.corpse_frames(is_player, id)?;
+    if anchor.distance_squared(feet) > 4.0 {
+        return None;
+    }
+    let from = start - anchor;
+    let to = end - anchor;
+    let nearest = from.min(to);
+    let farthest = from.max(to);
+    if nearest.max_element() > 3.5 || farthest.min_element() < -3.5 {
+        return Some(None);
+    }
+    Some(
+        sector0_medical::body_pose::skin_contact(skin, false, from.as_vec3(), to.as_vec3())
+            .map(|(t, hit)| (f64::from(t), hit)),
+    )
+}
+
 type PosePlayers<'w, 's> = Query<
     'w,
     's,
@@ -172,6 +201,8 @@ pub(super) fn sample(
     blocks: Option<Res<Blocks>>,
     broken: Res<TickBrokenBlocks>,
     players: PosePlayers<'_, '_>,
+    npcs: Query<&crate::npc_plugin::RagdollNpc>,
+    corpses: Query<&super::PlayerCorpseEntity>,
     subscribed: Query<(&Owner, &Transform), With<crate::net_bridge::AidSubscriber>>,
     mut packets: bevy_ecs::message::MessageWriter<
         mcrs_minecraft_engine_shared::OutboundPlayerPacket,
@@ -180,14 +211,67 @@ pub(super) fn sample(
     let tick = runtime.sync_tick;
     bodies.tick = tick;
     let view = world.get(*dimension);
+    let terrain = view.as_ref().zip(blocks.as_deref());
     let state = &mut *bodies;
     state.falls.update(
         tick,
         &players,
         &state.players,
-        view.as_ref().zip(blocks.as_deref()),
+        terrain,
         &broken,
     );
+    for npc in &npcs {
+        if !npc.is_dead() || npc.is_obliterated() {
+            continue;
+        }
+        let s0_yaw = std::f32::consts::PI + npc.yaw_rad;
+        let (generation, stagger) = npc.fall.map_or((0, None), |f| (f.generation, f.stagger));
+        let prone = npc.posture == sector0_protocol::messages::NpcPosture::DeadCrushed;
+        state.falls.step_corpse(
+            tick,
+            false,
+            npc.npc_id,
+            generation,
+            u32::from(npc.event_seq),
+            npc.pos,
+            s0_yaw,
+            prone,
+            if prone { None } else { stagger },
+            npc.impulse,
+            terrain,
+            &broken,
+        );
+    }
+    for corpse in &corpses {
+        if (corpse.destroyed_zones_mask & crate::npc_plugin::ZONE_BIT_OBLITERATED) != 0 {
+            continue;
+        }
+        let (s0_yaw, prone, stagger, imp) = corpse.birth.as_ref().map_or_else(
+            || (corpse.lean_dir_rad + std::f32::consts::PI, false, None, glam::Vec3::ZERO),
+            |b| {
+                let (y, pr, st) = b.binding.as_ref().map_or(
+                    (corpse.lean_dir_rad + std::f32::consts::PI, false, None),
+                    |bind| (bind.yaw_rad, bind.prone, bind.stagger),
+                );
+                (y, pr, st, glam::Vec3::from_array(b.impulse))
+            },
+        );
+        state.falls.step_corpse(
+            tick,
+            true,
+            corpse.corpse_id,
+            1,
+            u32::from(corpse.event_seq),
+            glam::DVec3::new(corpse.pos.x, corpse.pos.y, corpse.pos.z),
+            s0_yaw,
+            prone,
+            if prone { None } else { stagger },
+            imp,
+            terrain,
+            &broken,
+        );
+    }
+    state.falls.prune_corpses(tick);
     if runtime.holds.is_empty() && bodies.players.is_empty() {
         return;
     }

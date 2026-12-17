@@ -105,6 +105,7 @@ const MAIN: [&str; 10] = [
 pub(crate) struct Live {
     pub ready: f32,
     pub check: Option<f32>,
+    pub melee: Option<f32>,
     pub reload: u8,
     pub support: u8,
     pub progress: f32,
@@ -274,45 +275,141 @@ pub(super) fn load(root: &Path, id: &str) -> Option<LoadedRangeWeapon> {
     let iron = Vec3::from_array(desc.iron);
     let muzzle = Vec3::from_array(desc.muzzle);
     let port = Vec3::from_array(desc.port);
-    let rail = Vec3::new(0., iron.y - 0.041, port.z);
-    let fore = Vec3::new(0., muzzle.y, (muzzle.z * 0.68).min(port.z - 0.035));
+    let is_pistol = matches!(id, "glock17" | "deagle_50");
+    let has_lid_rail = matches!(id, "s0_pkm" | "s0_m249" | "s0_m240b");
+    let is_pump = id == "s0_rift";
+
+    // Measure actual surface-flush mount coordinates directly from baked `mesh.bin` geometry
+    // so optics, grips, and side lasers sit flush on every weapon (never buried or floating).
+    let rail_z = if is_pistol {
+        (iron.z - 0.032).clamp(muzzle.z * 0.55, -0.01)
+    } else if id == "s0_pkm" {
+        -0.145
+    } else {
+        port.z.clamp(-0.20, -0.095)
+    };
+    let optic_bone: u32 = if has_lid_rail { 3 } else { 0 };
+    let rail_y = vertices
+        .iter()
+        .filter(|v| {
+            v.bone_idx == optic_bone
+                && v.pos[0].abs() <= 0.022
+                && (v.pos[2] - rail_z).abs() <= 0.055
+                && v.pos[1] <= iron.y - 0.003
+        })
+        .map(|v| v.pos[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let rail = Vec3::new(
+        0.,
+        if rail_y.is_finite() {
+            rail_y
+        } else {
+            iron.y - 0.041
+        },
+        rail_z,
+    );
+
+    let fore_z = if is_pistol {
+        muzzle.z * 0.52
+    } else if is_pump {
+        let (sum, n) = vertices
+            .iter()
+            .filter(|v| v.bone_idx == 6)
+            .map(|v| v.pos[2])
+            .fold((0.0_f32, 0u32), |(sum, n), z| (sum + z, n + 1));
+        if n > 0 {
+            sum / n as f32
+        } else {
+            (muzzle.z * 0.62).min(port.z - 0.035)
+        }
+    } else {
+        (muzzle.z * 0.64).min(port.z - 0.045)
+    };
+    let fore = Vec3::new(0., muzzle.y, fore_z);
+    let ub_bone: u32 = if is_pump { 6 } else { 0 };
+    let ub_y = vertices
+        .iter()
+        .filter(|v| {
+            v.bone_idx == ub_bone
+                && v.pos[0].abs() <= 0.028
+                && (v.pos[2] - fore_z).abs() <= 0.075
+                && v.pos[1] <= muzzle.y + 0.015
+        })
+        .map(|v| v.pos[1])
+        .fold(f32::INFINITY, f32::min);
+    let underbarrel = Vec3::new(
+        0.,
+        if ub_y.is_finite() {
+            ub_y
+        } else {
+            fore.y - 0.045
+        },
+        fore_z,
+    );
+    let tac_side = if is_pistol {
+        underbarrel
+    } else {
+        let tac_x = vertices
+            .iter()
+            .filter(|v| {
+                v.bone_idx == 0
+                    && (v.pos[2] - fore_z).abs() <= 0.075
+                    && (v.pos[1] - muzzle.y).abs() <= 0.048
+            })
+            .map(|v| v.pos[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let x = if tac_x.is_finite() {
+            tac_x.clamp(0.016, 0.056)
+        } else {
+            0.035
+        };
+        Vec3::new(x, fore.y - 0.006, fore_z)
+    };
+
     let mut bones = Vec::new();
     let mut bone_by_name = HashMap::new();
-    let mut add = |name: &str, pivot_m: Vec3| {
+    let mut add_parented = |name: &str, pivot_m: Vec3, parent: Option<usize>| {
         bone_by_name.insert(name.to_owned(), bones.len());
         bones.push(BakedBone {
             name: name.to_owned(),
-            parent: (!bones.is_empty()).then_some(0),
+            parent,
             pivot_m,
             rest_rot: Quat::IDENTITY,
         });
     };
-    for (name, p) in PARTS.into_iter().zip(desc.pivots) {
-        add(name, Vec3::from_array(p));
+    for (i, (name, p)) in PARTS.into_iter().zip(desc.pivots).enumerate() {
+        let parent = (i > 0).then_some(0);
+        add_parented(name, Vec3::from_array(p), parent);
     }
     for i in 0..desc.belt_links {
-        add(&format!("belt_{i:02}"), Vec3::ZERO);
+        add_parented(&format!("belt_{i:02}"), Vec3::ZERO, Some(0));
     }
-    for (name, pos) in [
-        ("receiver", port),
-        ("top_cover", rail),
-        ("handguard", fore),
-        ("pistol_grip", right),
-        ("muzzle_point", muzzle),
+    let optic_parent = if has_lid_rail { Some(3) } else { Some(0) };
+    let ub_parent = if is_pump { Some(6) } else { Some(0) };
+    for (name, pos, parent) in [
+        ("receiver", port, Some(0)),
+        ("top_cover", rail, optic_parent),
+        ("handguard", fore, Some(0)),
+        ("pistol_grip", right, Some(0)),
+        ("muzzle_point", muzzle, Some(0)),
         // The muzzle slot shares the same transform as muzzle_point.
-        ("eject_port", port),
-        ("slot_optic", rail),
-        ("sight_iron_aim", iron),
-        ("slot_underbarrel", fore - Vec3::Y * 0.045),
-        ("slot_tactical_side", fore + Vec3::X * 0.035),
-        ("slot_mag", Vec3::from_array(*desc.pivots.get(part::INSET)?)),
-        ("hand_right_ik", right),
-        ("hand_left_ik", left),
+        ("eject_port", port, Some(0)),
+        ("slot_optic", rail, optic_parent),
+        ("sight_iron_aim", iron, Some(0)),
+        ("slot_underbarrel", underbarrel, ub_parent),
+        ("slot_tactical_side", tac_side, Some(0)),
+        (
+            "slot_mag",
+            Vec3::from_array(*desc.pivots.get(part::INSET)?),
+            Some(0),
+        ),
+        ("hand_right_ik", right, Some(0)),
+        ("hand_left_ik", left, Some(0)),
     ] {
-        add(name, pos);
+        add_parented(name, pos, parent);
     }
     if desc.scoped {
-        add("integral_scope", iron);
+        add_parented("integral_scope", iron, Some(0));
     }
     // Do not spend GPU matrices on markers or aliases.
     for name in ["arsenal20", "s0_art_v3", "weapon_body"] {

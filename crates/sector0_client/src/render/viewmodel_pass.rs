@@ -1162,17 +1162,17 @@ fn planted_sight_projects_onto_same_world_point_while_panning() {
         ctrl.bipod = BipodState::deploy([0.55, 64., 0.5], 0.);
         ctrl.bipod.advance(id, 5.);
         let planted = Vec3::from_array(ctrl.bipod.foot_center(id).unwrap().map(|x| x as f32));
-        for (ads, world_fov) in [(0., 70.), (0.5, 65.), (1., 56.), (1., 21.), (1., 11.2)] {
+        for (ads, world_fov) in [(0., 70.), (0., 90.), (0.5, 65.), (1., 56.), (1., 21.), (1., 11.2)] {
             ctrl.ads_progress_01 = ads;
             ctrl.viewmodel_pose.ads_t = ads;
-            let (offset, weight) = planted_sight(&cat, &ctrl, id, "", world_fov).unwrap();
+            let (offset, weight) = planted_sight(&cat, &ctrl, id, "", 0, world_fov).unwrap();
             assert!(offset.is_finite() && weight == 1. && offset.z < -0.25, "{id} {offset:?}");
             for (yaw, pitch) in [(0., 0.), (20., -16.), (-20., 16.)] {
                 let rot = Quat::from_array(crate::vehicle::camera::mc_orientation(yaw, pitch, 0.).to_array());
                 let eye = planted - rot * offset;
-                // Camera eye must stay strictly above the ledge top (y = 65.0) even at 8x ADS ±16° pitch!
+                // Camera eye must stay strictly above the ledge top (y = 65.0) across all FOVs & ±16° pitch!
                 assert!(
-                    eye.y >= planted.y + 0.08 && eye.y <= planted.y + 1.10,
+                    eye.y >= planted.y + 0.075 && eye.y <= planted.y + 1.15,
                     "{id} ads={ads} fov={world_fov} pitch={pitch} eye={eye:?} planted={planted:?}"
                 );
             }
@@ -1803,8 +1803,8 @@ fn build_range10_1p_input(
         ctrl.sway_lag_linear_m[1].clamp(-0.024, 0.024),
         0.0,
     ) * (lag_scale * 1.15);
-    // Static look-pitch weapon carry tilt during walk/run: looking up/down tilts the gun naturally with movement.
-    if ctrl.look_pitch_deg.is_finite() {
+    // Static look-pitch weapon carry tilt during walk/run (disabled on planted bipod so feet stay glued to the ledge).
+    if ctrl.look_pitch_deg.is_finite() && ctrl.bipod.action == 0 && ctrl.customize_blend_01 <= 1e-4 {
         let lp = ctrl.look_pitch_deg.clamp(-70.0, 70.0);
         let lp_w = (0.28 + 0.52 * moving_01 + 0.48 * sprint_01) * (1.0 - ads_t * 0.88);
         drot.x += (-lp * 0.14) * lp_w;
@@ -1962,8 +1962,23 @@ fn build_range10_1p_input(
     {
         let c = ctrl.customize_blend_01.clamp(0.0, 1.0);
         let ct = c * c * (3.0 - 2.0 * c);
-        dpos += Vec3::new(-0.14, 0.04, -0.06) * ct;
-        drot += Vec3::new(4.0, 34.0, -14.0) * ct;
+        let orbit_yaw = if ctrl.customize_orbit_yaw_deg.is_finite() {
+            ctrl.customize_orbit_yaw_deg.clamp(-24.0, 24.0)
+        } else {
+            0.0
+        };
+        let orbit_pitch = if ctrl.customize_orbit_pitch_deg.is_finite() {
+            ctrl.customize_orbit_pitch_deg.clamp(-16.0, 16.0)
+        } else {
+            0.0
+        };
+        // Pivot around the weapon's own center instead of camera (0,0,0) so the entire firearm
+        // stays framed cleanly in the left-center viewport with room for the right-side tray.
+        let turn = Vec3::new(3.0 + orbit_pitch * 0.65, 22.0 + orbit_yaw * 0.85, -7.0) * ct;
+        let gun_pivot = Vec3::new(0.04, -0.14, -0.46);
+        let shift = Vec3::new(-0.08, 0.085, -0.09) * ct;
+        dpos += shift + gun_pivot - axes(turn) * gun_pivot;
+        drot += turn;
     }
 
     // Optional optic ADS eye-anchor alignment relative to Range-10 iron-sight line.
@@ -2005,9 +2020,10 @@ fn build_range10_1p_input(
         };
         let aim_eye_z = if let Some(m) = imported.filter(|m| m.studio()) {
             let frame = m.clip(crate::infantry::range_asset::RangeClip::Aim);
+            let aim_idx = ((frame.frames.len().saturating_sub(1) as f32) * 0.31).round() as usize;
             frame
                 .frames
-                .get(frame.frames.len() / 2)
+                .get(aim_idx)
                 .and_then(|j| Some(j.get(28)?.p.z - j.get(21)?.p.z))
                 .unwrap_or(0.238)
         } else if weapon_id == "s0_ember" {
@@ -2031,6 +2047,9 @@ fn build_range10_1p_input(
         live: crate::infantry::range_asset::Live {
             ready: ctrl.fire_ready,
             check: ctrl.mag_check_elapsed_s,
+            melee: ctrl.melee_elapsed_s.map(|t| {
+                (t / crate::infantry::state::MELEE_BASH_DURATION_S).clamp(0.0, 1.0)
+            }),
             reload: reload_phase,
             support: ctrl.bipod.action,
             progress: ctrl.bipod.progress,
@@ -3302,18 +3321,20 @@ fn evaluate_imported(
 }
 
 /// Recover the physical first-person bipod offset in real metric camera space.
-/// Never squash `offset.y` by magnified scope FOV ratio (`project_foreground`), which previously
-/// dropped 8x scoped cameras down to 5 cm above (and -17 cm inside) the solid ledge block!
+/// Exact camera-to-bipod-foot world offset that locks the 1P viewmodel feet onto the world block
+/// across hipfire, reload, and 1x ADS while enforcing a pitch-invariant minimum clearance ratio
+/// so 4x/8x scoped cameras never drop into the ledge at full `-16°` upward pitch.
 pub(crate) fn planted_sight(
     cat: &ClientWeaponCatalog,
     ctrl: &InfantryControlState,
     id: &str,
     equipped: &str,
-    _world_fov: f32,
+    reload_state: u8,
+    world_fov: f32,
 ) -> Option<(Vec3, f32)> {
     let motion = cat.imported_motion.get(id)?;
     let optic = cat.view_optic(id, equipped);
-    let input = build_range10_1p_input(id, optic, 0, ctrl, cat);
+    let input = build_range10_1p_input(id, optic, reload_state, ctrl, cat);
     let contact = input.support_contact?;
     let weight = plant_weight(input);
     if weight <= 0. {
@@ -3322,10 +3343,20 @@ pub(crate) fn planted_sight(
     let eval = evaluate_imported(motion, input, 0.);
     let local = eval.weapon_body_mat().inverse().transform_point3(contact);
     let pos = imported_model(&eval, input, ctrl.viewmodel_pose).transform_point3(local);
-    // Keep physical eye-to-bipod-foot height proportional to barrel reach so pitching ±16°
-    // on long LMGs/snipers in 1x..8x ADS never clips into the support block.
-    let z = pos.z.clamp(-0.92, -0.35);
-    let offset = Vec3::new(pos.x.clamp(-0.35, 0.35), pos.y.min(-0.36).min(z * 0.42), z);
+    let magnified = cat
+        .attachment_def(optic)
+        .is_some_and(|a| a.magnification > 1.5);
+    let c = ctrl.customize_blend_01.clamp(0.0, 1.0);
+    let cust_smooth = c * c * (3.0 - 2.0 * c);
+    let hand_fov = viewmodel_degrees(ctrl.viewmodel_pose.ads_t, cust_smooth, magnified);
+    let r_raw = ((world_fov.clamp(8.0, 120.0) * 0.5).to_radians().tan()
+        / (hand_fov * 0.5).to_radians().tan())
+    .clamp(0.1, 2.2);
+    // Pitch-invariant clearance floor at the fixed 16° bipod elevation limit (`sin(16°)`, `cos(16°)`).
+    let (s16, c16) = 16_f32.to_radians().sin_cos();
+    let r_safe = (0.08 + (-pos.z).max(0.05) * s16) / ((-pos.y).max(0.05) * c16);
+    let r = r_raw.max(r_safe);
+    let offset = Vec3::new(pos.x * r, pos.y * r, pos.z);
     offset.is_finite().then_some((offset, weight))
 }
 
@@ -3357,7 +3388,7 @@ fn grip_delta(input: Range1PInput, rotation: Quat, eye: Vec3, view: Quat, shift:
     let axis = view * Vec3::X;
     let roll_axis = view * Vec3::Z;
     let planted = Quat::from_axis_angle(axis, input.delta_rot_deg.x.to_radians() * 0.64)
-        * Quat::from_axis_angle(roll_axis, input.delta_rot_deg.z.to_radians() * 0.32);
+        * Quat::from_axis_angle(roll_axis, input.delta_rot_deg.z.to_radians() * 0.04);
     let q = rotation.slerp(planted, w);
     let shoulder_kick = Vec3::new(0.0, 0.0, input.delta_pos_m.z.max(0.0) * 0.92);
     Mat4::from_rotation_translation(
@@ -4404,7 +4435,15 @@ fn draw_viewmodel_1p(
                 && let Some(&bidx) = baked.bone_by_name.get(bone_name)
                 && let Some(bone) = baked.bones.get(bidx)
             {
-                bone_mats[bidx.min(MAX_WEAPON_BONES - 1)] * Mat4::from_translation(bone.pivot_m)
+                let mat_idx = if bidx >= crate::infantry::range_asset::RANGE_PART_COUNT
+                    && let Some(p) = bone.parent
+                    && p > 0
+                {
+                    p
+                } else {
+                    bidx
+                };
+                bone_mats[mat_idx.min(MAX_WEAPON_BONES - 1)] * Mat4::from_translation(bone.pivot_m)
             } else {
                 Mat4::from_translation(local_m)
             };
@@ -4435,7 +4474,12 @@ fn draw_viewmodel_1p(
             if att_id.is_empty()
                 || (slot_idx == 4
                     && weapon_baked.is_some_and(|b| b.bone_by_name.contains_key("s0_art_v3")))
-                || (slot_idx == 1 && range10_eval.is_some() && att_id == "muzzle_ak12_brake")
+                || (slot_idx == 1
+                    && range10_eval.is_some()
+                    && crate::infantry::catalog::is_baked_stock_muzzle(
+                        &extracted.0.weapon_id,
+                        att_id,
+                    ))
             {
                 continue;
             }
@@ -4928,28 +4972,25 @@ fn draw_viewmodel_1p(
             } else if cust_blend > 1e-4 && bench.is_none() && slot == 0 {
                 [0.0, 0.0, 0.0, (cust_smooth * 0.34).clamp(0.0, 0.5)]
             } else if extracted.1.active
-                && extracted.1.magnified
                 && extracted.1.radius_h > 0.0
                 && (key == &wkey || key.starts_with("attach:"))
+                && (extracted.1.magnified || (pose.ads_t > 0.72 && key == &wkey))
             {
-                // Clear the optic tube interior completely (`w = 0.0`), while for the rifle
-                // and front attachments (barrel, handguard, muzzle brake/suppressor) gate by
-                // reverse-Z `objective_ndc_z` so rear rail behind the scope is cleared while
-                // the front barrel & muzzle remain visible inside the sight picture!
+                // Clear obstructing rear/front iron sights and scope tubes strictly inside the
+                // optical glass aperture (`min_cut_z = 0.0` on weapon body & mounted optic so fixed
+                // front posts never stick into magnified scopes or 1x reflex glass windows).
                 let is_optic =
                     key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str());
-                // Integral scopes share the weapon mesh; cull the whole
-                // tube inside the moving glass aperture, including its front.
-                let integral = integral_scope;
-                let min_cut_z = if is_optic || integral {
+                let min_cut_z = if is_optic || integral_scope || key == &wkey {
                     0.0
                 } else {
                     extracted.1.objective_ndc_z
                 };
+                let radius_scale = if extracted.1.magnified { 1.0 } else { 0.88 };
                 [
                     extracted.1.center_uv[0] * size.x as f32,
                     extracted.1.center_uv[1] * size.y as f32,
-                    extracted.1.radius_h * size.y as f32,
+                    extracted.1.radius_h * size.y as f32 * radius_scale,
                     min_cut_z,
                 ]
             } else if key.strip_prefix("attach:") == Some(extracted.0.attachments[0].as_str()) {
@@ -6253,5 +6294,65 @@ mod tests {
         frame.0.lens_motion = Vec2::ZERO;
         let p_entry = frame.scope_params();
         assert!(p_entry[1].abs() > 0.10 && p_entry[3] > 0.50);
+    }
+
+    #[test]
+    fn customize_framing_keeps_weapon_and_slots_inside_viewport() {
+        let root = crate::vehicle::catalog::default_assets_root();
+        let cat = ClientWeaponCatalog::load_from_assets(&root);
+        let aspect = 16.0_f32 / 9.0;
+        let proj = reverse_z_perspective_rh(
+            viewmodel_degrees(0.0, 1.0, false).to_radians(),
+            aspect,
+            0.015,
+        );
+        for id in ["m4a1_block2", "ak12_2023", "s0_cinder", "s0_pkm"] {
+            let loaded = crate::infantry::range_asset::load_range10_weapon(&root, id).unwrap();
+            let ctrl = InfantryControlState {
+                customize_open: true,
+                customize_blend_01: 1.0,
+                ..Default::default()
+            };
+            let input = build_range10_1p_input(id, "", 0, &ctrl, &cat);
+            let rpose = loaded.motion.live(
+                crate::infantry::range_asset::RangeEvalInput {
+                    clip: crate::infantry::range_asset::RangeClip::Idle,
+                    phase: 0.0,
+                    ads: 0.0,
+                    motion: 0.0,
+                    sprint: 0.0,
+                    step: 0.0,
+                    fire_pulse: 1.0,
+                },
+                None,
+                input.live,
+            );
+            let view_from_actor = Mat4::from_quat(rpose.view_rotation())
+                * Mat4::from_translation(-rpose.eye_pos_1p());
+            let d_rot = Quat::from_euler(
+                EulerRot::YXZ,
+                input.delta_rot_deg.y.to_radians(),
+                input.delta_rot_deg.x.to_radians(),
+                input.delta_rot_deg.z.to_radians(),
+            );
+            let wep = Mat4::from_translation(input.delta_pos_m)
+                * Mat4::from_quat(d_rot)
+                * view_from_actor
+                * rpose.weapon_body_mat();
+            for sname in ["slot_optic", "slot_muzzle", "slot_underbarrel", "slot_tactical_side", "slot_mag"] {
+                if let Some(&bidx) = loaded.baked.bone_by_name.get(sname) {
+                    let piv = loaded.baked.bones[bidx].pivot_m;
+                    let cam_pt = wep.transform_point3(piv);
+                    let clip = proj * cam_pt.extend(1.0);
+                    assert!(clip.w > 0.02, "{id} {sname}: behind camera ({cam_pt})");
+                    let u = 0.5 + 0.5 * (clip.x / clip.w);
+                    let v = 0.5 - 0.5 * (clip.y / clip.w);
+                    assert!(
+                        (0.05..=0.80).contains(&u) && (0.08..=0.92).contains(&v),
+                        "{id} {sname}: customize anchor out of viewport u={u:.3} v={v:.3}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -118,6 +118,11 @@
       "name": "roll",
       "duration": 0.95,
       "frames": 58
+    },
+    {
+      "name": "bash",
+      "duration": 0.48,
+      "frames": 30
     }
   ],
   "scoped": true,

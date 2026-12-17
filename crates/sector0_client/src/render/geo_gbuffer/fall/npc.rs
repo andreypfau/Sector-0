@@ -865,31 +865,53 @@ impl Actors {
         if let Some((actor, _, fallen_hit)) = best {
             let local = glam::Quat::from_rotation_y(-actor.yaw) * (hit - actor.pos).as_vec3();
             let dy = hit.y - actor.pos.y;
-            let zone = if let Some((fallen_zone, _)) = fallen_hit {
-                fallen_zone
-            } else if dy >= 1.42 {
-                ProtoBodyZone::Head
-            } else if dy >= 0.72 {
-                if local.x > 0.22 {
-                    ProtoBodyZone::RightArm
-                } else if local.x < -0.22 {
-                    ProtoBodyZone::LeftArm
-                } else if dy >= 1.06 {
-                    ProtoBodyZone::Thorax
+            let (zone, side) = if let Some((fallen_zone, local_hit)) = fallen_hit {
+                // Compute impact face in the fallen ragdoll's actual torso orientation (not standing yaw).
+                let fallen_side = if let Some(f) = actor.fall.as_ref() {
+                    let j = f.body.joints();
+                    let up = (j[2] - j[4]).normalize_or(Vec3::Y);
+                    let right = (j[3] - j[6]).normalize_or(Vec3::X);
+                    let front = up.cross(right).normalize_or(Vec3::NEG_Z);
+                    let rel = local_hit - super::joint_pos_for_zone(&f.body, fallen_zone);
+                    let df = rel.dot(front);
+                    let dr = rel.dot(right);
+                    if df.abs() >= dr.abs() {
+                        u8::from(df < 0.0)
+                    } else if dr > 0.0 {
+                        2
+                    } else {
+                        3
+                    }
                 } else {
-                    ProtoBodyZone::Stomach
-                }
-            } else if local.x >= 0.0 {
-                ProtoBodyZone::RightLeg
+                    0
+                };
+                (fallen_zone, fallen_side)
             } else {
-                ProtoBodyZone::LeftLeg
-            };
-            let side = if local.z.abs() >= local.x.abs() {
-                u8::from(local.z > 0.0)
-            } else if local.x > 0.0 {
-                2
-            } else {
-                3
+                let z = if dy >= 1.42 {
+                    ProtoBodyZone::Head
+                } else if dy >= 0.72 {
+                    if local.x > 0.22 {
+                        ProtoBodyZone::RightArm
+                    } else if local.x < -0.22 {
+                        ProtoBodyZone::LeftArm
+                    } else if dy >= 1.06 {
+                        ProtoBodyZone::Thorax
+                    } else {
+                        ProtoBodyZone::Stomach
+                    }
+                } else if local.x >= 0.0 {
+                    ProtoBodyZone::RightLeg
+                } else {
+                    ProtoBodyZone::LeftLeg
+                };
+                let s = if local.z.abs() >= local.x.abs() {
+                    u8::from(local.z > 0.0)
+                } else if local.x > 0.0 {
+                    2
+                } else {
+                    3
+                };
+                (z, s)
             };
             let hash =
                 (imp.pos[0].to_bits() as u32) ^ (imp.pos[1].to_bits() as u32).rotate_left(5);

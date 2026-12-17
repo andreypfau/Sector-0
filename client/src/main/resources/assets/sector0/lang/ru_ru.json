@@ -302,5 +302,17 @@
   "item.sector0.ammo_box_762x51": "Пачка 7.62x51 FMJ (20)",
   "item.sector0.ammo_box_127x99": "Пачка 12.7x99 FMJ (20)",
   "ammo.sector0.762x51_fmj": "7.62x51 FMJ",
-  "ammo.sector0.127x99_fmj": "12.7x99 FMJ"
+  "ammo.sector0.127x99_fmj": "12.7x99 FMJ",
+  "item.sector0.optic_aimpoint_t2": "Aimpoint Micro T-2 (1x)",
+  "item.sector0.optic_okp7": "ОКП-7 коллиматор (1x)",
+  "item.sector0.optic_vortex_razor_6x": "Vortex Razor HD Gen II (6x)",
+  "item.sector0.optic_rmr_pistol": "Trijicon RMR (1x)",
+  "item.sector0.muzzle_salvo12_supp": "Глушитель Salvo 12 (12к)",
+  "item.sector0.muzzle_gk02_brake": "ДТК Ильина ГК-02 (12к)",
+  "item.sector0.muzzle_762_pbs_supp": "Глушитель ТГП-В (7.62)",
+  "item.sector0.muzzle_lmg_heavy_comp": "Тяжёлый 3-камерный ДТК",
+  "item.sector0.grip_se5_express": "Рукоять Stark SE-5 Express",
+  "item.sector0.grip_b25u_canted": "РК-1 на Б-25У (косая 45°)",
+  "item.sector0.tac_x400_ultra": "SureFire X400 Ultra (фонарь/ЛЦУ)",
+  "item.sector0.tac_dbal_pl": "Steiner DBAL-PL (пистолет)"
 }

@@ -492,7 +492,12 @@ impl PeerDraw {
         for (i, (key, slot)) in self.attachments.iter().zip(solved.slots).enumerate() {
             if !key.is_empty()
                 && !(i == 0 && gun.baked.bone_by_name.contains_key("integral_scope"))
-                && !(i == 1 && gun.range10.is_some() && key == "attach:muzzle_ak12_brake")
+                && !(i == 1
+                    && gun.range10.is_some()
+                    && key.strip_prefix("attach:").is_some_and(|att| {
+                        let wid = self.weapon.strip_prefix("weapon:").unwrap_or(&self.weapon);
+                        crate::infantry::catalog::is_baked_stock_muzzle(wid, att)
+                    }))
                 && let Some(local) = slot
             {
                 push(

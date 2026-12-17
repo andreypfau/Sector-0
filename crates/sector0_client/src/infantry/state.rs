@@ -1720,6 +1720,7 @@ pub fn weapon_1p_scale(weapon_id: &str, catalog: &ClientWeaponCatalog) -> f32 {
 }
 
 pub(crate) const COUNT_GESTURE_S: f32 = sector0_protocol::parkour::MAG_CHECK_DURATION_S;
+pub(crate) const MELEE_BASH_DURATION_S: f32 = 0.48;
 
 pub(crate) fn count_gesture_alpha(elapsed: Option<f32>) -> f32 {
     use super::traversal::smooth;

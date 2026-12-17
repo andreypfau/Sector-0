@@ -302,5 +302,17 @@
   "item.sector0.ammo_box_762x51": "Box 7.62x51 FMJ (20)",
   "item.sector0.ammo_box_127x99": "Box 12.7x99 FMJ (20)",
   "ammo.sector0.762x51_fmj": "7.62x51 FMJ",
-  "ammo.sector0.127x99_fmj": "12.7x99 FMJ"
+  "ammo.sector0.127x99_fmj": "12.7x99 FMJ",
+  "item.sector0.optic_aimpoint_t2": "Aimpoint Micro T-2 (1x)",
+  "item.sector0.optic_okp7": "OKP-7 Reflex (1x)",
+  "item.sector0.optic_vortex_razor_6x": "Vortex Razor HD Gen II (6x)",
+  "item.sector0.optic_rmr_pistol": "Trijicon RMR (1x)",
+  "item.sector0.muzzle_salvo12_supp": "SilencerCo Salvo 12 Suppressor",
+  "item.sector0.muzzle_gk02_brake": "Ilyin GK-02 Compensator (12g)",
+  "item.sector0.muzzle_762_pbs_supp": "TGP-V 7.62 Heavy Suppressor",
+  "item.sector0.muzzle_lmg_heavy_comp": "Heavy 3-Chamber Compensator",
+  "item.sector0.grip_se5_express": "Stark SE-5 Express Foregrip",
+  "item.sector0.grip_b25u_canted": "Zenitco RK-1 on B-25U (45 deg)",
+  "item.sector0.tac_x400_ultra": "SureFire X400 Ultra",
+  "item.sector0.tac_dbal_pl": "Steiner DBAL-PL (Pistol)"
 }

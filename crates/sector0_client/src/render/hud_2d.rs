@@ -6195,26 +6195,56 @@ fn draw_infantry_hud_2d(
 
         if st.infantry_optic_mag <= 1.5 {
             // 1x holographic / collimator reticle locked to the live 3D holographic glass plane.
-            let is_eotech = st.infantry_optic_id == "optic_eotech_exps3";
-            b.rect(rcx - 2.5, rcy - 2.5, 5.0, 5.0, glow_col);
-            b.rect(rcx - 1.3, rcy - 1.3, 2.6, 2.6, ret_col);
-            let ring_r = if is_eotech { 18.0 } else { 15.0 };
-            b.arc(
-                rcx,
-                rcy,
-                ring_r,
-                0.0,
-                360.0,
-                36,
-                1.35,
-                [ret_col[0], ret_col[1], ret_col[2], 0.72 * a],
-            );
-            let inner_t = ring_r - 3.5;
-            let outer_t = ring_r + 5.0;
-            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                let p0 = pt(rcx, rcy, dx * inner_t, dy * inner_t);
-                let p1 = pt(rcx, rcy, dx * outer_t, dy * outer_t);
-                b.line(p0[0], p0[1], p1[0], p1[1], 1.4, ret_col);
+            match st.infantry_optic_id.as_str() {
+                "optic_okp7" => {
+                    // Iconic OKP-7 bright emerald chevron + horizontal rangefinder wings.
+                    let grn = [0.22, 1.0, 0.44, 0.96 * a];
+                    let grn_glow = [0.22, 1.0, 0.44, 0.24 * a];
+                    let p_top = pt(rcx, rcy, 0.0, 0.0);
+                    let p_l = pt(rcx, rcy, -8.5, 9.0);
+                    let p_r = pt(rcx, rcy, 8.5, 9.0);
+                    b.line(p_l[0], p_l[1], p_top[0], p_top[1], 3.4, grn_glow);
+                    b.line(p_r[0], p_r[1], p_top[0], p_top[1], 3.4, grn_glow);
+                    b.line(p_l[0], p_l[1], p_top[0], p_top[1], 1.7, grn);
+                    b.line(p_r[0], p_r[1], p_top[0], p_top[1], 1.7, grn);
+                    for s in [-1.0_f32, 1.0] {
+                        let w0 = pt(rcx, rcy, s * 13.0, 0.0);
+                        let w1 = pt(rcx, rcy, s * 22.0, 0.0);
+                        b.line(w0[0], w0[1], w1[0], w1[1], 1.4, grn);
+                    }
+                    let d0 = pt(rcx, rcy, 0.0, 13.0);
+                    let d1 = pt(rcx, rcy, 0.0, 21.0);
+                    b.line(d0[0], d0[1], d1[0], d1[1], 1.4, grn);
+                }
+                "optic_aimpoint_t2" | "optic_rmr_pistol" => {
+                    // Crisp 2 MOA micro red dot without an outer ring.
+                    let sz = if st.infantry_optic_id == "optic_rmr_pistol" { 3.2 } else { 2.8 };
+                    b.rect(rcx - sz * 1.15, rcy - sz * 1.15, sz * 2.3, sz * 2.3, glow_col);
+                    b.rect(rcx - sz * 0.5, rcy - sz * 0.5, sz, sz, ret_col);
+                }
+                _ => {
+                    let is_eotech = st.infantry_optic_id == "optic_eotech_exps3";
+                    b.rect(rcx - 2.5, rcy - 2.5, 5.0, 5.0, glow_col);
+                    b.rect(rcx - 1.3, rcy - 1.3, 2.6, 2.6, ret_col);
+                    let ring_r = if is_eotech { 18.0 } else { 15.0 };
+                    b.arc(
+                        rcx,
+                        rcy,
+                        ring_r,
+                        0.0,
+                        360.0,
+                        36,
+                        1.35,
+                        [ret_col[0], ret_col[1], ret_col[2], 0.72 * a],
+                    );
+                    let inner_t = ring_r - 3.5;
+                    let outer_t = ring_r + 5.0;
+                    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                        let p0 = pt(rcx, rcy, dx * inner_t, dy * inner_t);
+                        let p1 = pt(rcx, rcy, dx * outer_t, dy * outer_t);
+                        b.line(p0[0], p0[1], p1[0], p1[1], 1.4, ret_col);
+                    }
+                }
             }
         } else {
             // Magnified rifle optic: physical layered ocular housing + optic-specific reticle.
@@ -6240,6 +6270,23 @@ fn draw_infantry_hud_2d(
             };
 
             match st.infantry_optic_id.as_str() {
+                "optic_vortex_razor_6x" => {
+                    // Vortex Razor HD Gen II JM-1 BDC 6x LPVO: crisp illuminated center dot + clean BDC hashmarks.
+                    let post_in = r * 0.56;
+                    let post_out = r * 1.02;
+                    line(b, pt(rcx, rcy, -post_out, 0.0), pt(rcx, rcy, -post_in, 0.0), 3.0 * scale, post_col);
+                    line(b, pt(rcx, rcy, post_in, 0.0), pt(rcx, rcy, post_out, 0.0), 3.0 * scale, post_col);
+                    line(b, pt(rcx, rcy, 0.0, post_in), pt(rcx, rcy, 0.0, post_out), 3.0 * scale, post_col);
+                    line(b, pt(rcx, rcy, -post_in, 0.0), pt(rcx, rcy, post_in, 0.0), 1.15, dark);
+                    line(b, pt(rcx, rcy, 0.0, -r * 0.42), pt(rcx, rcy, 0.0, post_in), 1.15, dark);
+                    for (step, half_w) in [(1.0_f32, 8.5), (2.1, 13.5), (3.4, 18.0), (4.9, 22.0)] {
+                        let dy = step * 16.5 * scale;
+                        let hw = half_w * scale;
+                        line(b, pt(rcx, rcy, -hw, dy), pt(rcx, rcy, hw, dy), 1.35, dark);
+                    }
+                    dot(b, pt(rcx, rcy, 0.0, 0.0), 4.6 * scale, glow_col);
+                    dot(b, pt(rcx, rcy, 0.0, 0.0), 2.5 * scale, ret_col);
+                }
                 "optic_pm2_8x" => {
                     // Schmidt & Bender PM II 8x sniper FFP mil-dot + BDC Christmas-tree reticle.
                     let mil = 18.0 * scale;

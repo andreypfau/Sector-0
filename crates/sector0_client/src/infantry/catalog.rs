@@ -138,6 +138,16 @@ pub struct ClientWeaponCatalog {
     visual_tips: HashMap<String, [f32; 3]>,
 }
 
+pub(crate) fn is_baked_stock_muzzle(weapon_id: &str, att_id: &str) -> bool {
+    matches!(
+        (weapon_id, att_id),
+        ("ak12_2023", "muzzle_ak12_brake")
+            | ("m4a1_block2", "muzzle_m4_sf3p")
+            | ("awm_338", "muzzle_awm_brake")
+            | ("svds", "muzzle_svds_flash")
+    )
+}
+
 impl ClientWeaponCatalog {
     /// The full-body renderer samples in real seconds. Legacy clips use
     /// the item playback rate, including the procedural 0.70 s fallback.
@@ -509,7 +519,7 @@ impl ClientWeaponCatalog {
         if let Some(bundle) = self.imported_motion.get(&spec.id) {
             let tip = bundle.visual_tip;
             let xyz = [-tip.x, tip.y, tip.z].map(|v| v * spec.units_per_meter);
-            return if attachment == "muzzle_ak12_brake" {
+            return if is_baked_stock_muzzle(&spec.id, attachment) {
                 xyz
             } else {
                 self.visual_tips
@@ -557,7 +567,18 @@ mod tests {
         let cat = ClientWeaponCatalog::load_from_assets(&root);
         let spec = cat.render_spec("awm_338").unwrap();
         assert_eq!(cat.visual_tip(spec, ""), spec.anchors.muzzle_point);
-        for id in ["muzzle_awm_brake", "muzzle_awm_suppressor"] {
+        // Stock AWM brake is baked into the Studio mesh, so flash origin stays flush at muzzle_point.
+        assert_eq!(
+            cat.visual_tip(spec, "muzzle_awm_brake"),
+            spec.anchors.muzzle_point
+        );
+        for id in [
+            "muzzle_awm_suppressor",
+            "muzzle_762_pbs_supp",
+            "muzzle_lmg_heavy_comp",
+            "muzzle_salvo12_supp",
+            "muzzle_gk02_brake",
+        ] {
             let raw = std::fs::read_to_string(
                 root.join(format!("weapons/attachments/{id}/{id}.geo.json")),
             )

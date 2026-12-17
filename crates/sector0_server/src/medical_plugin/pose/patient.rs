@@ -25,9 +25,19 @@ struct Patient {
     yaw: f32,
 }
 
+struct CorpseSim {
+    tick: u32,
+    generation: u16,
+    event_seq: u32,
+    feet: DVec3,
+    body: Body,
+    frames: Frames,
+}
+
 #[derive(Default)]
 pub(super) struct Falls {
     live: HashMap<u32, Patient>,
+    corpses: HashMap<u64, CorpseSim>,
     solids: Vec<Solid>,
 }
 
@@ -169,5 +179,170 @@ impl Falls {
         }
         self.live
             .retain(|_, patient| patient.tick == tick && patient.motion.active());
+    }
+
+    pub(super) fn corpse_frames(&self, is_player: bool, id: u32) -> Option<(DVec3, &Frames)> {
+        let key = (u64::from(is_player) << 32) | u64::from(id);
+        let sim = self.corpses.get(&key)?;
+        Some((sim.feet, &sim.frames))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_corpse(
+        &mut self,
+        tick: u32,
+        is_player: bool,
+        id: u32,
+        generation: u16,
+        event_seq: u32,
+        feet: DVec3,
+        s0_yaw: f32,
+        prone: bool,
+        stagger: Option<u8>,
+        impulse: Vec3,
+        terrain: Option<(&DimensionView<'_>, &Blocks)>,
+        broken: &TickBrokenBlocks,
+    ) {
+        if !feet.is_finite() || !s0_yaw.is_finite() {
+            return;
+        }
+        let key = (u64::from(is_player) << 32) | u64::from(id);
+        let needs_spawn = self
+            .corpses
+            .get(&key)
+            .is_none_or(|c| c.generation != generation || c.feet.distance_squared(feet) > 9.0);
+        if needs_spawn {
+            let base = BaseMotion {
+                prone: f32::from(prone),
+                ..Default::default()
+            };
+            let body = Body::from_pose(
+                &base.solve(None),
+                false,
+                s0_yaw,
+                base.prone,
+                0.0,
+                stagger.map(u32::from),
+                impulse,
+            );
+            let frames = body.palette();
+            self.corpses.insert(
+                key,
+                CorpseSim {
+                    tick,
+                    generation,
+                    event_seq,
+                    feet,
+                    body,
+                    frames,
+                },
+            );
+        }
+        let Some(sim) = self.corpses.get_mut(&key) else {
+            return;
+        };
+        let delta = (feet - sim.feet).as_vec3();
+        sim.feet = feet;
+        sim.tick = tick;
+        if delta.length_squared() > 1e-8 {
+            if sim.body.variant().is_some() {
+                sim.body.carry_root(delta);
+                if delta.y.abs() > 1e-4 {
+                    sim.body.shift_origin(Vec3::new(0.0, delta.y, 0.0));
+                }
+            } else {
+                sim.body.shift_origin(delta);
+            }
+        }
+        if event_seq != sim.event_seq {
+            sim.event_seq = event_seq;
+            if impulse.is_finite() && impulse.length_squared() > 1e-4 {
+                if impulse.length() >= 4.5 {
+                    sim.body.kick_blast(impulse);
+                } else {
+                    let chest = sim.body.chest();
+                    sim.body.hit_joint_impulse(chest, impulse, false);
+                }
+            } else {
+                sim.body.wake();
+            }
+        }
+        if !sim.body.settled() {
+            if let Some((view, blocks)) = terrain {
+                collect(
+                    view,
+                    blocks,
+                    broken,
+                    feet,
+                    sim.body.bounds(0.05),
+                    &mut self.solids,
+                );
+                if !self.solids.is_empty() {
+                    sim.body.advance_on(0.05, &self.solids);
+                } else {
+                    sim.body.advance(0.05, |_| Some(0.0));
+                }
+            } else {
+                sim.body.advance(0.05, |_| Some(0.0));
+            }
+            sim.frames = sim.body.palette();
+        }
+    }
+
+    pub(super) fn prune_corpses(&mut self, tick: u32) {
+        self.corpses.retain(|_, sim| sim.tick == tick);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::npc_plugin::stagger_head_dir_rad;
+    use sector0_medical::{BodyZone, body_pose::skin_contact};
+
+    #[test]
+    fn corpse_sim_head_shot_hits_head_not_leg_on_backward_fall() {
+        let feet = DVec3::new(10.0, 0.0, 10.0);
+        // Sector-0 yaw=0 faces -Z; NPC yaw=PI also faces -Z.
+        // Backward staggers (k=1, 11, 14) tip the head toward +Z (behind the facing direction).
+        for stagger in [1_u8, 11, 14] {
+            let head_dir = stagger_head_dir_rad(std::f32::consts::PI, Some(stagger), false, [0.0; 3]);
+            assert!(
+                head_dir.cos() > 0.7,
+                "stagger {stagger} should tip head toward +Z, got cos={:.3}",
+                head_dir.cos()
+            );
+
+            let mut falls = Falls::default();
+            let broken = TickBrokenBlocks::default();
+            for tick in 1..=60_u32 {
+                falls.step_corpse(
+                    tick,
+                    false,
+                    77,
+                    1,
+                    0,
+                    feet,
+                    0.0,
+                    false,
+                    Some(stagger),
+                    Vec3::ZERO,
+                    None,
+                    &broken,
+                );
+            }
+            let (sim_feet, frames) = falls.corpse_frames(false, 77).expect("corpse sim present");
+            let head_world = sim_feet + frames[0].w_axis.truncate().as_dvec3();
+            let from = head_world + DVec3::new(0.0, 1.4, 0.0);
+            let to = head_world - DVec3::new(0.0, 0.6, 0.0);
+            let (_, hit) = skin_contact(frames, false, (from - sim_feet).as_vec3(), (to - sim_feet).as_vec3())
+                .expect("vertical shot through rendered corpse head must register");
+            assert_eq!(
+                hit.zone,
+                BodyZone::Head,
+                "stagger {stagger}: shot at rendered corpse head hit {:?} instead of Head",
+                hit.zone
+            );
+        }
     }
 }

@@ -295,7 +295,7 @@ impl Library {
             let low = seated * if reload_on_bipod { 1.0 } else { 1. - ease(ads) };
             if let Some(eye) = joints.get_mut(CAMERA) {
                 eye.p += Vec3::new(-0.15, 0.091, 0.078) * low;
-                eye.q = eye.q.slerp(Quat::from_rotation_x(-0.125), low);
+                eye.q = eye.q.slerp(Quat::from_rotation_x(-0.060), low);
             }
             if reload_on_bipod {
                 // Keep the weapon & deployed bipod legs (ROOT+1, ROOT+2) anchored on the ledge
@@ -336,6 +336,15 @@ impl Library {
                 focus *= seated;
             }
             moving = 0.;
+        } else if let Some(t) = live.melee
+            && let Some(src) = self.extra.get("bash")
+        {
+            let t = unit(t);
+            let mut gesture = sample(src, t);
+            stride.sway(&mut gesture, 0.45);
+            let amount = ease(t / 0.08) * ease((1. - t) / 0.16);
+            dissolve(&mut joints, gesture, amount);
+            focus *= 1. - amount;
         } else if live.check.is_some()
             || matches!(
                 input.clip,
@@ -351,8 +360,11 @@ impl Library {
             joints = self.action(set, input.clip, live.reload, unit(input.phase));
         }
         let resting = live.support == BODY_ACTION_BIPOD_REST;
-        if (input.clip == RangeClip::Idle && support.is_none() && live.check.is_none())
-            || (resting && !reloading_or_check)
+        if (input.clip == RangeClip::Idle
+            && support.is_none()
+            && live.check.is_none()
+            && live.melee.is_none())
+            || (resting && !reloading_or_check && live.melee.is_none())
         {
             self.mechanism(set, &mut joints, input, live, resting);
         }

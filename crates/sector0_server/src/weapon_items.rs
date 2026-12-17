@@ -49,6 +49,10 @@ pub const ITEM_ID_OPTIC_1P78_KASHTAN: &str = "optic_1p78_kashtan";
 pub const ITEM_ID_OPTIC_ACOG_TA31: &str = "optic_acog_ta31";
 pub const ITEM_ID_OPTIC_PM2_8X: &str = "optic_pm2_8x";
 pub const ITEM_ID_OPTIC_PSO1_4X: &str = "optic_pso1_4x";
+pub const ITEM_ID_OPTIC_AIMPOINT_T2: &str = "optic_aimpoint_t2";
+pub const ITEM_ID_OPTIC_OKP7: &str = "optic_okp7";
+pub const ITEM_ID_OPTIC_VORTEX_RAZOR_6X: &str = "optic_vortex_razor_6x";
+pub const ITEM_ID_OPTIC_RMR_PISTOL: &str = "optic_rmr_pistol";
 
 pub const ITEM_ID_MUZZLE_AK12_BRAKE: &str = "muzzle_ak12_brake";
 pub const ITEM_ID_MUZZLE_AK12_SUPPRESSOR: &str = "muzzle_ak12_suppressor";
@@ -58,13 +62,21 @@ pub const ITEM_ID_MUZZLE_AWM_BRAKE: &str = "muzzle_awm_brake";
 pub const ITEM_ID_MUZZLE_AWM_SUPPRESSOR: &str = "muzzle_awm_suppressor";
 pub const ITEM_ID_MUZZLE_SVDS_FLASH: &str = "muzzle_svds_flash";
 pub const ITEM_ID_MUZZLE_PISTOL_9MM_SUPP: &str = "muzzle_pistol_9mm_supp";
+pub const ITEM_ID_MUZZLE_SALVO12_SUPP: &str = "muzzle_salvo12_supp";
+pub const ITEM_ID_MUZZLE_GK02_BRAKE: &str = "muzzle_gk02_brake";
+pub const ITEM_ID_MUZZLE_762_PBS_SUPP: &str = "muzzle_762_pbs_supp";
+pub const ITEM_ID_MUZZLE_LMG_HEAVY_COMP: &str = "muzzle_lmg_heavy_comp";
 
 pub const ITEM_ID_GRIP_RK1_VERT: &str = "grip_rk1_vert";
 pub const ITEM_ID_GRIP_AFG2_ANGLED: &str = "grip_afg2_angled";
+pub const ITEM_ID_GRIP_SE5_EXPRESS: &str = "grip_se5_express";
+pub const ITEM_ID_GRIP_B25U_CANTED: &str = "grip_b25u_canted";
 
 pub const ITEM_ID_TAC_PERST4: &str = "tac_perst4";
 pub const ITEM_ID_TAC_PEQ15: &str = "tac_peq15";
 pub const ITEM_ID_TAC_KLESH2PS: &str = "tac_klesh2ps";
+pub const ITEM_ID_TAC_X400_ULTRA: &str = "tac_x400_ultra";
+pub const ITEM_ID_TAC_DBAL_PL: &str = "tac_dbal_pl";
 
 pub const ITEM_ID_MAG_AK12_30: &str = "mag_ak12_30";
 pub const ITEM_ID_MAG_AK_6L31_60: &str = "mag_ak_6l31_60";
@@ -123,6 +135,10 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_OPTIC_ACOG_TA31,
     ITEM_ID_OPTIC_PM2_8X,
     ITEM_ID_OPTIC_PSO1_4X,
+    ITEM_ID_OPTIC_AIMPOINT_T2,
+    ITEM_ID_OPTIC_OKP7,
+    ITEM_ID_OPTIC_VORTEX_RAZOR_6X,
+    ITEM_ID_OPTIC_RMR_PISTOL,
     ITEM_ID_MUZZLE_AK12_BRAKE,
     ITEM_ID_MUZZLE_AK12_SUPPRESSOR,
     ITEM_ID_MUZZLE_M4_SF3P,
@@ -131,11 +147,19 @@ pub const ALL_WEAPON_SYSTEM_ITEM_IDS: &[&str] = &[
     ITEM_ID_MUZZLE_AWM_SUPPRESSOR,
     ITEM_ID_MUZZLE_SVDS_FLASH,
     ITEM_ID_MUZZLE_PISTOL_9MM_SUPP,
+    ITEM_ID_MUZZLE_SALVO12_SUPP,
+    ITEM_ID_MUZZLE_GK02_BRAKE,
+    ITEM_ID_MUZZLE_762_PBS_SUPP,
+    ITEM_ID_MUZZLE_LMG_HEAVY_COMP,
     ITEM_ID_GRIP_RK1_VERT,
     ITEM_ID_GRIP_AFG2_ANGLED,
+    ITEM_ID_GRIP_SE5_EXPRESS,
+    ITEM_ID_GRIP_B25U_CANTED,
     ITEM_ID_TAC_PERST4,
     ITEM_ID_TAC_PEQ15,
     ITEM_ID_TAC_KLESH2PS,
+    ITEM_ID_TAC_X400_ULTRA,
+    ITEM_ID_TAC_DBAL_PL,
     ITEM_ID_MAG_AK12_30,
     ITEM_ID_MAG_AK_6L31_60,
     ITEM_ID_MAG_PMAG_30,
@@ -294,6 +318,10 @@ pub fn is_non_mag_attachment_id(item_id: &str) -> bool {
             | ITEM_ID_OPTIC_ACOG_TA31
             | ITEM_ID_OPTIC_PM2_8X
             | ITEM_ID_OPTIC_PSO1_4X
+            | ITEM_ID_OPTIC_AIMPOINT_T2
+            | ITEM_ID_OPTIC_OKP7
+            | ITEM_ID_OPTIC_VORTEX_RAZOR_6X
+            | ITEM_ID_OPTIC_RMR_PISTOL
             | ITEM_ID_MUZZLE_AK12_BRAKE
             | ITEM_ID_MUZZLE_AK12_SUPPRESSOR
             | ITEM_ID_MUZZLE_M4_SF3P
@@ -302,11 +330,19 @@ pub fn is_non_mag_attachment_id(item_id: &str) -> bool {
             | ITEM_ID_MUZZLE_AWM_SUPPRESSOR
             | ITEM_ID_MUZZLE_SVDS_FLASH
             | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP
+            | ITEM_ID_MUZZLE_SALVO12_SUPP
+            | ITEM_ID_MUZZLE_GK02_BRAKE
+            | ITEM_ID_MUZZLE_762_PBS_SUPP
+            | ITEM_ID_MUZZLE_LMG_HEAVY_COMP
             | ITEM_ID_GRIP_RK1_VERT
             | ITEM_ID_GRIP_AFG2_ANGLED
+            | ITEM_ID_GRIP_SE5_EXPRESS
+            | ITEM_ID_GRIP_B25U_CANTED
             | ITEM_ID_TAC_PERST4
             | ITEM_ID_TAC_PEQ15
             | ITEM_ID_TAC_KLESH2PS
+            | ITEM_ID_TAC_X400_ULTRA
+            | ITEM_ID_TAC_DBAL_PL
     )
 }
 
@@ -340,6 +376,10 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_OPTIC_ACOG_TA31 => "item.sector0.optic_acog_ta31",
         ITEM_ID_OPTIC_PM2_8X => "item.sector0.optic_pm2_8x",
         ITEM_ID_OPTIC_PSO1_4X => "item.sector0.optic_pso1_4x",
+        ITEM_ID_OPTIC_AIMPOINT_T2 => "item.sector0.optic_aimpoint_t2",
+        ITEM_ID_OPTIC_OKP7 => "item.sector0.optic_okp7",
+        ITEM_ID_OPTIC_VORTEX_RAZOR_6X => "item.sector0.optic_vortex_razor_6x",
+        ITEM_ID_OPTIC_RMR_PISTOL => "item.sector0.optic_rmr_pistol",
         ITEM_ID_MUZZLE_AK12_BRAKE => "item.sector0.muzzle_ak12_brake",
         ITEM_ID_MUZZLE_AK12_SUPPRESSOR => "item.sector0.muzzle_ak12_suppressor",
         ITEM_ID_MUZZLE_M4_SF3P => "item.sector0.muzzle_m4_sf3p",
@@ -348,11 +388,19 @@ pub fn weapon_item_translation_key(item_id: &str) -> &'static str {
         ITEM_ID_MUZZLE_AWM_SUPPRESSOR => "item.sector0.muzzle_awm_suppressor",
         ITEM_ID_MUZZLE_SVDS_FLASH => "item.sector0.muzzle_svds_flash",
         ITEM_ID_MUZZLE_PISTOL_9MM_SUPP => "item.sector0.muzzle_pistol_9mm_supp",
+        ITEM_ID_MUZZLE_SALVO12_SUPP => "item.sector0.muzzle_salvo12_supp",
+        ITEM_ID_MUZZLE_GK02_BRAKE => "item.sector0.muzzle_gk02_brake",
+        ITEM_ID_MUZZLE_762_PBS_SUPP => "item.sector0.muzzle_762_pbs_supp",
+        ITEM_ID_MUZZLE_LMG_HEAVY_COMP => "item.sector0.muzzle_lmg_heavy_comp",
         ITEM_ID_GRIP_RK1_VERT => "item.sector0.grip_rk1_vert",
         ITEM_ID_GRIP_AFG2_ANGLED => "item.sector0.grip_afg2_angled",
+        ITEM_ID_GRIP_SE5_EXPRESS => "item.sector0.grip_se5_express",
+        ITEM_ID_GRIP_B25U_CANTED => "item.sector0.grip_b25u_canted",
         ITEM_ID_TAC_PERST4 => "item.sector0.tac_perst4",
         ITEM_ID_TAC_PEQ15 => "item.sector0.tac_peq15",
         ITEM_ID_TAC_KLESH2PS => "item.sector0.tac_klesh2ps",
+        ITEM_ID_TAC_X400_ULTRA => "item.sector0.tac_x400_ultra",
+        ITEM_ID_TAC_DBAL_PL => "item.sector0.tac_dbal_pl",
         ITEM_ID_MAG_AK12_30 => "item.sector0.mag_ak12_30",
         ITEM_ID_MAG_AK_6L31_60 => "item.sector0.mag_ak_6l31_60",
         ITEM_ID_MAG_PMAG_30 => "item.sector0.mag_pmag_30",
@@ -455,6 +503,10 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_OPTIC_ACOG_TA31 => rl!("sector0:optic_acog_ta31"),
         ITEM_ID_OPTIC_PM2_8X => rl!("sector0:optic_pm2_8x"),
         ITEM_ID_OPTIC_PSO1_4X => rl!("sector0:optic_pso1_4x"),
+        ITEM_ID_OPTIC_AIMPOINT_T2 => rl!("sector0:optic_aimpoint_t2"),
+        ITEM_ID_OPTIC_OKP7 => rl!("sector0:optic_okp7"),
+        ITEM_ID_OPTIC_VORTEX_RAZOR_6X => rl!("sector0:optic_vortex_razor_6x"),
+        ITEM_ID_OPTIC_RMR_PISTOL => rl!("sector0:optic_rmr_pistol"),
         ITEM_ID_MUZZLE_AK12_BRAKE => rl!("sector0:muzzle_ak12_brake"),
         ITEM_ID_MUZZLE_AK12_SUPPRESSOR => rl!("sector0:muzzle_ak12_suppressor"),
         ITEM_ID_MUZZLE_M4_SF3P => rl!("sector0:muzzle_m4_sf3p"),
@@ -463,11 +515,19 @@ pub fn weapon_item_model(item_id: &str) -> ResourceLocation<'static> {
         ITEM_ID_MUZZLE_AWM_SUPPRESSOR => rl!("sector0:muzzle_awm_suppressor"),
         ITEM_ID_MUZZLE_SVDS_FLASH => rl!("sector0:muzzle_svds_flash"),
         ITEM_ID_MUZZLE_PISTOL_9MM_SUPP => rl!("sector0:muzzle_pistol_9mm_supp"),
+        ITEM_ID_MUZZLE_SALVO12_SUPP => rl!("sector0:muzzle_salvo12_supp"),
+        ITEM_ID_MUZZLE_GK02_BRAKE => rl!("sector0:muzzle_gk02_brake"),
+        ITEM_ID_MUZZLE_762_PBS_SUPP => rl!("sector0:muzzle_762_pbs_supp"),
+        ITEM_ID_MUZZLE_LMG_HEAVY_COMP => rl!("sector0:muzzle_lmg_heavy_comp"),
         ITEM_ID_GRIP_RK1_VERT => rl!("sector0:grip_rk1_vert"),
         ITEM_ID_GRIP_AFG2_ANGLED => rl!("sector0:grip_afg2_angled"),
+        ITEM_ID_GRIP_SE5_EXPRESS => rl!("sector0:grip_se5_express"),
+        ITEM_ID_GRIP_B25U_CANTED => rl!("sector0:grip_b25u_canted"),
         ITEM_ID_TAC_PERST4 => rl!("sector0:tac_perst4"),
         ITEM_ID_TAC_PEQ15 => rl!("sector0:tac_peq15"),
         ITEM_ID_TAC_KLESH2PS => rl!("sector0:tac_klesh2ps"),
+        ITEM_ID_TAC_X400_ULTRA => rl!("sector0:tac_x400_ultra"),
+        ITEM_ID_TAC_DBAL_PL => rl!("sector0:tac_dbal_pl"),
         ITEM_ID_MAG_AK12_30 => rl!("sector0:mag_ak12_30"),
         ITEM_ID_MAG_AK_6L31_60 => rl!("sector0:mag_ak_6l31_60"),
         ITEM_ID_MAG_PMAG_30 => rl!("sector0:mag_pmag_30"),
@@ -522,20 +582,32 @@ pub fn weapon_proxy_item_resource(item_id: &str) -> Option<ResourceLocation<'sta
         | ITEM_ID_OPTIC_1P78_KASHTAN
         | ITEM_ID_OPTIC_ACOG_TA31
         | ITEM_ID_OPTIC_PM2_8X
-        | ITEM_ID_OPTIC_PSO1_4X => Some(rl!("minecraft:amethyst_shard")),
+        | ITEM_ID_OPTIC_PSO1_4X
+        | ITEM_ID_OPTIC_AIMPOINT_T2
+        | ITEM_ID_OPTIC_OKP7
+        | ITEM_ID_OPTIC_VORTEX_RAZOR_6X
+        | ITEM_ID_OPTIC_RMR_PISTOL => Some(rl!("minecraft:amethyst_shard")),
         ITEM_ID_MUZZLE_AK12_BRAKE
         | ITEM_ID_MUZZLE_AK12_SUPPRESSOR
         | ITEM_ID_MUZZLE_AWM_BRAKE
         | ITEM_ID_MUZZLE_AWM_SUPPRESSOR
         | ITEM_ID_MUZZLE_SVDS_FLASH
+        | ITEM_ID_MUZZLE_SALVO12_SUPP
+        | ITEM_ID_MUZZLE_GK02_BRAKE
+        | ITEM_ID_MUZZLE_762_PBS_SUPP
+        | ITEM_ID_MUZZLE_LMG_HEAVY_COMP
         | ITEM_ID_TAC_PERST4 => Some(rl!("minecraft:iron_nugget")),
         ITEM_ID_MUZZLE_M4_SF3P
         | ITEM_ID_MUZZLE_SOCOM556_RC2
         | ITEM_ID_MUZZLE_PISTOL_9MM_SUPP
         | ITEM_ID_TAC_PEQ15
-        | ITEM_ID_TAC_KLESH2PS => Some(rl!("minecraft:gold_nugget")),
+        | ITEM_ID_TAC_KLESH2PS
+        | ITEM_ID_TAC_X400_ULTRA
+        | ITEM_ID_TAC_DBAL_PL => Some(rl!("minecraft:gold_nugget")),
         ITEM_ID_GRIP_RK1_VERT
         | ITEM_ID_GRIP_AFG2_ANGLED
+        | ITEM_ID_GRIP_SE5_EXPRESS
+        | ITEM_ID_GRIP_B25U_CANTED
         | ITEM_ID_MAG_AK12_30
         | ITEM_ID_MAG_AK_6L31_60
         | ITEM_ID_MAG_PMAG_30
@@ -1667,7 +1739,7 @@ mod tests {
     #[test]
     fn all_weapon_system_items_have_valid_proxies_models_and_roundtrips() {
         let catalog = test_catalog();
-        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 67);
+        assert_eq!(ALL_WEAPON_SYSTEM_ITEM_IDS.len(), 79);
         for &id in ALL_WEAPON_SYSTEM_ITEM_IDS {
             assert_eq!(canonical_weapon_item_id(id), Some(id));
             assert!(

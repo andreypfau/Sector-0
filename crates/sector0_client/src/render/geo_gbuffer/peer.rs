@@ -17,7 +17,8 @@ use sector0_protocol::messages::{
     BODY_ACTION_DRAW, BODY_ACTION_DRAW_FIRST, PlayerWeaponVisualSyncMsg,
 };
 use sector0_protocol::messages::{
-    BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_NONE, BODY_ACTION_RELOAD_CANCEL,
+    BODY_ACTION_INSPECT, BODY_ACTION_MAG_CHECK, BODY_ACTION_MELEE_BASH, BODY_ACTION_NONE,
+    BODY_ACTION_RELOAD_CANCEL,
     BODY_ACTION_RELOAD_DRY, BODY_ACTION_RELOAD_EMPTY_START, BODY_ACTION_RELOAD_END,
     BODY_ACTION_RELOAD_LOOP, BODY_ACTION_RELOAD_START, BODY_ACTION_RELOAD_TAC, BODY_FLAG_AIRBORNE,
     BODY_FLAG_SPRINTING, BODY_FLAG_TAC_SPRINTING, PlayerBodyAnimSyncMsg,
@@ -817,6 +818,12 @@ impl Rig {
             let delta = self.correction * (1. - (-dt * 12.).exp());
             self.correction -= delta;
             p.progress = (p.progress + (dt / duration.max(0.08) + delta).max(0.)).min(1.);
+        } else if p.action == BODY_ACTION_MELEE_BASH {
+            let delta = self.correction * (1. - (-dt * 12.).exp());
+            self.correction -= delta;
+            p.progress = (p.progress
+                + (dt / crate::infantry::state::MELEE_BASH_DURATION_S + delta).max(0.))
+            .min(1.);
         }
         // A native remote transform usually lags the custom pose stream.
         // Use the same timestamp for the body, lip, wall constraint and feet.

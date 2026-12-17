@@ -266,3 +266,71 @@ fn manual_bolt_cycle_right_wrist_clears_receiver_and_waits_for_shot_kick() {
         );
     }
 }
+
+#[test]
+fn all_22_weapons_have_bash_clip_with_finite_thrust_and_clean_return() {
+    let ids = [
+        "s0_pkm", "s0_m249", "s0_m240b", "s0_rpk74", "s0_sv98", "s0_m24", "awm_338", "s0_m82",
+        "svds", "ak12_2023", "s0_ember", "s0_cinder", "m4a1_block2", "s0_ochre", "s0_dune",
+        "s0_slate", "s0_rift", "s0_taiga", "s0_nocturne", "s0_storm", "glock17", "deagle_50",
+    ];
+    for id in ids {
+        let w = rig(id);
+        let idle = w.live(RangeEvalInput::default(), None, Live::default());
+        let idle_fg = foreground(&idle).w_axis.truncate();
+        let start = w.live(
+            RangeEvalInput::default(),
+            None,
+            Live {
+                melee: Some(0.0),
+                ..Default::default()
+            },
+        );
+        let end = w.live(
+            RangeEvalInput::default(),
+            None,
+            Live {
+                melee: Some(1.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            foreground(&start).w_axis.truncate().distance(idle_fg) < 1e-3,
+            "{id}: bash start drifted from idle"
+        );
+        assert!(
+            foreground(&end).w_axis.truncate().distance(idle_fg) < 1e-3,
+            "{id}: bash end drifted from idle"
+        );
+        let mut peak_sweep = 0_f32;
+        for step in 1..30 {
+            let t = step as f32 / 30.0;
+            let p = w.live(
+                RangeEvalInput {
+                    ads: 0.9,
+                    ..Default::default()
+                },
+                None,
+                Live {
+                    melee: Some(t),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                p.joints
+                    .iter()
+                    .all(|j| j.p.is_finite() && j.q.is_finite()),
+                "{id} t={t}: non-finite bash joint"
+            );
+            let fg = foreground(&p).w_axis.truncate();
+            peak_sweep = peak_sweep.max(fg.distance(idle_fg));
+            if (0.20..=0.65).contains(&t) {
+                assert!(p.ads < 0.01, "{id} t={t}: ADS stayed active during bash");
+            }
+        }
+        assert!(
+            peak_sweep > 0.18,
+            "{id}: bash sweep too small ({peak_sweep:.3}m)"
+        );
+    }
+}

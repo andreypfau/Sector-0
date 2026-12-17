@@ -4,6 +4,13 @@ import {service,serviceTime} from './service.js';
 export const V=(...a)=>new T.Vector3(...a),Q=()=>new T.Quaternion(),E=(x,y,z)=>Q().setFromEuler(new T.Euler(x,y,z,'YXZ'));
 export const clamp=(x,a=0,b=1)=>Math.max(a,Math.min(x,b)), ease=(a,b,t)=>{let x=clamp((t-a)/(b-a));return x*x*(3-2*x)};
 const gate=(x,a,b,c,d)=>ease(a,b,x)*(1-ease(c,d,x)),P=Math.PI,sin=Math.sin;
+// Kimodo-SOMA-RP-v1.2 torso trajectories [yaw, pitch, roll, dz, dy] extracted from bash_rifle_02 & bash_pistol_01
+const BASH_RIFLE=[[0,0,0,0,0],[.0419,.0215,.0429,.0064,-.0033],[.2137,.0714,.1331,.0189,-.0084],[.5104,.1391,.1819,.0289,-.008],[.6366,.1945,.1168,.0337,-.0083],[.2911,.2601,-.0211,.051,-.014],[-.3203,.3077,-.0908,.0653,-.0226],[-.7985,.3156,-.0855,.0604,-.0361],[-1.1662,.3182,-.127,.0528,-.0371],[-1.3107,.3238,-.1524,.0551,-.0313],[-1.2491,.3163,-.1424,.0596,-.0324],[-1.0506,.3041,-.1531,.0639,-.0356],[-.7541,.2933,-.1685,.0675,-.0319],[-.4185,.2672,-.1642,.0644,-.0241],[-.11,.1895,-.0857,.0436,-.012],[.0267,.0546,-.0029,.0098,-.0013],[0,0,0,0,0]];
+const BASH_PISTOL=[[0,0,0,0,0],[-.0823,.0057,.0213,.0028,-.0074],[-.2709,.0172,.029,.0079,-.0177],[-.5724,.0168,-.0193,.007,-.0314],[-.8471,.0008,-.0807,-.0025,-.0471],[-.8055,-.0202,.0135,-.0164,-.0653],[-.3566,-.038,.1722,-.0351,-.0764],[.2313,-.0426,.2145,-.0455,-.0948],[.6595,-.0354,.2241,-.046,-.1166],[.7722,-.0112,.1366,-.0472,-.125],[.7492,-.0028,.1308,-.0528,-.1307],[.659,-.0354,.1482,-.0649,-.1243],[.4835,-.0897,.0898,-.0799,-.1061],[.2803,-.1383,-.0217,-.0927,-.0737],[.1124,-.1333,-.0711,-.0857,-.034],[.0197,-.0512,-.0313,-.0332,-.0058],[0,0,0,0,0]];
+function sampleKimodo(tbl,t){
+ const u=clamp(t)*(tbl.length-1),i=Math.min(tbl.length-2,Math.floor(u)),f=u-i,a=tbl[i],b=tbl[i+1];
+ return [a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f,a[3]+(b[3]-a[3])*f,a[4]+(b[4]-a[4])*f];
+}
 const weapons={
  // cadence in the preview, angular impulse, weight, feed capacity for demo, sound reference
  s0_pkm:[.102,.067,1.31,100,'heavy'],s0_m249:[.078,.045,1.14,100,'heavy2'],s0_m240b:[.092,.071,1.38,100,'rifle'],s0_rpk74:[.11,.042,1.07,45,'wood'],
@@ -24,7 +31,7 @@ export function catalog(it){
  return [
  ['Стрельба',{fire:'Один выстрел',burst:p.auto?'Очередь':'Серия выстрелов',aimfire:'Огонь в прицеле',movefire:'Огонь на ходу',...(p.manual||p.pump?{cycle:p.pump?'Движение цевья':'Передёрнуть затвор'}:{}),...(p.pistol?{last:'Последний патрон'}:{})}],
  ...(it.bipod?[['Сошки',{deploy:'Разложить',restfire:'Огонь с сошек',fold:'Сложить',support:'Полный цикл'}]]:[]),
- ['Обращение',{check:belt?'Проверить ленту':box?'Проверить магазин':'Проверить патроны',reload:belt?'Сменить короб':box?'Сменить магазин':'Дозарядить',empty:'Полная перезарядка',inspect:'Осмотр',draw:'Достать',stow:'Убрать'}],
+ ['Обращение',{check:belt?'Проверить ленту':box?'Проверить магазин':'Проверить патроны',reload:belt?'Сменить короб':box?'Сменить магазин':'Дозарядить',empty:'Полная перезарядка',inspect:'Осмотр',bash:'Удар прикладом',draw:'Достать',stow:'Убрать'}],
  ['Стойка',{idle:'На месте',focus:'Прицеливание',wall:'У стены',lean:'Наклоны Q / E',aimlean:'Наклоны в прицеле',brace:'Приседание'}],
  ['Движение',{walk:'Шаг',sprint:'Бег',adswalk:'Шаг в прицеле',strafe:'Боковой шаг',jump:'Прыжок',roll:'Перекат'}],
  ['Паркур',{mantle:'Подъём на блок',climb:'Два блока',vault:'Через блок'}],
@@ -34,7 +41,7 @@ function track(db,p,name){const table=db.moves[name];return table&&(table[p.kind
 export function timeline(db,it,name){
  const p=profile(it),{mass,manual,pump,step,auto}=p;
  const phase=track(db,p,name);
- let duration=phase?.duration||({inspect:3.26*mass**.42,stow:.76*mass**.67,draw:.84*mass**.72,idle:3.6,focus:2.14,cycle:step+.3})[name]||2.3;
+ let duration=phase?.duration||({inspect:3.26*mass**.42,bash:.48,stow:.76*mass**.67,draw:.84*mass**.72,idle:3.6,focus:2.14,cycle:step+.3})[name]||2.3;
  if(['check','reload','empty'].includes(name))duration=serviceTime(it,name);
  if(['deploy','fold'].includes(name))duration=supportTime(it,name);
  const shots=[],add=(start,n)=>{for(let i=0;i<n;i++)shots.push(start+i*step)};
@@ -80,7 +87,7 @@ export function solve(db,sceneState,clip,seconds){
   if(part.close)node.quaternion.fromArray(part.close);else node.quaternion.identity();
  }
  shell.visible=false;shell.position.setScalar(0);shell.quaternion.identity();shell.scale.setScalar(1);bench.visible=false;
- let action=name,local=t,aim=0,pitch=-.237,yaw=0,roll=0,eye=V(.029,1.638,-.213),eyeQ,raw,carry=0,down=0,stepWave=0;
+ let action=name,local=t,aim=0,pitch=-.237,yaw=0,roll=0,eye=V(.029,1.638,-.213),eyeQ,raw,carry=0,guard=0,down=0,stepWave=0,bashTorso=null;
  let supporting=['restfire','deploy','fold','support'].includes(name);
  const servicing=['check','reload','empty'].includes(name);
  let sctx={it,root,model,parts,bench,shell,lh,rh,action,t,sec,duration,shots,aim,look:0};
@@ -101,6 +108,29 @@ export function solve(db,sceneState,clip,seconds){
   root.position.add(V(.06,.029,.008).multiplyScalar(lift));
   root.quaternion.slerp(E(.225,.625,-.46),lift).slerp(E(.12,.365,.69),turn);
   pitch-=.109*lift;yaw+=.15*lift;
+ }else if(name==='bash'){
+  const [ky,kp,kr,kdz,kdy]=sampleKimodo(pistol?BASH_PISTOL:BASH_RIFLE,t);
+  const heftB=clamp((mass-.92)/.55,0,1),peakT=.34+.05*heftB;
+  const coil=gate(t,.0,.15,.22,.35);
+  const strike=ease(.16,peakT,t)*(1-ease(peakT+.10,.95,t));
+  const snap=gate(t,peakT-.08,peakT+.02,peakT+.06,peakT+.26);
+  const whip=pistol?ky:-ky;
+  if(pistol){
+   root.position.add(V(.135*coil-.275*strike,.095*coil+.035*strike-.048*snap,.095*coil-.185*strike+.35*kdz));
+   root.quaternion.multiply(E(.30*coil-.30*strike,-.44*coil+1.02*strike+.18*snap,-.54*coil+.88*strike+.14*snap));
+   guard=gate(t,.05,.18,.68,.92);
+   bashTorso={y:whip*.42,p:-.10*strike+kp*.30,r:kr*.42,z:-.045*strike+kdz*.35,dy:kdy*.35};
+  }else{
+   const reach=clamp(1-(mass-1)*.20,.82,1.06),lenTrim=clamp(((az-it.muzzle[2])*s-.66)*.32,0,.12);
+   const lift=(heavy?.135:.105)*strike+.024*snap;
+   root.position.add(V(.092*coil-.235*reach*strike,.026*coil+lift,.092*coil-(.225-.045*lenTrim)*strike));
+   root.quaternion.multiply(E(.17*coil+.22*strike-.14*snap,.34*coil+1.44*strike+.22*snap,-.22*coil+.40*strike+.16*snap));
+   bashTorso={y:whip*.36,p:-.15*strike-.04*snap,r:-kr*.45,z:-.055*strike,dy:kdy*.50};
+  }
+  eye.z-=.044*strike+.012*snap;eye.y+=kdy*.26-.014*snap;
+  yaw+=-.052*coil+.088*strike+.032*snap;
+  pitch+=.024*coil-.062*strike-.032*snap;
+  roll+=-.042*coil+.082*strike+.028*snap;
  }else if(['stow','draw'].includes(name)){
   const u=name==='draw'?1-t:t;
   const k=ease(.03,.94,u);root.position.lerp(V(.341,.686,-.159),k);root.position.z-=.09*sin(k*P);
@@ -329,13 +359,14 @@ export function solve(db,sceneState,clip,seconds){
   const shift=stepWave*.018, settle=gate(t,.01,.17,.79,.99);
   const reach=servicing?.062*settle:supporting?.04*settle:0;
   const impulse=recoil*(supporting?.19:1);
-  const tilt=E(-reach*.5+impulse*.29,-.06*stepWave+.23*twist,-.033*stepWave);
+  const tilt=bashTorso?E(bashTorso.p,bashTorso.y,bashTorso.r):E(-reach*.5+impulse*.29,-.06*stepWave+.23*twist,-.033*stepWave);
   const pivot=joints[4].p;
   for(const i of [0,1,2,3,5,8]){
     const j=joints[i],min=i===3?.48:1;
     const turn=Q().slerp(tilt,min);
     j.p.sub(pivot).applyQuaternion(turn).add(pivot);
-    j.p.z+=min*(impulse*.13-.23*reach);
+    j.p.z+=min*(bashTorso?bashTorso.z:impulse*.13-.23*reach);
+    if(bashTorso)j.p.y+=min*bashTorso.dy;
     j.p.x+=min*shift;j.q.premultiply(turn)
   }
   if(servicing||supporting){
@@ -350,6 +381,7 @@ export function solve(db,sceneState,clip,seconds){
  root.updateMatrixWorld(true);
  const left=model.localToWorld(lh.clone()),right=model.localToWorld(rh.clone());
  if(carry)left.lerp(V(-.391,.754,-.176),carry);
+ if(guard)left.lerp(V(-.235,1.24,-.325),guard);
  let misses=[];
  function arm(i,ring,goal,pole,lock){
   const a=joints[i],b=joints[i+1],c=joints[i+2];

@@ -2017,6 +2017,66 @@
     {
       "components": {
         "minecraft:custom_data": {
+          "sector0_item_id": "optic_aimpoint_t2",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:optic_aimpoint_t2",
+        "minecraft:item_name": {
+          "translate": "item.sector0.optic_aimpoint_t2"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:amethyst_shard"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "optic_okp7",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:optic_okp7",
+        "minecraft:item_name": {
+          "translate": "item.sector0.optic_okp7"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:amethyst_shard"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "optic_vortex_razor_6x",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:optic_vortex_razor_6x",
+        "minecraft:item_name": {
+          "translate": "item.sector0.optic_vortex_razor_6x"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:amethyst_shard"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "optic_rmr_pistol",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:optic_rmr_pistol",
+        "minecraft:item_name": {
+          "translate": "item.sector0.optic_rmr_pistol"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:amethyst_shard"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
           "sector0_item_id": "muzzle_ak12_brake",
           "sector0_nonce": 9223372036854775807
         },
@@ -2137,6 +2197,66 @@
     {
       "components": {
         "minecraft:custom_data": {
+          "sector0_item_id": "muzzle_salvo12_supp",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:muzzle_salvo12_supp",
+        "minecraft:item_name": {
+          "translate": "item.sector0.muzzle_salvo12_supp"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_nugget"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "muzzle_gk02_brake",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:muzzle_gk02_brake",
+        "minecraft:item_name": {
+          "translate": "item.sector0.muzzle_gk02_brake"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_nugget"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "muzzle_762_pbs_supp",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:muzzle_762_pbs_supp",
+        "minecraft:item_name": {
+          "translate": "item.sector0.muzzle_762_pbs_supp"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_nugget"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "muzzle_lmg_heavy_comp",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:muzzle_lmg_heavy_comp",
+        "minecraft:item_name": {
+          "translate": "item.sector0.muzzle_lmg_heavy_comp"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:iron_nugget"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
           "sector0_item_id": "grip_rk1_vert",
           "sector0_nonce": 9223372036854775807
         },
@@ -2158,6 +2278,36 @@
         "minecraft:item_model": "sector0:grip_afg2_angled",
         "minecraft:item_name": {
           "translate": "item.sector0.grip_afg2_angled"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "grip_se5_express",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:grip_se5_express",
+        "minecraft:item_name": {
+          "translate": "item.sector0.grip_se5_express"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:flint"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "grip_b25u_canted",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:grip_b25u_canted",
+        "minecraft:item_name": {
+          "translate": "item.sector0.grip_b25u_canted"
         },
         "minecraft:max_stack_size": 1
       },
@@ -2203,6 +2353,36 @@
         "minecraft:item_model": "sector0:tac_klesh2ps",
         "minecraft:item_name": {
           "translate": "item.sector0.tac_klesh2ps"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:gold_nugget"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "tac_x400_ultra",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:tac_x400_ultra",
+        "minecraft:item_name": {
+          "translate": "item.sector0.tac_x400_ultra"
+        },
+        "minecraft:max_stack_size": 1
+      },
+      "count": 1,
+      "id": "minecraft:gold_nugget"
+    },
+    {
+      "components": {
+        "minecraft:custom_data": {
+          "sector0_item_id": "tac_dbal_pl",
+          "sector0_nonce": 9223372036854775807
+        },
+        "minecraft:item_model": "sector0:tac_dbal_pl",
+        "minecraft:item_name": {
+          "translate": "item.sector0.tac_dbal_pl"
         },
         "minecraft:max_stack_size": 1
       },

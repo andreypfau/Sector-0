@@ -1123,6 +1123,7 @@ pub(super) fn solve_range10(
         crate::infantry::range_asset::Live {
             ready: p.ready,
             check: p.check_elapsed,
+            melee: (p.action == BODY_ACTION_MELEE_BASH).then_some(p.progress.clamp(0., 1.)),
             reload: stage,
             support: p.action,
             progress: p.progress,
@@ -1131,6 +1132,27 @@ pub(super) fn solve_range10(
             shot_age: p.shot_age,
         },
     );
+    // Transfer Kimodo upper-torso twist/lean during 3P melee bash so the voxel
+    // chest and head turn with the rifle buttstock strike while legs keep walking.
+    let neck = if p.action == BODY_ACTION_MELEE_BASH && prone <= 0.05 {
+        let rest_collar_q = motion
+            .clip(RangeClip::Idle)
+            .frames
+            .first()
+            .and_then(|f| f.get(bone::COLLAR))
+            .map_or(Quat::IDENTITY, |j| j.q);
+        let dq = (rpose.joints[bone::COLLAR].q * rest_collar_q.inverse()).normalize();
+        let pelvis = body[4].w_axis.truncate();
+        for i in 0..4 {
+            let turn = Quat::IDENTITY.slerp(dq, if i == 3 { 0.5 } else { 1.0 });
+            let pos = pelvis + turn * (body[i].w_axis.truncate() - pelvis);
+            let rot = (turn * Quat::from_mat4(&body[i])).normalize();
+            body[i] = Mat4::from_rotation_translation(rot, pos);
+        }
+        body[2].w_axis.truncate()
+    } else {
+        neck
+    };
 
     let collar_r10 = rpose.joints[bone::COLLAR].p;
     let pitch = p.pitch.clamp(-0.92, 0.84);
@@ -1205,8 +1227,16 @@ pub(super) fn solve_range10(
         if let Some(&bidx) = baked.bone_by_name.get(*sname)
             && let Some(b) = baked.bones.get(bidx)
         {
+            let mat_idx = if bidx >= crate::infantry::range_asset::RANGE_PART_COUNT
+                && let Some(p) = b.parent
+                && p > 0
+            {
+                p
+            } else {
+                bidx
+            };
             slots[i] = Some(
-                bones[bidx.min(crate::infantry::anim::MAX_WEAPON_BONES - 1)]
+                bones[mat_idx.min(crate::infantry::anim::MAX_WEAPON_BONES - 1)]
                     * Mat4::from_translation(b.pivot_m),
             );
         }
