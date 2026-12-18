@@ -7578,6 +7578,7 @@ fn uav_post_tick_sync(
             .find_uav(cam_uav_id)
             .is_none_or(|u| u.gimbal_destroyed);
         let conc_high = !blasts.is_empty() && {
+            let is_creative_pilot = players.get(player).ok().is_some_and(|p| is_creative(p.7));
             let occ_enclosed = players.get(player).ok().and_then(|p| p.3).is_some_and(|o| {
                 vehicles
                     .get(o.vehicle_entity)
@@ -7586,11 +7587,22 @@ fn uav_post_tick_sync(
                     .and_then(|vs| vs.seats.iter().find(|s| s.id == o.seat_id))
                     .is_none_or(|s| s.is_enclosed)
             });
-            if occ_enclosed {
+            if occ_enclosed || is_creative_pilot {
                 false
             } else {
                 let torso = pos + DVec3::Y * 1.0;
                 blasts.iter().any(|bw| {
+                    // Friendly/nearby propellant blasts (MLRS backblast, cannon muzzle blast, RATO)
+                    // must not kick an operator out of their UAV tablet/feed; only actual warhead
+                    // detonations (or real HP damage in Survival) force-detach.
+                    if matches!(
+                        bw.source_kind,
+                        sector0_protocol::messages::BLAST_SOURCE_CANNON_MUZZLE
+                            | sector0_protocol::messages::BLAST_SOURCE_BACKBLAST
+                            | sector0_protocol::messages::BLAST_SOURCE_RATO_LAUNCH
+                    ) {
+                        return false;
+                    }
                     let delta = torso - bw.origin;
                     let dist = delta.length();
                     if !dist.is_finite() || dist > f64::from(bw.max_radius_m.max(1.0)) {

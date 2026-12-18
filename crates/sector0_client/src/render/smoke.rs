@@ -100,8 +100,9 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let o01 = textureLoad(smoke_occl_tex, p01, 0);
     let o11 = textureLoad(smoke_occl_tex, p11, 0);
 
-    // Depth-aware 4-tap bilateral bilinear upsample: smooth inside smoke volumes while keeping
-    // razor-crisp silhouettes around weapons, soldiers, thin leaves, twigs, grass, and windows.
+    // Depth-aware nearest-pixel upsample: preserves crisp blocky 2x2 Minecraft pixel-art smoke
+    // tiles (no blurry bilinear smear) while keeping razor-sharp depth silhouettes around weapons,
+    // soldiers, foliage, and windows.
     let b00 = max((1.0 - f.x) * (1.0 - f.y), 0.001);
     let b10 = max(f.x * (1.0 - f.y), 0.001);
     let b01 = max((1.0 - f.x) * f.y, 0.001);
@@ -111,16 +112,19 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
     let w10 = b10 * bilateral_weight(full_depth_m, o10.a, o10.b);
     let w01 = b01 * bilateral_weight(full_depth_m, o01.a, o01.b);
     let w11 = b11 * bilateral_weight(full_depth_m, o11.a, o11.b);
-    let w_sum = w00 + w10 + w01 + w11;
+    let w_max = max(max(w00, w10), max(w01, w11));
 
     var out_c = vec4<f32>(0.0);
-    if w_sum >= 0.0001 {
-        out_c = (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / w_sum;
+    if w_max >= 0.0001 {
+        var best_w = w00;
+        out_c = c00;
+        if w10 > best_w { best_w = w10; out_c = c10; }
+        if w01 > best_w { best_w = w01; out_c = c01; }
+        if w11 > best_w { out_c = c11; }
     } else {
-        // Fallback outer-ring search when all 4 primary half-res taps are foreground-clipped
-        // (e.g., dense foliage clusters, twigs, or window mullions in front of smoke).
+        // Fallback outer-ring nearest depth-matched tap when all 4 primary taps are foreground-clipped.
+        var best_fb_w = 0.0;
         var fb_c = vec4<f32>(0.0);
-        var fb_w = 0.0;
         for (var oy = -1; oy <= 2; oy++) {
             for (var ox = -1; ox <= 2; ox++) {
                 if ox >= 0 && ox <= 1 && oy >= 0 && oy <= 1 { continue; }
@@ -130,13 +134,15 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> @location(0) vec4<f32> {
                 if bw > 0.0001 {
                     let d_off = vec2<f32>(f32(ox), f32(oy)) - f;
                     let w = bw / (0.25 + dot(d_off, d_off));
-                    fb_c += textureLoad(smoke_tex, tp, 0) * w;
-                    fb_w += w;
+                    if w > best_fb_w {
+                        best_fb_w = w;
+                        fb_c = textureLoad(smoke_tex, tp, 0);
+                    }
                 }
             }
         }
-        if fb_w >= 0.0001 {
-            out_c = fb_c / fb_w;
+        if best_fb_w >= 0.0001 {
+            out_c = fb_c;
         } else {
             // Isolated foreground pixel strictly closer than nearby smoke front: zero bleed.
             let min_front = min(min(o00.r, o10.r), min(o01.r, o11.r));

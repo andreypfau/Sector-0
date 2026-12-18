@@ -193,6 +193,18 @@ pub struct PendingBlastWave {
     pub tnt_eq_kg: f32,
     pub max_radius_m: f32,
     pub remaining_s: f32,
+    /// `sector0_protocol::messages::BLAST_SOURCE_*` kind (`0 = explosion`, `1 = muzzle`, `2 = backblast`, etc.).
+    pub source_kind: u8,
+}
+
+#[inline]
+pub(crate) fn blast_source_can_detach_uav(source_kind: u8) -> bool {
+    !matches!(
+        source_kind,
+        sector0_protocol::messages::BLAST_SOURCE_CANNON_MUZZLE
+            | sector0_protocol::messages::BLAST_SOURCE_BACKBLAST
+            | sector0_protocol::messages::BLAST_SOURCE_RATO_LAUNCH
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -588,16 +600,18 @@ impl SecondaryPhysicsState {
     }
 }
 
-/// Steps pending blast waves by `dt`, returning the peak concussion hit and every
-/// `BlastWaveArrivalEvent` whose acoustic travel delay expired on this step.
+/// Steps pending blast waves by `dt`, returning `(peak_concussion_hit, warhead_detach_hit, arrived_events)`
+/// where `warhead_detach_hit` excludes propellant/backblast sources so standing near a firing MLRS never
+/// kicks an operator out of their UAV tablet/feed.
 pub(crate) fn advance_pending_blasts(
     pending: &mut Vec<PendingBlastWave>,
     listener: DVec3,
     enclosed: bool,
     dt: f32,
-) -> (f32, Vec<BlastWaveArrivalEvent>) {
+) -> (f32, f32, Vec<BlastWaveArrivalEvent>) {
     let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
     let mut shock_hit = 0.0_f32;
+    let mut detach_hit = 0.0_f32;
     let mut arrived = Vec::new();
     pending.retain_mut(|bw| {
         bw.remaining_s -= safe_dt;
@@ -614,7 +628,13 @@ pub(crate) fn advance_pending_blasts(
                     );
                     let kpa = compute_overpressure_kpa(bw.tnt_eq_kg, dist) * dir_gain;
                     let concussion = overpressure_to_concussion(kpa, false);
-                    shock_hit = shock_hit.max(concussion);
+                    if blast_source_can_detach_uav(bw.source_kind) {
+                        shock_hit = shock_hit.max(concussion);
+                        detach_hit = detach_hit.max(concussion);
+                    } else {
+                        // Propellant muzzle/backblast shakes the camera gently without severe concussion lockout.
+                        shock_hit = shock_hit.max((concussion * 0.45).min(0.28));
+                    }
                     if kpa.is_finite() && kpa > 0.15 {
                         arrived.push(BlastWaveArrivalEvent {
                             origin: bw.origin,
@@ -630,7 +650,7 @@ pub(crate) fn advance_pending_blasts(
             true
         }
     });
-    (shock_hit, arrived)
+    (shock_hit, detach_hit, arrived)
 }
 
 /// Computes speed-of-sound arrival delay (`0.0` below `8 m`, clamped to `3.0 s`).
@@ -2065,6 +2085,7 @@ pub(crate) fn handle_secondary_physics_events(
                             tnt_eq_kg: eff_tnt,
                             max_radius_m: bw.max_radius_m.clamp(5.0, 250.0),
                             remaining_s: blast_delay,
+                            source_kind: bw.source_kind,
                         });
                     }
                     // Java Sector0AudioEngine: delayed positional shrapnel whiz on nearby blasts (6..55 m).
@@ -2641,7 +2662,7 @@ pub(crate) fn step_secondary_physics(
     }
 
     // 3. Process arriving blast waves -> Hopkinson-Cranz concussion + 1P arrival event + UAV auto-detach.
-    let (shock_hit, arrived_blasts) =
+    let (shock_hit, detach_hit, arrived_blasts) =
         advance_pending_blasts(&mut phys.pending_blasts, listener, enclosed, dt);
     if let Some(bw_out) = blast_arrivals.as_mut() {
         for ev in arrived_blasts {
@@ -2669,7 +2690,8 @@ pub(crate) fn step_secondary_physics(
         // Let the full first 650 ms of the arriving explosion crack/boom (including heavy Shahed /
         // artillery shockwave attacks) ring out unmuffled before cotton-ears ducking closes in.
         phys.audio_concussion_delay_s = phys.audio_concussion_delay_s.max(0.65);
-        if phys.concussion_trauma >= 0.45 && uav.is_live_feed() {
+        // Only a fresh severe warhead explosion (never MLRS backblast or stale trauma latch) kicks UAV feed.
+        if detach_hit >= 0.45 && uav.is_live_feed() {
             if let Some(uid) = uav.live_feed_uav_id
                 && let Some(mut conn) = connections.iter_mut().next()
             {
@@ -2716,19 +2738,22 @@ pub(crate) fn step_secondary_physics(
             let v0 = Vec3::from_array(proj.vel);
             let speed0 = v0.length();
             let mut acc = Vec3::new(0.0, -9.81, 0.0);
-            if speed0 > 1e-3 {
-                let dir = v0 / speed0;
-                if proj.motor_burn_s > 0.0
-                    && proj.age_s < proj.motor_burn_s
-                    && proj.motor_accel_mps2 > 0.0
-                {
-                    acc += dir * proj.motor_accel_mps2;
-                }
-                if proj.drag_coeff > 0.0 {
-                    acc -= dir * (proj.drag_coeff * speed0 * speed0);
+            if speed0 > 1e-3
+                && proj.motor_burn_s > 0.0
+                && proj.age_s < proj.motor_burn_s
+                && proj.motor_accel_mps2 > 0.0
+            {
+                acc += (v0 / speed0) * proj.motor_accel_mps2;
+            }
+            // Match server `sector0_ballistics::projectile` semi-implicit drag so long artillery
+            // arcs stay aligned with server impacts instead of diverging under explicit Euler drag.
+            let mut v1 = v0 + acc * dt;
+            if proj.drag_coeff > 0.0 {
+                let spd = v1.length();
+                if spd > 1e-3 {
+                    v1 /= 1.0 + proj.drag_coeff * spd * dt;
                 }
             }
-            let v1 = v0 + acc * dt;
             let avg_v = (v0 + v1) * 0.5;
             proj.pos[0] += f64::from(avg_v.x * dt);
             proj.pos[1] += f64::from(avg_v.y * dt);
@@ -2992,21 +3017,41 @@ mod tests {
             tnt_eq_kg: 10.0,
             max_radius_m: 120.0,
             remaining_s: delay,
+            source_kind: sector0_protocol::messages::BLAST_SOURCE_EXPLOSION,
         }];
         // Halfway through acoustic transit: no arrival event yet.
-        let (shock_mid, arrived_mid) = advance_pending_blasts(&mut pending, listener, false, 0.05);
+        let (shock_mid, detach_mid, arrived_mid) =
+            advance_pending_blasts(&mut pending, listener, false, 0.05);
         assert_eq!(shock_mid, 0.0);
+        assert_eq!(detach_mid, 0.0);
         assert!(arrived_mid.is_empty());
         assert_eq!(pending.len(), 1);
 
         // Acoustic wave arrives at `t = 0.10 s`.
-        let (shock_arr, arrived) = advance_pending_blasts(&mut pending, listener, false, 0.055);
+        let (shock_arr, detach_arr, arrived) =
+            advance_pending_blasts(&mut pending, listener, false, 0.055);
         assert!(pending.is_empty());
         assert_eq!(arrived.len(), 1);
         assert_eq!(arrived[0].origin, origin);
         assert!(arrived[0].kpa > 1.0 && arrived[0].kpa.is_finite());
         assert!(arrived[0].concussion > 0.1 && (arrived[0].concussion - shock_arr).abs() < 1e-6);
+        assert!((detach_arr - shock_arr).abs() < 1e-6);
         assert!((arrived[0].tnt_eq_kg - 10.0).abs() < 1e-6);
+
+        // MLRS backblast nearby must never produce UAV force-detach impulse.
+        let mut bb_pending = vec![PendingBlastWave {
+            origin: [6.0, 0.0, 0.0],
+            dir: [-1.0, 0.0, 0.0],
+            directivity: 0.85,
+            tnt_eq_kg: 0.40,
+            max_radius_m: 60.0,
+            remaining_s: 0.0,
+            source_kind: sector0_protocol::messages::BLAST_SOURCE_BACKBLAST,
+        }];
+        let (bb_shock, bb_detach, _) =
+            advance_pending_blasts(&mut bb_pending, DVec3::ZERO, false, 0.05);
+        assert_eq!(bb_detach, 0.0, "MLRS backblast must never detach UAV feed");
+        assert!(bb_shock <= 0.28, "MLRS backblast concussion must stay mild");
     }
 
     #[test]
@@ -3721,6 +3766,7 @@ mod tests {
                 tnt_eq_kg: 5.0,
                 max_radius_m: 60.0,
                 remaining_s: 0.5,
+                source_kind: sector0_protocol::messages::BLAST_SOURCE_EXPLOSION,
             });
             phys.enqueue_acoustic_sound("weapon/impact_stone.ogg", 50.0);
             phys.trigger_combat_shock(0.8, 0.7, 6.0);

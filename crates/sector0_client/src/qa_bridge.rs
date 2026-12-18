@@ -2497,6 +2497,7 @@ fn process_qa_requests(
                         tnt_eq_kg: tnt_kg.clamp(0.1, 500.0),
                         max_radius_m: 120.0,
                         remaining_s: 0.05,
+                        source_kind: sector0_protocol::messages::BLAST_SOURCE_EXPLOSION,
                     });
                     infantry.phys.spawn_casing(
                         glam::DVec3::from_array(pos),

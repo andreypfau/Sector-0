@@ -40,7 +40,7 @@
     "deploy_time_s": 3.0,
     "undeploy_time_s": 2.5,
     "can_fire_undeployed": false,
-    "recoil_reduction_deployed": 0.85,
+    "recoil_reduction_deployed": 0.42,
     "undeployed_dispersion_mult": 1.0,
     "animated_bones": [
       {
@@ -531,7 +531,7 @@
       "casing_eject_dir": null,
       "casing_model_id": null,
       "casing_render_scale": 1.0,
-      "recoil_impulse_kn_s": 16.0,
+      "recoil_impulse_kn_s": 38.0,
       "rocket_pod_grid": {
         "rows": 2,
         "cols": 3,

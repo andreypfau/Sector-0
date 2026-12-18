@@ -2470,8 +2470,24 @@ impl Sector0ClientWorldState {
                 self.last_message_kind.push_str("ProjectileUpdateBatch");
                 for u in &batch.updates {
                     if let Some(p) = self.projectiles.get_mut(&u.projectile_id) {
+                        let target = sanitize_dvec3(u.pos, p.pos);
+                        let dx = target[0] - p.pos[0];
+                        let dy = target[1] - p.pos[1];
+                        let dz = target[2] - p.pos[2];
+                        let err_sq = dx * dx + dy * dy + dz * dz;
                         p.prev_pos = p.pos;
-                        p.pos = sanitize_dvec3(u.pos, p.pos);
+                        // Smoothly pull moderate 5 Hz prediction drift instead of visibly teleporting
+                        // artillery/guided shells every 200 ms.
+                        if err_sq < 25.0 {
+                            let blend = 0.45;
+                            p.pos = [
+                                p.pos[0] + dx * blend,
+                                p.pos[1] + dy * blend,
+                                p.pos[2] + dz * blend,
+                            ];
+                        } else {
+                            p.pos = target;
+                        }
                         p.vel = sanitize_vec3(u.vel);
                         p.flight_phase = u.flight_phase;
                     }

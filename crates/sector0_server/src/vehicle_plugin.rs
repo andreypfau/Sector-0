@@ -7879,8 +7879,14 @@ pub fn step_vehicles(
                     (spawn_shell.mass_kg * spawn_shell.muzzle_velocity_mps * 1.45 / 1000.0)
                         .clamp(12.0, 48.0)
                 });
+                // MLRS rocket booster ignition kicks the launcher frame noticeably even on short-range rings.
+                let eff_charge_recoil = if matches!(w.role, WeaponRole::MlrsLauncher) {
+                    charge_recoil_scale.max(0.75)
+                } else {
+                    charge_recoil_scale
+                };
                 let recoil_kn_s =
-                    (base_recoil * charge_recoil_scale * (1.0 - deploy_outcome.recoil_reduction))
+                    (base_recoil * eff_charge_recoil * (1.0 - deploy_outcome.recoil_reduction))
                         .max(0.0);
                 if recoil_kn_s > 0.01 {
                     apply_recoil_impulse(&mut v.chassis, spec, muzzle_world, dir_f, recoil_kn_s);
@@ -7905,30 +7911,31 @@ pub fn step_vehicles(
                 }
             }
 
+            // Only arm guided-shell autopilot for an actual indirect fire order or valid LRF lock —
+            // never guide direct-fire artillery shots toward an arbitrary 400 m sky projection point.
             let active_guidance = if spawn_shell.guidance.is_some() {
-                let (target_world, expected_tof) = if let Some((ref shot, _)) = indirect_shot {
-                    (shot.target_world, shot.expected_flight_time_s)
+                let guided_target = if let Some((ref shot, _)) = indirect_shot {
+                    Some((shot.target_world, shot.expected_flight_time_s))
                 } else if let Some(lrf_hit) = aligned_lrf_hit {
                     let est_tof = ((lrf_hit - spawn_origin).length() as f32
                         / spawn_shell.muzzle_velocity_mps.max(20.0))
                     .clamp(1.0, 45.0);
-                    (lrf_hit, est_tof)
+                    Some((lrf_hit, est_tof))
                 } else {
-                    let aim = gunner_snap
-                        .as_ref()
-                        .map_or_else(|| v.chassis.pos + fire_dir * 400.0, |s| s.aim_world);
-                    (aim, 8.0)
+                    None
                 };
-                let pin_bloom = indirect_shot
-                    .as_ref()
-                    .map_or(1.0, |(shot, _)| shot.pin_bloom);
-                build_active_guidance(
-                    &spawn_shell,
-                    target_world,
-                    expected_tof,
-                    shot_seed,
-                    pin_bloom,
-                )
+                guided_target.and_then(|(target_world, expected_tof)| {
+                    let pin_bloom = indirect_shot
+                        .as_ref()
+                        .map_or(1.0, |(shot, _)| shot.pin_bloom);
+                    build_active_guidance(
+                        &spawn_shell,
+                        target_world,
+                        expected_tof,
+                        shot_seed,
+                        pin_bloom,
+                    )
+                })
             } else {
                 None
             };

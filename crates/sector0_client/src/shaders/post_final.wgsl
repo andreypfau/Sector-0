@@ -8,7 +8,7 @@ struct PostFinalUniforms {
     weather_combat: vec4<f32>,      // x = rain, y = combat_haze, z = blast_dust_veil, w = bloom_strength
     status_fx: vec4<f32>,           // x = concussion, y = medical_desat, z = uav_signal, w = scope_dof
     optics_flags: vec4<u32>,        // x = optics_mode (0=none,1=flir_w,2=flir_b,3=nvg), y = bit0:enable_atm | bit1:strategic_map, z = vp_w, w = vp_h
-    shock_rings: array<vec4<f32>, 4>, // xy = screen_uv, z = radius_uv, w = strength
+    shock_rings: array<vec4<f32>, 4>, // xyz = 3D world-rel origin, w = floor(radius_m*16) + strength
     feed: vec4<f32>, // x = camera profile, y = loss, z = interference, w = clean fiber
     medical: vec4<f32>, // low health, effective pain, tunnel, analgesic
     stimulant: vec4<f32>, // adrenaline, nausea
@@ -692,35 +692,74 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var dist_m = 2048.0;
     var horizontal_m = 2048.0;
     var world_y = u.camera_world_y_time.x;
+    let cam_rel = u.camera_offset_pad.xyz;
+    var wp = unproject_relative(sensor_uv, 0.005);
+    let view_ray = normalize(wp - cam_rel);
     if (rev_depth > 0.000001) {
-        let wp = unproject_relative(sensor_uv, rev_depth);
-        dist_m = length(wp - u.camera_offset_pad.xyz);
-        horizontal_m = length(wp.xz - u.camera_offset_pad.xz);
-        world_y = u.camera_world_y_time.x + (wp.y - u.camera_offset_pad.y);
+        wp = unproject_relative(sensor_uv, rev_depth);
+        dist_m = length(wp - cam_rel);
+        horizontal_m = length(wp.xz - cam_rel.xz);
+        world_y = u.camera_world_y_time.x + (wp.y - cam_rel.y);
     }
     // 1.25 m foreground weapon/scope guard + HDR alpha tag (>2.0) written by 1P viewmodel pass.
     let raw_scene_a = textureLoad(scene_tex, px, 0).a;
     let fg_guard = select(0.0, 1.0, dist_m > 1.25 && raw_scene_a < 2.0);
+    let is_strategic = (u.optics_flags.y & 2u) != 0u;
 
-    // 1. Depth-guarded aspect-corrected shockwave air refraction + pressure-front sheen (up to 4 rings).
-    let shock_aspect = f32(dims.x) / max(1.0, f32(dims.y));
+    // 1. True 3D depth-occluded world-space spherical blast pressure front (never a 2D drone overlay):
+    //    - Surface ring wraps physically across streets, craters, and walls at |wp - origin| ~= radius_m.
+    //    - Atmospheric condensation dome rim only renders where sphere front `t_front < dist_m` (occluded by buildings!).
     var sample_uv = sensor_uv;
     var shock_chroma = vec2<f32>(0.0);
     var shock_sheen = 0.0;
-    if (fg_guard > 0.5) {
+    if (fg_guard > 0.5 && u.feed.x < 0.5 && !is_strategic) {
         for (var i = 0u; i < 4u; i = i + 1u) {
             let ring = u.shock_rings[i];
-            if (ring.w > 0.001) {
-                let delta_raw = in.uv - ring.xy;
-                let delta_c = vec2<f32>(delta_raw.x * shock_aspect, delta_raw.y);
-                let r = length(delta_c);
-                let sharpness = mix(22.0, 11.5, clamp(ring.z, 0.0, 1.0));
-                let band = exp(-pow((r - ring.z) * sharpness, 2.0)) * ring.w;
-                let dir_c = delta_c / max(r, 1e-4);
-                let dir_uv = vec2<f32>(dir_c.x / shock_aspect, dir_c.y);
-                sample_uv = clamp(sample_uv + dir_uv * (band * 0.042), vec2<f32>(0.0), vec2<f32>(1.0));
-                shock_chroma += dir_uv * (band * 0.011);
-                shock_sheen += band;
+            let packed = ring.w;
+            if (packed > 1.0) {
+                let radius_m = floor(packed) * 0.0625;
+                let strength = fract(packed);
+                let origin_rel = ring.xyz;
+                let shell_w = clamp(radius_m * 0.075, 0.35, 1.65);
+
+                // (a) 3D surface pressure wave sweeping over terrain & buildings.
+                var surf_band = 0.0;
+                if (rev_depth > 0.000001) {
+                    let d_surf = length(wp - origin_rel);
+                    surf_band = exp(-pow((d_surf - radius_m) / shell_w, 2.0)) * strength * 0.55;
+                }
+
+                // (b) 3D atmospheric refraction shell strictly occluded by foreground geometry (`t_front < dist_m`).
+                var rim_band = 0.0;
+                var warp_dir = vec2<f32>(0.0);
+                let oc = cam_rel - origin_rel;
+                let b = dot(oc, view_ray);
+                let c = dot(oc, oc) - radius_m * radius_m;
+                let disc = b * b - c;
+                if (disc > 0.0) {
+                    let sqrt_d = sqrt(disc);
+                    let t_front = -b - sqrt_d;
+                    if (t_front > 1.35 && t_front < dist_m) {
+                        let cos_th = clamp(sqrt_d / max(radius_m, 0.25), 0.0, 1.0);
+                        rim_band = pow(1.0 - cos_th, 5.0) * strength * 0.45;
+                        let hit_rel = cam_rel + view_ray * t_front;
+                        let n_hit = normalize(hit_rel - origin_rel);
+                        let p_off = hit_rel + n_hit * 0.25;
+                        let d_off = normalize(p_off - cam_rel) - view_ray;
+                        let uv_push = vec2<f32>(d_off.x - d_off.z * 0.35, -d_off.y);
+                        let push_len = length(uv_push);
+                        if (push_len > 1e-4) {
+                            warp_dir = uv_push / push_len;
+                        }
+                    }
+                }
+
+                let total_band = clamp(surf_band + rim_band, 0.0, 0.85);
+                if (total_band > 0.003) {
+                    sample_uv = clamp(sample_uv + warp_dir * (rim_band * 0.009), vec2<f32>(0.0), vec2<f32>(1.0));
+                    shock_chroma += warp_dir * (rim_band * 0.0024);
+                    shock_sheen += total_band;
+                }
             }
         }
     }
@@ -828,12 +867,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var color = textureSampleLevel(scene_tex, linear_sampler, sample_uv, 0.0).rgb;
     if (shock_sheen > 0.002) {
-        let sc = clamp(shock_sheen, 0.0, 1.0);
+        let sc = clamp(shock_sheen, 0.0, 0.75);
         let r_uv = clamp(sample_uv + shock_chroma, vec2<f32>(0.0), vec2<f32>(1.0));
         let b_uv = clamp(sample_uv - shock_chroma, vec2<f32>(0.0), vec2<f32>(1.0));
-        color.r = mix(color.r, textureSampleLevel(scene_tex, linear_sampler, r_uv, 0.0).r, 0.72 * sc);
-        color.b = mix(color.b, textureSampleLevel(scene_tex, linear_sampler, b_uv, 0.0).b, 0.72 * sc);
-        color += vec3<f32>(0.11, 0.115, 0.125) * sc * sc;
+        color.r = mix(color.r, textureSampleLevel(scene_tex, linear_sampler, r_uv, 0.0).r, 0.35 * sc);
+        color.b = mix(color.b, textureSampleLevel(scene_tex, linear_sampler, b_uv, 0.0).b, 0.35 * sc);
+        // Subtle 3D dust/condensation highlight along the physical ground/air pressure front.
+        color += vec3<f32>(0.030, 0.032, 0.036) * sc * sc;
     }
     let tint_med = select(0.25, 1.0, optics == 0u);
     // 5-tap Reinhard-weighted Luma CAS (combined cleanly with analgesic/stimulant sharpen).
@@ -1028,12 +1068,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let ca_delta = vec3<f32>(r - g, 0.0, b - g) * clamp(conc * 0.38, 0.0, 0.45);
             color = max(radial + ca_delta, vec3<f32>(0.0));
         }
-        // Ear-ringing desaturation + dark peripheral tunnel vignette (Java s0_concussion.fsh parity).
+        // Ear-ringing desaturation + gentle peripheral softness (never blacking out the screen).
         let c_luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
-        color = mix(color, vec3<f32>(c_luma), clamp(conc * 0.48, 0.0, 0.52));
-        let tunnel = 1.0 - smoothstep(0.38, 1.05, rad_c) * clamp(conc * 0.62, 0.0, 0.62);
-        color *= tunnel;
-        color = mix(color, vec3<f32>(0.22, 0.20, 0.17), u.weather_combat.z * 0.35);
+        color = mix(color, vec3<f32>(c_luma), clamp(conc * 0.36, 0.0, 0.40));
+        let soft_edge = 1.0 - smoothstep(0.56, 1.12, rad_c) * clamp(conc * 0.16, 0.0, 0.16);
+        color *= soft_edge;
     }
 
     // Live 3D-projected rifle scope eyepiece: optical glass refraction/AR coating inside,

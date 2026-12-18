@@ -427,7 +427,8 @@ pub fn collect_guided_projectile_updates(
                 && p.state.pos.is_finite()
                 && p.state.vel.is_finite()
                 && ((p.state.motor_accel_mps2.is_finite() && p.state.motor_accel_mps2 > 0.0)
-                    || p.state.guidance.is_some())
+                    || p.state.guidance.is_some()
+                    || p.shell.caliber_mm >= 140.0)
         })
         .take(MAX_GUIDED_UPDATES)
         .map(|p| ProjectileUpdateEntry {

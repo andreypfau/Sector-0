@@ -5878,19 +5878,13 @@ pub fn handle_infantry_server_events(
             } else {
                 1.0
             };
-            // Physical weapon jolt & recoil-spring kick from arriving shockwave.
+            // Physical weapon jolt & recoil-spring kick from arriving shockwave (no black tunnel darken).
             inf.recoil.spring_pitch_vel += 52.0 * s;
             inf.recoil.spring_roll_vel += 80.0 * s * roll_sign;
             inf.recoil.spring_z_vel += 0.34 * s;
             inf.recoil.camera_shock_roll_vel += 38.0 * s * roll_sign;
             inf.landing_dip_vel -= 0.42 * s;
             inf.fov_punch_deg = (inf.fov_punch_deg + 2.6 * s).clamp(-4.0, 6.0);
-
-            if bw.kpa > 1.5
-                && let Some(p) = phys.as_deref_mut()
-            {
-                p.hit_shock_01 = (p.hit_shock_01 + 0.16 + 0.38 * s).clamp(0.0, 1.0);
-            }
 
             let dist = eye.distance(DVec3::from_array(bw.origin)) as f32;
             if dist.is_finite()

@@ -344,7 +344,52 @@ pub(crate) fn compute_sun_screen_uniforms(
     (sun_screen_dir, sun_shape)
 }
 
+/// Packs a 3D world-space expanding shockwave sphere into `PostFinalUniforms.shock_rings[i]`:
+/// `xyz = origin_rel` (camera-section-relative world coords),
+/// `w = floor(radius_m * 16.0) + strength` (11-bit radius up to 120 m + 12-bit strength in `0..0.995`).
+#[must_use]
+pub(crate) fn pack_shock_sphere(
+    rel: Vec3,
+    cam_off: Vec3,
+    age_sec: f32,
+    max_age_sec: f32,
+    max_radius_m: f32,
+) -> Option<[f32; 4]> {
+    if !rel.is_finite()
+        || !cam_off.is_finite()
+        || !max_age_sec.is_finite()
+        || max_age_sec <= 1e-4
+    {
+        return None;
+    }
+    let frac = if age_sec.is_finite() {
+        (age_sec / max_age_sec).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let max_r = if max_radius_m.is_finite() {
+        max_radius_m.clamp(3.0, 90.0)
+    } else {
+        8.0
+    };
+    let dist_m = (rel - cam_off).length().max(1.0);
+    // Keep shockwave local and subtle; cull distant blasts beyond 2.2x their blast radius.
+    if dist_m > max_r * 2.2 + 35.0 {
+        return None;
+    }
+    let atten_r = max_r.max(8.0) * 1.15;
+    let dist_atten = 1.0 / (1.0 + (dist_m / atten_r).powi(2));
+    let strength = ((1.0 - frac).powf(1.8) * dist_atten * 0.85).clamp(0.0, 0.995);
+    if strength < 0.015 {
+        return None;
+    }
+    let world_r = (max_r * (0.14 + 0.86 * frac)).clamp(1.0, 120.0);
+    let packed = (world_r * 16.0).floor() + strength;
+    Some([rel.x, rel.y, rel.z, packed])
+}
+
 /// Projects a world-space shockwave ring into screen UV with angular distance scaling and falloff.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn project_shock_ring(
     rel: Vec3,
@@ -910,6 +955,7 @@ fn extract_post_frame(
     {
         extracted.medical = [[0.; 4]; 2];
         extracted.config.medical_desat = 0.;
+        extracted.config.concussion_strength = 0.;
     }
     if let Some(atm) = main.get_resource::<Sector0AtmosphereState>() {
         extracted.atm = atm.clone();
@@ -1575,25 +1621,27 @@ pub(super) fn run_post_chain(
         extracted.atm.wetness,
     );
 
+    let uav_feed_active = extracted.feed[0] >= 0.5;
     let mut shock_rings = [[0.0_f32; 4]; 4];
-    for (slot, ring) in shock_rings
-        .iter_mut()
-        .zip(extracted.atm.shock_rings.iter())
-    {
-        let rel = Vec3::new(
-            (ring.origin_world[0] - f64::from(frame_view.camera_section.x) * 16.0) as f32,
-            (ring.origin_world[1] - f64::from(frame_view.camera_section.y) * 16.0) as f32,
-            (ring.origin_world[2] - f64::from(frame_view.camera_section.z) * 16.0) as f32,
-        );
-        if let Some(projected) = project_shock_ring(
-            rel,
-            cam_off,
-            clip_from_rel,
-            ring.age_sec,
-            ring.max_age_sec,
-            ring.max_radius_m,
-        ) {
-            *slot = projected;
+    if !strategic_map && !uav_feed_active {
+        for (slot, ring) in shock_rings
+            .iter_mut()
+            .zip(extracted.atm.shock_rings.iter())
+        {
+            let rel = Vec3::new(
+                (ring.origin_world[0] - f64::from(frame_view.camera_section.x) * 16.0) as f32,
+                (ring.origin_world[1] - f64::from(frame_view.camera_section.y) * 16.0) as f32,
+                (ring.origin_world[2] - f64::from(frame_view.camera_section.z) * 16.0) as f32,
+            );
+            if let Some(packed_sphere) = pack_shock_sphere(
+                rel,
+                cam_off,
+                ring.age_sec,
+                ring.max_age_sec,
+                ring.max_radius_m,
+            ) {
+                *slot = packed_sphere;
+            }
         }
     }
 
@@ -1765,7 +1813,11 @@ pub(super) fn run_post_chain(
         weather_combat: [
             extracted.atm.rain_level,
             extracted.atm.combat_haze,
-            extracted.atm.blast_dust_veil,
+            if strategic_map || uav_feed_active {
+                0.0
+            } else {
+                extracted.atm.blast_dust_veil
+            },
             if plan.enable_bloom && !strategic_map {
                 0.20
             } else {
@@ -1776,7 +1828,11 @@ pub(super) fn run_post_chain(
             [0.0; 4]
         } else {
             [
-                extracted.config.concussion_strength,
+                if uav_feed_active {
+                    0.0
+                } else {
+                    extracted.config.concussion_strength
+                },
                 extracted.config.medical_desat,
                 extracted.config.uav_signal_noise,
                 extracted.config.scope_dof_strength,
@@ -2104,6 +2160,19 @@ mod tests {
         assert!(
             project_shock_ring(Vec3::new(0.0, 0.0, 10.0), Vec3::ZERO, proj, 0.25, 0.65, 16.0)
                 .is_none()
+        );
+        // 3D world-space sphere packing encodes origin_rel + radius_m + strength losslessly inside 1 vec4.
+        let s15 = pack_shock_sphere(Vec3::new(3.0, 1.5, -15.0), Vec3::ZERO, 0.25, 0.65, 16.0).unwrap();
+        let s40 = pack_shock_sphere(Vec3::new(3.0, 1.5, -40.0), Vec3::ZERO, 0.25, 0.65, 16.0).unwrap();
+        let rad15 = s15[3].floor() * 0.0625;
+        let str15 = s15[3].fract();
+        let str40 = s40[3].fract();
+        assert!((s15[0] - 3.0).abs() < 1e-5 && (s15[2] + 15.0).abs() < 1e-5);
+        assert!(rad15 > 4.0 && rad15 < 16.0, "decoded 3D shock radius={rad15}");
+        assert!(str15 > str40 && str40 > 0.0, "3D shock strength must attenuate with distance");
+        assert!(
+            pack_shock_sphere(Vec3::new(0.0, 0.0, -200.0), Vec3::ZERO, 0.25, 0.65, 16.0).is_none(),
+            "distant blast outside local 2.2x cull radius must not pack a shock sphere"
         );
     }
 

@@ -5882,13 +5882,14 @@ fn create_vfx_pipeline(device: &wgpu::Device, queue: &wgpu::Queue) -> VfxGpuPipe
     let opaque_pipeline = make_pipe("sector0_vfx_opaque_pipeline", alpha_preserve_blend);
     let weather_pipeline = make_pipe("sector0_vfx_weather_pipeline", alpha_preserve_blend);
     let glass_shard_pipeline = make_pipe("sector0_vfx_glass_shard_pipeline", alpha_preserve_blend);
-    // ONLY ParticleKind::Smoke updates destination alpha as transmittance: dst_a' = dst_a * (1 - src_a)
-    // so post_final attenuates sky godrays, bloom, and FLIR thermal heat cleanly through smoke plumes.
+    // Unified depth-sorted premultiplied-alpha pass for `Smoke` (`vec4(col*a, a)`) and `Fireball`
+    // (`vec4(col*a, 0.0)`): back-to-front sorting lets smoke cleanly occlude fire behind it while
+    // fire in front glows additively, and ONLY smoke updates destination alpha transmittance!
     let smoke_pipeline = make_pipe(
         "sector0_vfx_smoke_pipeline",
         Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
+                src_factor: wgpu::BlendFactor::One,
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             },
@@ -6342,7 +6343,7 @@ pub(crate) fn run_vfx_pass(
                     .glass_parts
                     .push((rel.distance_squared(cam_off), inst));
             }
-            ParticleKind::Smoke => {
+            ParticleKind::Smoke | ParticleKind::Fireball => {
                 pipe.scratch
                     .smoke_parts
                     .push((rel.distance_squared(cam_off), inst));
@@ -6351,8 +6352,7 @@ pub(crate) fn run_vfx_pass(
             | ParticleKind::Ripple
             | ParticleKind::Splash
             | ParticleKind::Snow => pipe.scratch.weather_parts.push(inst),
-            ParticleKind::Fireball
-            | ParticleKind::ShockRing
+            ParticleKind::ShockRing
             | ParticleKind::Spark
             | ParticleKind::Tracer
             | ParticleKind::FlameJet
@@ -6720,12 +6720,15 @@ mod tests {
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name}:\n{}", e.emit_to_string(src)));
         }
-        // Preserve Wave 2.2 animated FlameJet (kind == 6u), smooth FBM smoke without Bayer
-        // checkerboard dither, screen-space smoke radius clamp, and Fireball occlusion offset.
+        // Preserve Wave 2.2 animated FlameJet (kind == 6u), crisp pixelated smoke without Bayer
+        // checkerboard dither, screen-space smoke radius clamp, and strict fire-behind-smoke occlusion.
         assert!(vfx_src.contains("kind == 6u") && vfx_src.contains("mach_diamond"));
         assert!(!vfx_src.contains("bayer4"), "Bayer checkerboard dither must be removed from smoke");
         assert!(vfx_src.contains("smoke_r"), "Smoke vertex path must clamp screen-space radius");
-        assert!(vfx_src.contains("occ.r + 3.0"), "Fireball occlusion must offset occ.r by +3.0 m");
+        assert!(
+            vfx_src.contains("fb_start = occ.r + 0.25") && !vfx_src.contains("max(occ.g, 0.12)"),
+            "Fireball must strictly occlude behind opaque volumetric smoke without a 0.12 bleed floor"
+        );
     }
 
     #[test]

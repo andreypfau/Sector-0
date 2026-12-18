@@ -207,7 +207,8 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
     let half_depth_m = limit;
     let dir = normalize(ray);
 
-    let jitter = ign(pixel.xy);
+    // Deterministic centered step (no random per-pixel IGN smear) so 0.42 m voxel blocks stay crisp.
+    let jitter = 0.5;
     let bayer = bayer4(pixel.xy);
     let sun = normalize(u.sun_dir.xyz);
     let cos_sun = dot(dir, sun);
@@ -235,7 +236,7 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
     var cm_lo = tile.x;
     var cm_hi = tile.y;
 
-    for (var slot = 0u; slot < 8u; slot++) {
+    for (var slot = 0u; slot < 16u; slot++) {
         if transmittance <= 0.0 { break; }
         var i = 0u;
         if cm_lo != 0u {
@@ -326,12 +327,12 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             let world_p = u.eye.xyz + dir * at;
             let local_m = world_p - c.sphere.xyz;
 
-            // Voxel-quantize sample point to 0.22 m grid BEFORE silhouette & billow evaluation
-            // so smoke reads as chunky Minecraft voxel billows instead of a smooth sphere.
-            let q_local = (floor((local_m - drift_vec) / 0.22) + vec3<f32>(0.5)) * 0.22;
+            // Voxel-quantize sample point to 0.42 m grid BEFORE silhouette & billow evaluation
+            // so smoke reads as chunky Minecraft voxel billows instead of smooth fog.
+            let q_local = (floor((local_m - drift_vec) / 0.42) + vec3<f32>(0.5)) * 0.42;
             let q_p = q_local / r;
 
-            // 1 hardware trilinear lookup in the precomputed 32^3 tileable Worley/FBM 3D texture.
+            // 1 hardware lookup in the precomputed 32^3 tileable Worley/FBM 3D texture.
             let noise_uvw = q_p * 0.625 + vec3<f32>(0.0, -age * 0.035, 0.0) + seed_off;
             let worley_s = textureSampleLevel(worley_tex, worley_samp, noise_uvw, 0.0);
             let billow_worley = worley_s.r;
@@ -342,15 +343,15 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
             let curl_c = sin(dot(q_p, vec3<f32>(2.9, -3.5, 4.4)) + phase * 0.48);
             let warp = vec3<f32>(curl_a, curl_b, curl_c);
 
-            // Angular voxel-billow contour with wide opaque core (>=0.55) and crisp 0.14 edge.
+            // Crisp voxel-billow contour with wide opaque core and sharp stepped outer edge.
             let shift = lean * max(q_p.y + 0.15, 0.0);
             let puffy = vec3<f32>(q_p.x - shift.x, q_p.y * 1.03, q_p.z - shift.y)
                 + warp * (0.06 + 0.045 * billow);
             let edge = clamp(0.76 + (billow_worley - 0.35) * 0.36, 0.62, 0.98);
             let radial = length(puffy);
             let core_falloff = 1.0 - smoothstep(0.55, edge, radial);
-            let edge_falloff = 1.0 - smoothstep(max(edge - 0.14, 0.55), edge, radial);
-            let falloff = mix(core_falloff, edge_falloff, 0.7);
+            let edge_falloff = 1.0 - smoothstep(max(edge - 0.06, 0.52), edge, radial);
+            let falloff = mix(core_falloff, edge_falloff, 0.85);
             if falloff <= 0.002 { continue; }
 
             // Instant CS2 GPU bullet & explosion carving (only active bits in cloud's mask).
@@ -521,10 +522,21 @@ fn fs(@builtin(position) pixel: vec4<f32>) -> FsOut {
         }
     }
 
-    let alpha = 1.0 - transmittance;
+    let raw_alpha = 1.0 - transmittance;
+    // Post-accumulation perceptual luminance & alpha quantization so clouds keep crisp Minecraft
+    // pixel-art shading bands instead of airbrushed gradients at both noon and night.
+    let alpha = select(0.0, clamp(floor(raw_alpha * 6.0 + 0.38) / 6.0, 0.0, 1.0), raw_alpha >= 0.06);
+    var out_rgb = vec3<f32>(0.0);
+    if alpha >= 0.002 {
+        let unpremul = accum_rgb / max(raw_alpha, 0.001);
+        let luma = max(dot(unpremul, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0001);
+        let p_luma = sqrt(luma);
+        let q_p = max(floor(p_luma * 8.0 + (bayer - 0.5) * 0.25) / 8.0, 0.04);
+        out_rgb = unpremul * ((q_p * q_p) / luma) * alpha;
+    }
     let rear_t_m = select(10000.0, rear_t_max, has_rear);
     var out: FsOut;
-    out.smoke_color = select(vec4<f32>(0.0), vec4<f32>(accum_rgb, alpha), alpha >= 0.002);
-    out.smoke_occl = vec4<f32>(front_t_m, transmittance, rear_t_m, half_depth_m);
+    out.smoke_color = select(vec4<f32>(0.0), vec4<f32>(out_rgb, alpha), alpha >= 0.002);
+    out.smoke_occl = vec4<f32>(front_t_m, 1.0 - alpha, rear_t_m, half_depth_m);
     return out;
 }

@@ -325,45 +325,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         shape = max(core, corona) * end_taper * flicker;
         col = mix(col * vec3<f32>(0.55, 0.72, 1.25), col * vec3<f32>(1.35, 1.38, 1.48), core);
     } else if (kind == 0u) {
-        // Smooth multi-octave billowy smoke puff with soft radial/edge alpha falloff
-        // (zero coarse 20x20 pixel grid snapping or 5-step Bayer checkerboard dithering).
-        if (d >= 1.0) {
+        // Crisp Minecraft-style 16x16 pixelated smoke puff with blocky contour & 5-step tonal shading.
+        let cell_uv = (floor(in.uv * 16.0) + vec2<f32>(0.5)) / 16.0;
+        let qp = (cell_uv - vec2<f32>(0.5)) * 2.0;
+        let qd = length(qp);
+        if (qd >= 0.98) {
             discard;
         }
-        let swirl = rot + age_01 * 0.35;
+        let swirl = rot + age_01 * 0.30;
         let ca = cos(swirl);
         let sa = sin(swirl);
-        let pr = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
+        let pr = vec2<f32>(qp.x * ca - qp.y * sa, qp.x * sa + qp.y * ca);
         let ang = atan2(pr.y, pr.x);
         let seed_off = vec2<f32>(sin(rot * 3.7) * 4.3, cos(rot * 2.9) * 4.3);
         let base_p = pr * 0.55 + vec2<f32>(0.5) + seed_off;
         let n_coarse = voxel_fbm(base_p);
-        let n_fine = voxel_fbm(base_p * 1.9 + vec2<f32>(n_coarse * 0.65, -n_coarse * 0.55));
+        let n_fine = voxel_fbm(base_p * 2.0 + vec2<f32>(n_coarse * 0.60, -n_coarse * 0.50));
         let n = n_coarse * 0.62 + n_fine * 0.38;
         let lobe = clamp(
-            0.74
-                + 0.12 * sin(ang * 3.0 + rot * 1.3)
-                + 0.07 * cos(ang * 5.0 - rot * 1.9)
+            0.76
+                + 0.11 * sin(ang * 3.0 + rot * 1.3)
+                + 0.06 * cos(ang * 5.0 - rot * 1.9)
                 + (n - 0.5) * 0.28,
-            0.46,
-            0.96,
+            0.48,
+            0.95,
         );
-        let rd = d / lobe;
+        let rd = qd / lobe;
         if (rd >= 1.0) {
             discard;
         }
-        let radial = smoothstep(1.0, 0.12, rd);
-        let edge_guard = smoothstep(1.0, 0.80, d);
-        let wisp = clamp(0.60 + 0.52 * n - 0.22 * rd * rd, 0.0, 1.0);
-        shape = clamp(radial * (0.45 + 0.55 * radial) * edge_guard * wisp, 0.0, 0.90);
+        let raw_shape = clamp(smoothstep(1.0, 0.22, rd) * (0.72 + 0.38 * n), 0.0, 0.94);
+        shape = clamp(round(raw_shape * 5.0) / 5.0, 0.0, 0.94);
 
-        // Smooth directional lighting along world sun_dir + FBM puff depth self-shadowing.
+        // Stepped 5-level directional lighting along world sun_dir + voxel puff self-shadowing.
         let sun_r = dot(u.sun_dir.xyz, u.cam_right.xyz);
         let sun_u = dot(u.sun_dir.xyz, u.cam_up.xyz);
         let sun_f = dot(u.sun_dir.xyz, cross(u.cam_right.xyz, u.cam_up.xyz));
-        let z_hem = sqrt(max(0.0, 1.0 - min(d * d, 1.0)));
-        let ndotl = p.x * sun_r + p.y * sun_u + z_hem * abs(sun_f) * 0.40;
-        let lit = clamp(0.56 + ndotl * 0.40 + (n - 0.5) * 0.28, 0.0, 1.0);
+        let z_hem = sqrt(max(0.0, 1.0 - min(qd * qd, 1.0)));
+        let ndotl = qp.x * sun_r + qp.y * sun_u + z_hem * abs(sun_f) * 0.40;
+        let lit_raw = clamp(0.56 + ndotl * 0.40 + (n - 0.5) * 0.28, 0.0, 1.0);
+        let lit = round(lit_raw * 4.0) / 4.0;
         let shade_tint = mix(vec3<f32>(0.50, 0.53, 0.58), vec3<f32>(1.08, 1.05, 1.01), lit);
         col = col * shade_tint;
 
@@ -596,34 +597,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    var scene_dist = 10000.0;
+    if (scene_d > 0.000001) {
+        let sndc = vec2<f32>(screen_uv.x * 2.0 - 1.0, (1.0 - screen_uv.y) * 2.0 - 1.0);
+        let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
+        let w_sign = select(-1.0, 1.0, sp.w >= 0.0);
+        let scene_rel = sp.xyz / (max(abs(sp.w), 1e-5) * w_sign);
+        scene_dist = length(scene_rel - u.cam_pos_time.xyz);
+    }
+
     var soft = 1.0;
-    if (in.info.w > 0.01 && kind != 12u && !is_laser) {
-        if (scene_d > 0.000001) {
-            let sndc = vec2<f32>(screen_uv.x * 2.0 - 1.0, (1.0 - screen_uv.y) * 2.0 - 1.0);
-            let sp = u.relative_from_clip * vec4<f32>(sndc, scene_d, 1.0);
-            let w_sign = select(-1.0, 1.0, sp.w >= 0.0);
-            let scene_rel = sp.xyz / (max(abs(sp.w), 1e-5) * w_sign);
-            let scene_dist = length(scene_rel - u.cam_pos_time.xyz);
-            let sep_m = max(scene_dist - part_dist_m, 0.0);
-            soft = smoothstep(0.0, max(in.info.w, 0.25), sep_m);
+    if (in.info.w > 0.01 && kind != 12u && !is_laser && scene_d > 0.000001) {
+        let sep_m = max(scene_dist - part_dist_m, 0.0);
+        soft = smoothstep(0.0, max(in.info.w, 0.25), sep_m);
+    }
+
+    // Depth-aware 2x2 occlusion tap matching `smoke.rs` checkerboard depth so foreground edges
+    // never punch fire pixels through opaque volumetric smoke clouds.
+    let occ_dims = vec2<i32>(textureDimensions(smoke_occl_tex));
+    let occ_max = max(occ_dims - vec2<i32>(1), vec2<i32>(0));
+    let occ_0 = vec2<i32>(floor(screen_uv * vec2<f32>(occ_dims) - vec2<f32>(0.5)));
+    var occ = textureLoad(smoke_occl_tex, clamp(occ_0, vec2<i32>(0), occ_max), 0);
+    let ref_sd = min(scene_dist, 250.0);
+    var best_occ_err = abs(ref_sd - min(occ.a, 250.0));
+    for (var oy = 0; oy <= 1; oy++) {
+        for (var ox = 0; ox <= 1; ox++) {
+            if (ox == 0 && oy == 0) { continue; }
+            let cand = textureLoad(smoke_occl_tex, clamp(occ_0 + vec2<i32>(ox, oy), vec2<i32>(0), occ_max), 0);
+            let err = abs(ref_sd - min(cand.a, 250.0));
+            if (err < best_occ_err) {
+                best_occ_err = err;
+                occ = cand;
+            }
         }
     }
 
-    // 3D occlusion behind volumetric smoke clouds (preserves particles in front or inside CS2 bullet tunnels).
-    let occ = textureSampleLevel(smoke_occl_tex, smoke_occl_samp, screen_uv, 0.0);
+    // Strict 3D occlusion behind volumetric smoke clouds (zero bleed floor so fire behind
+    // opaque smoke disappears cleanly, while fire in front stays bright).
     var smoke_vis = 1.0;
     if (kind == 0u) {
-        // Do not self-occlude smoke against its own cloud; only attenuate when strictly behind another cloud.
         if (part_dist_m > occ.b + 0.5) {
             smoke_vis = occ.g;
         }
     } else if (kind == 1u) {
-        // Offset Fireball occlusion smoothly so fuel flames & blast cores blend cleanly with smoke
-        // instead of popping on/off across drifting billow edges.
-        let fb_occ_r = occ.r + 3.0;
-        if (part_dist_m > fb_occ_r) {
-            let fade_end = max(occ.b + 4.5, fb_occ_r + 2.5);
-            smoke_vis = mix(1.0, max(occ.g, 0.12), smoothstep(fb_occ_r, fade_end, part_dist_m));
+        let fb_start = occ.r + 0.25;
+        if (part_dist_m > fb_start) {
+            let fb_end = max(occ.b, fb_start + 0.75);
+            smoke_vis = mix(1.0, occ.g, smoothstep(fb_start, fb_end, part_dist_m));
         }
     } else if (part_dist_m > occ.r) {
         smoke_vis = mix(1.0, occ.g, smoothstep(occ.r, max(occ.b, occ.r + 0.35), part_dist_m));
@@ -632,7 +652,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_additive = (kind == 1u) || (kind == 2u) || (kind == 3u)
         || (kind == 5u) || (kind == 6u) || (kind == 11u)
         || (kind == 13u) || (kind == 14u);
-    // Apply smoke_vis once via alpha (not squared via both col*smoke_vis and alpha*smoke_vis for SrcAlpha additive!).
     let alpha = clamp(shape * in.color_alpha.w * soft * near_fade * smoke_vis, 0.0, 1.0);
     if (is_additive && alpha < 0.002) {
         discard;
@@ -640,6 +659,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let alpha_min = select(0.012, 0.002, is_laser);
     if (alpha < alpha_min) {
         discard;
+    }
+    // `Smoke` (0) and `Fireball` (1) share the depth-sorted premultiplied-alpha `smoke_pipeline`:
+    // Smoke outputs `(col*a, a)` (alpha-blend + transmittance), Fireball outputs `(col*a, 0.0)` (additive).
+    if (kind == 0u) {
+        return vec4<f32>(col * alpha, alpha);
+    }
+    if (kind == 1u) {
+        return vec4<f32>(col * alpha, 0.0);
     }
     return vec4<f32>(col, alpha);
 }

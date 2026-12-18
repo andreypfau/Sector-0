@@ -424,8 +424,9 @@ impl Sector0AtmosphereState {
             max_age_sec,
             max_radius_m: clamped_r,
         });
-        self.combat_haze = (self.combat_haze + 0.18).min(0.85);
-        self.blast_dust_veil = (self.blast_dust_veil + 0.25).min(0.75);
+        self.combat_haze = (self.combat_haze + 0.10).min(0.65);
+        // Keep distant explosions from globally darkening/muddying the screen.
+        self.blast_dust_veil = (self.blast_dust_veil + 0.06).min(0.28);
     }
 
     fn heat_plume_effective_strength(p: &WorldHeatPlume) -> f32 {

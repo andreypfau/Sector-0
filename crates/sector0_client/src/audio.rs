@@ -2457,7 +2457,8 @@ fn trigger_server_sounds(
         return;
     }
     let now_s = time.elapsed_secs();
-    let seated_vid = ctrl.and_then(|c| c.seated_vehicle_id);
+    let seated_vid = ctrl.as_deref().and_then(|c| c.seated_vehicle_id);
+    let inside_1p_optics = ctrl.as_deref().is_some_and(|c| c.first_person_optics);
     let local_player_id = joined
         .iter()
         .next()
@@ -2539,19 +2540,38 @@ fn trigger_server_sounds(
                         1_450.0,
                     )
                 } else if is_howitzer {
-                    let clip = if is_local {
-                        "artillery/howitzer_155_int.ogg"
-                    } else if alt {
+                    let ext_clip = if alt {
                         "artillery/howitzer_155_ext_2.ogg"
                     } else {
                         "artillery/howitzer_155_ext.ogg"
                     };
-                    (
-                        clip,
-                        if is_local { 1.22 } else { 1.60 },
-                        0.96 + j * 0.07,
-                        1_450.0,
-                    )
+                    if is_local && inside_1p_optics {
+                        // Inside closed SPG optics: layer punchy deep breech/cabin boom (pitched to 152/155 mm)
+                        // with exterior howitzer crack bleed (howitzer_155_int.ogg alone is a dry quiet clack).
+                        emit_ballistic(&mut ballistic, &mut requests, ballistics::BallisticSound {
+                            clip: ext_clip,
+                            pos: glam::DVec3::from_array(proj.origin),
+                            max_range_m: 1_450.0,
+                            base_gain: 1.05,
+                            rate: 0.96 + j * 0.06,
+                            enclosure_01: 0.55,
+                            is_local: true,
+                        });
+                        (
+                            "abrams/cannon_120mm_int.ogg",
+                            1.36,
+                            0.80 + j * 0.05,
+                            1_450.0,
+                        )
+                    } else {
+                        // 3P external camera, Artillery Map view, or bystander: full booming 155 mm exterior report.
+                        (
+                            ext_clip,
+                            if is_local { 1.48 } else { 1.65 },
+                            0.96 + j * 0.07,
+                            1_450.0,
+                        )
+                    }
                 } else if proj.caliber_mm >= 40.0 {
                     let clip = if is_local {
                         "abrams/cannon_120mm_int.ogg"

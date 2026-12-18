@@ -2011,6 +2011,34 @@ pub(crate) fn emit_vehicle_tracers(ws: &Sector0ClientWorldState, out: &mut Vec<P
             // Burnt-out rockets coast with a thin smoke contrail only — never a static cannon tracer oval.
             continue;
         }
+        // 152/155 mm artillery shells fly at 54..240 m/s with a visible 1.13 m 3D shell mesh:
+        // emit a compact base-bleed glow strictly BEHIND the tail instead of a 6.8 m tank laser rod
+        // protruding 3.4 m ahead of the nose.
+        if p.caliber_mm >= 140.0 {
+            let traveled = speed * p.age_s;
+            let half_len = (0.45 + speed * 0.0045).clamp(0.45, 1.25).min((traveled * 0.40).max(0.28));
+            let tail_shift = half_len + 0.55;
+            out.push(Particle {
+                pos_world: [
+                    p.pos[0] - f64::from(dir.x * tail_shift),
+                    p.pos[1] - f64::from(dir.y * tail_shift),
+                    p.pos[2] - f64::from(dir.z * tail_shift),
+                ],
+                vel: (dir * half_len).to_array(),
+                size: 0.082,
+                grow_rate: 0.0,
+                color_hdr: [5.6, 3.0, 0.85],
+                alpha: 0.82,
+                kind: ParticleKind::Tracer,
+                rot_rad: 0.0,
+                gravity: 0.0,
+                drag: 0.0,
+                age: 0.0,
+                lifetime: 1.0,
+                soft_fade: 0.14,
+            });
+            continue;
+        }
         let (base_half_len, size, color): (f32, f32, [f32; 3]) = if p.caliber_mm >= 115.0 {
             (3.4, 0.145, [9.5, 5.2, 1.55])
         } else if p.caliber_mm >= 30.0 {
@@ -2078,6 +2106,69 @@ pub(crate) fn step_projectile_trails(
         }
         let is_burning_rocket = p.motor_burn_s > 0.0 && p.age_s < p.motor_burn_s;
         if !is_burning_rocket {
+            // Subtle pale smoke/base-bleed ribbon behind coasting 152/155 mm artillery shells.
+            if p.caliber_mm >= 140.0 && p.motor_burn_s <= 0.0 && p.age_s > 0.05 {
+                let v = Vec3::from_array(p.vel);
+                let speed = v.length();
+                let dir = if speed > 1e-3 { v / speed } else { Vec3::NEG_Z };
+                let (mut anchor, mut rem_dist, spiral_phase) = pool
+                    .rocket_trail_anchors
+                    .get(&p.projectile_id)
+                    .copied()
+                    .unwrap_or((p.prev_pos, 0.0, 0.0));
+                let dx = p.pos[0] - anchor[0];
+                let dy = p.pos[1] - anchor[1];
+                let dz = p.pos[2] - anchor[2];
+                let seg_len = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
+                if !seg_len.is_finite() || seg_len > 90.0 {
+                    anchor = p.prev_pos;
+                    rem_dist = 0.0;
+                }
+                let dx = p.pos[0] - anchor[0];
+                let dy = p.pos[1] - anchor[1];
+                let dz = p.pos[2] - anchor[2];
+                let seg_len = (dx * dx + dy * dy + dz * dz).sqrt() as f32;
+                if seg_len.is_finite() && seg_len > 1e-3 {
+                    let mut cursor = -rem_dist;
+                    let mut spawned = 0usize;
+                    while spawned < 8 {
+                        let step_m = 2.4 + pool.next_rand() * 0.9;
+                        let next_d = cursor + step_m;
+                        if next_d > seg_len {
+                            rem_dist = (seg_len - cursor).max(0.0);
+                            break;
+                        }
+                        cursor = next_d;
+                        spawned += 1;
+                        let t = f64::from((cursor / seg_len).clamp(0.0, 1.0));
+                        let shade = 0.82 + pool.next_rand() * 0.10;
+                        let puff_size = 0.22 + pool.next_rand() * 0.10;
+                        let puff_rot = pool.next_rand() * std::f32::consts::TAU;
+                        let puff_life = 0.85 + pool.next_rand() * 0.35;
+                        pool.push(Particle {
+                            pos_world: [
+                                anchor[0] + dx * t - f64::from(dir.x * 0.70),
+                                anchor[1] + dy * t - f64::from(dir.y * 0.70),
+                                anchor[2] + dz * t - f64::from(dir.z * 0.70),
+                            ],
+                            vel: (-dir * 0.8 + Vec3::Y * 0.18).to_array(),
+                            size: puff_size,
+                            grow_rate: 0.18,
+                            color_hdr: [shade, shade * 0.98, shade * 0.94],
+                            alpha: 0.24,
+                            kind: ParticleKind::Smoke,
+                            rot_rad: puff_rot,
+                            gravity: 0.0,
+                            drag: 1.4,
+                            age: 0.0,
+                            lifetime: puff_life,
+                            soft_fade: 0.22,
+                        });
+                    }
+                    pool.rocket_trail_anchors
+                        .insert(p.projectile_id, (p.pos, rem_dist, spiral_phase));
+                }
+            }
             continue;
         }
         let v = Vec3::from_array(p.vel);
