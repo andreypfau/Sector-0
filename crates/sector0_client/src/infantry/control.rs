@@ -1449,16 +1449,7 @@ pub(crate) fn raycast_laser_beam_with(
         let hit_t = if let Some(vcat) = vehicle_catalog
             && let (Some(spec), Some(geo)) = (vcat.get(&veh.spec_id), vcat.geo(&veh.spec_id))
         {
-            let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
-                geo,
-                spec,
-                hull_pos,
-                hull_q,
-                veh.smooth_turret_yaw_rad(),
-                veh.smooth_turret_pitch_rad(),
-                veh.smooth_rcws_yaw_rad(),
-                veh.smooth_rcws_pitch_rad(),
-            );
+            let bones = crate::vehicle::control::vehicle_bone_transforms(veh, spec, geo);
             sector0_ballistics::first_vehicle_surface_hit(spec, &bones, origin, dir_d)
                 .map(|(t, _)| t)
         } else {
