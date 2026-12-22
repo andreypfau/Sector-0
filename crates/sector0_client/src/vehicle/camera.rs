@@ -8,7 +8,9 @@ use mcrs_minecraft_client_world::player::{Player, look_direction};
 use mcrs_minecraft_engine_world::entity::physics::Transform as PhysicsTransform;
 use mcrs_minecraft_entity_visual::CameraMode;
 use mcrs_minecraft_render::CameraOrigin;
-use sector0_data::vehicle::{SeatRole, VehicleSpec};
+use sector0_ballistics::BoneWorldTransforms;
+use sector0_data::geo::GeoModel;
+use sector0_data::vehicle::{OpticDef, SeatRole, VehicleSpec};
 
 use crate::protocol_bridge::{ClientVehicleRecord, Sector0ClientWorldState, monotonic_now_ns};
 use crate::vehicle::catalog::{
@@ -16,7 +18,7 @@ use crate::vehicle::catalog::{
 };
 use crate::vehicle::control::{
     MAX_GUNNER_LEAD_PITCH_DEG, MAX_GUNNER_LEAD_YAW_DEG, VehicleCameraMode, VehicleControlState,
-    mc_look_dir, raycast_solid_voxels, vehicle_hull_quat,
+    mc_look_dir, raycast_solid_voxels, vehicle_bone_extras, vehicle_hull_quat,
 };
 
 const CAMERA_WALL_PULLBACK_M: f32 = 0.28;
@@ -58,51 +60,50 @@ pub fn wrap_deg_180(deg: f32) -> f32 {
     d
 }
 
-/// Computes live world-space boresight direction and world-space optic origin for a vehicle seat.
-#[must_use]
-pub fn vehicle_boresight_pose(
+/// World position of an optic on its posed `.geo.json` bone, anchored like the server sight.
+fn optic_world_pos(
     rec: &ClientVehicleRecord,
-    spec: Option<&VehicleSpec>,
-    seat_id: &str,
-    hunter_killer_active: bool,
-) -> (DVec3, Vec3, bool) {
-    let fallback_pivot = spec
-        .and_then(|s| {
-            let u = if s.units_per_meter.is_finite() && s.units_per_meter > 0.0 {
-                s.units_per_meter
-            } else {
-                16.0
-            };
-            s.modules
-                .iter()
-                .find(|m| m.id == "turret_drive" && m.parent_bone == s.turret.yaw_bone)
-                .map(|td| Vec3::new(-td.center[0] / u, td.center[1] / u, td.center[2] / u))
-        })
-        .unwrap_or(Vec3::new(0.0, 1.45, -0.1875));
-    vehicle_boresight_pose_with_pivot(
-        rec,
+    spec: &VehicleSpec,
+    geo: &GeoModel,
+    optic: &OpticDef,
+) -> Option<DVec3> {
+    // Gun elevation must not shift a sight anchor that is mounted on the pitch bone.
+    let bone_name = if optic.parent_bone == spec.turret.pitch_bone {
+        &spec.turret.yaw_bone
+    } else {
+        &optic.parent_bone
+    };
+    // Posed around the origin and offset in f64 to keep the camera stable far from the origin.
+    let mat = BoneWorldTransforms::single_bone_world_mat(
+        geo,
         spec,
-        seat_id,
-        hunter_killer_active,
-        fallback_pivot,
-    )
+        bone_name,
+        DVec3::ZERO,
+        vehicle_hull_quat(rec),
+        rec.smooth_turret_yaw_rad(),
+        rec.smooth_turret_pitch_rad(),
+        rec.smooth_rcws_yaw_rad(),
+        rec.smooth_rcws_pitch_rad(),
+        &vehicle_bone_extras(rec),
+    )?;
+    let local = mat.transform_point3(Vec3::from_array(optic.pos));
+    local
+        .is_finite()
+        .then(|| DVec3::from_array(rec.smooth_pos()) + local.as_dvec3())
 }
 
-/// Computes live world-space boresight pose using the vehicle's real `.geo.json` turret yaw pivot.
+/// Computes live world-space boresight pose; the pivot places the eye of a seat without an optic.
 #[must_use]
 pub fn vehicle_boresight_pose_with_pivot(
     rec: &ClientVehicleRecord,
     spec: Option<&VehicleSpec>,
+    geo: Option<&GeoModel>,
     seat_id: &str,
     hunter_killer_active: bool,
     turret_pivot_local: Vec3,
 ) -> (DVec3, Vec3, bool) {
     let hull_pos = DVec3::from_array(rec.smooth_pos());
     let hull_rot = vehicle_hull_quat(rec);
-    let u = spec
-        .map(|s| s.units_per_meter)
-        .filter(|u| u.is_finite() && *u > 0.0)
-        .unwrap_or(16.0);
 
     let seat_role = spec
         .and_then(|s| find_seat(s, seat_id))
@@ -119,15 +120,11 @@ pub fn vehicle_boresight_pose_with_pivot(
     let turret_rot = hull_rot * turret_rel_rot;
     let gun_rot = turret_rot * Quat::from_rotation_x(turret_pitch);
 
-    if let Some(optic) = spec.and_then(|s| find_optic_for_seat(s, seat_id, hunter_killer_active)) {
-        let local_m = Vec3::new(-optic.pos[0] / u, optic.pos[1] / u, optic.pos[2] / u);
-        let hull_mounted = optic.parent_bone == "hull" || optic.parent_bone == "cab";
-        let posed_local = if hull_mounted {
-            local_m
-        } else {
-            turret_pivot_local + turret_rel_rot * (local_m - turret_pivot_local)
-        };
-        let pos = hull_pos + (hull_rot * posed_local).as_dvec3();
+    let optic = spec.zip(geo).and_then(|(s, g)| {
+        let optic = find_optic_for_seat(s, seat_id, hunter_killer_active)?;
+        Some((optic, optic_world_pos(rec, s, g, optic)?))
+    });
+    if let Some((optic, pos)) = optic {
         if is_independent_panoramic_optic(optic) {
             return (pos, gun_rot * Vec3::NEG_Z, false);
         }
@@ -244,6 +241,7 @@ pub fn override_vehicle_camera(
         let (optic_pos, bore_dir, boresight_coupled) = vehicle_boresight_pose_with_pivot(
             rec,
             spec,
+            catalog.geo(&rec.spec_id),
             &seat_id,
             ctrl.hunter_killer_active,
             turret_pivot,
@@ -482,7 +480,7 @@ mod tests {
                 ..ClientVehicleRecord::default()
             };
             let (pos0, _, coupled0) =
-                vehicle_boresight_pose_with_pivot(&rec0, Some(spec), "driver_main", false, pivot);
+                vehicle_boresight_pose_with_pivot(&rec0, Some(spec), catalog.geo(spec_id), "driver_main", false, pivot);
             assert!(
                 !coupled0,
                 "{spec_id} panoramic sight must set boresight_coupled = false"
@@ -494,7 +492,7 @@ mod tests {
                 ..rec0
             };
             let (pos90, _, coupled90) =
-                vehicle_boresight_pose_with_pivot(&rec90, Some(spec), "driver_main", false, pivot);
+                vehicle_boresight_pose_with_pivot(&rec90, Some(spec), catalog.geo(spec_id), "driver_main", false, pivot);
             assert!(!coupled90);
             // Rotating 90 deg around real rear pivot keeps optic near the rear turntable Z.
             let pivot_world = DVec3::new(f64::from(pivot.x), 64.0 + f64::from(pivot.y), f64::from(pivot.z));
@@ -522,6 +520,7 @@ mod tests {
         let (_, _, coupled) = vehicle_boresight_pose_with_pivot(
             &rec,
             Some(abrams),
+            catalog.geo("m1a2_sepv3_abrams"),
             "driver_main",
             false,
             catalog.turret_pivot_local_m("m1a2_sepv3_abrams"),

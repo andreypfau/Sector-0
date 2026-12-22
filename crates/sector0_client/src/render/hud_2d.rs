@@ -56,7 +56,7 @@ use crate::tactical::radio_ew::{AimedEwJammerInfo, CabRadioAimInfo, RadioEwState
 use crate::tactical::uav::{
     UavCameraKind, UavControlState, active_uav_record, active_uav_telemetry,
 };
-use crate::vehicle::camera::{vehicle_boresight_pose, wrap_deg_180};
+use crate::vehicle::camera::wrap_deg_180;
 use crate::vehicle::catalog::{
     VehicleSpecCatalog, active_shell_for_slot, find_optic_for_seat, primary_weapon,
 };
@@ -312,6 +312,7 @@ struct ExtractedHudState {
     latest_xray_hit: Option<(XRayHitMsg, f32)>,
     pen_preview: Option<sector0_ballistics::ArmorPenPreview>,
     muzzle_occluded_world: Option<[f64; 3]>,
+    seated_boresight: Option<(glam::DVec3, Vec3)>,
     tactical: ExtractedTacticalHud,
 }
 
@@ -379,6 +380,7 @@ impl Default for ExtractedHudState {
             latest_xray_hit: None,
             pen_preview: None,
             muzzle_occluded_world: None,
+            seated_boresight: None,
             tactical: ExtractedTacticalHud::default(),
         }
     }
@@ -678,10 +680,12 @@ fn extract_hud_state(
             let (bore_origin, bore_dir, _) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                 rec,
                 own_spec,
+                cat.geo(&rec.spec_id),
                 &state.seated_seat_id,
                 state.hunter_killer_active,
                 turret_pivot,
             );
+            state.seated_boresight = Some((bore_origin, bore_dir));
             let bore_dir = bore_dir.normalize_or_zero();
             if bore_dir.length_squared() > 0.5 {
                 let bore_d = bore_dir.as_dvec3();
@@ -728,16 +732,8 @@ fn extract_hud_state(
                         else {
                             continue;
                         };
-                        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
-                            tgeo,
-                            tspec,
-                            other_pos,
-                            crate::vehicle::control::vehicle_hull_quat(other),
-                            other.smooth_turret_yaw_rad(),
-                            other.smooth_turret_pitch_rad(),
-                            other.smooth_rcws_yaw_rad(),
-                            other.smooth_rcws_pitch_rad(),
-                        );
+                        let bones =
+                            crate::vehicle::control::vehicle_bone_transforms(other, tspec, tgeo);
                         // Approximate impact velocity at target distance with shell drag.
                         let dist_est = proj.max(0.0) as f32;
                         let v0 = shell.muzzle_velocity_mps.max(1.0);
@@ -4122,8 +4118,7 @@ fn build_vehicle_hud_vertices_with_scope(
             let target = if let Some(occ) = st.muzzle_occluded_world {
                 glam::DVec3::from_array(occ)
             } else {
-                let (origin, bore_dir, _) =
-                    vehicle_boresight_pose(rec, spec, &st.seated_seat_id, st.hunter_killer_active);
+                let (origin, bore_dir) = st.seated_boresight?;
                 let dist = st.pen_preview.map_or(320.0, |p| p.distance_m.clamp(5.0, 650.0));
                 origin + (bore_dir * dist).as_dvec3()
             };

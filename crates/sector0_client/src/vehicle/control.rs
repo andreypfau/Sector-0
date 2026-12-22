@@ -21,6 +21,8 @@ use mcrs_minecraft_protocol_game::MoveFlags;
 use mcrs_minecraft_protocol_game::serverbound::ServerboundMovePlayerRot;
 use mcrs_minecraft_volume::BlockVolume;
 use mcrs_voxel::BlockPos;
+use sector0_ballistics::armor_trace::BonePoseExtras;
+use sector0_data::geo::GeoModel;
 use sector0_data::vehicle::{ChassisKind, SeatRole, VehicleSpec};
 use sector0_protocol::messages::{
     CrewVoiceKind, FLAG_ESS_ACTIVE, FLAG_HEADLIGHTS, FLAG_HUNTER_KILLER, FLAG_IR_SPOTLIGHT,
@@ -722,6 +724,48 @@ pub fn vehicle_hull_half_extents_m(spec: Option<&VehicleSpec>) -> Vec3 {
 
 pub fn vehicle_hull_quat(rec: &ClientVehicleRecord) -> Quat {
     rec.smooth_hull_quat()
+}
+
+/// Deploy, steering and suspension inputs of the sampled pose, as the server poses its bones.
+#[must_use]
+pub fn vehicle_bone_extras(rec: &ClientVehicleRecord) -> BonePoseExtras {
+    let offsets = |src: &[f32]| {
+        let mut out = [0.0_f32; 7];
+        for (dst, &val) in out.iter_mut().zip(src) {
+            *dst = val;
+        }
+        out
+    };
+    BonePoseExtras {
+        deploy_progress: rec.smooth_deploy_progress(),
+        steer_angle_rad: rec.smooth_steer_angle_rad(),
+        wheel_offsets_left_u: offsets(rec.smooth_left_wheel_offsets()),
+        wheel_offsets_right_u: offsets(rec.smooth_right_wheel_offsets()),
+    }
+}
+
+/// World-space bones of the sampled pose, without the turret subtree once it is detached.
+#[must_use]
+pub fn vehicle_bone_transforms(
+    rec: &ClientVehicleRecord,
+    spec: &VehicleSpec,
+    geo: &GeoModel,
+) -> sector0_ballistics::BoneWorldTransforms {
+    let mut bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose_with_extras(
+        geo,
+        spec,
+        DVec3::from_array(rec.smooth_pos()),
+        vehicle_hull_quat(rec),
+        rec.smooth_turret_yaw_rad(),
+        rec.smooth_turret_pitch_rad(),
+        rec.smooth_rcws_yaw_rad(),
+        rec.smooth_rcws_pitch_rad(),
+        vehicle_bone_extras(rec),
+    );
+    if rec.is_turret_detached() {
+        bones.remove_bone_subtree(geo, &spec.turret.yaw_bone);
+    }
+    bones
 }
 
 /// Returns `true` if the vehicle has hinged cab doors (BM-21 Grad, M142 HIMARS, or any vehicle
@@ -1490,6 +1534,7 @@ pub fn send_seat_action(
                 let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                     rec,
                     spec,
+                    catalog.geo(&rec.spec_id),
                     &seat_id,
                     ctrl.hunter_killer_active,
                     turret_pivot,
@@ -1581,16 +1626,7 @@ pub fn raycast_enemy_vehicles(
         else {
             continue;
         };
-        let bones = sector0_ballistics::BoneWorldTransforms::from_vehicle_pose(
-            geo,
-            spec,
-            hull_pos,
-            vehicle_hull_quat(other),
-            other.smooth_turret_yaw_rad(),
-            other.smooth_turret_pitch_rad(),
-            other.smooth_rcws_yaw_rad(),
-            other.smooth_rcws_pitch_rad(),
-        );
+        let bones = vehicle_bone_transforms(other, spec, geo);
         if let Some((hit_t, _)) =
             sector0_ballistics::first_vehicle_surface_hit(spec, &bones, origin, dir_d)
             && hit_t >= 0.0
@@ -2156,6 +2192,7 @@ pub fn poll_vehicle_controls(
             let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                 rec,
                 spec,
+                catalog.geo(&rec.spec_id),
                 &current_seat,
                 ctrl.hunter_killer_active,
                 turret_pivot,
@@ -2195,6 +2232,7 @@ pub fn poll_vehicle_controls(
             let (_, bore_dir, coupled) = crate::vehicle::camera::vehicle_boresight_pose_with_pivot(
                 rec,
                 spec,
+                catalog.geo(&rec.spec_id),
                 &current_seat,
                 ctrl.hunter_killer_active,
                 turret_pivot,

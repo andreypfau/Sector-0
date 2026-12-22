@@ -7,23 +7,19 @@
         "box_lid": {
           "rotation": {
             "0.0": {
-              "post": {
-                "vector": [
-                  0,
-                  0,
-                  0
-                ]
-              },
+              "post": [
+                0,
+                0,
+                0
+              ],
               "lerp_mode": "catmullrom"
             },
             "0.4583": {
-              "post": {
-                "vector": [
-                  -115,
-                  0,
-                  0
-                ]
-              },
+              "post": [
+                -115,
+                0,
+                0
+              ],
               "lerp_mode": "catmullrom"
             }
           }
