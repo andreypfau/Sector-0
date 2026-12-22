@@ -6,10 +6,10 @@
       "bones": {
         "drone_mount": {
           "position": {
-            "0.0": { "post": { "vector": [0, 0, 0] }, "lerp_mode": "catmullrom" },
-            "0.3333": { "post": { "vector": [0, 0, -18] }, "lerp_mode": "catmullrom" },
-            "0.5": { "post": { "vector": [0, 0, -16.5] }, "lerp_mode": "catmullrom" },
-            "0.75": { "post": { "vector": [0, 0, 0] }, "lerp_mode": "catmullrom" }
+            "0.0": { "post": [0, 0, 0], "lerp_mode": "catmullrom" },
+            "0.3333": { "post": [0, 0, -18], "lerp_mode": "catmullrom" },
+            "0.5": { "post": [0, 0, -16.5], "lerp_mode": "catmullrom" },
+            "0.75": { "post": [0, 0, 0], "lerp_mode": "catmullrom" }
           }
         }
       }

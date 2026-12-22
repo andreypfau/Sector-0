@@ -5,10 +5,10 @@
       "loop": true,
       "animation_length": 0.12,
       "bones": {
-        "rotor_fl": { "rotation": { "0.0": { "vector": [0, 0, 0] }, "0.125": { "vector": [0, -360, 0] } } },
-        "rotor_fr": { "rotation": { "0.0": { "vector": [0, 0, 0] }, "0.125": { "vector": [0, 360, 0] } } },
-        "rotor_rl": { "rotation": { "0.0": { "vector": [0, 0, 0] }, "0.125": { "vector": [0, 360, 0] } } },
-        "rotor_rr": { "rotation": { "0.0": { "vector": [0, 0, 0] }, "0.125": { "vector": [0, -360, 0] } } }
+        "rotor_fl": { "rotation": { "0.0": [0, 0, 0], "0.125": [0, -360, 0] } },
+        "rotor_fr": { "rotation": { "0.0": [0, 0, 0], "0.125": [0, 360, 0] } },
+        "rotor_rl": { "rotation": { "0.0": [0, 0, 0], "0.125": [0, 360, 0] } },
+        "rotor_rr": { "rotation": { "0.0": [0, 0, 0], "0.125": [0, -360, 0] } }
       }
     }
   }
