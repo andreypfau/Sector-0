@@ -13,6 +13,10 @@
 /world/
 /worlds/
 /run/
+/logs/
+/screenshots/
+/options.json
+/options.sector0-hud.json
 /.qa-runs/
 /.qa-artifacts/
 /ops.json
